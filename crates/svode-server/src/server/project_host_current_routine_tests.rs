@@ -1035,6 +1035,644 @@ async fn actual_prepared_server_current_routine_collection_event_selection_is_ne
     assert!(!program.with_extension("started").exists());
 }
 
+async fn automatic_intent(
+    f: &RecoveryClaimFixture,
+    descriptor: &RoutineOwnerDescriptor,
+    request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
+) -> Result<
+    svode_runtime::project_runtime::PreparedCurrentAutomaticDispatch,
+    CurrentRoutinePreflightError,
+> {
+    f.placement
+        .prepare_current_automatic_intent(
+            &f.host.local_project_address("unopened".into()),
+            descriptor,
+            request,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral() {
+    use svode_core::{
+        git::access::{ACCESS_STORE_FILE, RepositoryAccessStatus},
+        routines::{
+            authority,
+            automatic_admission::{
+                AutomaticCoordination, PrepareRemoteResult, pending_remote_claims,
+                prepare_remote_automatic,
+            },
+            model::{
+                MissedRuns, RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator,
+                RoutineTimeBasis,
+            },
+            operational::{
+                RoutineScheduleState, latest_run_record, read_run_by_id, schedule_state,
+                write_schedule_state,
+            },
+        },
+    };
+    use svode_runtime::project_runtime::{
+        CurrentAutomaticRoutineRequest as Request, PreparedCurrentAutomaticDispatch as Result,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+    definition.enabled = Some(true);
+    definition.trigger = RoutineTrigger::Schedule {
+        cron: "0 0 * * *".into(),
+        time_basis: RoutineTimeBasis::Fixed {
+            timezone: "UTC".into(),
+        },
+        missed_runs: MissedRuns::RunOnce,
+    };
+    let path = f.project.join(".routines/review.md");
+    let serialized =
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap();
+    fs::write(&path, &serialized).unwrap();
+    let descriptor = current_descriptor();
+    let scheduled = || Request::Scheduled {
+        routine_id: &routine_id,
+    };
+    assert!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .is_err()
+    );
+    open_clean_current_fixture(&f).await;
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )
+    .unwrap();
+    let catalog = service::discover_owner(&owner).await.unwrap();
+    let fingerprint = catalog.routines[0].execution_fingerprint.clone();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&owner.index_key, &f.project)
+        .await
+        .unwrap();
+    let work = f.lifecycle.status();
+    let markers = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    // Missing baseline must not become a baseline.
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    authority::set_key(&f.project, &owner.identity(), true).unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    assert!(
+        schedule_state(&pool, ".", &routine_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let expected = RoutineScheduleState {
+        definition_fingerprint: fingerprint.clone(),
+        checkpoint_at: "2025-01-01T23:59:00Z".into(),
+        next_run_at: "2025-01-02T00:00:00Z".into(),
+    };
+    let write = |state: &RoutineScheduleState| {
+        let state = state.clone();
+        let pool = &pool;
+        let routine_id = &routine_id;
+        async move {
+            write_schedule_state(
+                pool,
+                ".",
+                routine_id,
+                &state.definition_fingerprint,
+                &state.checkpoint_at,
+                &state.next_run_at,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    write(&expected).await;
+    // The selected catalog is real; consent denial cannot advance its row.
+    authority::set_key(&f.project, &owner.identity(), false).unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(expected.clone())
+    );
+    authority::set_key(&f.project, &owner.identity(), true).unwrap();
+    let mut stale = expected.clone();
+    stale.definition_fingerprint = "obsolete".into();
+    write(&stale).await;
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(stale)
+    );
+    write(&expected).await;
+    let Result::Intent(local) = automatic_intent(&f, &descriptor, scheduled())
+        .await
+        .unwrap()
+    else {
+        panic!("actual due local automatic intent");
+    };
+    let local_admission = local.admission_intent();
+    let run = local_admission.run().unwrap();
+    assert_eq!(run.definition, &definition);
+    assert_eq!(run.definition_fingerprint, fingerprint);
+    assert_eq!(run.admission.owner, descriptor);
+    assert_eq!(
+        run.admission.runtime.machine_id,
+        f.host.identity().machine.id
+    );
+    assert_eq!(
+        run.admission.runtime.instance_id,
+        f.host.identity().instance_id
+    );
+    assert_eq!(
+        run.admission.initiator,
+        RoutineRunInitiator::Automatic {
+            participant_id: f.host.identity().owner().participant_id
+        }
+    );
+    assert!(
+        matches!(run.admission.executor, RoutineExecutionAgent::Agent { ref actor_id, .. } if actor_id == &format!("agent:{CURRENT_ACTOR_ID}"))
+    );
+    assert!(matches!(
+        run.admission.trigger,
+        RoutineExecutionTrigger::Schedule { .. }
+    ));
+    assert!(run.operation_key.is_none());
+    assert!(run.admission.boot_witness.is_none());
+    assert!(run.admission.execution_scope_id.is_none());
+    assert_eq!(local.ready().access.status, RepositoryAccessStatus::Local);
+    assert!(
+        matches!(&local.ready().action, CurrentRoutineAction::RunAgent(ready) if ready.launch.cwd == f.project && ready.launch.program == program)
+    );
+    let AutomaticCoordination::Schedule {
+        expected: selected,
+        next,
+    } = local_admission.coordination()
+    else {
+        panic!("exact saved schedule");
+    };
+    assert_eq!(selected, &expected);
+    assert_ne!(next, selected);
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(expected.clone())
+    );
+    assert!(
+        read_run_by_id(&pool, run.routine_run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
+    write(next).await;
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(next.clone())
+    );
+    write(&expected).await;
+    let mut disabled = definition.clone();
+    disabled.enabled = Some(false);
+    fs::write(
+        &path,
+        parser::serialize_definition(&disabled, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    fs::write(&path, &serialized).unwrap();
+
+    // Real local Git remote configuration; Unknown must not silently admit
+    // as local. Writable evidence is seeded separately, never by selection.
+    let cli = f.placement.git_runtime().require_cli().unwrap();
+    let bare = f.config.join("routine-remote.git");
+    fs::create_dir_all(&bare).unwrap();
+    assert_eq!(
+        cli.exec_redacted(&bare, &["init", "--bare"])
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    assert_eq!(
+        cli.exec_redacted(
+            &f.project,
+            &["remote", "add", "origin", bare.to_str().unwrap()]
+        )
+        .await
+        .unwrap()
+        .exit_code,
+        0
+    );
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::RepositoryAccessDenied,
+            ..
+        })
+    ));
+    // Establish genuine successful write evidence on this isolated bare
+    // fixture remote. No selector call performs this write or a claim.
+    for args in [
+        vec!["add", ".routines/review.md"],
+        vec!["commit", "-m", "Fixture routine"],
+        vec!["push", "origin", "HEAD:refs/heads/fixture"],
+    ] {
+        assert_eq!(
+            cli.exec_redacted(&f.project, &args)
+                .await
+                .unwrap()
+                .exit_code,
+            0
+        );
+    }
+    let writable = f
+        .placement
+        .actor_access()
+        .record_writable_evidence(&cli, &f.project, &f.config.join(ACCESS_STORE_FILE))
+        .await
+        .unwrap();
+    assert_eq!(writable.status, RepositoryAccessStatus::Writable);
+    let refs_before = cli.exec_redacted(&bare, &["for-each-ref"]).await.unwrap();
+    let Result::Intent(remote) = automatic_intent(&f, &descriptor, scheduled())
+        .await
+        .unwrap()
+    else {
+        panic!("actual writable remote automatic intent");
+    };
+    assert_eq!(remote.ready().access, writable);
+    assert_ne!(
+        remote.admission_intent().repository_id(),
+        local_admission.repository_id()
+    );
+    assert_ne!(
+        remote.admission_intent().run_key(),
+        local_admission.run_key()
+    );
+    assert!(
+        read_run_by_id(
+            &pool,
+            remote.admission_intent().run().unwrap().routine_run_id
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
+    assert_eq!(
+        cli.exec_redacted(&bare, &["for-each-ref"])
+            .await
+            .unwrap()
+            .stdout,
+        refs_before.stdout
+    );
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(expected.clone())
+    );
+
+    // An existing pending automatic intent is the original durable
+    // blocker, not a reason to choose another winner. Seed it explicitly
+    // through the existing fixture writer; there is still no remote CAS.
+    let selected = remote.admission_intent();
+    let candidate = f
+        .placement
+        .actor_access()
+        .prepare_routine_claim(
+            &cli,
+            &f.project,
+            &f.config.join(ACCESS_STORE_FILE),
+            &writable,
+            selected.routine_id(),
+            selected.run_key(),
+            selected.definition_fingerprint(),
+            selected.run().unwrap().accepted_at.timestamp(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        prepare_remote_automatic(&pool, selected, &candidate)
+            .await
+            .unwrap(),
+        PrepareRemoteResult::Prepared
+    ));
+    let pending = pending_remote_claims(&pool).await.unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, scheduled())
+            .await
+            .unwrap(),
+        Result::NotReady(CurrentRoutineDispatch::Fenced(
+            CurrentRoutineFence::PendingAutomaticIntent
+        ))
+    ));
+    let observed_pending = pending_remote_claims(&pool).await.unwrap();
+    assert_eq!(observed_pending.len(), pending.len());
+    assert_eq!(observed_pending[0].candidate, pending[0].candidate);
+    assert_eq!(
+        observed_pending[0].may_have_submitted,
+        pending[0].may_have_submitted
+    );
+    assert_eq!(
+        cli.exec_redacted(&bare, &["for-each-ref"])
+            .await
+            .unwrap()
+            .stdout,
+        refs_before.stdout
+    );
+
+    // The actual retained source cannot be substituted while the Git lock
+    // is awaited. Neither a new source nor a stale attempt is admitted.
+    let lock = f.placement.git_runtime().get_lock(&f.project).await;
+    let guard = lock.lock().await;
+    let mut waiting = Box::pin(automatic_intent(&f, &descriptor, scheduled()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    drop(guard);
+    assert!(waiting.await.is_err());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), serialized.as_bytes());
+    assert_eq!(f.lifecycle.status(), work);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == markers
+    );
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert!(!program.with_extension("started").exists());
+    assert!(
+        latest_run_record(&pool, ".", &routine_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(expected)
+    );
+}
+
+#[tokio::test]
+async fn actual_prepared_server_automatic_event_intent_uses_the_real_pending_head() {
+    use svode_core::routines::{
+        authority,
+        automatic_admission::{AutomaticCoordination, pending_remote_claims},
+        model::{
+            CollectionEvent, CollectionEventOrigin, RoutineActionTarget, RoutineExecutionAgent,
+            RoutineExecutionTrigger,
+        },
+        observation::{IndexedItemSnapshot, queue_collection_events},
+        operational::{
+            finish_event, latest_run_record, next_pending_event, replace_catalog_snapshot,
+        },
+    };
+    use svode_runtime::project_runtime::{
+        CurrentAutomaticRoutineRequest as Request, PreparedCurrentAutomaticDispatch as Result,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, _) = seed_current_fixture(&f).await;
+    let tasks = f.project.join("tasks");
+    let item = tasks.join("item.md");
+    let routines = tasks.join(".routines");
+    fs::create_dir_all(&routines).unwrap();
+    fs::write(
+        tasks.join("schema.yaml"),
+        "columns:\n  - { name: reviewed, type: boolean }\nviews: []\n",
+    )
+    .unwrap();
+    let before = b"---\ntitle: Item\nreviewed: false\n---\n";
+    fs::write(&item, before).unwrap();
+    let definition = RoutineDefinition {
+        name: Some("Review item".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Event {
+            event: CollectionEvent::ItemCreated,
+            match_: None,
+        },
+        action: RoutineAction::UpdateProperties {
+            target: RoutineActionTarget::TriggerItem,
+            set: [("reviewed".into(), json!(true))].into(),
+        },
+        body: String::new(),
+    };
+    let path = routines.join("review-item.md");
+    let serialized =
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap();
+    fs::write(&path, &serialized).unwrap();
+    open_clean_current_fixture(&f).await;
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        "tasks",
+        RoutineOwnerInputKind::CollectionDirectory,
+    )
+    .unwrap();
+    let descriptor = owner.descriptor.clone();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&owner.index_key, &f.project)
+        .await
+        .unwrap();
+    let catalog = service::discover_owner(&owner).await.unwrap();
+    let routine_id = catalog.routines[0].routine_id.clone().unwrap();
+    replace_catalog_snapshot(&pool, &catalog).await.unwrap();
+    authority::set_key(&f.project, &owner.identity(), true).unwrap();
+    // Use the existing observation owner to produce the actual durable
+    // pending event, not the old neutral compatibility request's payload.
+    let observed = IndexedItemSnapshot {
+        repository_path: f.project.to_string_lossy().into_owned(),
+        collection_path: "tasks".into(),
+        item_path: "tasks/item.md".into(),
+        title: "Item".into(),
+        fields: [("reviewed".into(), json!(false))].into(),
+        created: "2026-12-08T08:00:00Z".into(),
+        updated: "2026-12-08T08:00:00Z".into(),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        queue_collection_events(
+            &mut tx,
+            &f.project,
+            None,
+            Some(&observed),
+            true,
+            &CollectionEventOrigin::watcher()
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let event = next_pending_event(&pool, "tasks").await.unwrap().unwrap();
+    let request = || Request::Event {
+        queue_key: &event.queue_key,
+    };
+    let work = f.lifecycle.status();
+    let markers = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    assert!(matches!(
+        automatic_intent(
+            &f,
+            &descriptor,
+            Request::Event {
+                queue_key: "invented"
+            }
+        )
+        .await
+        .unwrap(),
+        Result::NotReady(_)
+    ));
+    assert!(matches!(
+        automatic_intent(&f, &current_descriptor(), request())
+            .await
+            .unwrap(),
+        Result::NotReady(_)
+    ));
+    authority::set_key(&f.project, &owner.identity(), false).unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, request()).await.unwrap(),
+        Result::NotReady(_)
+    ));
+    authority::set_key(&f.project, &owner.identity(), true).unwrap();
+    let Result::Intent(intent) = automatic_intent(&f, &descriptor, request()).await.unwrap() else {
+        panic!("actual pending property event");
+    };
+    assert_eq!(intent.event(), Some(&event));
+    assert_eq!(
+        intent.admission_intent().coordination(),
+        &AutomaticCoordination::Event {
+            queue_key: event.queue_key.clone(),
+            event_key: event.event_key.clone()
+        }
+    );
+    let run = intent.admission_intent().run().unwrap();
+    assert_eq!(run.admission.executor, RoutineExecutionAgent::Runtime);
+    assert_eq!(
+        run.admission.trigger,
+        RoutineExecutionTrigger::Event {
+            event: CollectionEvent::ItemCreated,
+            entry_path: observed.item_path.clone()
+        }
+    );
+    assert_eq!(run.definition_fingerprint, event.definition_fingerprint);
+    assert!(run.launch_id.is_none());
+    assert!(
+        matches!(&intent.ready().action, CurrentRoutineAction::UpdateProperties { mutation_paths } if mutation_paths.as_slice() == std::slice::from_ref(&item))
+    );
+    assert_eq!(
+        next_pending_event(&pool, "tasks").await.unwrap(),
+        Some(event.clone())
+    );
+    let mut changed = definition.clone();
+    changed.action = RoutineAction::UpdateProperties {
+        target: RoutineActionTarget::TriggerItem,
+        set: [("reviewed".into(), json!(false))].into(),
+    };
+    fs::write(
+        &path,
+        parser::serialize_definition(&changed, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        automatic_intent(&f, &descriptor, request()).await.unwrap(),
+        Result::NotReady(_)
+    ));
+    assert_eq!(
+        next_pending_event(&pool, "tasks").await.unwrap(),
+        Some(event.clone())
+    );
+    fs::write(&path, &serialized).unwrap();
+    // Actual queue change while project/repo selection is waiting.
+    let lock = f.placement.git_runtime().get_lock(&f.project).await;
+    let guard = lock.lock().await;
+    let mut waiting = Box::pin(automatic_intent(&f, &descriptor, request()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    finish_event(&pool, &event.queue_key, "completed")
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(matches!(waiting.await.unwrap(), Result::NotReady(_)));
+    assert!(next_pending_event(&pool, "tasks").await.unwrap().is_none());
+    assert!(
+        latest_run_record(&pool, "tasks", &routine_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
+    assert_eq!(fs::read(item).unwrap(), before.to_vec());
+    assert_eq!(f.lifecycle.status(), work);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == markers
+    );
+    assert!(!program.with_extension("started").exists());
+}
+
 /// Actual elected placement fixture. Its explicit candidate Work is
 /// created by the setup, never by the neutral preflight under test.
 struct CurrentClearanceCandidate {

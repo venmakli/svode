@@ -189,6 +189,78 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(blocker)
     }
 
+    /// Read the exact saved schedule of the current ordinary store. Missing
+    /// state remains missing; neutral selection cannot create a baseline.
+    pub async fn automatic_schedule_state(
+        &self,
+        owner_path: &str,
+        routine_id: &str,
+    ) -> Result<Option<super::operational::RoutineScheduleState>, RoutineStoreError> {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        let state =
+            super::operational::schedule_state(&self.entry.pool, owner_path, routine_id).await?;
+        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        Ok(state)
+    }
+
+    /// Observe the actual pending head using the existing queue selector,
+    /// not a request-provided payload, key or execution fingerprint.
+    pub async fn next_pending_automatic_event(
+        &self,
+        owner_path: &str,
+    ) -> Result<Option<super::operational::QueuedRoutineEvent>, RoutineStoreError> {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        let event = super::operational::next_pending_event(&self.entry.pool, owner_path).await?;
+        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        Ok(event)
+    }
+
+    /// Reobserve the ordinary automatic coordination using the same
+    /// transaction predicate as the existing admission writer. For events
+    /// also retain the exact original selected head and full payload.
+    /// This read is not permission to activate or advance anything.
+    pub async fn automatic_coordination_is_current(
+        &self,
+        request: &super::automatic_admission::AutomaticAdmission,
+        expected_event: Option<&super::operational::QueuedRoutineEvent>,
+    ) -> Result<bool, RoutineStoreError> {
+        use super::{
+            automatic_admission::{AutomaticCoordination, coordination_is_current},
+            operational,
+        };
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        let mut transaction = self.entry.pool.begin().await?;
+        let exact = match (request.coordination(), expected_event) {
+            (AutomaticCoordination::Schedule { .. }, None) => true,
+            (
+                AutomaticCoordination::Event {
+                    queue_key,
+                    event_key,
+                },
+                Some(event),
+            ) if queue_key == &event.queue_key && event_key == &event.event_key => {
+                operational::next_pending_event_on(&mut transaction, &event.owner_path)
+                    .await?
+                    .as_ref()
+                    == Some(event)
+            }
+            _ => false,
+        };
+        let current = exact && coordination_is_current(&mut transaction, request).await?;
+        transaction.commit().await?;
+        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        Ok(current)
+    }
+
     /// Read both existing recovery inventories under this same verified
     /// cache/source hold. An invalid inventory is not an empty one.
     pub async fn has_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {

@@ -37,6 +37,8 @@ use svode_core::{
         version_context::VersionWork,
     },
     routines::{
+        authority,
+        automatic_admission::{AutomaticAdmission, AutomaticCoordination},
         boot_witness::RoutineBootScope,
         dispatch::{
             RoutineDispatchCandidate, RoutineDispatchRequest, RoutineDispatchSelection,
@@ -46,8 +48,9 @@ use svode_core::{
             ResolvedRoutineOwner, RoutineAction, RoutineCatalogSnapshot, RoutineDefinition,
             RoutineDispatchBlockedCode, RoutineExecutionAgent, RoutineExecutionOwner,
             RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerInputKind,
-            RoutineRunAdmission, RoutineRunInitiator, RoutineRunRecord,
+            RoutineRunAdmission, RoutineRunInitiator, RoutineRunRecord, RoutineTrigger,
         },
+        observation::CollectionEventPayload,
         operational::{
             NewAdmittedRoutineRun, QueuedRoutineEvent, RoutineAdmissionBlocker,
             RoutineRunAdmitResult,
@@ -87,6 +90,52 @@ impl CurrentRoutineDispatchRequest<'_> {
             },
         }
     }
+}
+
+/// An identifier to observe in the current automatic source. Neither the
+/// event payload nor the schedule transition is supplied by the caller.
+pub enum CurrentAutomaticRoutineRequest<'a> {
+    Scheduled { routine_id: &'a str },
+    Event { queue_key: &'a str },
+}
+
+enum CurrentSelectionRequest<'a> {
+    Neutral(CurrentRoutineDispatchRequest<'a>),
+    Automatic(CurrentAutomaticRoutineRequest<'a>),
+}
+
+/// The actual neutral intent; no Work, row, journal, marker or action
+/// permit has been established. Later automatic dispatch must consume the
+/// original private locked selection, not a plan constructed by a caller.
+pub enum PreparedCurrentAutomaticDispatch {
+    NotReady(CurrentRoutineDispatch),
+    Intent(Box<PreparedCurrentAutomaticIntent>),
+}
+
+pub struct PreparedCurrentAutomaticIntent {
+    ready: Box<CurrentRoutineReady>,
+    automatic: CurrentAutomaticIntent,
+}
+
+impl PreparedCurrentAutomaticIntent {
+    pub fn ready(&self) -> &CurrentRoutineReady {
+        &self.ready
+    }
+
+    pub fn admission_intent(&self) -> &AutomaticAdmission {
+        &self.automatic.admission
+    }
+
+    pub fn event(&self) -> Option<&QueuedRoutineEvent> {
+        self.automatic.event.as_ref()
+    }
+}
+
+/// Bound to the original selection under its project/repository guards.
+/// The verified neutral read hold is released before a later marked owner.
+struct CurrentAutomaticIntent {
+    admission: AutomaticAdmission,
+    event: Option<QueuedRoutineEvent>,
 }
 
 pub enum CurrentRoutineDispatch {
@@ -144,6 +193,7 @@ impl CurrentRoutineReady {
 struct LockedCurrentRoutineReady {
     ready: Box<CurrentRoutineReady>,
     catalog: RoutineCatalogSnapshot,
+    automatic: Option<CurrentAutomaticIntent>,
     project: tokio::sync::OwnedMutexGuard<()>,
     repository: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -376,17 +426,62 @@ impl ProjectRuntime {
         descriptor: &RoutineOwnerDescriptor,
         request: CurrentRoutineDispatchRequest<'_>,
     ) -> Result<CurrentRoutineDispatch, CurrentRoutinePreflightError> {
-        match Box::pin(
-            self.select_current_routine(
-                lifecycle, git, access, setup, address, descriptor, request,
-            ),
-        )
+        match Box::pin(self.select_current_routine(
+            lifecycle,
+            git,
+            access,
+            setup,
+            address,
+            descriptor,
+            CurrentSelectionRequest::Neutral(request),
+        ))
         .await?
         {
             LockedCurrentRoutineDispatch::Ready(locked) => {
                 Ok(CurrentRoutineDispatch::Ready(locked.ready))
             }
             LockedCurrentRoutineDispatch::NotReady(result) => Ok(result),
+        }
+    }
+
+    /// Observe a real automatic intent without taking Work or activating
+    /// coordination. Only the private shared locked selector is a handoff
+    /// for the subsequent automatic admission owners.
+    pub async fn prepare_current_automatic_intent(
+        &self,
+        lifecycle: &Lifecycle,
+        git: &GitRuntime,
+        access: &RepositoryAccessState,
+        setup: &AgentSetupHost,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        request: CurrentAutomaticRoutineRequest<'_>,
+    ) -> Result<PreparedCurrentAutomaticDispatch, CurrentRoutinePreflightError> {
+        match Box::pin(self.select_current_routine(
+            lifecycle,
+            git,
+            access,
+            setup,
+            address,
+            descriptor,
+            CurrentSelectionRequest::Automatic(request),
+        ))
+        .await?
+        {
+            LockedCurrentRoutineDispatch::Ready(locked) => {
+                let automatic = locked
+                    .automatic
+                    .ok_or(CurrentRoutinePreflightError::SourceUnavailable)?;
+                Ok(PreparedCurrentAutomaticDispatch::Intent(Box::new(
+                    PreparedCurrentAutomaticIntent {
+                        ready: locked.ready,
+                        automatic,
+                    },
+                )))
+            }
+            LockedCurrentRoutineDispatch::NotReady(result) => {
+                Ok(PreparedCurrentAutomaticDispatch::NotReady(result))
+            }
         }
     }
 
@@ -425,10 +520,10 @@ impl ProjectRuntime {
             setup,
             address,
             descriptor,
-            CurrentRoutineDispatchRequest::Manual {
+            CurrentSelectionRequest::Neutral(CurrentRoutineDispatchRequest::Manual {
                 routine_id,
                 expected_fingerprint,
-            },
+            }),
         ))
         .await?;
         if !current_caller() {
@@ -443,6 +538,7 @@ impl ProjectRuntime {
         let LockedCurrentRoutineReady {
             ready,
             catalog,
+            automatic: _,
             project: project_guard,
             repository: repo_guard,
         } = *locked;
@@ -703,7 +799,7 @@ impl ProjectRuntime {
         setup: &AgentSetupHost,
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
-        request: CurrentRoutineDispatchRequest<'_>,
+        request: CurrentSelectionRequest<'_>,
     ) -> Result<LockedCurrentRoutineDispatch, CurrentRoutinePreflightError> {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self.startup.as_ref().ok_or_else(denied)?;
@@ -752,6 +848,40 @@ impl ProjectRuntime {
             .routines()
             .hold_verified_discovery_store(&owner.index_key, &owner.space_path)
             .await?;
+        let not_eligible = |message| {
+            LockedCurrentRoutineDispatch::NotReady(CurrentRoutineDispatch::blocked(
+                RoutineDispatchBlockedCode::InvalidRoutine,
+                message,
+            ))
+        };
+        let automatic = matches!(&request, CurrentSelectionRequest::Automatic(_));
+        let consent = || authority::read_key(&owner.space_path, &owner.identity());
+        let selected_event =
+            if let CurrentSelectionRequest::Automatic(CurrentAutomaticRoutineRequest::Event {
+                queue_key,
+            }) = &request
+            {
+                let event = store
+                    .next_pending_automatic_event(&owner.descriptor.owner_path)
+                    .await?;
+                current()?;
+                let Some(event) = event.filter(|event| event.queue_key.as_str() == *queue_key)
+                else {
+                    return Ok(not_eligible("No matching current pending event"));
+                };
+                Some(event)
+            } else {
+                None
+            };
+        let request = match request {
+            CurrentSelectionRequest::Neutral(request) => request,
+            CurrentSelectionRequest::Automatic(CurrentAutomaticRoutineRequest::Scheduled {
+                routine_id,
+            }) => CurrentRoutineDispatchRequest::Scheduled { routine_id },
+            CurrentSelectionRequest::Automatic(CurrentAutomaticRoutineRequest::Event {
+                ..
+            }) => CurrentRoutineDispatchRequest::Event(selected_event.as_ref().ok_or_else(denied)?),
+        };
         let selection = request.selection();
         if matches!(&request, CurrentRoutineDispatchRequest::Event(event)
             if event.owner_path != owner.descriptor.owner_path)
@@ -796,6 +926,66 @@ impl ProjectRuntime {
                 ));
             }
         };
+        // Read only the original actual coordination, before the readiness
+        // waits. No baseline, skipped occurrence or queue advancement.
+        let accepted_at = chrono::Utc::now();
+        let selected_coordination = if automatic {
+            if !consent()? {
+                return Ok(not_eligible(
+                    "Automatic Routine consent is not enabled for this owner",
+                ));
+            }
+            let coordination = match &request {
+                CurrentRoutineDispatchRequest::Scheduled { routine_id } => {
+                    let Some(expected) = store
+                        .automatic_schedule_state(&owner.descriptor.owner_path, routine_id)
+                        .await?
+                    else {
+                        return Ok(not_eligible("No current saved schedule"));
+                    };
+                    AutomaticCoordination::due_schedule(
+                        &candidate.definition,
+                        &candidate.execution_fingerprint,
+                        &expected,
+                        accepted_at,
+                    )?
+                }
+                CurrentRoutineDispatchRequest::Event(event) => {
+                    let RoutineTrigger::Event { event: kind, .. } = &candidate.definition.trigger
+                    else {
+                        return Err(denied());
+                    };
+                    let payload: CollectionEventPayload = serde_json::from_str(&event.payload_json)
+                        .map_err(|error| RoutineStoreError::General(error.to_string()))?;
+                    if Path::new(&payload.repository_path)
+                        .canonicalize()
+                        .as_ref()
+                        .ok()
+                        != Some(&owner.space_path)
+                    {
+                        return Ok(not_eligible("Pending event is from another Space"));
+                    }
+                    Some((
+                        AutomaticCoordination::Event {
+                            queue_key: event.queue_key.clone(),
+                            event_key: event.event_key.clone(),
+                        },
+                        RoutineExecutionTrigger::Event {
+                            event: *kind,
+                            entry_path: payload.item_path,
+                        },
+                    ))
+                }
+                _ => return Err(denied()),
+            };
+            recheck_selection().await?;
+            let Some(coordination) = coordination else {
+                return Ok(not_eligible("No current due automatic occurrence"));
+            };
+            Some(coordination)
+        } else {
+            None
+        };
         let fingerprint = snapshot
             .routines
             .iter()
@@ -825,6 +1015,23 @@ impl ProjectRuntime {
                     ),
                 ));
             }
+        };
+        let selected_repository_id = if automatic {
+            let Some(id) = access
+                .routine_repository_id(&cli, &repository, &access_snapshot)
+                .await
+                .map_err(AppError::from)?
+            else {
+                return Ok(LockedCurrentRoutineDispatch::NotReady(
+                    CurrentRoutineDispatch::blocked(
+                        RoutineDispatchBlockedCode::RepositoryAccessDenied,
+                        "No current automatic repository identity",
+                    ),
+                ));
+            };
+            Some(id)
+        } else {
+            None
         };
         let read_blocker = || async {
             recheck_selection().await?;
@@ -1003,6 +1210,155 @@ impl ProjectRuntime {
         if let Some(blocker) = read_blocker().await? {
             return Ok(LockedCurrentRoutineDispatch::NotReady(blocker));
         }
+        let automatic = if let Some((coordination, trigger)) = selected_coordination {
+            let repository_id = selected_repository_id.ok_or_else(denied)?;
+            if access
+                .routine_repository_id(&cli, &repository, &current_access)
+                .await
+                .map_err(AppError::from)?
+                .as_ref()
+                != Some(&repository_id)
+            {
+                return Err(denied());
+            }
+            // Readiness includes the actual launch plan. Reobserve it, not
+            // only the Actor's portable reference, after authorization waits.
+            let (executor, launch_id) = match &action {
+                CurrentRoutineAction::RunAgent(selected) => {
+                    let Readiness::Ready(mut fresh) = executor_readiness(
+                        setup,
+                        &owner,
+                        candidate.executor.as_deref(),
+                        Default::default(),
+                    )
+                    .await
+                    else {
+                        return Err(denied());
+                    };
+                    let cwd = PathBuf::from(&fresh.executor.launch_space_path)
+                        .canonicalize()
+                        .map_err(|_| denied())?;
+                    fresh.launch.cwd.clone_from(&cwd);
+                    if cwd != owner.space_path
+                        || fresh.executor != selected.executor
+                        || fresh.launch != selected.launch
+                    {
+                        return Err(denied());
+                    }
+                    (
+                        RoutineExecutionAgent::Agent {
+                            actor_id: selected.executor.actor_reference.clone(),
+                            agent: Some(selected.launch.agent.clone()),
+                        },
+                        Some(ulid::Ulid::new().to_string().to_ascii_lowercase()),
+                    )
+                }
+                CurrentRoutineAction::UpdateProperties { .. } => {
+                    (RoutineExecutionAgent::Runtime, None)
+                }
+            };
+            let metadata = RoutineRunAdmission {
+                project_id: address.project_id.clone(),
+                owner: owner.descriptor.clone(),
+                runtime: RoutineExecutionOwner {
+                    machine_id: address.machine_id,
+                    instance_id: gate.host.identity().instance_id,
+                },
+                executor,
+                trigger,
+                initiator: RoutineRunInitiator::Automatic {
+                    participant_id: gate.host.identity().owner().participant_id,
+                },
+                boot_witness: None,
+                execution_scope_id: None,
+                property_owner_boot_witness: None,
+            };
+            let run_id = ulid::Ulid::new().to_string().to_ascii_lowercase();
+            let admission = AutomaticAdmission::new(
+                &repository_id,
+                coordination,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &run_id,
+                    routine_id: &candidate.routine_id,
+                    definition_fingerprint: &candidate.execution_fingerprint,
+                    definition: &candidate.definition,
+                    admission: &metadata,
+                    operation_key: None,
+                    launch_id: launch_id.as_deref(),
+                    accepted_at,
+                },
+            )?;
+            if authorize().await? != current_access
+                || access
+                    .routine_repository_id(&cli, &repository, &current_access)
+                    .await
+                    .map_err(AppError::from)?
+                    .as_ref()
+                    != Some(&repository_id)
+            {
+                return Err(denied());
+            }
+            if let Some(blocker) = read_blocker().await? {
+                return Ok(LockedCurrentRoutineDispatch::NotReady(blocker));
+            }
+            if !store
+                .automatic_coordination_is_current(&admission, selected_event.as_ref())
+                .await?
+            {
+                return Ok(not_eligible("Automatic coordination changed or is invalid"));
+            }
+            // Reject a different nominal slot or a slot that is no longer
+            // eligible after waits; do not silently adopt the later winner.
+            if let AutomaticCoordination::Schedule { expected, .. } = admission.coordination() {
+                let due = AutomaticCoordination::due_schedule(
+                    &candidate.definition,
+                    &candidate.execution_fingerprint,
+                    expected,
+                    chrono::Utc::now(),
+                )?;
+                if !due.is_some_and(|(_, trigger)| trigger == metadata.trigger) {
+                    return Ok(not_eligible("Automatic schedule occurrence changed"));
+                }
+            }
+            if !consent()? {
+                return Ok(not_eligible("Automatic Routine consent changed"));
+            }
+            current()?;
+            store.recheck_incarnation()?;
+            if !service::matches_dispatch_catalog(&owner, &snapshot)
+                || !access
+                    .routine_access_is_current(&repository, &current_access)
+                    .map_err(AppError::from)?
+                || svode_core::git::access::local_repository_root(&owner.space_path)
+                    .map_err(AppError::from)?
+                    != repository
+            {
+                return Err(denied());
+            }
+            match (&action, &request) {
+                (CurrentRoutineAction::RunAgent(ready), _)
+                    if resolve_current_executor(setup, &owner, candidate.executor.as_deref())
+                        == ExecutorResolution::Resolved(ready.executor.clone())
+                        && owner.space_path.canonicalize().as_ref().ok()
+                            == Some(&ready.launch.cwd) => {}
+                (
+                    CurrentRoutineAction::UpdateProperties { mutation_paths },
+                    CurrentRoutineDispatchRequest::Event(event),
+                ) if property_dispatch_paths(&owner, event, &candidate.definition).as_ref()
+                    == Some(mutation_paths)
+                    && mutation_paths.iter().all(|path| {
+                        svode_core::git::access::local_repository_root(path)
+                            .is_ok_and(|root| root == repository)
+                    }) => {}
+                _ => return Err(denied()),
+            }
+            Some(CurrentAutomaticIntent {
+                admission,
+                event: selected_event,
+            })
+        } else {
+            None
+        };
         let database = store.incarnation();
         // The marked writer takes the same per-key store lock. Keep the
         // project/repository guards but never carry this neutral read hold
@@ -1021,6 +1377,7 @@ impl ProjectRuntime {
                     action,
                 }),
                 catalog: snapshot,
+                automatic,
                 project: project_guard,
                 repository: repo_guard,
             },

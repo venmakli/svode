@@ -116,7 +116,7 @@ pub struct RemoteRoutineClaim {
     pub claimed_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedRoutineEvent {
     pub queue_key: String,
     pub event_key: String,
@@ -128,6 +128,13 @@ pub struct QueuedRoutineEvent {
 
 pub async fn next_pending_event(
     pool: &SqlitePool,
+    owner_path: &str,
+) -> Result<Option<QueuedRoutineEvent>, sqlx::Error> {
+    next_pending_event_on(&mut *pool.acquire().await?, owner_path).await
+}
+
+pub(super) async fn next_pending_event_on(
+    connection: &mut SqliteConnection,
     owner_path: &str,
 ) -> Result<Option<QueuedRoutineEvent>, sqlx::Error> {
     let row = sqlx::query(
@@ -144,7 +151,7 @@ pub async fn next_pending_event(
            ORDER BY observed_at, queue_key LIMIT 1"#,
     )
     .bind(owner_path)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?;
     row.map(|row| {
         Ok(QueuedRoutineEvent {

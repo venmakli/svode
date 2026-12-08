@@ -117,6 +117,76 @@ fn schedule_state(checkpoint_at: &str, next_run_at: &str) -> RoutineScheduleStat
     }
 }
 
+#[test]
+fn due_schedule_intent_only_selects_a_current_nominal_occurrence() {
+    let mut definition = RoutineDefinition {
+        name: Some("Schedule".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Schedule {
+            cron: "0 * * * *".into(),
+            time_basis: RoutineTimeBasis::Fixed {
+                timezone: "UTC".into(),
+            },
+            missed_runs: MissedRuns::RunOnce,
+        },
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "test".into(),
+    };
+    let expected = schedule_state("2026-12-05T07:59:00Z", "2026-12-05T08:00:00Z");
+    let now = date("2026-12-05T09:30:00Z").unwrap();
+    let (coordination, trigger) =
+        AutomaticCoordination::due_schedule(&definition, "fp", &expected, now)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        trigger,
+        RoutineExecutionTrigger::Schedule {
+            nominal_civil_time: "2026-12-05T09:00".into(),
+            due_at: "2026-12-05T09:00:00Z".into(),
+        }
+    );
+    assert_eq!(
+        coordination,
+        AutomaticCoordination::Schedule {
+            expected: expected.clone(),
+            next: schedule_state("2026-12-05T09:30:00Z", "2026-12-05T10:00:00Z"),
+        }
+    );
+    assert!(
+        AutomaticCoordination::due_schedule(&definition, "new", &expected, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        AutomaticCoordination::due_schedule(
+            &definition,
+            "fp",
+            &expected,
+            date("2026-12-05T07:59:30Z").unwrap(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    let RoutineTrigger::Schedule { missed_runs, .. } = &mut definition.trigger else {
+        unreachable!()
+    };
+    *missed_runs = MissedRuns::Skip;
+    assert!(
+        AutomaticCoordination::due_schedule(&definition, "fp", &expected, now)
+            .unwrap()
+            .is_none()
+    );
+    definition.enabled = Some(false);
+    assert!(
+        AutomaticCoordination::due_schedule(&definition, "fp", &expected, now)
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn schedule_request(
     repository: &str,
     run_id: &str,

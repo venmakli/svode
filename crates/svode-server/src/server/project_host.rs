@@ -147,6 +147,35 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Actual protected neutral automatic coordination selection for the
+    /// elected placement; not a scheduler tick or operation registry entry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared automatic admission follows later")
+    )]
+    pub(super) async fn prepare_current_automatic_intent(
+        &self,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
+    ) -> Result<
+        svode_runtime::project_runtime::PreparedCurrentAutomaticDispatch,
+        svode_runtime::project_runtime::CurrentRoutinePreflightError,
+    > {
+        self.projects()
+            .prepare_current_automatic_intent(
+                &self.0.lifecycle,
+                self.git_runtime(),
+                self.actor_access(),
+                self.setup(),
+                address,
+                descriptor,
+                request,
+            )
+            .await
+    }
+
     /// Prepared manual dispatch with this elected placement's actual
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.

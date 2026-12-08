@@ -1226,6 +1226,21 @@ impl RepositoryAccessState {
         }
     }
 
+    /// Last synchronous check of an observed automatic selection against
+    /// the same access owner after its asynchronous repository/store reads.
+    /// This is only current publication/expiry evidence, not a replacement
+    /// for resolving the actual configured repository or remote.
+    pub fn routine_access_is_current(
+        &self,
+        repository: &Path,
+        expected: &RepositoryAccessSnapshot,
+    ) -> Result<bool, GitError> {
+        Ok(automatic_mutation_eligible(expected, self.clock.now_unix())
+            && self
+                .cached(repository)?
+                .is_some_and(|current| &current.snapshot == expected))
+    }
+
     pub async fn record_writable_evidence(
         &self,
         cli: &GitCli,

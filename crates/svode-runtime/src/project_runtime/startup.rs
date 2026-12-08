@@ -34,10 +34,11 @@ mod active_projection;
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 mod current_dispatch;
 pub use current_dispatch::{
-    CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
-    CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
-    CurrentRoutinePreflightError, CurrentRoutineReady, PreparedCurrentManualDispatch,
-    PreparedCurrentManualExecution,
+    CurrentAutomaticRoutineRequest, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutineReady,
+    PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
+    PreparedCurrentManualDispatch, PreparedCurrentManualExecution,
 };
 mod driver;
 mod ephemeral;

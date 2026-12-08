@@ -37,12 +37,13 @@ mod startup;
 pub(crate) use startup::StartupGate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use startup::{
-    CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
-    CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
-    CurrentRoutinePreflightError, CurrentRoutineReady, LocalMcpActiveContextUpdate,
-    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentManualDispatch,
-    PreparedCurrentManualExecution, PreparedLocalMcpClaim, StartupRecoveryMarker,
-    StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
+    CurrentAutomaticRoutineRequest, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutineReady,
+    LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+    PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
+    PreparedCurrentManualDispatch, PreparedCurrentManualExecution, PreparedLocalMcpClaim,
+    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 
 const REINDEX_PARALLELISM: usize = 4;

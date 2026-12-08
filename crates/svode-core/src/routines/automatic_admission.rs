@@ -82,6 +82,51 @@ fn date(value: &str) -> Result<DateTime<Utc>, RoutineStoreError> {
         .map_err(|_| invalid("invalid automatic admission timestamp"))
 }
 
+impl AutomaticCoordination {
+    /// Evaluate the original saved schedule, without initializing, repairing,
+    /// skipping or advancing its state. Only a nominal due occurrence is an
+    /// automatic dispatch intent; all other scheduler work remains separate.
+    pub fn due_schedule(
+        definition: &RoutineDefinition,
+        fingerprint: &str,
+        expected: &RoutineScheduleState,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(Self, RoutineExecutionTrigger)>, RoutineStoreError> {
+        let RoutineTrigger::Schedule {
+            cron,
+            time_basis,
+            missed_runs,
+        } = &definition.trigger
+        else {
+            return Ok(None);
+        };
+        if definition.enabled != Some(true) || expected.definition_fingerprint != fingerprint {
+            return Ok(None);
+        }
+        let checkpoint = date(&expected.checkpoint_at)?;
+        if date(&expected.next_run_at)? <= checkpoint || checkpoint >= now {
+            return Ok(None);
+        }
+        let evaluation = super::schedule::evaluate(cron, time_basis, checkpoint, now, *missed_runs)
+            .map_err(RoutineStoreError::General)?;
+        let Some(due) = evaluation.due else {
+            return Ok(None);
+        };
+        let next = RoutineScheduleState {
+            definition_fingerprint: fingerprint.into(),
+            checkpoint_at: operational::timestamp(now),
+            next_run_at: operational::timestamp(evaluation.next_at),
+        };
+        Ok(Some((
+            Self::Schedule {
+                expected: expected.clone(),
+                next,
+            },
+            RoutineExecutionTrigger::from(&due),
+        )))
+    }
+}
+
 impl AutomaticAdmission {
     pub fn new(
         repository_id: &str,
@@ -172,6 +217,10 @@ impl AutomaticAdmission {
             return Err(invalid("inconsistent automatic claim intent"));
         }
         Ok(())
+    }
+
+    pub fn coordination(&self) -> &AutomaticCoordination {
+        &self.coordination
     }
 
     pub fn run_key(&self) -> &str {
@@ -394,7 +443,7 @@ fn verify_scope(row: &JournalRow, request: &AutomaticAdmission) -> Result<(), Ro
     Ok(())
 }
 
-async fn coordination_is_current(
+pub(super) async fn coordination_is_current(
     connection: &mut SqliteConnection,
     request: &AutomaticAdmission,
 ) -> Result<bool, RoutineStoreError> {
