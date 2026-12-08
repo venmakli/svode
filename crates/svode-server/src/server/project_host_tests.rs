@@ -604,3 +604,6 @@ async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verifi
         assert_eq!(fs::read(registry::file(&f.config)).unwrap(), registry_bytes);
     }
 }
+
+#[path = "project_host_current_routine_tests.rs"]
+mod current_routine;

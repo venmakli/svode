@@ -1610,6 +1610,63 @@ async fn seed_scoped_record(
 
 const RELEASED: &str = "2026-12-05T12:00:03Z";
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn neutral_admission_read_observes_original_blocker_not_latest_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    let mut admission = metadata();
+    let (scope, _) = seed_scoped_record(
+        &db,
+        &mut admission,
+        "old-retained",
+        None,
+        BootPlatform::MacOs,
+        true,
+    )
+    .await;
+    let terminal = record(&db, "old-retained").await;
+    // A newer non-admitted history row does not own the execution fence.
+    sqlx::query("INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, terminal_status) VALUES ('new-history', 'routine', '.', 'manual', 'old', '{}', 'new-history', 'codex', 'codex:new-history', ?, ?, 'acp', 'stopped')")
+        .bind(RELEASED).bind(RELEASED).execute(&db).await.unwrap();
+    assert_eq!(
+        latest_run_record(&db, ".", "routine")
+            .await
+            .unwrap()
+            .unwrap()
+            .routine_run_id,
+        "new-history"
+    );
+    assert_eq!(
+        read_admission_blocker(&mut *db.acquire().await.unwrap(), ".", "routine")
+            .await
+            .unwrap(),
+        Some(RoutineAdmissionBlocker::RetainedExecutionFence(Box::new(
+            terminal.clone()
+        )))
+    );
+    assert_eq!(record(&db, "old-retained").await, terminal);
+    let changed = BootPlatform::MacOs.observe(scope.runtime.machine_id, Uuid::new_v4());
+    assert_eq!(
+        release_admitted_scope_after_boot(
+            &db,
+            &scope,
+            &physical_binding(),
+            changed,
+            time(RELEASED)
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert!(
+        read_admission_blocker(&mut *db.acquire().await.unwrap(), ".", "routine")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_preserves_history() {
     for platform in BootPlatform::ALL {

@@ -813,6 +813,38 @@ pub(super) async fn blocking_run(
     .transpose()
 }
 
+/// The durable reason admission cannot insert another run. This is not
+/// evidence of a live process, nor a new terminal status.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum RoutineAdmissionBlocker {
+    PendingAutomaticIntent,
+    Nonterminal(Box<RoutineRunRecord>),
+    RetainedExecutionFence(Box<RoutineRunRecord>),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn read_admission_blocker(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineAdmissionBlocker>, RoutineStoreError> {
+    // Same pending-first rule and unique blocking-row predicate used by
+    // manual/automatic admission, inside one consistent read snapshot.
+    if super::automatic_admission::has_pending_intent(connection, owner_path, routine_id).await? {
+        return Ok(Some(RoutineAdmissionBlocker::PendingAutomaticIntent));
+    }
+    let Some(run) = blocking_run(connection, owner_path, routine_id).await? else {
+        return Ok(None);
+    };
+    validate_inventory_admission(&run)?;
+    Ok(Some(if run.terminal_status.is_some() {
+        RoutineAdmissionBlocker::RetainedExecutionFence(Box::new(run))
+    } else {
+        RoutineAdmissionBlocker::Nonterminal(Box::new(run))
+    }))
+}
+
 /// History access and authority are checked by the host against the exact
 /// copy and owner. Keys deliberately do not include the runtime instance.
 pub async fn read_run_by_key(

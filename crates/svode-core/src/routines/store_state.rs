@@ -64,6 +64,7 @@ struct CachedRoutinePool {
 pub struct VerifiedDiscoveryStore<'a> {
     store: &'a RoutineStoreState,
     space_dir: &'a Path,
+    key: IndexKey,
     entry: CachedRoutinePool,
     identity: DatabaseIncarnation,
     _guard: tokio::sync::OwnedMutexGuard<()>,
@@ -129,6 +130,27 @@ impl VerifiedDiscoveryStore<'_> {
             return Err(unavailable_file());
         }
         Ok(())
+    }
+
+    /// A neutral read of the *same* blockers as marked admission. A
+    /// recovery-only store cannot answer current-dispatch questions.
+    /// No row is reserved, and neither this result nor this hold is a permit.
+    pub async fn admission_blocker(
+        &self,
+        owner_path: &str,
+        routine_id: &str,
+    ) -> Result<Option<super::operational::RoutineAdmissionBlocker>, RoutineStoreError> {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        let mut transaction = self.entry.pool.begin().await?;
+        let blocker =
+            super::operational::read_admission_blocker(&mut transaction, owner_path, routine_id)
+                .await?;
+        transaction.commit().await?;
+        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        Ok(blocker)
     }
 
     /// Read both existing recovery inventories under this same verified
@@ -1183,6 +1205,7 @@ impl RoutineStoreState {
         let store = VerifiedDiscoveryStore {
             store: self,
             space_dir,
+            key: key.clone(),
             entry,
             identity,
             _guard: guard,
@@ -1253,6 +1276,7 @@ impl RoutineStoreState {
         let store = VerifiedDiscoveryStore {
             store: self,
             space_dir,
+            key: key.clone(),
             entry,
             identity,
             _guard: guard,
@@ -1753,6 +1777,7 @@ mod prepared_tests {
         let verified = store.hold_startup_discovery_store(&key, dir).await.unwrap();
         assert!(verified.incarnation() == original);
         assert!(!verified.has_recovery_blockers().await.unwrap());
+        assert!(verified.admission_blocker(".", "routine").await.is_err());
         assert!(verified.require_ordinary().is_err());
         assert!(verified.require_startup().is_ok());
         assert!(store.get_or_create(&key, dir).await.is_err());
@@ -1788,6 +1813,13 @@ mod prepared_tests {
             .unwrap();
         assert!(guard.incarnation() == original);
         assert!(guard.require_ordinary().is_ok());
+        assert!(
+            guard
+                .admission_blocker(".", "routine")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(guard.require_startup().is_err());
         drop(guard);
         store.close_key(&key).await;

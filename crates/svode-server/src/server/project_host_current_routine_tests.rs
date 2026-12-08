@@ -1,0 +1,1019 @@
+use super::*;
+const CURRENT_ROUTINE_PORTABLE_ID: &str = "01arz3ndektsv4rrffq69g5faw";
+const CURRENT_ACTOR_ID: &str = "01arz3ndektsv4rrffq69g5fav";
+
+use svode_core::routines::{
+    model::{
+        RoutineAction, RoutineDefinition, RoutineDispatchBlockedCode, RoutineOwnerDescriptor,
+        RoutineOwnerInputKind, RoutineOwnerKind, RoutineTrigger,
+    },
+    parser, service,
+    store_state::RoutineStoreState,
+};
+use svode_runtime::project_runtime::{
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, StartupRecoveryState,
+};
+
+fn current_descriptor() -> RoutineOwnerDescriptor {
+    RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Project,
+        space_id: "root".into(),
+        owner_path: ".".into(),
+    }
+}
+
+fn current_manual<'a>(
+    routine_id: &'a str,
+    expected_fingerprint: Option<&'a str>,
+) -> CurrentRoutineDispatchRequest<'a> {
+    CurrentRoutineDispatchRequest::Manual {
+        routine_id,
+        expected_fingerprint,
+    }
+}
+
+async fn current_preflight(
+    f: &RecoveryClaimFixture,
+    request: CurrentRoutineDispatchRequest<'_>,
+) -> Result<CurrentRoutineDispatch, CurrentRoutinePreflightError> {
+    f.placement
+        .preflight_current_routine(
+            &f.host.local_project_address("unopened".into()),
+            &current_descriptor(),
+            request,
+        )
+        .await
+}
+
+async fn seed_current_fixture(f: &RecoveryClaimFixture) -> (RoutineDefinition, PathBuf, String) {
+    use svode_agents::custom::CustomAgentDefinition;
+    use svode_core::agent_actors::{ActorBinding, AgentActor};
+    use svode_core::default_agent::DefaultAgent;
+    use svode_runtime::actors::agent_catalog::{
+        CatalogMutation, CompoundCatalogMutation, mutate_catalog_compound,
+    };
+
+    let cli = f.placement.git_runtime().require_cli().unwrap();
+    for args in [
+        vec!["init"],
+        vec!["config", "user.name", "Fixture"],
+        vec!["config", "user.email", "fixture@example.test"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        assert_eq!(
+            cli.exec_redacted(&f.project, &args)
+                .await
+                .unwrap()
+                .exit_code,
+            0
+        );
+    }
+    // A local never-executed custom plan; no real provider/check/install.
+    let program = f.config.join("routine-fixture-agent");
+    svode_testkit::write_executable(&program, r#"#!/bin/sh
+: > "$0.started"
+while IFS= read -r line; do
+    id=${line#'{"id":'}; id=${id%%,*}
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+        *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
+        *'"method":"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+    esac
+done
+"#).unwrap();
+    let (custom, _) = f
+        .placement
+        .setup()
+        .add_custom_agent(
+            CustomAgentDefinition {
+                name: "Fixture agent".into(),
+                command: program.to_string_lossy().into(),
+                args: vec!["acp".into()],
+                env: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    f.placement
+        .setup()
+        .set_default_agent(Some(&DefaultAgent {
+            agent: custom.id.agent_id().clone(),
+            settings: vec![],
+        }))
+        .unwrap();
+    mutate_catalog_compound(
+        &f.project,
+        None,
+        CompoundCatalogMutation {
+            mutation: CatalogMutation::Create(AgentActor {
+                id: CURRENT_ACTOR_ID.into(),
+                name: "Review".into(),
+                description: None,
+                binding: ActorBinding::Participant,
+            }),
+            mode: None,
+        },
+    )
+    .unwrap();
+    let definition = RoutineDefinition {
+        name: Some("Review".into()),
+        description: None,
+        enabled: None,
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: format!("agent:{CURRENT_ACTOR_ID}"),
+        },
+        body: "Read current project".into(),
+    };
+    let path = f.project.join(".routines/review.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )
+    .unwrap();
+    let item = service::discover_owner(&owner)
+        .await
+        .unwrap()
+        .routines
+        .remove(0);
+    assert!(item.diagnostics.is_empty(), "{:?}", item.diagnostics);
+    (definition, program, item.routine_id.unwrap())
+}
+
+async fn open_clean_current_fixture(f: &RecoveryClaimFixture) {
+    // Explicit fixture preparation, separate from neutral dispatch. The
+    // complete startup driver retains the actual claim and existing store.
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    assert!(
+        !f.placement
+            .projects()
+            .index()
+            .is_project_open(&f.project)
+            .await
+    );
+    assert!(
+        current_preflight(f, current_manual(CURRENT_ROUTINE_PORTABLE_ID, None))
+            .await
+            .is_err()
+    );
+    assert!(!f.project.join(".svode/index.db").exists());
+    let claim = f.listener.owner().claim_project(&f.project).unwrap();
+    f.placement
+        .projects()
+        .open_claimed_project(&f.placement, &f.project, claim)
+        .await
+        .unwrap();
+    assert!(
+        f.placement
+            .projects()
+            .index()
+            .is_project_open(&f.project)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_neutral_preflight_refuses_without_effects() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    // Neither the refusal nor a foreign address may acquire a project.
+    assert!(matches!(
+        current_preflight(&f, current_manual(CURRENT_ROUTINE_PORTABLE_ID, None)).await,
+        Err(CurrentRoutinePreflightError::Admission(RuntimeError::Operation { code, .. }))
+            if code == "routine_startup_recovery_fenced"
+    ));
+    assert!(!f.placement.projects().owns_project(&f.project));
+    f.assert_unopened(&f.project).await;
+    let (definition, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )
+    .unwrap();
+    let first = service::discover_owner(&owner)
+        .await
+        .unwrap()
+        .routines
+        .remove(0);
+    let before = fs::read(f.project.join(".routines/review.md")).unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    let markers_before = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    let work_before = f.lifecycle.status();
+    let CurrentRoutineDispatch::Ready(ready) =
+        current_preflight(&f, current_manual(&routine_id, Some(&first.fingerprint)))
+            .await
+            .unwrap()
+    else {
+        panic!("actual ready current owner");
+    };
+    assert_eq!(
+        ready.address,
+        f.host.local_project_address("unopened".into())
+    );
+    assert_eq!(ready.owner().owner_root, f.project);
+    assert_eq!(ready.candidate.definition, definition);
+    assert_eq!(ready.fingerprint, first.fingerprint);
+    assert_eq!(ready.repository, f.project);
+    let ready_database = ready.database_incarnation();
+    let CurrentRoutineAction::RunAgent(action) = ready.action else {
+        panic!("agent action");
+    };
+    assert_eq!(action.launch.program, program);
+    assert_eq!(action.launch.cwd, f.project);
+    assert_eq!(
+        action.executor.actor_reference,
+        format!("agent:{CURRENT_ACTOR_ID}")
+    );
+    assert!(!program.with_extension("started").exists());
+    assert!(
+        ready_database
+            == f.placement
+                .projects()
+                .routines()
+                .observe_verified_incarnation(&IndexKey::Root(f.project.clone()), &f.project)
+                .await
+                .unwrap()
+    );
+
+    // The exact placement's Git lock gates definition selection. A caller
+    // stalled behind that lock must observe the edit, not a stale candidate.
+    let lock = f.placement.git_runtime().get_lock(&f.project).await;
+    let guard = lock.lock().await;
+    let mut waiting = Box::pin(current_preflight(
+        &f,
+        current_manual(&routine_id, Some(&first.fingerprint)),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    let mut edited = definition.clone();
+    edited.body.push_str(" exact revision");
+    fs::write(
+        f.project.join(".routines/review.md"),
+        parser::serialize_definition(&edited, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    drop(guard);
+    assert!(matches!(
+        waiting.await.unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::FingerprintConflict,
+            ..
+        }
+    ));
+    fs::write(f.project.join(".routines/review.md"), &before).unwrap();
+
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, Some("old"))).await.unwrap(),
+        CurrentRoutineDispatch::Blocked { code: RoutineDispatchBlockedCode::FingerprintConflict,
+            current_fingerprint: Some(fingerprint), .. } if fingerprint == first.fingerprint
+    ));
+    assert!(matches!(
+        current_preflight(
+            &f,
+            CurrentRoutineDispatchRequest::Scheduled {
+                routine_id: &routine_id
+            }
+        )
+        .await
+        .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::NonManualTrigger,
+            ..
+        }
+    ));
+    let foreign = f.host.local_project_address("absent".into());
+    assert!(
+        f.placement
+            .preflight_current_routine(
+                &foreign,
+                &current_descriptor(),
+                current_manual(&routine_id, None)
+            )
+            .await
+            .is_err()
+    );
+    assert!(!f.placement.projects().owns_project(&f.replacement));
+
+    // The same actual RepositoryAccessState's local-only mutation
+    // authorization reflects a changed remote without a capability probe.
+    let cli = f.placement.git_runtime().require_cli().unwrap();
+    assert_eq!(
+        cli.exec_redacted(
+            &f.project,
+            &["remote", "add", "origin", "/nonexistent-fixture-remote"]
+        )
+        .await
+        .unwrap()
+        .exit_code,
+        0
+    );
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::RepositoryAccessDenied,
+            ..
+        }
+    ));
+    assert_eq!(
+        cli.exec_redacted(&f.project, &["remote", "remove", "origin"])
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
+    f.placement
+        .setup()
+        .set_choice(agent.as_str(), false)
+        .unwrap();
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::UnavailableExecutor,
+            refusal: Some(_),
+            ..
+        }
+    ));
+    f.placement
+        .setup()
+        .set_choice(agent.as_str(), true)
+        .unwrap();
+
+    let routine_path = f.project.join(".routines/review.md");
+    fs::remove_file(&routine_path).unwrap();
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, Some(&first.fingerprint)))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::RoutineNotFound,
+            ..
+        }
+    ));
+    fs::write(&routine_path, &before).unwrap();
+    assert_eq!(fs::read(&routine_path).unwrap(), before);
+    let store = f
+        .placement
+        .projects()
+        .routines()
+        .hold_verified_discovery_store(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    assert!(!store.has_recovery_blockers().await.unwrap());
+    drop(store);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == markers_before
+    );
+    assert_eq!(f.lifecycle.status(), work_before);
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert!(!program.with_extension("started").exists());
+
+    // A current-looking durable row without any retained original
+    // protected Work is not sufficient evidence of a live execution.
+    // Fixture-write using the same core owner; preflight still only reads.
+    {
+        use svode_core::routines::{
+            model::{
+                RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
+                RoutineRunAdmission, RoutineRunInitiator,
+            },
+            operational::{
+                NewAdmittedRoutineRun, RoutineRunAdmitResult, admit_run, latest_run_record,
+                read_run_by_id,
+            },
+        };
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        assert!(
+            latest_run_record(&pool, ".", &routine_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let admission = RoutineRunAdmission {
+            project_id: "unopened".into(),
+            owner: current_descriptor(),
+            executor: RoutineExecutionAgent::Agent {
+                actor_id: format!("agent:{CURRENT_ACTOR_ID}"),
+                agent: Some(agent.as_str().into()),
+            },
+            trigger: RoutineExecutionTrigger::Manual,
+            initiator: RoutineRunInitiator::Explicit {
+                caller: f.host.identity().owner(),
+            },
+            runtime: RoutineExecutionOwner {
+                machine_id: f.host.identity().machine.id,
+                instance_id: f.host.identity().instance_id,
+            },
+            boot_witness: None,
+            execution_scope_id: None,
+            property_owner_boot_witness: None,
+        };
+        let RoutineRunAdmitResult::Admitted(row) = admit_run(
+            &pool,
+            NewAdmittedRoutineRun {
+                routine_run_id: "unproven-current",
+                routine_id: &routine_id,
+                definition_fingerprint: &first.execution_fingerprint,
+                definition: &definition,
+                admission: &admission,
+                operation_key: None,
+                launch_id: Some("unproven-current-launch"),
+                accepted_at: "2026-12-08T00:00:00Z".parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("fixture unknown current-looking row");
+        };
+        assert!(matches!(
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap(),
+            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown)
+        ));
+        assert_eq!(
+            read_run_by_id(&pool, "unproven-current").await.unwrap(),
+            Some(row)
+        );
+        assert_eq!(f.lifecycle.status(), work_before);
+        assert!(
+            f.listener
+                .owner()
+                .routine_discovery_inventory(&f.host)
+                .unwrap()
+                == markers_before
+        );
+    }
+
+    // Same logical registration now points elsewhere. No stale clean
+    // report, old settings or previous ready plan is authority to acquire it.
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None)).await,
+        Err(CurrentRoutinePreflightError::Admission(RuntimeError::Operation { code, .. }))
+            if code == "routine_startup_recovery_fenced"
+    ));
+    assert!(!f.placement.projects().owns_project(&f.replacement));
+    assert!(!database_path(&f.replacement).exists());
+    assert!(!f.replacement.join(".svode/index.db").exists());
+    assert_eq!(f.lifecycle.status(), work_before);
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_terminal() {
+    use svode_core::routines::{
+        boot_witness::RoutineBootScope,
+        model::{
+            RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
+            RoutineRunAdmission, RoutineRunInitiator,
+        },
+        operational::NewAdmittedRoutineRun,
+    };
+    use svode_runtime::routine_execution::boot_witness::{
+        PreparedLocalRoutineExecution, PreparedManualAdmissionResult,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let CurrentRoutineDispatch::Ready(ready) =
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap()
+    else {
+        panic!("actual ready");
+    };
+    let descriptor = ready.owner().descriptor.clone();
+    let CurrentRoutineAction::RunAgent(action) = ready.action else {
+        panic!("agent action");
+    };
+    let address = ready.address;
+    let owner = f.listener.owner();
+    let lease = owner.claim_project(&f.project).unwrap();
+    let runtime = RoutineExecutionOwner {
+        machine_id: address.machine_id,
+        instance_id: f.host.identity().instance_id,
+    };
+    let scope = RoutineBootScope {
+        runtime,
+        project_id: address.project_id.clone(),
+        owner: descriptor,
+        routine_id: routine_id.clone(),
+        routine_run_id: "current-real".into(),
+        launch_id: "current-real-launch".into(),
+    };
+    let admission = RoutineRunAdmission {
+        project_id: scope.project_id.clone(),
+        owner: scope.owner.clone(),
+        executor: RoutineExecutionAgent::Agent {
+            actor_id: action.executor.actor_reference.clone(),
+            agent: Some(action.executor.agent.as_str().into()),
+        },
+        trigger: RoutineExecutionTrigger::Manual,
+        initiator: RoutineRunInitiator::Explicit {
+            caller: f.host.identity().owner(),
+        },
+        runtime,
+        boot_witness: None,
+        execution_scope_id: None,
+        property_owner_boot_witness: None,
+    };
+    let work = f
+        .lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: action.launch.agent.clone(),
+                session: None,
+                cwd: f.project.clone(),
+            },
+            Some(address),
+        )
+        .unwrap();
+    // A real fixture admission through the existing native marker/row
+    // owner. The neutral reader itself does not create this Work or row.
+    let PreparedManualAdmissionResult::Admitted(admitted) =
+        PreparedLocalRoutineExecution::prepare(&f.host, owner, &lease, scope.clone())
+            .unwrap()
+            .admit_manual(
+                &f.host,
+                owner,
+                &lease,
+                f.placement.projects(),
+                &f.lifecycle,
+                &work,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &scope.routine_run_id,
+                    routine_id: &scope.routine_id,
+                    definition_fingerprint: &ready.candidate.execution_fingerprint,
+                    definition: &ready.candidate.definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: Some(&scope.launch_id),
+                    accepted_at: "2026-12-08T00:00:00Z".parse().unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("fixture real admission");
+    };
+    let row = admitted.record().clone();
+    let after_admit = f.lifecycle.status();
+    let markers = owner.routine_discovery_inventory(&f.host).unwrap();
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
+        CurrentRoutineDispatch::AlreadyRunning(record) if *record == row
+    ));
+    assert_eq!(after_admit, f.lifecycle.status());
+    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
+    assert!(!program.with_extension("started").exists());
+
+    // Native Linux process-scope setup needs a live ordinary systemd user
+    // manager; this cross-platform fixture covers pre-launch live there.
+    #[cfg(target_os = "macos")]
+    {
+        use svode_agents::{LaunchValues, prompt::PromptPart};
+        use svode_core::routines::{
+            model::RoutineRunTerminalStatus,
+            operational::{RoutineRunChangeResult, read_run_by_id},
+        };
+        let mut started = admitted
+            .start(
+                &f.host,
+                owner,
+                &lease,
+                f.placement.projects(),
+                &f.lifecycle,
+                &work,
+                f.placement.agents(),
+                action.launch,
+                &LaunchValues::default(),
+            )
+            .await
+            .unwrap();
+        started
+            .accept_prompt(
+                &f.host,
+                owner,
+                &lease,
+                f.placement.projects(),
+                &[PromptPart::text("fixture")],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            started
+                .observe_terminal(&f.host, owner, &lease, f.placement.projects())
+                .await
+                .unwrap(),
+            Some(RoutineRunChangeResult::Applied)
+        );
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let terminal = read_run_by_id(&pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            terminal.terminal_status,
+            Some(RoutineRunTerminalStatus::Done)
+        );
+        assert!(terminal.scope_cessation_at.is_none());
+        let terminal_work = f.lifecycle.status();
+        assert!(matches!(
+            current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
+            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(record)) if *record == terminal
+        ));
+        assert_eq!(terminal_work, f.lifecycle.status());
+        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
+        assert_eq!(
+            read_run_by_id(&pool, &scope.routine_run_id).await.unwrap(),
+            Some(terminal)
+        );
+        f.placement
+            .agents()
+            .runtime()
+            .close_connection(started.connection().connection())
+            .await
+            .unwrap();
+        drop(started);
+    }
+    // No successful release, work creation or ordinary terminal rewrite
+    // is inferred from neutral observations. This isolated fixture ends.
+    drop(work);
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_cannot_replay() {
+    use svode_core::git::access::RoutineClaimAttempt;
+    use svode_core::routines::{
+        automatic_admission::{
+            AutomaticAdmission, AutomaticCoordination, PrepareRemoteResult, pending_remote_claims,
+            prepare_remote_automatic,
+        },
+        model::{
+            MissedRuns, RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
+            RoutineRunAdmission, RoutineRunInitiator, RoutineTimeBasis,
+        },
+        operational::{
+            NewAdmittedRoutineRun, RoutineScheduleState, read_run_by_id, schedule_state,
+            write_schedule_state,
+        },
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+    definition.enabled = Some(true);
+    definition.trigger = RoutineTrigger::Schedule {
+        cron: "0 9 * * *".into(),
+        time_basis: RoutineTimeBasis::Local,
+        missed_runs: MissedRuns::RunOnce,
+    };
+    fs::write(
+        f.project.join(".routines/review.md"),
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+    let scheduled = || CurrentRoutineDispatchRequest::Scheduled {
+        routine_id: &routine_id,
+    };
+    let CurrentRoutineDispatch::Ready(ready) = current_preflight(&f, scheduled()).await.unwrap()
+    else {
+        panic!("actual ready scheduled candidate");
+    };
+    let CurrentRoutineAction::RunAgent(action) = ready.action else {
+        panic!("agent action");
+    };
+    let fingerprint = ready.candidate.execution_fingerprint;
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let expected = RoutineScheduleState {
+        definition_fingerprint: fingerprint.clone(),
+        checkpoint_at: "2026-12-08T08:58:00Z".into(),
+        next_run_at: "2026-12-08T09:00:00Z".into(),
+    };
+    let next = RoutineScheduleState {
+        definition_fingerprint: fingerprint.clone(),
+        checkpoint_at: "2026-12-08T09:01:00Z".into(),
+        next_run_at: "2026-12-09T09:00:00Z".into(),
+    };
+    write_schedule_state(
+        &pool,
+        ".",
+        &routine_id,
+        &fingerprint,
+        &expected.checkpoint_at,
+        &expected.next_run_at,
+    )
+    .await
+    .unwrap();
+    let admission = RoutineRunAdmission {
+        project_id: ready.address.project_id.clone(),
+        owner: current_descriptor(),
+        executor: RoutineExecutionAgent::Agent {
+            actor_id: action.executor.actor_reference,
+            agent: Some(action.executor.agent.as_str().into()),
+        },
+        trigger: RoutineExecutionTrigger::Schedule {
+            nominal_civil_time: "2026-12-08T09:00".into(),
+            due_at: expected.next_run_at.clone(),
+        },
+        initiator: RoutineRunInitiator::Automatic {
+            participant_id: f.host.identity().owner().participant_id,
+        },
+        runtime: RoutineExecutionOwner {
+            machine_id: ready.address.machine_id,
+            instance_id: f.host.identity().instance_id,
+        },
+        boot_witness: None,
+        execution_scope_id: None,
+        property_owner_boot_witness: None,
+    };
+    // Seed the existing prepared remote journal through its real store
+    // owner, no remote contact, CAS, provider or execution permission.
+    let request = AutomaticAdmission::new(
+        &ready.access.repository_id,
+        AutomaticCoordination::Schedule {
+            expected: expected.clone(),
+            next,
+        },
+        NewAdmittedRoutineRun {
+            routine_run_id: "current-pending",
+            routine_id: &routine_id,
+            definition_fingerprint: &fingerprint,
+            definition: &definition,
+            admission: &admission,
+            operation_key: None,
+            launch_id: Some("current-pending-launch"),
+            accepted_at: "2026-12-08T09:01:00Z".parse().unwrap(),
+        },
+    )
+    .unwrap();
+    let attempt: RoutineClaimAttempt = serde_json::from_value(json!({
+        "repository_id": request.repository_id(), "routine_id": request.routine_id(),
+        "payload": {
+            "run_key": request.run_key(), "definition_hash": request.definition_fingerprint(),
+            "claimed_by": "fixture", "claimed_at": 1796720460,
+            "attempt_id": "91d8403a-c50f-4d58-9961-f63adc5de461"
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        prepare_remote_automatic(&pool, &request, &attempt)
+            .await
+            .unwrap(),
+        PrepareRemoteResult::Prepared
+    ));
+    let pending = pending_remote_claims(&pool).await.unwrap();
+    let work_before = f.lifecycle.status();
+    let marker_before = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    for request in [scheduled(), current_manual(&routine_id, None)] {
+        assert!(matches!(
+            current_preflight(&f, request).await.unwrap(),
+            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
+        ));
+    }
+    assert_eq!(f.lifecycle.status(), work_before);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == marker_before
+    );
+    let current_pending = pending_remote_claims(&pool).await.unwrap();
+    assert_eq!(current_pending.len(), pending.len());
+    assert_eq!(current_pending[0].candidate, pending[0].candidate);
+    assert_eq!(current_pending[0].owner, pending[0].owner);
+    assert_eq!(
+        current_pending[0].may_have_submitted,
+        pending[0].may_have_submitted
+    );
+    assert!(
+        read_run_by_id(&pool, "current-pending")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        schedule_state(&pool, ".", &routine_id).await.unwrap(),
+        Some(expected)
+    );
+    assert!(!program.with_extension("started").exists());
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_collection_event_selection_is_neutral() {
+    use svode_core::routines::{
+        model::{CollectionEvent, RoutineActionTarget},
+        observation::{CollectionEventPayload, IndexedItemSnapshot},
+        operational::QueuedRoutineEvent,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, _) = seed_current_fixture(&f).await;
+    let tasks = f.project.join("tasks");
+    let item = tasks.join("item.md");
+    let routines = tasks.join(".routines");
+    fs::create_dir_all(&routines).unwrap();
+    fs::write(
+        tasks.join("schema.yaml"),
+        "columns:\n  - { name: reviewed, type: boolean }\nviews: []\n",
+    )
+    .unwrap();
+    let before = b"---\ntitle: Item\nreviewed: false\n---\n";
+    fs::write(&item, before).unwrap();
+    let definition = RoutineDefinition {
+        name: Some("Review item".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Event {
+            event: CollectionEvent::ItemCreated,
+            match_: None,
+        },
+        action: RoutineAction::UpdateProperties {
+            target: RoutineActionTarget::TriggerItem,
+            set: [("reviewed".into(), json!(true))].into(),
+        },
+        body: String::new(),
+    };
+    let path = routines.join("review-item.md");
+    fs::write(
+        &path,
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+    let descriptor = RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Collection,
+        space_id: "root".into(),
+        owner_path: "tasks".into(),
+    };
+    let address = f.host.local_project_address("unopened".into());
+    let observed = IndexedItemSnapshot {
+        repository_path: f.project.to_string_lossy().into_owned(),
+        collection_path: "tasks".into(),
+        item_path: "tasks/item.md".into(),
+        title: "Item".into(),
+        fields: [("reviewed".into(), json!(false))].into(),
+        created: "2026-12-08T09:00:00Z".into(),
+        updated: "2026-12-08T09:00:00Z".into(),
+    };
+    let payload = CollectionEventPayload {
+        repository_path: observed.repository_path.clone(),
+        collection_path: observed.collection_path.clone(),
+        item_path: observed.item_path.clone(),
+        event_type: CollectionEvent::ItemCreated.as_str().into(),
+        property_key: None,
+        old_value: None,
+        new_value: None,
+        old_item: None,
+        new_item: Some(observed),
+        observed_at: "2026-12-08T09:00:01Z".into(),
+        source_kind: "watcher".into(),
+        origin: None,
+        routine_run_id: None,
+        lineage_depth: 0,
+        execution_run_id: None,
+    };
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        "tasks",
+        RoutineOwnerInputKind::CollectionDirectory,
+    )
+    .unwrap();
+    let first = service::discover_owner(&owner)
+        .await
+        .unwrap()
+        .routines
+        .remove(0);
+    assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
+    let routine_id = first.routine_id.unwrap();
+    let mut event = QueuedRoutineEvent {
+        queue_key: "fixture-queue".into(),
+        event_key: "fixture-event".into(),
+        owner_path: "tasks".into(),
+        routine_id: routine_id.clone(),
+        definition_fingerprint: first.execution_fingerprint,
+        payload_json: serde_json::to_string(&payload).unwrap(),
+    };
+    let work = f.lifecycle.status();
+    let markers = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    assert!(matches!(
+        f.placement
+            .preflight_current_routine(&address, &descriptor, current_manual(&routine_id, None))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::NonManualTrigger,
+            ..
+        }
+    ));
+    let CurrentRoutineDispatch::Ready(ready) = f
+        .placement
+        .preflight_current_routine(
+            &address,
+            &descriptor,
+            CurrentRoutineDispatchRequest::Event(&event),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("eligible concrete property event");
+    };
+    assert_eq!(ready.owner().owner_root, tasks);
+    assert!(
+        matches!(ready.action, CurrentRoutineAction::UpdateProperties { mutation_paths } if mutation_paths == [item.clone()])
+    );
+    event.definition_fingerprint = "obsolete".into();
+    assert!(matches!(
+        f.placement
+            .preflight_current_routine(
+                &address,
+                &descriptor,
+                CurrentRoutineDispatchRequest::Event(&event)
+            )
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::InvalidRoutine,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(item).unwrap(), before.to_vec());
+    assert_eq!(f.lifecycle.status(), work);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == markers
+    );
+    assert!(!program.with_extension("started").exists());
+}

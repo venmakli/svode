@@ -115,6 +115,38 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Prepared, neutral current source selection for this exact protected
+    /// placement. Not exposed by the production server operation registry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "actual protected dispatch follows in later slices"
+        )
+    )]
+    pub(super) async fn preflight_current_routine(
+        &self,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        request: svode_runtime::project_runtime::CurrentRoutineDispatchRequest<'_>,
+    ) -> Result<
+        svode_runtime::project_runtime::CurrentRoutineDispatch,
+        svode_runtime::project_runtime::CurrentRoutinePreflightError,
+    > {
+        self.projects()
+            .preflight_current_routine(
+                &self.0.lifecycle,
+                self.git_runtime(),
+                self.actor_access(),
+                self.setup(),
+                address,
+                descriptor,
+                request,
+            )
+            .await
+    }
+
     fn compose(
         identity: Arc<RuntimeHost>,
         data: &Path,

@@ -26,14 +26,14 @@ pub trait RoutineDefinitionHost: Sync {
     fn emit_routine_invalidation(&self, owner: &ResolvedRoutineOwner);
 }
 
-struct RoutineMutationRuntime<'a> {
+pub(crate) struct RoutineMutationRuntime<'a> {
     git: &'a GitRuntime,
     access: &'a RepositoryAccessState,
     store: &'a Path,
     defines_only: bool,
 }
 impl<'a> RoutineMutationRuntime<'a> {
-    fn new(
+    pub(crate) fn new(
         git: &'a GitRuntime,
         access: &'a RepositoryAccessState,
         store: &'a Path,
@@ -347,11 +347,24 @@ pub async fn authorize_mutation(
     store: &Path,
     repository: &Path,
 ) -> Result<(), AppError> {
+    authorize_mutation_snapshot(git, access, store, repository)
+        .await
+        .map(|_| ())
+}
+
+/// Same local authorization and error mapping used by ordinary Routine
+/// mutations, retaining the actual repository access generation for guard
+/// readback. No remote capability probe or mutation is introduced.
+pub(crate) async fn authorize_mutation_snapshot(
+    git: &GitRuntime,
+    access: &RepositoryAccessState,
+    store: &Path,
+    repository: &Path,
+) -> Result<svode_core::git::access::RepositoryAccessSnapshot, AppError> {
     svode_core::git::access::ensure_mutation_paths_were_authorized(&[repository.to_path_buf()])?;
     let cli = git.require_cli()?;
     access
         .require_mutation(&cli, repository, store)
         .await
-        .map_err(|error| crate::git::access::mutation_error(error, repository))?;
-    Ok(())
+        .map_err(|error| crate::git::access::mutation_error(error, repository))
 }

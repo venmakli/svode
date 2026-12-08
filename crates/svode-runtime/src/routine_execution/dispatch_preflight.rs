@@ -50,27 +50,36 @@ pub async fn event_dispatch_preflight(
         RoutineAction::RunAgent { .. } => scheduled_dispatch_ready(setup, owner, definition)
             .await
             .then_some(EventDispatchPreflight::RunAgent),
-        RoutineAction::UpdateProperties { set, .. } => {
-            let Ok(payload) = serde_json::from_str::<
-                svode_core::routines::observation::CollectionEventPayload,
-            >(&event.payload_json) else {
-                return None;
-            };
-            if payload.event_type == CollectionEvent::ItemDeleted.as_str()
-                || payload.new_item.is_none()
-            {
-                return None;
-            }
-            svode_core::collections::engine::item_property_batch_mutation_paths_with_project(
-                &owner.space_path.to_string_lossy(),
-                Some(&owner.project_path.to_string_lossy()),
-                &payload.item_path,
-                set,
-            )
-            .ok()
-            .map(|mutation_paths| EventDispatchPreflight::UpdateProperties { mutation_paths })
-        }
+        RoutineAction::UpdateProperties { .. } => property_dispatch_paths(owner, event, definition)
+            .map(|mutation_paths| EventDispatchPreflight::UpdateProperties { mutation_paths }),
     }
+}
+
+/// Paths of the selected Property event action, using the same source and
+/// live-entry eligibility as the ordinary scheduler. No event is consumed.
+pub(crate) fn property_dispatch_paths(
+    owner: &ResolvedRoutineOwner,
+    event: &QueuedRoutineEvent,
+    definition: &RoutineDefinition,
+) -> Option<Vec<PathBuf>> {
+    let RoutineAction::UpdateProperties { set, .. } = &definition.action else {
+        return None;
+    };
+    let payload =
+        serde_json::from_str::<svode_core::routines::observation::CollectionEventPayload>(
+            &event.payload_json,
+        )
+        .ok()?;
+    if payload.event_type == CollectionEvent::ItemDeleted.as_str() || payload.new_item.is_none() {
+        return None;
+    }
+    svode_core::collections::engine::item_property_batch_mutation_paths_with_project(
+        &owner.space_path.to_string_lossy(),
+        Some(&owner.project_path.to_string_lossy()),
+        &payload.item_path,
+        set,
+    )
+    .ok()
 }
 
 /// Whether this device may claim an automatic launch of the Routine (Stage
@@ -117,16 +126,7 @@ pub async fn executor_readiness(
     executor: Option<&str>,
     env: BTreeMap<String, String>,
 ) -> Readiness {
-    let default_agent = setup.default_agent().unwrap_or_else(|error| {
-        tracing::warn!("the default agent of this device is unreadable: {error}");
-        None
-    });
-    let resolution = resolve_executor(
-        &owner.space_path,
-        inherited_root(&owner.project_path, &owner.space_path),
-        executor,
-        default_agent.as_ref(),
-    );
+    let resolution = resolve_current_executor(setup, owner, executor);
     let executor = match resolution {
         ExecutorResolution::Resolved(executor) => executor,
         unresolved => {
@@ -181,6 +181,25 @@ pub async fn executor_readiness(
         message: refusal.message(),
         refusal: Some(refusal),
     }
+}
+
+/// The live portable/device setting resolution; shared with guarded
+/// preflight's final readback after asynchronous readiness.
+pub(crate) fn resolve_current_executor(
+    setup: &AgentSetupHost,
+    owner: &ResolvedRoutineOwner,
+    executor: Option<&str>,
+) -> ExecutorResolution {
+    let default_agent = setup.default_agent().unwrap_or_else(|error| {
+        tracing::warn!("the default agent of this device is unreadable: {error}");
+        None
+    });
+    resolve_executor(
+        &owner.space_path,
+        inherited_root(&owner.project_path, &owner.space_path),
+        executor,
+        default_agent.as_ref(),
+    )
 }
 
 pub fn setting_values(values: &[AgentSettingValue]) -> Vec<SettingValue> {

@@ -37,8 +37,9 @@ mod startup;
 pub(crate) use startup::StartupGate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use startup::{
-    PreparedLocalMcpClaim, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
-    StartupRecoveryState,
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutineReady, PreparedLocalMcpClaim,
+    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 
 const REINDEX_PARALLELISM: usize = 4;

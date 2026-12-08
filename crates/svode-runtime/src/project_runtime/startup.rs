@@ -30,6 +30,11 @@ use crate::routine_execution::boot_witness::{
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
+mod current_dispatch;
+pub use current_dispatch::{
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutineReady,
+};
 mod driver;
 mod ephemeral;
 pub use driver::{

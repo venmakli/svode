@@ -215,7 +215,7 @@ impl RetainedRoutineWork {
 }
 
 impl State {
-    fn admit(&mut self, project: Option<&ProjectAddress>) -> Result<u64, RuntimeError> {
+    fn check_admission(&self, project: Option<&ProjectAddress>) -> Result<(), RuntimeError> {
         if self.stopping {
             return Err(RuntimeError::RuntimeUnavailable);
         }
@@ -224,6 +224,11 @@ impl State {
         }) {
             return Err(RuntimeError::AddressDenied);
         }
+        Ok(())
+    }
+
+    fn admit(&mut self, project: Option<&ProjectAddress>) -> Result<u64, RuntimeError> {
+        self.check_admission(project)?;
         self.next_work_id += 1;
         Ok(self.next_work_id)
     }
@@ -333,6 +338,77 @@ impl Lifecycle {
             return !startup.allows_shutdown();
         }
         false
+    }
+
+    /// A neutral current admission check under the existing Lifecycle lock.
+    /// It must concern the same StartupGate as the actual project service
+    /// and never increments the work counter or grants a WorkLease.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn check_current_routine_admission(
+        &self,
+        startup: &Arc<crate::project_runtime::StartupGate>,
+        project: &ProjectAddress,
+    ) -> Result<(), RuntimeError> {
+        let state = self.0.state.lock().unwrap();
+        if !self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| Arc::ptr_eq(gate, startup) && gate.allows_project(project))
+        {
+            return Err(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            ));
+        }
+        state.check_admission(Some(project))
+    }
+
+    /// Only a matching retained original current Work is live authority.
+    /// A row with this instance ID but no such Work is an unknown fence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn has_current_routine_work(
+        &self,
+        project: &ProjectAddress,
+        record: &svode_core::routines::model::RoutineRunRecord,
+        claim: &ProjectLease,
+    ) -> bool {
+        let Some(admission) = &record.admission else {
+            return false;
+        };
+        if record.terminal_status.is_some()
+            || admission.runtime.instance_id != self.0.instance_id
+            || admission.runtime.machine_id != project.machine_id
+            || admission.project_id != project.project_id
+        {
+            return false;
+        }
+        let state = self.0.state.lock().unwrap();
+        state.work.iter().any(|(id, entry)| {
+            state.work_projects.get(id) == Some(project)
+                && entry.protection.as_ref().is_some_and(|protection| {
+                    protection.actionable
+                        && protection
+                            .claim
+                            .matches_generation(&claim.observe_generation())
+                        && match &protection.intent {
+                            RetainedRoutineIntent::Agent { scope, scope_id } => {
+                                scope.owner == admission.owner
+                                    && scope.runtime == admission.runtime
+                                    && scope.project_id == admission.project_id
+                                    && scope.routine_id == record.routine_id
+                                    && scope.routine_run_id == record.routine_run_id
+                                    && scope.launch_id == record.launch_id
+                                    && Some(*scope_id) == admission.execution_scope_id
+                            }
+                            RetainedRoutineIntent::Property(intent) => {
+                                intent.admission == *admission
+                                    && intent.routine_id == record.routine_id
+                                    && intent.run_id == record.routine_run_id
+                            }
+                        }
+                })
+        })
     }
 
     pub fn admit(&self, work: Work) -> Result<WorkLease, RuntimeError> {
