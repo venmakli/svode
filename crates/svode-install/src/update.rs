@@ -2558,6 +2558,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let layout = Layout::at(tmp.path().join(".svode"));
         fs::create_dir(layout.root()).unwrap();
         // This fixture exercises the strict ordinary legacy journal, not the
