@@ -305,7 +305,7 @@ pub fn uninstall_standalone(
     layout: &Layout,
     before_removal: impl FnOnce(&Layout),
 ) -> Result<StandaloneRemoval, InstallError> {
-    let _transaction = layout.installation_lock()?;
+    let transaction = layout.installation_lock()?;
     layout.guard_ordinary_pending()?;
     let idle = layout.try_idle_installation()?;
     if let Some(desktop) = active_desktop(layout) {
@@ -321,13 +321,19 @@ pub fn uninstall_standalone(
     }
     let existed = layout.root().exists();
     if existed {
-        if idle.is_none() {
-            return Err(InstallError::new(
+        let idle = idle.as_ref().ok_or_else(|| {
+            InstallError::new(
                 "INSTALL_RUNTIME_BUSY",
                 "Stop the serving runtime before removing its installation",
-            ));
+            )
+        })?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        layout.with_ordinary_removal_cleanup(&transaction, idle, before_removal)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _locks = (&transaction, idle);
+            before_removal(layout);
         }
-        before_removal(layout);
     }
     layout.remove_all()?;
     Ok(if existed {
@@ -452,7 +458,7 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
 }
 
 /// The active desktop runtime whose app is still installed.
-fn active_desktop(layout: &Layout) -> Option<Runtime> {
+pub(crate) fn active_desktop(layout: &Layout) -> Option<Runtime> {
     layout
         .active()
         .filter(|runtime| runtime.record.kind == RuntimeKind::Desktop && runtime.runs("svode"))

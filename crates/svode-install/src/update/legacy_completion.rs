@@ -439,7 +439,10 @@ impl Layout {
     }
 }
 
-fn owned_directory(path: &Path, directory: &File) -> Result<ObservedIdentity, InstallError> {
+pub(super) fn owned_directory(
+    path: &Path,
+    directory: &File,
+) -> Result<ObservedIdentity, InstallError> {
     let metadata = require_same_open(path, directory)?;
     // SAFETY: geteuid takes no arguments.
     if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
@@ -450,7 +453,10 @@ fn owned_directory(path: &Path, directory: &File) -> Result<ObservedIdentity, In
     Ok(ObservedIdentity::from(&metadata))
 }
 
-fn open_optional_directory(parent: &File, name: &CStr) -> Result<Option<File>, InstallError> {
+pub(super) fn open_optional_directory(
+    parent: &File,
+    name: &CStr,
+) -> Result<Option<File>, InstallError> {
     match open_at(
         parent,
         name,
@@ -534,7 +540,10 @@ fn require_local_runtime_link(root: &File, name: &CStr) -> Result<(), InstallErr
     read_local_runtime_link(root, name).map(|_| ())
 }
 
-fn read_local_runtime_link(root: &File, name: &CStr) -> Result<Option<String>, InstallError> {
+pub(super) fn read_local_runtime_link(
+    root: &File,
+    name: &CStr,
+) -> Result<Option<String>, InstallError> {
     let mut bytes = [0u8; 512];
     // SAFETY: valid directory, constant leaf and bounded output buffer.
     let count = unsafe {

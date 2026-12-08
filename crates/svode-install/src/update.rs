@@ -45,6 +45,8 @@ pub use legacy_permission_receipt::{
 pub(crate) const PENDING: &str = "pending-install.json";
 mod legacy_completion;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod ordinary_removal;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use legacy_completion::guard_effective_account_ingress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4653,3 +4653,282 @@ fn legacy_completion_classifier_preserves_ordinary_pending_and_incomplete_stage_
     assert_eq!(fs::read(a.dir.join("runtime.json")).unwrap(), bytes);
     assert!(layout.guard_ordinary_pending().is_ok());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ordinary_removal_machine() -> Machine {
+    let machine = Machine::new();
+    fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+    install_standalone(&machine.layout(), &machine.archive("A"), "1.2.0").unwrap();
+    machine
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_cleanup_shares_only_parent_and_retains_idle_lease() {
+    const CHILD: &str = "SVODE_TEST_ORDINARY_REMOVAL_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new("/bin/sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "ordinary-removal-umask"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ordinary_removal_cleanup_shares_only_parent_and_retains_idle_lease",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        return;
+    }
+    let machine = ordinary_removal_machine();
+    let layout = machine.layout();
+    let removal = uninstall_standalone(&layout, |_| {
+        let independent = fs::File::open(&machine.home).unwrap();
+        independent.try_lock_shared().unwrap();
+        let writer = fs::File::open(&machine.home).unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let work = fs::File::open(layout.root()).unwrap();
+        assert!(matches!(
+            work.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(layout.active_binary("svode").exists());
+        // Config cleanup beside the root may change the parent's directory
+        // generation. It must not invalidate the installation cut.
+        fs::write(machine.home.join("client-cleanup"), "disconnected").unwrap();
+    })
+    .unwrap();
+    assert_eq!(removal, svode_install::StandaloneRemoval::Active);
+    assert!(!layout.root().exists());
+    assert_eq!(
+        fs::read_to_string(machine.home.join("client-cleanup")).unwrap(),
+        "disconnected"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_refuses_contended_parent_upgrade_without_removing_runtime() {
+    let machine = ordinary_removal_machine();
+    let layout = machine.layout();
+    let active = layout.active().unwrap().dir;
+    let mut competing_reader = None;
+    let error = uninstall_standalone(&layout, |_| {
+        let reader = fs::File::open(&machine.home).unwrap();
+        reader.try_lock_shared().unwrap();
+        competing_reader = Some(reader);
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "INSTALL_UPDATE_IN_PROGRESS");
+    assert_eq!(layout.active().unwrap().dir, active);
+    assert!(layout.launcher("svode").exists());
+    drop(competing_reader);
+    // Only a new explicit ordinary removal can retry; no recovery or
+    // reconnect runs automatically after the rejected conversion.
+    uninstall_standalone(&layout, |_| {}).unwrap();
+    assert!(!layout.root().exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_refuses_changed_namespace_record_and_pending_cut() {
+    for changed in ["bin", "runtimes", "selector", "record", "pending"] {
+        let machine = ordinary_removal_machine();
+        let layout = machine.layout();
+        let active = layout.active().unwrap().dir;
+        if changed == "pending" {
+            // Retain an actual ordinary staged pending, not a synthetic
+            // legacy or caller-supplied journal.
+            let serving = fs::File::open(layout.root()).unwrap();
+            serving.lock_shared().unwrap();
+            assert!(matches!(
+                install_standalone(&layout, &machine.archive("B"), "1.2.1").unwrap(),
+                StandaloneInstall::Pending { .. }
+            ));
+            drop(serving);
+        }
+        let error = uninstall_standalone(&layout, |_| match changed {
+            "bin" => fs::write(layout.root().join("bin/unexpected"), "new").unwrap(),
+            "runtimes" => {
+                fs::create_dir(layout.root().join("runtimes/.staging-unexpected")).unwrap()
+            }
+            "selector" => {
+                let current = layout.root().join("current");
+                let target = fs::read_link(&current).unwrap();
+                fs::remove_file(&current).unwrap();
+                symlink(target, current).unwrap();
+            }
+            "record" => {
+                let record = active.join("runtime.json");
+                let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                value["version"] = Value::from("1.2.42");
+                fs::write(record, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            "pending" => {
+                let journal = layout.root().join("pending-install.json");
+                let mut value: Value =
+                    serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                value["error"] = Value::from("changed while disconnecting");
+                fs::write(journal, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "INSTALL_UPDATE_CHANGED", "{changed}: {error}");
+        assert!(active.exists(), "{changed}");
+        assert!(layout.launcher("svode").exists(), "{changed}");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_never_cleans_busy_or_migration_and_refuses_new_evidence() {
+    let machine = ordinary_removal_machine();
+    let layout = machine.layout();
+    let work = fs::File::open(layout.root()).unwrap();
+    work.lock_shared().unwrap();
+    assert_eq!(
+        uninstall_standalone(&layout, |_| panic!("busy runtime must not clean clients"))
+            .unwrap_err()
+            .code,
+        "INSTALL_RUNTIME_BUSY"
+    );
+    drop(work);
+    let error = uninstall_standalone(&layout, |_| {
+        fs::create_dir(layout.root().join(".legacy-retired")).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+    assert!(layout.active_binary("svode").exists());
+    assert!(layout.root().join(".legacy-retired").exists());
+    assert_eq!(
+        uninstall_standalone(&layout, |_| panic!(
+            "legacy evidence must not clean clients"
+        ))
+        .unwrap_err()
+        .code,
+        "INSTALL_LEGACY_COMPLETION_UNVERIFIED"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_refuses_linked_desktop_that_reappears_during_cleanup() {
+    let machine = ordinary_removal_machine();
+    let (binaries, payload) = machine.desktop("D");
+    take_desktop(&machine, &binaries, &payload);
+    let layout = machine.layout();
+    let binary = binaries.join("svode");
+    let content = fs::read(&binary).unwrap();
+    fs::remove_file(&binary).unwrap();
+    assert!(!layout.active().unwrap().runs("svode"));
+    assert!(layout.standalone().unwrap().runs("svode"));
+    let error = uninstall_standalone(&layout, |_| {
+        // A Desktop app can reappear independently of the installation
+        // lock and stable namespace: recheck the actual owner predicate.
+        svode_testkit::write_executable(&binary, content).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "INSTALL_UPDATE_CHANGED");
+    assert!(layout.active().unwrap().runs("svode"));
+    assert!(layout.standalone().unwrap().runs("svode"));
+    assert!(layout.launcher("svode").exists());
+
+    // With the linked Desktop gone again, the existing ordinary
+    // standalone fallback still owns removal.
+    fs::remove_file(&binary).unwrap();
+    uninstall_standalone(&layout, |_| {
+        assert!(!layout.active().unwrap().runs("svode"));
+        assert!(layout.standalone().unwrap().runs("svode"));
+    })
+    .unwrap();
+    assert!(!layout.root().exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_removal_refuses_root_replaced_while_its_original_idle_lease_is_held() {
+    let machine = ordinary_removal_machine();
+    let layout = machine.layout();
+    let retained = machine.home.join("retained-root");
+    let error = uninstall_standalone(&layout, |_| {
+        fs::rename(layout.root(), &retained).unwrap();
+        fs::create_dir(layout.root()).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "INSTALL_LEGACY_PERMISSIONS_UNVERIFIED");
+    assert!(fs::read_dir(layout.root()).unwrap().next().is_none());
+    assert!(retained.join("bin/svode").is_file());
+}
+
+/// Cross-package actual process acceptance. Run explicitly with the freshly
+/// built real svode CLI (normal install crate tests use tiny script fixtures).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "requires the freshly built actual svode CLI in SVODE_TEST_REAL_CLI"]
+fn ordinary_removal_actual_installer_disconnects_with_guarded_real_cli() {
+    let cli = PathBuf::from(std::env::var_os("SVODE_TEST_REAL_CLI").unwrap());
+    assert!(cli.is_absolute() && cli.is_file());
+    let machine = Machine::new();
+    fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+    let archive = machine.archive("actual-cli");
+    svode_testkit::write_executable(archive.join("bin/svode"), fs::read(cli).unwrap()).unwrap();
+    let config = machine.home.join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        "model = \"keep-me\"\n\n[mcp_servers.svode]\ncommand = \"old-svode\"\n\
+[mcp_servers.svode.env]\nSVODE_MCP_MANAGED = \"svode-desktop-bridge-v1\"\n",
+    )
+    .unwrap();
+    let run = |binary: &Path, verb: &str| {
+        machine
+            .command(Path::new("/bin/sh"))
+            .args([
+                "-c",
+                "umask 0002; exec \"$@\"",
+                "ordinary-removal-actual-cli",
+            ])
+            .arg(binary)
+            .arg(verb)
+            .env(
+                "SVODE_PRODUCT_IDENTIFIER",
+                "app.svode.desktop.prehost-uninstall-fixture",
+            )
+            .env("XDG_CONFIG_HOME", machine.home.join(".config"))
+            .env("XDG_DATA_HOME", machine.home.join(".local/share"))
+            .output()
+            .unwrap()
+    };
+    let output = run(&archive.join("bin/svode-launcher"), "install");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Updated the connected agent clients"),
+        "{}",
+        stdout(&output)
+    );
+    let shared = machine.home.join(".agents/skills/svode");
+    assert!(shared.is_symlink());
+    let layout = machine.layout();
+    let output = run(&layout.active_binary("svode-launcher"), "uninstall");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Disconnected the agent clients"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(!shared.is_symlink());
+    assert!(!layout.root().exists());
+    let preserved = fs::read_to_string(&config).unwrap();
+    assert!(preserved.contains("model = \"keep-me\""), "{preserved}");
+    assert!(!preserved.contains("mcp_servers.svode"), "{preserved}");
+}
