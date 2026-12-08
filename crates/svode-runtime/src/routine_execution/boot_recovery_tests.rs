@@ -113,6 +113,8 @@ impl Fixture {
             .prefix("boot-r-")
             .tempdir_in("/tmp")
             .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let config = root.path().join("cfg");
         let project = root.path().join("project");
         let space = if child {

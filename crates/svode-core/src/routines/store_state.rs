@@ -502,9 +502,75 @@ impl VerifiedDiscoveryStore<'_> {
         &self,
         expected: &super::operational::DiscoveryRunIdentity<'_>,
     ) -> Result<bool, RoutineStoreError> {
+        self.read_exact_settlement_on(expected, None).await
+    }
+
+    /// The same current marked scope's exact live cessation transaction.
+    /// Never a startup proof or an independent pool; only the actual
+    /// non-persistable native scope generation can perform this write.
+    pub async fn release_marked_acp_scope_after_process_cessation(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        before: &super::model::RoutineRunRecord,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        witness: &crate::process::execution_scope::ExecutionScopeWitness,
+        proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        use super::{
+            model::RoutineActionType,
+            operational::{self, RoutineRunChangeResult},
+        };
+        self.require_ordinary()?;
+        let check = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        check()?;
+        if expected.action != RoutineActionType::RunAgent
+            || expected.execution_scope_id != Some(witness.observation().id)
+            || !operational::matches_discovery_identity(before, expected)
+            || !before
+                .admission
+                .as_ref()
+                .and_then(|admission| admission.boot_witness.as_ref())
+                .is_some_and(|boot| boot.matches_physical(expected.physical))
+        {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        operational::release_admitted_scope_after_process_cessation_checked(
+            &self.entry.pool,
+            expected.run_id,
+            expected.runtime,
+            observed_at,
+            witness,
+            proof,
+            Some(before),
+            check,
+        )
+        .await
+    }
+
+    /// Definitive settled readback matching the whole original release
+    /// snapshot under the same current cache and SQLite read transaction.
+    pub async fn read_exact_matching_settlement(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        record: &super::model::RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        self.require_ordinary()?;
+        self.read_exact_settlement_on(expected, Some(record)).await
+    }
+
+    async fn read_exact_settlement_on(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        record: Option<&super::model::RoutineRunRecord>,
+    ) -> Result<bool, RoutineStoreError> {
         self.recheck_incarnation()?;
         let settled =
-            super::operational::read_exact_discovery_settlement(&self.entry.pool, expected).await?;
+            super::operational::read_exact_discovery_settlement(&self.entry.pool, expected, record)
+                .await?;
         self.recheck_incarnation()?;
         Ok(settled)
     }

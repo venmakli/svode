@@ -724,6 +724,25 @@ impl VerifiedRoutineScopeRelease<'_> {
     }
 }
 
+/// Consume only this previously verified scope's original Work generation.
+/// The marked caller reaches this helper only after the actual marker
+/// clearance owner has completed its positive readback.
+fn release_verified_scope_work(
+    protection: &RoutineWorkProtection,
+    scope: &RoutineBootScope,
+    scope_id: uuid::Uuid,
+) -> Result<(), RoutineBootRecoveryError> {
+    let readback = VerifiedRoutineScopeRelease {
+        protection,
+        scope,
+        scope_id,
+    };
+    if !protection.release_verified(&readback) {
+        return Err(RoutineBootRecoveryError::WrongScope);
+    }
+    Ok(())
+}
+
 enum LocalRoutineTurn {
     Ready,
     Accepted(ScopedPrompt),
@@ -1262,6 +1281,51 @@ impl StartedLocalRoutineExecution {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         };
         let observed_at = Utc::now();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(marker) = &self.discovery_marker {
+            // The marked path retains the original cache and marker
+            // namespace across the checked row release and exact clearance.
+            // Reobserve actual native generation/source/Work under both,
+            // never call verified_record recursively while the key is held.
+            let current = || {
+                self.observe_binding(host, owner, lease, project_runtime)
+                    .is_ok()
+                    && self
+                        .scope_witness()
+                        .is_ok_and(|actual| actual.is_same_generation(&proof))
+            };
+            let result = owner
+                .release_live_marked_acp_scope(
+                    host,
+                    lease,
+                    project_runtime,
+                    marker,
+                    &before,
+                    observed_at,
+                    &witness,
+                    &proof,
+                    &current,
+                    || {
+                        if !current() {
+                            return Err(crate::local::RoutineDiscoveryError::Unverified);
+                        }
+                        release_verified_scope_work(
+                            &self.protected,
+                            &self.scope,
+                            witness.observation().id,
+                        )
+                        .map_err(crate::local::RoutineDiscoveryError::from)
+                    },
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::local::RoutineDiscoveryError::Source(error) => error,
+                    crate::local::RoutineDiscoveryError::Store(error) => error.into(),
+                    crate::local::RoutineDiscoveryError::Ownership(error) => error.into(),
+                    _ => RoutineBootRecoveryError::WrongScope,
+                })?;
+            return Ok(result);
+        }
         let result = release_admitted_scope_after_process_cessation(
             &self.pool,
             &self.scope.routine_run_id,
@@ -1295,14 +1359,7 @@ impl StartedLocalRoutineExecution {
         {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         }
-        let readback = VerifiedRoutineScopeRelease {
-            protection: &self.protected,
-            scope: &self.scope,
-            scope_id: witness.observation().id,
-        };
-        if !self.protected.release_verified(&readback) {
-            return Err(RoutineBootRecoveryError::WrongScope);
-        }
+        release_verified_scope_work(&self.protected, &self.scope, witness.observation().id)?;
         Ok(result)
     }
 }

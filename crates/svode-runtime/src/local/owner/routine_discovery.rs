@@ -30,7 +30,7 @@ use svode_core::routines::{
     boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
     model::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
-        RoutineOwnerKind,
+        RoutineOwnerKind, RoutineRunRecord,
     },
     operational::{
         DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult, validate_admission,
@@ -1320,6 +1320,36 @@ impl LocalOwner {
             &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
+        self.with_verified_marked_store_then(
+            host,
+            lease,
+            runtime,
+            marker,
+            prior_boot,
+            current_work,
+            operation,
+            || Ok(()),
+        )
+        .await
+    }
+
+    /// Keep the same store and namespace transaction through the final
+    /// positive clearance callback. It is not called for a retained marker,
+    /// unknown outcome, failed recheck or absent marker.
+    async fn with_verified_marked_store_then<T>(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        prior_boot: Option<PriorRecoveryBoot<'_>>,
+        current_work: impl Fn() -> bool + Sync,
+        operation: impl AsyncFnOnce(
+            &VerifiedDiscoveryStore<'_>,
+            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        ) -> Result<(T, bool), RoutineDiscoveryError>,
+        after_clear: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
+    ) -> Result<(T, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
         if (binding.runtime.instance_id == host.identity().instance_id) == prior_boot.is_some() {
             return Err(RoutineDiscoveryError::Unverified);
@@ -1471,6 +1501,7 @@ impl LocalOwner {
                 &after_anchor,
             )
             .map_err(inventory_error)?;
+            after_clear()?;
             return Ok((result, true));
         }
         let (after, after_file) = namespace.read(&name, false).map_err(inventory_error)?;
@@ -1493,6 +1524,171 @@ impl LocalOwner {
         )
         .map_err(inventory_error)?;
         Ok((result, false))
+    }
+
+    /// The actual marked ACP live scope release uses the existing guarded
+    /// marker/store transaction. The positive native proof is essential to
+    /// the only writer; an already released row alone is not that proof.
+    pub(crate) async fn release_live_marked_acp_scope(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        before: &RoutineRunRecord,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        witness: &svode_core::process::execution_scope::ExecutionScopeWitness,
+        proof: &svode_core::process::execution_scope::ConfirmedExecutionCessation,
+        current_work: impl Fn() -> bool + Sync,
+        release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        if !witness.is_same_generation(proof) {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        self.settle_live_marked_scope_then(
+            host,
+            lease,
+            runtime,
+            marker,
+            before,
+            observed_at,
+            current_work,
+            async |verified, check| {
+                Ok(verified
+                    .release_marked_acp_scope_after_process_cessation(
+                        &marker.0.binding.discovery_identity(),
+                        before,
+                        observed_at,
+                        witness,
+                        proof,
+                        check,
+                    )
+                    .await?)
+            },
+            release_work,
+        )
+        .await
+    }
+
+    /// Complete the exact released snapshot and original marker with one
+    /// owner. The production caller can only obtain a positive result from
+    /// the actual native cessation writer above. Keep the same cache and
+    /// namespace lock through the immediate Work release; there is no
+    /// cancellable wait between verified marker clearance and that effect.
+    async fn settle_live_marked_scope_then(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        before: &RoutineRunRecord,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        current_work: impl Fn() -> bool + Sync,
+        write_release: impl AsyncFnOnce(
+            &VerifiedDiscoveryStore<'_>,
+            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        )
+            -> Result<RoutineRunChangeResult, RoutineDiscoveryError>,
+        release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        let Some(admission) = &before.admission else {
+            return Err(RoutineDiscoveryError::Unverified);
+        };
+        if binding.action != RoutineActionType::RunAgent
+            || binding.runtime.instance_id != host.identity().instance_id
+            || binding.runtime.machine_id != host.identity().machine.id
+            || binding.runtime != admission.runtime
+            || binding.project_id != admission.project_id
+            || binding.owner != admission.owner
+            || binding.routine_id != before.routine_id
+            || binding.routine_run_id != before.routine_run_id
+            || binding.execution_scope_id.is_none()
+            || binding.execution_scope_id != admission.execution_scope_id
+            || before.execution_scope.as_ref().map(|scope| scope.id) != binding.execution_scope_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        if before.terminal_status.is_none() {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let (result, cleared) = self
+            .with_verified_marked_store_then(
+                host,
+                lease,
+                runtime,
+                marker,
+                None,
+                current_work,
+                async |verified, check| {
+                    let result = write_release(verified, check).await?;
+                    let released = match result {
+                        RoutineRunChangeResult::Applied => {
+                            Some(observed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                        }
+                        RoutineRunChangeResult::Settled => before.scope_cessation_at.clone(),
+                        _ => return Ok((result, false)),
+                    };
+                    let expected = RoutineRunRecord {
+                        scope_cessation_at: released,
+                        ..before.clone()
+                    };
+                    if expected.scope_cessation_at.is_none()
+                        || expected.has_unreleased_execution_scope()
+                        || !verified
+                            .read_exact_matching_settlement(
+                                &binding.discovery_identity(),
+                                &expected,
+                            )
+                            .await?
+                    {
+                        return Err(RoutineDiscoveryError::Unverified);
+                    }
+                    check()?;
+                    Ok((result, true))
+                },
+                release_work,
+            )
+            .await?;
+        if matches!(
+            result,
+            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+        ) && !cleared
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(result)
+    }
+
+    /// Isolated post-verified fixture only: exercise the same current
+    /// released-row/marker/Work ordering with an already released exact row.
+    /// This never writes a scope release or constructs native proof.
+    #[cfg(test)]
+    pub(crate) async fn clear_live_released_scope_for_test(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        released: &RoutineRunRecord,
+        current_work: impl Fn() -> bool + Sync,
+        release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        self.settle_live_marked_scope_then(
+            host,
+            lease,
+            runtime,
+            marker,
+            released,
+            chrono::Utc::now(),
+            current_work,
+            async |_verified, check| {
+                check()?;
+                Ok(RoutineRunChangeResult::Settled)
+            },
+            release_work,
+        )
+        .await
     }
 
     /// Both prior action types share the same actual read-only claim

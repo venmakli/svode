@@ -1021,6 +1021,7 @@ pub(super) fn matches_discovery_identity(
 pub(super) async fn read_exact_discovery_settlement(
     pool: &SqlitePool,
     expected: &DiscoveryRunIdentity<'_>,
+    matching: Option<&RoutineRunRecord>,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin().await?;
     let Some((record, blocked)) =
@@ -1028,7 +1029,10 @@ pub(super) async fn read_exact_discovery_settlement(
     else {
         return Ok(false);
     };
-    if blocked || record.terminal_status.is_none() || !matches_discovery_identity(&record, expected)
+    if blocked
+        || record.terminal_status.is_none()
+        || !matches_discovery_identity(&record, expected)
+        || matching.is_some_and(|matching| &record != matching)
     {
         return Ok(false);
     }
@@ -1394,11 +1398,39 @@ pub async fn release_admitted_scope_after_process_cessation(
     witness: &crate::process::execution_scope::ExecutionScopeWitness,
     proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    release_admitted_scope_after_process_cessation_checked(
+        pool,
+        id,
+        writer,
+        observed_at,
+        witness,
+        proof,
+        None,
+        || Ok(()),
+    )
+    .await
+}
+
+/// The marked accepting host retains the exact cache/source and namespace
+/// hold while this same writer waits for SQLite. Its prior row and host
+/// evidence must still be exact under the writer lock. Ordinary release
+/// above keeps its existing unmarked policy.
+pub(super) async fn release_admitted_scope_after_process_cessation_checked(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
+    matching: Option<&RoutineRunRecord>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     if !witness.is_same_generation(proof) {
         return Ok(InvalidTransition);
     }
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
     let Some(record) = run_by_id(&mut transaction, id).await? else {
         return Ok(NotFound);
     };
@@ -1409,10 +1441,36 @@ pub async fn release_admitted_scope_after_process_cessation(
     {
         return Ok(WrongOwner);
     }
-    if record.execution_scope.as_ref() != Some(witness.observation()) {
+    if record.execution_scope.as_ref() != Some(witness.observation())
+        || matching.is_some_and(|matching| &record != matching)
+        || !witness.is_same_generation(proof)
+    {
         return Ok(InvalidTransition);
     }
+    if matching.is_some() {
+        validate_inventory_admission(&record)?;
+    }
+    recheck()?;
     let result = release_terminal_scope_on(&mut transaction, &record, observed_at).await?;
+    if matching.is_some() && matches!(result, Applied | Settled) {
+        let expected = RoutineRunRecord {
+            scope_cessation_at: if result == Applied {
+                Some(timestamp(observed_at))
+            } else {
+                record.scope_cessation_at.clone()
+            },
+            ..record
+        };
+        // Reject ignored/rewritten SQL before publishing the scope release.
+        // This does not change terminal history or permission/journal rules.
+        if expected.scope_cessation_at.is_none()
+            || expected.has_unreleased_execution_scope()
+            || run_by_id(&mut transaction, id).await?.as_ref() != Some(&expected)
+        {
+            return Ok(InvalidTransition);
+        }
+        recheck()?;
+    }
     transaction.commit().await?;
     Ok(result)
 }

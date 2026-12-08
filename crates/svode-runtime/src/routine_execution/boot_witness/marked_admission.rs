@@ -178,6 +178,13 @@ impl AdmittedPreparedRoutineExecution<'_> {
         &self.start.record
     }
 
+    /// Existing actual retained marker/Work of an isolated post-verified
+    /// fixture. No live scope proof or production handoff is manufactured.
+    #[cfg(test)]
+    pub(super) fn marker_work_for_test(&self) -> (&RoutineDiscoveryMarker, &RoutineWorkProtection) {
+        (&self.start.marker, &self.start.protection)
+    }
+
     pub async fn start(
         self,
         host: &RuntimeHost,

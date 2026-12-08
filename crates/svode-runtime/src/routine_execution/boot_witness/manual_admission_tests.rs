@@ -365,9 +365,75 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
         .close_connection(started.connection().connection())
         .await
         .unwrap();
+    // Native Unix close/group exit does not establish whole-scope
+    // cessation. The actual marked release route must retain the exact
+    // terminal row, marker and Work, even with a fabricated durable time.
+    assert!(
+        started
+            .scope_witness()
+            .unwrap()
+            .confirmed_cessation()
+            .is_none()
+    );
+    let marker_path =
+        x.f.config
+            .join(".rt")
+            .join(format!("routine-discovery-v1-{}", markers[0].intent_id()));
+    let marker_bytes = fs::read(&marker_path).unwrap();
+    let anchor_path = x.f.config.join("routine-discovery-integrity-v1");
+    let anchor = fs::read(&anchor_path).unwrap();
+    assert_eq!(
+        started
+            .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone())
+    );
+    sqlx::query("UPDATE routine_runs SET scope_cessation_at=? WHERE routine_run_id=?")
+        .bind(&terminal.terminal_observed_at)
+        .bind(&scope.routine_run_id)
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let inconsistent = read_run_by_id(&x.pool, &scope.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        started
+            .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap(),
+        Some(inconsistent)
+    );
+    sqlx::query("UPDATE routine_runs SET scope_cessation_at=NULL WHERE routine_run_id=?")
+        .bind(&scope.routine_run_id)
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap(),
+        Some(terminal)
+    );
+    assert_eq!(fs::read(&marker_path).unwrap(), marker_bytes);
+    assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
     drop(started);
     drop(work);
-    assert!(x.lifecycle.has_pending_work());
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &retained).await;
 }
 
 #[tokio::test]
@@ -2239,4 +2305,376 @@ async fn remote_admission_native_changed_durable_winner_refuses_scoped_effect() 
     assert_eq!(x.marker_ids(), vec!["tampered-winner"]);
     drop(w);
     assert!(x.lifecycle.has_pending_work());
+}
+
+// This fixture deliberately begins *after* a positive durable row release,
+// not after a synthetic OS cessation. It uses real marked admission,
+// same verified native namespace/cache and actual retained Work. No
+// provider is launched and no ConfirmedExecutionCessation is constructed.
+struct ReleasedMarkedScopeFixture {
+    x: AdmissionFixture,
+    scope: RoutineBootScope,
+    admitted: Box<AdmittedPreparedRoutineExecution<'static>>,
+    row: RoutineRunRecord,
+    scope_id: Uuid,
+    claim: ProjectLeaseWitness,
+}
+
+impl ReleasedMarkedScopeFixture {
+    async fn new(released: bool) -> Self {
+        use svode_core::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+
+        let x = AdmissionFixture::new().await;
+        let scope = x.scope("released-marked");
+        let work = x.work(&scope);
+        let PreparedManualAdmissionResult::Admitted(admitted) =
+            x.admit(&scope, &work, None, "fixture").await.unwrap()
+        else {
+            panic!("fixture admission")
+        };
+        let scope_id = admitted
+            .record()
+            .admission
+            .as_ref()
+            .unwrap()
+            .execution_scope_id
+            .unwrap();
+        // Persisted fixture scope data only, never a process witness.
+        #[cfg(target_os = "macos")]
+        let kind = ExecutionScopeKind::UnixBootOnly;
+        #[cfg(target_os = "linux")]
+        let kind: ExecutionScopeKind = {
+            let unit = format!("svode-execution-{}.scope", scope_id.simple());
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_systemd",
+                "unit": unit,
+                "invocation": Uuid::new_v4().simple().to_string(),
+                "controlGroup": format!("/user.scope/{unit}"),
+            }))
+            .unwrap()
+        };
+        let observation = ExecutionScopeObservation { id: scope_id, kind };
+        assert!(observation.valid());
+        let time = (accepted_at() + chrono::Duration::seconds(2))
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id=?")
+            .bind(serde_json::to_string(&observation).unwrap())
+            .bind(&time).bind(&time).bind(released.then_some(&time))
+            .bind(&scope.routine_run_id).execute(&x.pool).await.unwrap();
+        let row = read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.scope_cessation_at.is_some(), released);
+        let claim = x.lease.observe_generation();
+        drop(work); // dropping the consumer does not release retained Work
+        Self {
+            x,
+            scope,
+            admitted,
+            row,
+            scope_id,
+            claim,
+        }
+    }
+
+    fn marker(&self) -> &crate::local::RoutineDiscoveryMarker {
+        self.admitted.marker_work_for_test().0
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.x.f.config.join(".rt").join(format!(
+            "routine-discovery-v1-{}",
+            self.marker().intent_id()
+        ))
+    }
+
+    fn anchor_path(&self) -> PathBuf {
+        self.x.f.config.join("routine-discovery-integrity-v1")
+    }
+
+    fn current(&self) -> bool {
+        let (_, protection) = self.admitted.marker_work_for_test();
+        protection.matches(&self.x.lease, &self.scope, self.scope_id)
+            && recheck_prepared_source(
+                &self.x.host,
+                &self.x.owner,
+                &self.x.lease,
+                &self.x.runtime,
+                &self.scope,
+                self.row
+                    .admission
+                    .as_ref()
+                    .unwrap()
+                    .boot_witness
+                    .as_ref()
+                    .unwrap(),
+                &self.claim,
+                || observe_local_boot_session(&self.x.host),
+            )
+            .is_ok()
+    }
+
+    async fn finish(
+        &self,
+        marker: &crate::local::RoutineDiscoveryMarker,
+        row: &RoutineRunRecord,
+        after_clear: impl FnOnce() -> Result<(), crate::local::RoutineDiscoveryError> + Send,
+    ) -> Result<RoutineRunChangeResult, crate::local::RoutineDiscoveryError> {
+        let (_, protection) = self.admitted.marker_work_for_test();
+        self.x
+            .owner
+            .clear_live_released_scope_for_test(
+                &self.x.host,
+                &self.x.lease,
+                &self.x.runtime,
+                marker,
+                row,
+                || self.current(),
+                || {
+                    // Same private verified Work consumption used by the
+                    // actual production native proof branch.
+                    after_clear()?;
+                    if !self.current() {
+                        return Err(crate::local::RoutineDiscoveryError::Unverified);
+                    }
+                    release_verified_scope_work(protection, &self.scope, self.scope_id)
+                        .map_err(crate::local::RoutineDiscoveryError::from)
+                },
+            )
+            .await
+    }
+
+    async fn assert_retained(&self) {
+        assert!(self.current());
+        let retained = self.x.lifecycle.status().work;
+        assert_eq!(retained.len(), 1);
+        assert_retained_stop_refusal(&self.x.lifecycle, &self.x.host, &self.x.f, &retained).await;
+    }
+
+    async fn read_row(&self) -> RoutineRunRecord {
+        read_run_by_id(&self.x.pool, &self.scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn live_marked_scope_post_verified_clearance_releases_only_original_work_after_anchor_readback()
+ {
+    let f = ReleasedMarkedScopeFixture::new(true).await;
+    let path = f.marker_path();
+    let mut other_scope = f.x.scope("other-protected");
+    other_scope.routine_id = "other-routine".into();
+    let work = f.x.work(&other_scope);
+    let PreparedManualAdmissionResult::Admitted(other) =
+        f.x.admit(&other_scope, &work, None, "other").await.unwrap()
+    else {
+        panic!("independent protection")
+    };
+    let (other_marker, other_protection) = other.marker_work_for_test();
+    let other_scope_id = other
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    let other_path =
+        f.x.f
+            .config
+            .join(".rt")
+            .join(format!("routine-discovery-v1-{}", other_marker.intent_id()));
+    let other_bytes = fs::read(&other_path).unwrap();
+    let anchor = fs::read(f.anchor_path()).unwrap();
+    let retained = f.x.lifecycle.status().work;
+    assert_eq!(retained.len(), 2);
+
+    // Even a perfectly matching retained sibling marker cannot substitute
+    // for the original row/Work. No callback is authorized.
+    assert!(
+        f.finish(other_marker, &f.row, || panic!("foreign marker clearance"))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.x.lifecycle.status().work, retained);
+    assert!(path.is_file() && other_path.is_file());
+    assert_eq!(
+        f.finish(f.marker(), &f.row, || {
+            assert!(!path.exists(), "Work released before marker unlink");
+            assert_ne!(fs::read(f.anchor_path()).unwrap(), anchor);
+            assert_eq!(f.x.lifecycle.status().work, retained);
+            Ok(())
+        })
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Settled
+    );
+    assert!(!f.current());
+    assert!(other_protection.matches(&f.x.lease, &other_scope, other_scope_id));
+    assert_eq!(f.x.lifecycle.status().work.len(), 1);
+    assert_eq!(fs::read(&other_path).unwrap(), other_bytes);
+    assert_eq!(f.x.marker_ids(), vec!["other-protected"]);
+    assert_eq!(f.read_row().await, f.row);
+    assert!(
+        f.finish(f.marker(), &f.row, || panic!("absent marker replay"))
+            .await
+            .is_err()
+    );
+    drop((other, work));
+    assert!(f.x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn live_marked_scope_post_verified_sql_mismatch_and_dropped_wait_keep_exact_marker_for_retry()
+{
+    let f = ReleasedMarkedScopeFixture::new(true).await;
+    let path = f.marker_path();
+    let marker = fs::read(&path).unwrap();
+    let anchor = fs::read(f.anchor_path()).unwrap();
+    // Exact snapshot, not merely a matching terminal identity/scope ID.
+    sqlx::query(
+        "UPDATE routine_runs SET terminal_reason='different history' WHERE routine_run_id=?",
+    )
+    .bind(&f.scope.routine_run_id)
+    .execute(&f.x.pool)
+    .await
+    .unwrap();
+    let changed = f.read_row().await;
+    assert!(
+        f.finish(f.marker(), &f.row, || panic!("mismatched released row"))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.read_row().await, changed);
+    assert_eq!(fs::read(&path).unwrap(), marker);
+    assert_eq!(fs::read(f.anchor_path()).unwrap(), anchor);
+    f.assert_retained().await;
+    sqlx::query("UPDATE routine_runs SET terminal_reason=? WHERE routine_run_id=?")
+        .bind(&f.row.terminal_reason)
+        .bind(&f.scope.routine_run_id)
+        .execute(&f.x.pool)
+        .await
+        .unwrap();
+
+    // A dropped handoff waiting for the actual cache key lock never
+    // consumes the marker or Work even though the row was durable.
+    let source = resolve_physical_source(&f.x.host, &f.x.owner, &f.x.lease, &f.scope)
+        .unwrap()
+        .0;
+    let held =
+        f.x.runtime
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await
+            .unwrap();
+    let mut pending = Box::pin(f.finish(f.marker(), &f.row, || panic!("dropped clearance")));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut pending)
+            .await
+            .is_err()
+    );
+    drop(pending);
+    drop(held);
+    assert_eq!(f.read_row().await, f.row);
+    assert_eq!(fs::read(&path).unwrap(), marker);
+    assert_eq!(fs::read(f.anchor_path()).unwrap(), anchor);
+    f.assert_retained().await;
+
+    assert_eq!(
+        f.finish(f.marker(), &f.row, || Ok(())).await.unwrap(),
+        RoutineRunChangeResult::Settled
+    );
+    assert!(!path.exists());
+    assert!(f.x.marker_ids().is_empty());
+    assert_eq!(f.read_row().await, f.row);
+    assert!(f.x.lifecycle.status().work.is_empty());
+    assert!(!f.x.lifecycle.has_pending_work());
+    assert!(f.x.lifecycle.stop_if_idle());
+}
+
+#[tokio::test]
+async fn live_marked_scope_post_verified_unknown_row_marker_anchor_or_source_never_releases_work() {
+    for mode in ["unreleased", "missing-marker", "anchor", "source", "store"] {
+        let f = ReleasedMarkedScopeFixture::new(mode != "unreleased").await;
+        let path = f.marker_path();
+        let marker = fs::read(&path).unwrap();
+        let anchor_path = f.anchor_path();
+        let anchor = fs::read(&anchor_path).unwrap();
+        match mode {
+            "missing-marker" => fs::remove_file(&path).unwrap(),
+            "anchor" => fs::remove_file(&anchor_path).unwrap(),
+            "source" => fs::write(
+                f.x.f.project.join(".svode/config.json"),
+                r#"{"name":"Project"}"#,
+            )
+            .unwrap(),
+            "store" => {
+                let db = storage::database_path(&f.x.f.space);
+                let old = db.with_extension("parked");
+                fs::rename(&db, &old).unwrap();
+                fs::copy(&old, &db).unwrap();
+            }
+            _ => (),
+        }
+        assert!(
+            f.finish(f.marker(), &f.row, || panic!("unverified clearance"))
+                .await
+                .is_err(),
+            "{mode}"
+        );
+        let retained = f.x.lifecycle.status().work;
+        assert_eq!(retained.len(), 1);
+        assert_retained_stop_refusal(&f.x.lifecycle, &f.x.host, &f.x.f, &retained).await;
+        if mode != "store" {
+            assert_eq!(f.read_row().await, f.row, "{mode}");
+        }
+        if mode == "missing-marker" {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read(&path).unwrap(), marker, "{mode}");
+        }
+        if mode == "anchor" {
+            assert!(!anchor_path.exists());
+        } else {
+            assert_eq!(fs::read(&anchor_path).unwrap(), anchor, "{mode}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_marked_scope_post_verified_failed_final_handoff_cannot_reconstruct_clearance_from_absence()
+ {
+    let f = ReleasedMarkedScopeFixture::new(true).await;
+    let path = f.marker_path();
+    let anchor = fs::read(f.anchor_path()).unwrap();
+    assert!(
+        f.finish(f.marker(), &f.row, || {
+            // The actual marker effect completed but the final Work handoff
+            // is lost/refused. Its absence alone can never mint another proof.
+            assert!(!path.exists());
+            assert_ne!(fs::read(f.anchor_path()).unwrap(), anchor);
+            // Exercise an actual rejected opaque Work release, not
+            // merely a caller-supplied success/failure boolean.
+            release_verified_scope_work(
+                f.admitted.marker_work_for_test().1,
+                &f.scope,
+                Uuid::new_v4(),
+            )
+            .map_err(crate::local::RoutineDiscoveryError::from)
+        })
+        .await
+        .is_err()
+    );
+    assert!(!path.exists());
+    assert!(f.x.marker_ids().is_empty());
+    f.assert_retained().await;
+    assert!(
+        f.finish(f.marker(), &f.row, || panic!("absent marker cannot retry"))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.read_row().await, f.row);
+    f.assert_retained().await;
 }
