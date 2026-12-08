@@ -1615,6 +1615,7 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
 
         let turn = x.accept(text).await;
         assert!(!turn.is_empty());
+        assert!(x.lifecycle.accepted_routine_prompts().is_empty());
         // A wrong store cannot consume/settle even an actual pending receipt.
         assert!(matches!(
             x.execution
@@ -1680,6 +1681,7 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct ScopedProducerGate {
+    lifecycle: Lifecycle,
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
     callback_seen: Arc<std::sync::atomic::AtomicBool>,
@@ -1689,7 +1691,7 @@ struct ScopedProducerGate {
 impl svode_agents::turns::TurnObserver for ScopedProducerGate {
     fn began(
         &self,
-        _: &svode_agents::turns::TurnBoundary,
+        turn: &svode_agents::turns::TurnBoundary,
         _: Option<svode_core::git::version_context::VersionWork>,
     ) -> svode_agents::turns::TurnFuture {
         let entered = self.entered.clone();
@@ -1698,6 +1700,12 @@ impl svode_agents::turns::TurnObserver for ScopedProducerGate {
             self.callback_seen
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+        // This is the original actual task boundary, before the
+        // provider receives its one prompt (not a post-send snapshot).
+        let publications = self.lifecycle.accepted_routine_prompts();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(publications[0].session(), &turn.session);
+        assert_eq!(publications[0].turn_id(), turn.turn_id);
         Box::pin(async move {
             entered.add_permits(1);
             release.acquire().await.unwrap().forget();
@@ -1719,6 +1727,7 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
     let generation = x.lease.observe_generation();
     let callback_seen = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(ScopedProducerGate {
+        lifecycle: x.lifecycle.clone(),
         entered: Arc::new(tokio::sync::Semaphore::new(0)),
         release: Arc::new(tokio::sync::Semaphore::new(0)),
         callback_seen: callback_seen.clone(),
@@ -1737,6 +1746,7 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
             None,
             |observed| {
                 assert!(!callback_seen.swap(true, Ordering::Release));
+                assert!(x.lifecycle.accepted_routine_prompts().is_empty());
                 producer = Some(observed);
                 Ok(())
             },
@@ -1754,6 +1764,10 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
     assert_eq!(producer.work_id(), work[0].id);
     assert_eq!(producer.session(), x.execution.session());
     assert_eq!(producer.turn_id(), turn_id);
+    let published = x.lifecycle.accepted_routine_prompts().pop().unwrap();
+    assert!(published.same_publication(&producer));
+    assert_eq!(x.lifecycle.accepted_routine_prompts().len(), 1);
+    assert!(x.lifecycle.accepted_exclusive_turns().is_empty());
     assert_eq!(x.lifecycle.status().work, work);
     assert!(matches!(
         work[0].work,
@@ -1771,6 +1785,19 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
         .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
         .await
         .unwrap();
+
+    let root = published
+        .validate_native_root(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+        .await
+        .expect("the actual initialized scoped fixture root");
+    assert!(root.is_for_turn(&producer.turn));
+    assert!(
+        x.execution
+            .scope_witness()
+            .unwrap()
+            .confirmed_cessation()
+            .is_none()
+    );
 
     let foreign = ScopedReceiptFixture::new().await;
     assert!(
@@ -1816,6 +1843,12 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
             .await
             .is_err()
     );
+    assert!(
+        published
+            .validate_native_root(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
     sqlx::query(
         "UPDATE routine_runs SET definition_fingerprint=? WHERE routine_run_id='receipt-run'",
     )
@@ -1847,6 +1880,7 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
         )
         .unwrap();
     drop(transient);
+    assert!(x.lifecycle.accepted_routine_prompts()[0].same_publication(&published));
     producer
         .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
         .await
@@ -1862,12 +1896,19 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
     // Producer revokes independently of receipt consumer/settlement.
     assert!(x.record().await.terminal_status.is_none());
     assert!(
+        published
+            .validate_native_root(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    assert!(
         producer
             .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
             .await
             .is_err()
     );
     assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     let terminal = x.record().await;
     assert_eq!(
         terminal.terminal_status,
@@ -1917,6 +1958,7 @@ async fn scoped_routine_producer_refuses_callback_and_retained_inactive_work_wit
             .await
             .is_err()
     );
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     let refused = refused.unwrap();
     assert!(
         refused
@@ -1950,6 +1992,7 @@ async fn scoped_routine_producer_refuses_callback_and_retained_inactive_work_wit
         Some(RoutineRunReasonCode::DispatchFailed)
     );
     assert!(record.has_unreleased_execution_scope());
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     assert!(!x.trace.exists());
     assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
     x.close_connection().await;
@@ -1975,6 +2018,7 @@ async fn scoped_routine_producer_refuses_callback_and_retained_inactive_work_wit
             .await
             .is_err()
     );
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     assert!(!x.trace.exists());
     assert!(x.record().await.first_prompt_at.is_none());
     assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
@@ -2017,12 +2061,14 @@ async fn scoped_routine_producer_rechecks_retirement_during_callback_and_connect
             .await
             .is_err()
     );
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     assert!(!x.trace.exists());
     assert!(x.record().await.first_prompt_at.is_none());
     x.close_connection().await;
 
     let mut x = ScopedReceiptFixture::new().await;
     let gate = Arc::new(ScopedProducerGate {
+        lifecycle: x.lifecycle.clone(),
         entered: Arc::new(tokio::sync::Semaphore::new(0)),
         release: Arc::new(tokio::sync::Semaphore::new(0)),
         callback_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2060,6 +2106,7 @@ async fn scoped_routine_producer_rechecks_retirement_during_callback_and_connect
         .unwrap();
     gate.release.add_permits(1);
     assert_eq!(x.observe().await, None);
+    assert!(x.lifecycle.accepted_routine_prompts().is_empty());
     assert!(
         producer
             .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)

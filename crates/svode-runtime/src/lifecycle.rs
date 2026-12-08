@@ -34,7 +34,7 @@ use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, Protec
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
-use crate::routine_execution::boot_witness::VerifiedRoutineScopeRelease;
+use crate::routine_execution::boot_witness::{RoutinePromptProducer, VerifiedRoutineScopeRelease};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::routine_execution::property_action::VerifiedPropertyRoutineClearance;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -182,6 +182,9 @@ struct WorkEntry {
     // The one actual accepted exclusive ordinary producer's immutable
     // weak evidence. It retains no WorkLease, claim, connection or task.
     exclusive_turn: Option<AcceptedExclusiveTurn>,
+    // The same accepted scoped producer on its original protected Work.
+    // Cloning its observation retains no claim, process or scope hold.
+    routine_prompt: Option<RoutinePromptProducer>,
     // Positively observed native direct command on the original terminal
     // Operation. No new Work, claim, process or status authority.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -238,6 +241,7 @@ impl WorkEntry {
             work,
             protection: None,
             exclusive_turn: None,
+            routine_prompt: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             terminal_capture: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -836,6 +840,7 @@ impl Lifecycle {
                 work,
                 protection: None,
                 exclusive_turn: None,
+                routine_prompt: None,
                 terminal_capture: None,
                 local_mcp: Some(request.clone()),
                 manual_operation: None,
@@ -911,6 +916,22 @@ impl Lifecycle {
     /// Revalidate each observation outside the lifecycle lock.
     pub fn accepted_exclusive_turns(&self) -> Vec<AcceptedExclusiveTurn> {
         self.exclusive_publication_snapshot().unwrap_or_default()
+    }
+
+    /// Weak observations on the original actionable scoped Routine Work.
+    /// The retained execution fence is not a publication after it is
+    /// deactivated. Always recheck the exact current turn/source/row
+    /// outside this lock; inventory alone grants no caller authority.
+    pub fn accepted_routine_prompts(&self) -> Vec<RoutinePromptProducer> {
+        let Ok(state) = self.0.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .work
+            .iter()
+            .filter(|(id, _)| state.agent_work(**id).is_some())
+            .filter_map(|(_, entry)| entry.routine_prompt.clone())
+            .collect()
     }
 
     fn exclusive_publication_snapshot(&self) -> Option<Vec<AcceptedExclusiveTurn>> {
@@ -1739,6 +1760,7 @@ pub(crate) struct RoutineWorkProtection {
 
 /// Observation only: unlike the settlement handle, dropping this weak
 /// generation does not deactivate the existing producer or release Work.
+#[derive(Clone)]
 pub(crate) struct RoutineProducerGeneration(Weak<()>);
 
 impl RoutineProducerGeneration {
@@ -2072,23 +2094,81 @@ impl RoutineWorkProtection {
         scope_id: Uuid,
     ) -> Option<RoutineProducerGeneration> {
         let owner = self.owner.upgrade()?;
-        if !self.owner.ptr_eq(&work.lifecycle)
-            || work.id != self.work_id
-            || work.instance_id != owner.instance_id
-        {
-            return None;
-        }
         let state = owner.state.lock().ok()?;
-        let protection = self.entry(&state)?;
-        if state.agent_work(self.work_id) != Some((&work.project, &work.work))
-            || !protection.intent.matches_agent(scope, scope_id)
-            || !protection
-                .claim
-                .matches_generation(&claim.observe_generation())
+        self.current_producer_work(&owner, &state, work, claim, scope, scope_id)
+            .then(|| RoutineProducerGeneration(self.generation.clone()))
+    }
+
+    fn current_producer_work(
+        &self,
+        owner: &Inner,
+        state: &State,
+        work: &AgentWorkWitness,
+        claim: &ProjectLease,
+        scope: &RoutineBootScope,
+        scope_id: Uuid,
+    ) -> bool {
+        self.owner.ptr_eq(&work.lifecycle)
+            && work.id == self.work_id
+            && work.instance_id == owner.instance_id
+            && state.agent_work(self.work_id) == Some((&work.project, &work.work))
+            && self.entry(state).is_some_and(|protection| {
+                protection.intent.matches_agent(scope, scope_id)
+                    && protection
+                        .claim
+                        .matches_generation(&claim.observe_generation())
+            })
+    }
+
+    /// Publish at the original scoped prompt's commit boundary, after
+    /// its fallible observer, with the final exact same Work/protection
+    /// check under this lock. No publication on refusal or replacement.
+    pub(crate) fn publish_producer(
+        &self,
+        work: &AgentWorkWitness,
+        claim: &ProjectLease,
+        producer: RoutinePromptProducer,
+    ) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let Ok(mut state) = owner.state.lock() else {
+            return false;
+        };
+        if producer.work_id() != self.work_id
+            || !producer.matches_generation(&RoutineProducerGeneration(self.generation.clone()))
+            || !self.current_producer_work(
+                &owner,
+                &state,
+                work,
+                claim,
+                producer.scope(),
+                producer.scope_id(),
+            )
         {
-            return None;
+            return false;
         }
-        Some(RoutineProducerGeneration(self.generation.clone()))
+        let entry = state.work.get_mut(&self.work_id).expect("validated Work");
+        if entry.routine_prompt.is_some() {
+            return false;
+        }
+        entry.routine_prompt = Some(producer);
+        true
+    }
+
+    pub(crate) fn matches_producer_publication(&self, producer: &RoutinePromptProducer) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            owner.state.lock().ok().is_some_and(|state| {
+                self.entry(&state).is_some()
+                    && state.agent_work(self.work_id).is_some()
+                    && state.work.get(&self.work_id).is_some_and(|entry| {
+                        entry
+                            .routine_prompt
+                            .as_ref()
+                            .is_some_and(|original| original.same_publication(producer))
+                    })
+            })
+        })
     }
 
     pub(crate) fn same_generation(&self, other: &Self) -> bool {

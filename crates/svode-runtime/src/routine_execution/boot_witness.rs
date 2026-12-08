@@ -4,8 +4,6 @@ use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use svode_agents::ScopedNoSendRefusal;
 use svode_agents::{
     AcpLaunch, AgentRuntime, AgentRuntimeError, ConnectionLease, LaunchRefused, LaunchValues,
     ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt, SessionTurnWitness,
@@ -15,6 +13,8 @@ use svode_agents::{
     status::StopReason,
     turns::{TurnHold, TurnMark},
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_agents::{ScopedNoSendRefusal, SessionConnectionRootObservation};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use svode_core::routines::operational::{RoutineScopedNoSendReason, RoutineScopedNoSendSettlement};
 use svode_core::routines::{
@@ -645,12 +645,15 @@ pub struct StartedLocalRoutineExecution {
 
 /// Prepared observation of the actual scoped prompt. It is independent of
 /// the terminal receipt and owns neither a Work, scope, route nor process.
+#[derive(Clone)]
 pub struct RoutinePromptProducer {
     scope: RoutineBootScope,
     scope_id: uuid::Uuid,
     work_id: u64,
     generation: RoutineProducerGeneration,
     turn: SessionTurnWitness,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_root: Option<SessionConnectionRootObservation>,
 }
 
 impl RoutinePromptProducer {
@@ -674,6 +677,28 @@ impl RoutinePromptProducer {
         self.turn.turn_id()
     }
 
+    pub(crate) fn matches_generation(&self, generation: &RoutineProducerGeneration) -> bool {
+        self.generation.matches(generation)
+    }
+
+    // The protected one-use generation admits a single actual turn. All
+    // publication fields are private and immutable across weak clones.
+    pub(crate) fn same_publication(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.scope_id == other.scope_id
+            && self.work_id == other.work_id
+            && self.generation.matches(&other.generation)
+            && self.session() == other.session()
+            && self.turn_id() == other.turn_id()
+    }
+
+    /// The optional original pre-sample, never a new observation after
+    /// acceptance. It is not by itself current caller evidence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn native_root(&self) -> Option<&SessionConnectionRootObservation> {
+        self.native_root.as_ref()
+    }
+
     /// Recheck against the actual existing execution/store and original
     /// source. A retained terminal fence, even if it still owns the claim,
     /// is not a producer.
@@ -687,6 +712,7 @@ impl RoutinePromptProducer {
     ) -> Result<(), RoutineBootRecoveryError> {
         if self.scope != execution.scope
             || self.work_id != execution.accepted.work_id()
+            || !execution.protected.matches_producer_publication(self)
             || !matches!(&execution.turn, LocalRoutineTurn::Accepted(prompt)
                 if prompt.turn_id() == self.turn_id())
         {
@@ -702,10 +728,38 @@ impl RoutinePromptProducer {
             || !self.generation.matches(&generation)
             || !execution.matches_producer_turn(&self.turn, &cwd, scope_id)
             || !execution.agents.is_current_session_turn(&self.turn)
+            || !execution.protected.matches_producer_publication(self)
         {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
         Ok(())
+    }
+
+    /// Revalidate the original optional sample with its own actual scoped
+    /// connection/turn and verified source/row before and after native
+    /// observation. Even a live scoped root is not cessation evidence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn validate_native_root(
+        &self,
+        execution: &StartedLocalRoutineExecution,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<&SessionConnectionRootObservation, RoutineBootRecoveryError> {
+        let root = self
+            .native_root()
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        self.validate(execution, host, owner, lease, project_runtime)
+            .await?;
+        if !root.is_for_turn(&self.turn)
+            || !execution.agents.is_current_session_connection_root(root)
+        {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        self.validate(execution, host, owner, lease, project_runtime)
+            .await?;
+        Ok(root)
     }
 }
 
@@ -1430,27 +1484,34 @@ impl StartedLocalRoutineExecution {
                 parts,
                 mark,
                 Some(hold),
-                |turn| {
-                    let current = || {
-                        self.accepted
-                            .observe_routine_producer(&self.protected, lease, &self.scope, scope_id)
-                            .filter(|observed| generation.matches(observed))
-                            .ok_or(AgentRuntimeError::WriterRequired)
-                    };
-                    if !self.matches_producer_turn(&turn, &cwd, scope_id) {
+                |receipt| {
+                    if !self.matches_producer_turn(receipt.turn(), &cwd, scope_id) {
                         return Err(AgentRuntimeError::WriterRequired);
                     }
-                    let accepted = current()?;
-                    observe(RoutinePromptProducer {
+                    let accepted = self
+                        .accepted
+                        .observe_routine_producer(&self.protected, lease, &self.scope, scope_id)
+                        .filter(|observed| generation.matches(observed))
+                        .ok_or(AgentRuntimeError::WriterRequired)?;
+                    let producer = RoutinePromptProducer {
                         scope: self.scope.clone(),
                         scope_id,
                         work_id: self.accepted.work_id(),
                         generation: accepted,
-                        turn,
-                    })?;
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        native_root: receipt.native_root().cloned(),
+                        turn: receipt.into_turn(),
+                    };
+                    observe(producer.clone())?;
                     // A fallible observing owner cannot retire the Work
                     // inside its callback and then admit the prompt.
-                    current()?;
+                    if !self.protected.publish_producer(
+                        self.accepted.agent_work_witness(),
+                        lease,
+                        producer,
+                    ) {
+                        return Err(AgentRuntimeError::WriterRequired);
+                    }
                     Ok(())
                 },
             )

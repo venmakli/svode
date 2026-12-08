@@ -9926,55 +9926,80 @@ mod native_connection_root {
     #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
     #[tokio::test]
     async fn native_connection_root_scoped_live_turn_is_not_cessation_evidence() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::default();
-        let claim = runtime
-            .writers()
-            .claim_launch("native-root-fixture", Writer::Acp)
-            .unwrap();
-        let lease = runtime
-            .connect_prepared(peer(dir.path()), ExecutionScopePlan::new(), |_| {
-                std::future::ready(Ok(()))
-            })
-            .await
-            .unwrap();
-        let key = runtime
-            .new_launch_session(
-                lease.connection(),
-                dir.path(),
-                &LaunchValues::default(),
-                claim,
-            )
-            .await
-            .unwrap();
-        let mut turn = None;
-        let prompt = runtime
-            .prompt_scoped_observed(
-                &lease,
-                &key,
-                &[PromptPart::text("hold")],
-                None,
-                None,
-                |witness| {
-                    turn = Some(witness);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        let turn = turn.unwrap();
-        until(|| dir.path().join("1").exists()).await;
-        let scope = lease.execution_scope().unwrap();
-        assert_eq!(turn.execution_scope(), Some(scope.observation()));
-        let observed = runtime.observe_session_connection_root(&turn).unwrap();
-        assert!(runtime.is_current_session_connection_root(&observed));
-        assert!(scope.confirmed_cessation().is_none());
-        runtime.cancel(&key).unwrap();
-        let receipt = scoped_terminal(prompt).await.unwrap();
-        assert_eq!(receipt.outcome(), StopReason::Cancelled);
-        assert!(receipt.scope().confirmed_cessation().is_none());
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        runtime.shutdown().await;
+        // Each case has its own actual initialized scoped connection.
+        // Contention at pre-sample leaves an accepted turn with unknown
+        // evidence, never a later substituted sample in its receipt.
+        for expect_root in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = AgentRuntime::default();
+            let claim = runtime
+                .writers()
+                .claim_launch("native-root-fixture", Writer::Acp)
+                .unwrap();
+            let lease = runtime
+                .connect_prepared(peer(dir.path()), ExecutionScopePlan::new(), |_| {
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .unwrap();
+            let key = runtime
+                .new_launch_session(
+                    lease.connection(),
+                    dir.path(),
+                    &LaunchValues::default(),
+                    claim,
+                )
+                .await
+                .unwrap();
+            let connection = runtime.connection(lease.connection()).unwrap();
+            let contended = if expect_root {
+                None
+            } else {
+                Some(connection.process.lock().await)
+            };
+            let mut acceptance = None;
+            let prompt = runtime
+                .prompt_scoped_once_observed(
+                    &lease,
+                    &key,
+                    &[PromptPart::text("hold")],
+                    None,
+                    None,
+                    |receipt| {
+                        assert!(!receipt.is_exclusive());
+                        assert_eq!(receipt.native_root().is_some(), expect_root);
+                        acceptance = Some(receipt);
+                        Ok(())
+                    },
+                )
+                .map_err(|rejection| rejection.into_parts().0)
+                .unwrap();
+            drop(contended);
+            let acceptance = acceptance.unwrap();
+            let turn = acceptance.turn();
+            until(|| dir.path().join("1").exists()).await;
+            let scope = lease.execution_scope().unwrap();
+            assert_eq!(turn.execution_scope(), Some(scope.observation()));
+            assert!(runtime.is_current_session_turn(turn));
+            if let Some(root) = acceptance.native_root() {
+                assert!(root.is_for_turn(turn));
+                assert!(runtime.is_current_session_connection_root(root));
+            }
+            // The live initialized root may now be observed by the older
+            // evidence API, but never changes the accepted pre-sample.
+            assert!(runtime.observe_session_connection_root(turn).is_some());
+            assert_eq!(acceptance.native_root().is_some(), expect_root);
+            assert!(scope.confirmed_cessation().is_none());
+            runtime.cancel(&key).unwrap();
+            let receipt = scoped_terminal(prompt).await.unwrap();
+            assert_eq!(receipt.outcome(), StopReason::Cancelled);
+            assert!(receipt.scope().confirmed_cessation().is_none());
+            if let Some(root) = acceptance.native_root() {
+                assert!(!runtime.is_current_session_connection_root(root));
+            }
+            assert!(runtime.observe_session_connection_root(turn).is_none());
+            runtime.shutdown().await;
+        }
     }
 }
 

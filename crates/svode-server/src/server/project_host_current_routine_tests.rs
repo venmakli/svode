@@ -79,6 +79,13 @@ while IFS= read -r line; do
         *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
         *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
         *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"
+            # Only a test that needs a live publication at the actual
+            # provider boundary creates this bounded fixture marker.
+            i=0
+            while [ -f "$0.hold-prompt" ] && [ "$i" -lt 500 ]; do
+                sleep 0.02; i=$((i+1))
+            done
+            [ ! -f "$0.hold-prompt" ] || exit 73
             mode=end
             if [ -f "$0.terminal-mode" ]; then mode=$(cat "$0.terminal-mode"); fi
             case "$mode" in
@@ -2816,6 +2823,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     .unwrap();
     fs::write(f.project.join("Before.md"), "Prior Routine content\n").unwrap();
     fs::write(program.with_extension("write-result"), "").unwrap();
+    fs::write(program.with_extension("hold-prompt"), "").unwrap();
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
     let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
@@ -2850,7 +2858,8 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
             assert_eq!(producer.scope_id(), scoped_id);
             assert_eq!(producer.work_id(), work_id);
             assert_eq!(producer.session(), &session);
-            observed = Some(producer.turn_id().to_owned());
+            assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+            observed = Some(producer);
             Ok(())
         })
         .await;
@@ -2862,10 +2871,20 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
             _ => unreachable!(),
         }
     };
-    assert_eq!(Some(accepted.turn_id().to_owned()), observed);
+    let observed = observed.unwrap();
+    assert_eq!(accepted.turn_id(), observed.turn_id());
+    // The actual provider is held by the disposable fixture marker
+    // until the live publication is observed before its reply.
+    await_current_fixture_prompt(&program, &prompt).await;
+    let publications = f.lifecycle.accepted_routine_prompts();
+    assert_eq!(publications.len(), 1);
+    assert_eq!(publications[0].turn_id(), observed.turn_id());
+    assert_eq!(publications[0].work_id(), work_id);
+    assert_eq!(publications[0].scope_id(), scoped_id);
+    assert!(f.lifecycle.accepted_exclusive_turns().is_empty());
     assert!(accepted.git_key().starts_with("routine:"));
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
-    await_current_fixture_prompt(&program, &prompt).await;
+    fs::remove_file(program.with_extension("hold-prompt")).unwrap();
     let show = cli
         .exec_redacted(&f.project, &["show", "HEAD:Before.md"])
         .await
@@ -2918,6 +2937,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         accepted.observe_terminal().await.unwrap(),
         Some(RoutineRunChangeResult::Applied)
     );
+    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
     let terminal = read_run_by_id(&pool, &record.routine_run_id)
         .await
         .unwrap()
@@ -3441,6 +3461,7 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
         panic!("actual callback refusal");
     };
     assert!(callback);
+    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
     assert!(refusal.ready_abort.is_none());
     assert_eq!(
         refusal.settle_no_send_refusal().await.unwrap(),

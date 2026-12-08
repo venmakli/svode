@@ -547,8 +547,8 @@ impl SessionConnectionRootObservation {
 }
 
 /// The receipt of an actual canonical prompt admission. Its optional
-/// native sample came from this selected exclusive connection before
-/// taking the admission locks; it is never sampled by the host callback.
+/// native sample came from this selected exclusive or scoped connection
+/// before taking the admission locks; it is never sampled by the host callback.
 /// Missing native evidence does not change the accepted turn.
 pub struct CanonicalPromptAcceptance {
     turn: SessionTurnWitness,
@@ -712,7 +712,8 @@ impl ScopedPromptRejection {
 struct ScopedPromptRequest<'a> {
     lease: &'a ConnectionLease,
     terminal: oneshot::Sender<ScopedTerminalReceipt>,
-    accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>>,
+    accepted:
+        Option<Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + 'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3391,7 +3392,14 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
     ) -> Result<ScopedPrompt, AgentRuntimeError> {
-        self.prompt_scoped_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
+        self.prompt_scoped_inner(
+            lease,
+            key,
+            parts,
+            mark,
+            hold,
+            Some(Box::new(|receipt| accepted(receipt.into_turn()))),
+        )
     }
 
     /// Irrevocably abort the exact current original unprompted scoped
@@ -3450,7 +3458,7 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
-        accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
+        accepted: impl FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError>,
     ) -> Result<ScopedPrompt, ScopedPromptRejection> {
         self.prompt_scoped_once_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
     }
@@ -3462,7 +3470,9 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
-        accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + '_>>,
+        accepted: Option<
+            Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + '_>,
+        >,
     ) -> Result<ScopedPrompt, ScopedPromptRejection> {
         // prompt_inner's fallible scoped acceptance, including its
         // callback, precedes projection.begin_turn and the actual task
@@ -3483,7 +3493,9 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
-        accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + '_>>,
+        accepted: Option<
+            Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + '_>,
+        >,
     ) -> Result<ScopedPrompt, AgentRuntimeError> {
         let (terminal, receiver) = oneshot::channel();
         let turn_id = self.prompt_inner(
@@ -3775,13 +3787,18 @@ impl AgentRuntime {
             verify()?;
         }
         // The exclusive attempt was already spent by the exact selected
-        // canonical writer above. Native observation must not run under
-        // the projection/route/RPC/host locks used by the acceptance.
+        // canonical writer above. Scoped evidence likewise comes from
+        // the original selected connection, never a late catalogue
+        // observation. Native sampling is outside the admission locks.
         let exclusive = session.connection.is_exclusive();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let native_root = exclusive
-            .then(|| Self::sample_initialized_root(&session.connection, None))
-            .flatten();
+        let native_root = (exclusive
+            || scoped.as_ref().is_some_and(|request| {
+                request.accepted.is_some()
+                    && Arc::ptr_eq(&request.lease.connection, &session.connection)
+            }))
+        .then(|| Self::sample_initialized_root(&session.connection, None))
+        .flatten();
         let scoped = {
             let mut projection = session.projection.lock().unwrap();
             if session.scoped_no_send.load(Ordering::Acquire) {
@@ -3823,10 +3840,21 @@ impl AgentRuntime {
                                     if scope.confirmed_cessation().is_some() {
                                         return Err(AgentRuntimeError::WriterRequired);
                                     }
-                                    accepted(SessionTurnWitness {
+                                    let turn = SessionTurnWitness {
                                         writer: writer.clone(),
                                         turn_id: turn_id.clone(),
                                         scope: Some(scope.observation().clone()),
+                                    };
+                                    accepted(CanonicalPromptAcceptance {
+                                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                        native_root: native_root.map(|root| {
+                                            SessionConnectionRootObservation {
+                                                turn: turn.clone(),
+                                                root,
+                                            }
+                                        }),
+                                        turn,
+                                        exclusive: false,
                                     })?;
                                 }
                                 projection.begin_turn(&turn_id, &text, segments);
