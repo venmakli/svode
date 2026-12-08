@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod failed_standby;
+mod gc_inventory;
+#[cfg(test)]
+pub(in crate::update) use gc_inventory::HistoricalGcCandidate;
 mod inherited_origin;
 pub use inherited_origin::PreparedHistoricalInheritedOrigin;
 mod publication;

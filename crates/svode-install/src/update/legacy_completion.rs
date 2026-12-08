@@ -16,8 +16,8 @@ mod historical_ordinary;
 pub use historical_ordinary::PreparedHistoricalInheritedOrigin;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(in crate::update) use historical_ordinary::{
-    FailedStandbyCheckpoint, FailedStandbyCut, PublicationCheckpoint, ReservationCheckpoint,
-    RestartTransferCheckpoint,
+    FailedStandbyCheckpoint, FailedStandbyCut, HistoricalGcCandidate, PublicationCheckpoint,
+    ReservationCheckpoint, RestartTransferCheckpoint,
 };
 
 /// The only transient allowance is a borrowed actual writer-created leaf.
