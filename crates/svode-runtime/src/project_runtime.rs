@@ -35,10 +35,11 @@ use crate::watcher::FileWatcher;
 mod startup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use startup::{
-    CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest, CurrentLocalAutomaticRefusal,
-    CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
-    CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
-    CurrentRoutinePreflightError, CurrentRoutineReady, LocalMcpActiveContextUpdate,
+    AcceptedCurrentRoutineExecution, CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest,
+    CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
+    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
+    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
+    CurrentRoutinePromptResult, CurrentRoutineReady, LocalMcpActiveContextUpdate,
     PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,

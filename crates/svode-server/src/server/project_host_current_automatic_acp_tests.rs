@@ -213,7 +213,7 @@ impl AutomaticRoutineFixture {
         }
     }
 
-    async fn dispatch(&self) -> Result<Dispatch, CurrentAutomaticDispatchError> {
+    async fn dispatch(&self) -> Result<Dispatch<'_>, CurrentAutomaticDispatchError> {
         self.f
             .placement
             .prepare_current_automatic_acp_dispatch(
@@ -263,7 +263,7 @@ impl AutomaticRoutineFixture {
 
     async fn assert_winner(
         &self,
-        handoff: &PreparedCurrentRoutineExecution,
+        handoff: &PreparedCurrentRoutineExecution<'_>,
         neutral: &PreparedCurrentAutomaticIntent,
         remote: bool,
     ) {
@@ -936,3 +936,162 @@ async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_reta
 
 #[path = "project_host_current_automatic_property_tests.rs"]
 mod property;
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_event() {
+    use svode_core::git::versions::turns;
+    use svode_runtime::project_runtime::CurrentRoutinePromptResult;
+
+    for remote in [false, true] {
+        for event in [false, true] {
+            let x = AutomaticRoutineFixture::new(event).await;
+            let bare = if remote {
+                let bare = disposable_remote(&x).await;
+                x.attach_remote(&bare, "HEAD:refs/heads/fixture").await;
+                Some(bare)
+            } else {
+                None
+            };
+            let neutral = x.neutral().await;
+            let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
+                panic!("one actual original automatic scope");
+            };
+            x.assert_winner(&handoff, &neutral, remote).await;
+            let prompt = handoff.prompt().to_owned();
+            let record = handoff.record().clone();
+            let work_id = handoff.work_id();
+            let mut callbacks = 0;
+            let result = handoff
+                .accept_prompt(|producer| {
+                    callbacks += 1;
+                    assert_eq!(producer.scope().routine_run_id, record.routine_run_id);
+                    assert_eq!(producer.work_id(), work_id);
+                    Ok(())
+                })
+                .await;
+            let CurrentRoutinePromptResult::Accepted(accepted) = result else {
+                match result {
+                    CurrentRoutinePromptResult::Refused(refused) => {
+                        panic!("actual automatic prompt refused: {}", refused.detail)
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(callbacks, 1);
+            assert!(turns::work_for_turn(accepted.git_key()).is_some());
+            // This is the original frozen event context, not a second
+            // pending head or a new prompt with a synthetic run id.
+            await_current_fixture_prompt(&x.program, &prompt).await;
+            let bound = read_run_by_id(&x.pool, &record.routine_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bound.admission, record.admission);
+            assert_eq!(
+                bound.source_session_id.as_deref(),
+                Some("current-fixture-session")
+            );
+            assert!(bound.first_prompt_at.is_none());
+            assert!(bound.terminal_status.is_none());
+            assert!(bound.scope_cessation_at.is_none());
+            assert_eq!(x.run_count().await, 1);
+            if event {
+                assert_eq!(
+                    x.event_state().await,
+                    ("active".into(), Some(record.routine_run_id.clone()))
+                );
+            }
+            if let Some(bare) = &bare {
+                assert_eq!(remote_refs(&x, bare).await.lines().count(), 1);
+            }
+            assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
+            assert_eq!(x.f.lifecycle.status().work[0].id, work_id);
+            x.f.placement
+                .git_service()
+                .end_turn_later_holding(accepted.git_key().to_owned(), None);
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_prompt_automatic_changed_active_coordination_or_consent() {
+    use svode_runtime::project_runtime::CurrentRoutinePromptResult;
+
+    for changed in ["event", "nominal", "consent", "winner", "permit"] {
+        let x = AutomaticRoutineFixture::new(changed == "event").await;
+        if changed == "winner" {
+            let bare = disposable_remote(&x).await;
+            x.attach_remote(&bare, "HEAD:refs/heads/fixture").await;
+        }
+        let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
+            panic!("one actual original automatic scope");
+        };
+        let id = handoff.record().routine_run_id.clone();
+        match changed {
+            "event" => {
+                sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.executionRunId','foreign')")
+                    .execute(&x.pool).await.unwrap();
+            }
+            "nominal" => {
+                let AutomaticInput::Schedule(expected) = &x.input else {
+                    unreachable!()
+                };
+                write_schedule_state(
+                    &x.pool,
+                    ".",
+                    &x.routine_id,
+                    &x.fingerprint,
+                    &expected.checkpoint_at,
+                    &expected.next_run_at,
+                )
+                .await
+                .unwrap();
+            }
+            "consent" => {
+                authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
+            }
+            "winner" => {
+                sqlx::query("UPDATE routine_remote_claims SET claimed_by='foreign'")
+                    .execute(&x.pool)
+                    .await
+                    .unwrap();
+            }
+            "permit" => {
+                sqlx::query("UPDATE routine_automatic_admissions SET phase='admitted'")
+                    .execute(&x.pool)
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let CurrentRoutinePromptResult::Refused(refusal) = handoff
+            .accept_prompt(|_| panic!("changed original automatic input cannot reach acceptance"))
+            .await
+        else {
+            panic!("changed {changed} must refuse");
+        };
+        assert_eq!(refusal.record().routine_run_id, id);
+        assert!(!x.program.with_extension("prompted").exists(), "{changed}");
+        let bound = read_run_by_id(&x.pool, &id).await.unwrap().unwrap();
+        assert!(bound.first_prompt_at.is_none());
+        assert!(bound.scope_cessation_at.is_none());
+        assert_eq!(x.run_count().await, 1);
+        assert_eq!(
+            x.f.listener
+                .owner()
+                .routine_discovery_inventory(&x.f.host)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(x.f.lifecycle.status().work.len(), 1);
+    }
+}

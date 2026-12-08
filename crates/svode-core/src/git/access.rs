@@ -339,7 +339,7 @@ pub struct PreparedRoutineRepository<'a> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(PartialEq, Eq)]
-struct PhysicalRoutineRepository {
+pub struct PhysicalRoutineRepository {
     root: PathBuf,
     root_identity: same_file::Handle,
     git_dir: same_file::Handle,
@@ -348,7 +348,12 @@ struct PhysicalRoutineRepository {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PhysicalRoutineRepository {
-    async fn observe(cli: &GitCli, space: &Path) -> Result<Self, GitError> {
+    /// Read-only native repository continuity; never an access or claim permit.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub async fn observe(cli: &GitCli, space: &Path) -> Result<Self, GitError> {
         let root = resolve_repository(cli, space).await?;
         let dirs = cli
             .exec(

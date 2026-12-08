@@ -186,19 +186,19 @@ impl ProjectPlacement {
             reason = "actual scoped prompt/settlement and scheduler follow later"
         )
     )]
-    pub(super) async fn prepare_current_automatic_acp_dispatch(
-        &self,
+    pub(super) async fn prepare_current_automatic_acp_dispatch<'a>(
+        &'a self,
         address: &svode_runtime::identity::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
     ) -> Result<
-        svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch,
+        svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch<'a>,
         svode_runtime::project_runtime::CurrentAutomaticDispatchError,
     > {
         self.projects()
             .prepare_current_automatic_acp_dispatch(
                 &self.0.lifecycle,
-                self.git_runtime(),
+                self.git_service(),
                 self.actor_access(),
                 self.setup(),
                 self.agents(),
@@ -280,22 +280,22 @@ impl ProjectPlacement {
         not(test),
         expect(dead_code, reason = "prepared scoped prompt/settlement follows later")
     )]
-    pub(super) async fn prepare_current_manual_dispatch(
-        &self,
-        caller: &svode_runtime::Connection,
+    pub(super) async fn prepare_current_manual_dispatch<'a>(
+        &'a self,
+        caller: &'a svode_runtime::Connection,
         operation: svode_runtime::channel::OperationKey,
         address: &svode_runtime::identity::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         routine_id: &str,
         expected_fingerprint: Option<&str>,
     ) -> Result<
-        svode_runtime::project_runtime::PreparedCurrentManualDispatch,
+        svode_runtime::project_runtime::PreparedCurrentManualDispatch<'a>,
         svode_runtime::project_runtime::CurrentManualDispatchError,
     > {
         self.projects()
             .prepare_current_manual_dispatch(
                 &self.0.lifecycle,
-                self.git_runtime(),
+                self.git_service(),
                 self.actor_access(),
                 self.setup(),
                 self.agents(),

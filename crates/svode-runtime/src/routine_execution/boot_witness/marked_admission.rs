@@ -141,7 +141,7 @@ enum AdmissionPlan<'a> {
     },
 }
 
-pub(super) enum MarkedAutomaticStart<'a> {
+pub(crate) enum MarkedAutomaticStart<'a> {
     Local {
         automatic: Box<(AutomaticAdmission, DateTime<Utc>)>,
         repository: Option<Box<PreparedRoutineRepository<'a>>>,
@@ -153,6 +153,22 @@ pub(super) enum MarkedAutomaticStart<'a> {
 }
 
 impl MarkedAutomaticStart<'_> {
+    pub(crate) async fn verify_bound_action(
+        &self,
+        pool: &SqlitePool,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        Ok(match self {
+            Self::Local { automatic, repository } => repository.is_some()
+                && self.verify_repository().await
+                && svode_core::routines::automatic_admission::verify_scoped_marked_local_automatic_action(
+                    pool, &automatic.0, automatic.1, record,
+                ).await?,
+            Self::Remote { action, .. } => self.verify_repository().await
+                && action.verify_scoped_action(pool, record).await?,
+        })
+    }
+
     pub(super) async fn verify_repository(&self) -> bool {
         match self {
             Self::Local { repository, .. } => match repository {
@@ -207,7 +223,7 @@ impl MarkedStart<'_> {
     }
 }
 
-impl AdmittedPreparedRoutineExecution<'_> {
+impl<'a> AdmittedPreparedRoutineExecution<'a> {
     pub fn record(&self) -> &RoutineRunRecord {
         &self.start.record
     }
@@ -318,6 +334,39 @@ impl AdmittedPreparedRoutineExecution<'_> {
         launch: AcpLaunch,
         values: &LaunchValues,
     ) -> Result<StartedLocalRoutineExecution, LaunchRefused> {
+        self.start_retaining_automatic(
+            host,
+            owner,
+            lease,
+            project_runtime,
+            lifecycle,
+            work,
+            agents,
+            launch,
+            values,
+        )
+        .await
+        .map(|(execution, _)| execution)
+    }
+
+    pub(crate) async fn start_retaining_automatic(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        agents: &AgentSessionHost,
+        launch: AcpLaunch,
+        values: &LaunchValues,
+    ) -> Result<
+        (
+            StartedLocalRoutineExecution,
+            Option<MarkedAutomaticStart<'a>>,
+        ),
+        LaunchRefused,
+    > {
         self.prepared
             .start_with_admission(
                 host,
@@ -333,6 +382,7 @@ impl AdmittedPreparedRoutineExecution<'_> {
                 PreparedStart::Marked(Box::new(self.start)),
             )
             .await
+            .map(|handoff| (handoff.execution, handoff.automatic))
     }
 }
 

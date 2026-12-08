@@ -327,6 +327,37 @@ impl MarkedRemoteAction {
                 .verify_current(Some(self.proof.candidate()))
                 .await?)
     }
+    /// Recheck this same original winning candidate and committed action
+    /// permit after binding the actual process scope (and canonical link).
+    /// The supplied bound run has already been verified by its scope owner.
+    pub async fn verify_scoped_action(
+        &self,
+        pool: &SqlitePool,
+        bound: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        let mut transaction = pool.begin().await?;
+        let exact = if let Some(current) =
+            operational::run_by_id(&mut transaction, &self.record.routine_run_id)
+                .await?
+                .filter(|current| current == bound && scoped_action_pending(current))
+        {
+            exact_marked_action_permitted(
+                &mut transaction,
+                &current,
+                &ExpectedMarkedAutomatic::Remote(ExpectedRemoteAutomatic {
+                    request: &self.request,
+                    proof: &self.proof,
+                    record: bound,
+                }),
+            )
+            .await?
+        } else {
+            false
+        };
+        transaction.commit().await?;
+        Ok(exact)
+    }
+
     pub(in crate::routines) fn expect(&self) -> ExpectedMarkedAutomatic<'_> {
         ExpectedMarkedAutomatic::Remote(ExpectedRemoteAutomatic {
             request: &self.request,

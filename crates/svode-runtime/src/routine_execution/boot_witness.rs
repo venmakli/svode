@@ -147,13 +147,21 @@ fn prepare_with_observation(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod marked_admission;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use marked_admission::VerifiedNeverStartedRoutine;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use marked_admission::{
     AdmittedPreparedRoutineExecution, PreparedAutomaticAdmissionResult,
     PreparedManualAdmissionResult, PreparedRemoteAdmissionResult, PreparedRemoteRefusal,
     PreparedRoutineAdmissionError,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use marked_admission::{MarkedAutomaticStart, VerifiedNeverStartedRoutine};
+
+struct ScopedStartHandoff<'a> {
+    execution: StartedLocalRoutineExecution,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    automatic: Option<MarkedAutomaticStart<'a>>,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    lifetime: std::marker::PhantomData<&'a ()>,
+}
 
 enum PreparedStart<'a> {
     Legacy(std::marker::PhantomData<&'a ()>),
@@ -302,9 +310,10 @@ impl PreparedLocalRoutineExecution {
             PreparedStart::Legacy(std::marker::PhantomData),
         )
         .await
+        .map(|handoff| handoff.execution)
     }
 
-    async fn start_with_admission(
+    async fn start_with_admission<'a>(
         self,
         host: &RuntimeHost,
         owner: &LocalOwner,
@@ -316,8 +325,8 @@ impl PreparedLocalRoutineExecution {
         launch: AcpLaunch,
         values: &LaunchValues,
         read_boot: impl Fn() -> Result<LocalBootObservation, BootSessionReadError>,
-        start: PreparedStart<'_>,
-    ) -> Result<StartedLocalRoutineExecution, LaunchRefused> {
+        start: PreparedStart<'a>,
+    ) -> Result<ScopedStartHandoff<'a>, LaunchRefused> {
         let refuse = |error: RoutineBootRecoveryError| LaunchRefused {
             error: AgentRuntimeError::Spawn {
                 message: error.to_string(),
@@ -454,7 +463,7 @@ impl PreparedLocalRoutineExecution {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let marker = retained_marker.as_ref();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let marked_automatic = marked_automatic.as_ref();
+        let bind_automatic = marked_automatic.as_ref();
         let bind = |witness: ExecutionScopeWitness| async move {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(marker) = marker {
@@ -508,7 +517,7 @@ impl PreparedLocalRoutineExecution {
                     .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let result = match marked_automatic {
+            let result = match bind_automatic {
                 Some(marked_admission::MarkedAutomaticStart::Local {
                     automatic: local,
                     repository,
@@ -554,7 +563,7 @@ impl PreparedLocalRoutineExecution {
             // after commit, before allowing the agent to activate.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(marker) = marker {
-                if let Some(automatic) = marked_automatic
+                if let Some(automatic) = bind_automatic
                     && !automatic.verify_repository().await
                 {
                     return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
@@ -580,22 +589,30 @@ impl PreparedLocalRoutineExecution {
         let (session, connection) = agents
             .launch_prepared_session(&scope.launch_id, launch, &cwd, values, plan, bind)
             .await?;
-        Ok(StartedLocalRoutineExecution {
-            scope,
-            boot,
-            lease_generation,
-            admitted: record,
-            accepted,
-            protected: protection,
+        Ok(ScopedStartHandoff {
+            execution: StartedLocalRoutineExecution {
+                scope,
+                boot,
+                lease_generation,
+                admitted: record,
+                accepted,
+                protected: protection,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                discovery_marker: retained_marker,
+                store: project_runtime.routines().clone(),
+                key: source.index_key,
+                pool,
+                agents: agents.runtime().clone(),
+                session,
+                connection,
+                turn: LocalRoutineTurn::Ready,
+                #[cfg(feature = "test-support")]
+                link_wait_for_test: None,
+            },
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            discovery_marker: retained_marker,
-            store: project_runtime.routines().clone(),
-            key: source.index_key,
-            pool,
-            agents: agents.runtime().clone(),
-            session,
-            connection,
-            turn: LocalRoutineTurn::Ready,
+            automatic: marked_automatic,
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            lifetime: std::marker::PhantomData,
         })
     }
 }
@@ -622,6 +639,8 @@ pub struct StartedLocalRoutineExecution {
     session: SessionKey,
     connection: ConnectionLease,
     turn: LocalRoutineTurn,
+    #[cfg(feature = "test-support")]
+    link_wait_for_test: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Prepared observation of the actual scoped prompt. It is independent of
@@ -979,6 +998,11 @@ impl StartedLocalRoutineExecution {
                 .is_some_and(|scope| scope.id == scope_id)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn ready_for_first_prompt(&self) -> bool {
+        matches!(self.turn, LocalRoutineTurn::Ready)
+    }
+
     /// Explicit actual local owner abort before attempting the one prompt.
     /// Later GitWork preparation failures use this path, not a fabricated
     /// ACP terminal response. Cancellation/unknown during verification
@@ -1169,6 +1193,66 @@ impl StartedLocalRoutineExecution {
             .await?)
     }
 
+    /// The actual original Prepared handoff observes the current unprompted
+    /// scope and the same Work, never a newly admitted lifecycle entry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn verify_ready_prompt(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        automatic: Option<&MarkedAutomaticStart<'_>>,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        if !matches!(self.turn, LocalRoutineTurn::Ready) || !self.connection.is_open() {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        let record = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        self.verify_current_prompt_work(host, owner, lease, lifecycle, work)?;
+        if let Some(automatic) = automatic
+            && !automatic.verify_bound_action(&self.pool, &record).await?
+        {
+            return Err(RoutineBootRecoveryError::UnboundExecution);
+        }
+        if record.source_session_id.is_some() {
+            self.require_link(&record, &self.catalog_session_id()?)?;
+        }
+        self.observe_actionable_source(host, owner, lease, &record)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn verify_current_prompt_work(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        let actual = host
+            .observe_accepted_agent_work(lifecycle, owner, work, lease)
+            .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
+        if actual.work_id() != self.accepted.work_id() || actual.work() != self.accepted.work() {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        host.validate_accepted_agent_work(lifecycle, owner, lease, &self.accepted)
+            .map_err(|_| RoutineBootRecoveryError::WrongScope)
+    }
+
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) fn observe_link_wait_for_test(&mut self, notify: Arc<tokio::sync::Notify>) {
+        assert!(matches!(self.turn, LocalRoutineTurn::Ready));
+        assert!(self.link_wait_for_test.replace(notify).is_none());
+    }
+
     /// Bind the actual canonical session before accepting the one prompt
     /// from this connection. No first-prompt time is fabricated at accept:
     /// only the exact terminal protocol receipt can confirm it was sent.
@@ -1191,6 +1275,7 @@ impl StartedLocalRoutineExecution {
             mark,
             hold,
             None::<fn(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
+            async |_, _| Ok(()),
         )
         .await
     }
@@ -1218,6 +1303,38 @@ impl StartedLocalRoutineExecution {
             mark,
             hold,
             Some(observe),
+            async |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// Prepared current dispatch adds a final current-source/action
+    /// observation after the actual canonical link writer has waited.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn accept_current_prompt_observed(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        parts: &[PromptPart],
+        hold: Option<TurnHold>,
+        observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
+        recheck: impl AsyncFnOnce(
+            &SqlitePool,
+            &RoutineRunRecord,
+        ) -> Result<(), RoutineBootRecoveryError>,
+    ) -> Result<String, RoutineBootRecoveryError> {
+        self.accept_prompt_inner(
+            host,
+            owner,
+            lease,
+            project_runtime,
+            parts,
+            None,
+            hold,
+            Some(observe),
+            recheck,
         )
         .await
     }
@@ -1232,6 +1349,10 @@ impl StartedLocalRoutineExecution {
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
         observe: Option<impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
+        recheck: impl AsyncFnOnce(
+            &SqlitePool,
+            &RoutineRunRecord,
+        ) -> Result<(), RoutineBootRecoveryError>,
     ) -> Result<String, RoutineBootRecoveryError> {
         if !matches!(self.turn, LocalRoutineTurn::Ready) {
             return Err(RoutineBootRecoveryError::TurnUnavailable);
@@ -1250,7 +1371,7 @@ impl StartedLocalRoutineExecution {
         if !self.connection.is_open() {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
-        let linked = change_admitted_run(
+        let linking = change_admitted_run(
             &self.pool,
             &self.scope.routine_run_id,
             self.scope.runtime,
@@ -1259,8 +1380,26 @@ impl StartedLocalRoutineExecution {
                 source_session_id: &self.session.session_id,
                 agent_session_id: &catalog_id,
             },
-        )
-        .await?;
+        );
+        #[cfg(not(feature = "test-support"))]
+        let linked = linking.await?;
+        #[cfg(feature = "test-support")]
+        let linked = {
+            // Observes only a Pending poll of the actual original link
+            // transaction; no replacement, delay or proof injection.
+            let mut linking = std::pin::pin!(linking);
+            let mut notify = self.link_wait_for_test.take();
+            std::future::poll_fn(|cx| {
+                let polled = std::future::Future::poll(linking.as_mut(), cx);
+                if polled.is_pending()
+                    && let Some(notify) = notify.take()
+                {
+                    notify.notify_one();
+                }
+                polled
+            })
+            .await?
+        };
         if linked != RoutineRunChangeResult::Applied {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
@@ -1274,6 +1413,7 @@ impl StartedLocalRoutineExecution {
         {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
+        recheck(&self.pool, &record).await?;
         let (cwd, scope_id, generation) =
             self.observe_actionable_source(host, owner, lease, &record)?;
         // Once the actual acceptance is attempted nothing here retries

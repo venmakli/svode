@@ -1667,6 +1667,48 @@ pub(super) async fn exact_marked_action_permitted(
     Ok(row.phase == "action_permitted" && expected.matches(connection, &row, record).await?)
 }
 
+/// Read the actual already-bound run under the same committed local
+/// action permit, using the original admitted request/lease. Pending
+/// scheduler selection is deliberately not consulted after admission.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub async fn verify_scoped_marked_local_automatic_action(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    bound: &RoutineRunRecord,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin().await?;
+    let current = operational::run_by_id(&mut transaction, &bound.routine_run_id).await?;
+    let exact = if let Some(current) =
+        current.filter(|current| current == bound && scoped_action_pending(current))
+    {
+        exact_marked_action_permitted(
+            &mut transaction,
+            &current,
+            &ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
+                request,
+                expires_at,
+                record: bound,
+            }),
+        )
+        .await?
+            && remote_marked::resolved_coordination_state(&mut transaction, request, true, "active")
+                .await?
+    } else {
+        false
+    };
+    transaction.commit().await?;
+    Ok(exact)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn scoped_action_pending(record: &RoutineRunRecord) -> bool {
+    record.execution_scope.is_some()
+        && record.terminal_status.is_none()
+        && record.first_prompt_at.is_none()
+        && record.scope_cessation_at.is_none()
+}
+
 async fn permit_automatic_action_inner(
     pool: &SqlitePool,
     run_id: &str,
