@@ -122,26 +122,31 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         assert!(!index_db.exists());
         assert!(!routine_db.exists());
 
-        // Exercise the already-existing protected open only to obtain an
-        // actual served fixture and native lease for the remaining checks.
-        // It can open the index, but the protected Routine store must not
-        // create a missing first-open database. Recovery-only claiming an
-        // unopened project belongs to a separate slice.
-        access.open_startup_project(&project, owner.claim_project(&project).unwrap()).await.unwrap();
-        assert!(placement.serves(&project));
+        // Recovery-only retention is not ordinary project service. Keep
+        // the real native claim without opening either index or store.
+        placement.projects().claim_startup_project(&address).await.unwrap();
+        assert!(!placement.serves(&project));
         assert!(placement.projects().owns_project(&project));
         assert_eq!(owner.project_owner(&project).unwrap(), Some(owner.identity()));
-        assert!(index_db.is_file());
+        assert!(access.open_startup_project(&project, owner.claim_project(&project).unwrap()).await.is_err());
+        assert!(!placement.serves(&project));
+        assert!(!index_db.exists());
         let key = IndexKey::Root(project.clone());
         assert!(placement.projects().routines().get_or_create(&key, &project).await.is_err());
         assert!(!routine_db.exists());
 
-        let scope = RequestAddress::Space { project: address.clone(), space_id: None };
-        let read = client.call(scope.clone(), "get_space_config", Map::new()).await.unwrap();
+        // Registered passive metadata and project-scoped read-only
+        // observation remain available without ordinary service. A Space
+        // route still requires that service; claiming alone cannot grant it.
+        let project_scope = RequestAddress::Project { project: address.clone() };
+        let read = client.call(RequestAddress::Host, "read_host_project_snapshot", object(json!({"address": address}))).await.unwrap();
         assert_eq!(read["name"], "Prepared");
-        let mut changed = read;
-        changed["name"] = json!("Must not be written");
-        fenced(client.call(scope, "save_space_config", object(json!({"configData": changed}))).await);
+        let spaces = client.call(project_scope.clone(), "list_spaces", Map::new()).await.unwrap();
+        assert_eq!(spaces, json!([]));
+        fenced(client.call(project_scope, "navigation_forget", object(json!({"keys": []}))).await);
+        let scope = RequestAddress::Space { project: address.clone(), space_id: None };
+        assert!(client.call(scope.clone(), "get_space_config", Map::new()).await.is_err());
+        assert!(client.call(scope, "save_space_config", object(json!({"configData": {"name": "Must not be written"}}))).await.is_err());
         assert!(matches!(placement.admit_runtime_work(&project, "background_sync"), Err(RuntimeError::Operation {ref code,..}) if code == "routine_startup_recovery_fenced"));
         assert!(matches!(lifecycle.admit_in_project(Work::AgentTurn { agent: "fixture".into(), session: None, cwd: project.clone() }, Some(address.clone())), Err(RuntimeError::Operation {ref code,..}) if code == "routine_startup_recovery_fenced"));
         assert!(placement.projects().hold_project(&project).is_none());
@@ -168,6 +173,7 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         assert!(matches!(embedded.claim_project(&project), Err(LocalError::ProjectOwned(actual)) if actual == owner.identity()));
         assert_eq!(fs::read(&registry_file).unwrap(), registry_before);
         assert_eq!(fs::read(&root_config).unwrap(), config_before);
+        assert!(!index_db.exists());
         assert!(!routine_db.exists());
         client.close().await.unwrap();
         server.await.unwrap();
