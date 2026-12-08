@@ -884,7 +884,9 @@ async fn actual_property_effect_refuses_changed_handoff_before_git_or_page() {
         let id = handoff.record().routine_run_id.clone();
         let work = handoff.work_id();
         match change {
-            "consent" => authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap(),
+            "consent" => {
+                authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
+            }
             "access" => {
                 let remote = disposable_remote(&x).await;
                 x.property_git(&["remote", "add", "origin", remote.to_str().unwrap()])
