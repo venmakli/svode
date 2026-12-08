@@ -2884,6 +2884,15 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     assert!(f.lifecycle.accepted_exclusive_turns().is_empty());
     assert!(accepted.git_key().starts_with("routine:"));
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
+    let wait = accepted.begin_terminal_wait().await.unwrap();
+    let mut wait = Box::pin(wait.observe());
+    tokio::select! {
+        _ = &mut wait => panic!("receipt became ready before provider reply"),
+        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
+    assert!(accepted.begin_terminal_wait().await.is_err());
+    assert!(accepted.observe_terminal().await.is_err());
+    assert_eq!(f.lifecycle.accepted_routine_prompts().len(), 1);
     fs::remove_file(program.with_extension("hold-prompt")).unwrap();
     let show = cli
         .exec_redacted(&f.project, &["show", "HEAD:Before.md"])
@@ -2933,8 +2942,13 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     // Acceptance does not close the Routine's original Version group,
     // even after the actual scoped task has received a protocol response.
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
+    let observation = tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+    assert!(turns::work_for_turn(accepted.git_key()).is_some());
     assert_eq!(
-        accepted.observe_terminal().await.unwrap(),
+        accepted.complete_terminal_wait(observation).await.unwrap(),
         Some(RoutineRunChangeResult::Applied)
     );
     assert!(f.lifecycle.accepted_routine_prompts().is_empty());

@@ -1860,6 +1860,32 @@ async fn actual_native_routine_peer_frozen_accept_and_original_row_work_fence() 
             .unwrap();
         assert_eq!(x.lifecycle.status().work, work);
 
+        // The actual original receiver is now in its own waiter. Poll
+        // it before answering the still-held provider prompt; independent
+        // native validation must succeed with that exact wait pending.
+        let wait = x
+            .execution
+            .begin_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap();
+        let mut wait = Box::pin(wait.observe());
+        tokio::select! {
+            _ = &mut wait => panic!("receipt became ready before provider reply"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        assert!(matches!(
+            x.execution
+                .begin_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        assert_eq!(x.matches_peer(&late, &cut[0]).await, !change_root);
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap();
+        assert_eq!(x.lifecycle.status().work, work);
+
         // A real same-account external native stream may observe the
         // candidate, but it is not descended from this scoped root.
         let _foreign_stream = tokio::net::UnixStream::connect(x.f.config.join(".rt/as"))
@@ -1967,7 +1993,22 @@ async fn actual_native_routine_peer_frozen_accept_and_original_row_work_fence() 
         assert!(x.record().await.terminal_status.is_none());
         assert!(!x.matches_peer(&late, &producer).await);
         assert_eq!(x.lifecycle.status().work, work);
-        assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+            .await
+            .unwrap();
+        assert_eq!(
+            x.execution
+                .complete_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime, receipt)
+                .await
+                .unwrap(),
+            Some(RoutineRunChangeResult::Applied)
+        );
+        assert!(matches!(
+            x.execution
+                .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
         let terminal = x.record().await;
         assert_eq!(
             terminal.terminal_status,
@@ -1998,6 +2039,182 @@ async fn actual_native_routine_peer_frozen_accept_and_original_row_work_fence() 
         );
         x.close_connection().await;
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires native Unix compiler, own-account process observation and native Routine scope"]
+async fn actual_native_routine_peer_terminal_wait_abandon_and_unknown_keep_fence() {
+    // Dropping the unpolled waiter, cancelling an actually polled waiter,
+    // and losing the actual provider after dispatch revoke independently
+    // of any receipt or settlement. The same Work/claim stays retained.
+    for mode in ["unpolled", "pending", "connection-loss"] {
+        let (mut x, listener) = ScopedReceiptFixture::start_fixture_inner(false, Some(false))
+            .await
+            .unwrap();
+        let mut listener = listener.unwrap();
+        let work = x.lifecycle.status().work;
+        let generation = x.lease.observe_generation();
+        let _early = accept_scoped_native_peer(&mut listener).await;
+        let mut producer = None;
+        x.execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("hold")],
+                None,
+                None,
+                |observed| {
+                    producer = Some(observed);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let producer = producer.unwrap();
+        let late = accept_scoped_native_peer(&mut listener).await;
+        assert!(x.matches_peer(&late, &producer).await);
+        let before = x.record().await;
+        let wait = x
+            .execution
+            .begin_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap();
+        if mode == "unpolled" {
+            drop(wait);
+        } else {
+            let mut wait = Box::pin(wait.observe());
+            tokio::select! {
+                _ = &mut wait => panic!("receipt became ready before provider reply"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            assert!(x.matches_peer(&late, &producer).await);
+            if mode == "pending" {
+                drop(wait);
+            } else {
+                x.close_connection().await;
+                let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                    .await
+                    .unwrap();
+                assert!(terminal.receipt.is_none());
+                assert_eq!(
+                    x.execution
+                        .complete_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime, terminal)
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+        if mode != "connection-loss" {
+            // Abandonment, not a terminal provider event, caused the
+            // refusal. The underlying prompt still actually runs.
+            assert!(x.agents.runtime().is_current_session_turn(&producer.turn));
+        }
+        assert!(!x.matches_peer(&late, &producer).await);
+        assert!(x.lifecycle.accepted_routine_prompts().is_empty());
+        assert_eq!(x.record().await, before);
+        assert_eq!(x.lifecycle.status().work, work);
+        assert!(x.lease.matches_generation(&generation));
+        assert!(matches!(
+            x.execution
+                .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        assert_eq!(
+            x.next_admit().await,
+            RoutineRunAdmitResult::Unsettled(before)
+        );
+        assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+        if mode != "connection-loss" {
+            x.close_connection().await;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn scoped_receipt_split_wait_refuses_foreign_result_and_retries_exact_stale_source() {
+    let mut x = ScopedReceiptFixture::new().await;
+    let mut foreign = ScopedReceiptFixture::new().await;
+    for fixture in [&mut x, &mut foreign] {
+        fixture.accept("complete").await;
+    }
+    let own_wait = x
+        .execution
+        .begin_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime)
+        .await
+        .unwrap();
+    let foreign_wait = foreign
+        .execution
+        .begin_terminal_wait(
+            &foreign.host,
+            &foreign.owner,
+            &foreign.lease,
+            &foreign.runtime,
+        )
+        .await
+        .unwrap();
+    let foreign_result =
+        tokio::time::timeout(std::time::Duration::from_secs(5), foreign_wait.observe())
+            .await
+            .unwrap();
+    assert!(foreign_result.receipt.is_some());
+    let before = x.record().await;
+    let other_before = foreign.record().await;
+    assert!(matches!(
+        x.execution
+            .complete_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime, foreign_result)
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    assert_eq!(x.record().await, before);
+    assert_eq!(foreign.record().await, other_before);
+    let own_result = tokio::time::timeout(std::time::Duration::from_secs(5), own_wait.observe())
+        .await
+        .unwrap();
+    assert!(own_result.receipt.is_some());
+    // Even if the returned result is exact, the actual source must still
+    // match. A stale source preserves its one received receipt for retry.
+    let config = x.f.project.join(".svode/config.json");
+    let original = fs::read(&config).unwrap();
+    write_config(&x.f.project, r#"{"name":"Project","spaces":[]}"#);
+    assert!(
+        x.execution
+            .complete_terminal_wait(&x.host, &x.owner, &x.lease, &x.runtime, own_result)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        x.execution.turn,
+        LocalRoutineTurn::Received { .. }
+    ));
+    assert_eq!(x.record().await, before);
+    fs::write(config, original).unwrap();
+    assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+    let after = x.record().await;
+    assert!(after.has_unreleased_execution_scope());
+    assert_eq!(after.terminal_status, Some(RoutineRunTerminalStatus::Done));
+    assert!(matches!(
+        x.execution
+            .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await,
+        Err(RoutineBootRecoveryError::TurnUnavailable)
+    ));
+    assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+    assert_eq!(
+        fs::read_to_string(&foreign.trace).unwrap().lines().count(),
+        1
+    );
+    x.close_connection().await;
+    foreign.close_connection().await;
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

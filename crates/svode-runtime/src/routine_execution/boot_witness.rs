@@ -713,8 +713,7 @@ impl RoutinePromptProducer {
         if self.scope != execution.scope
             || self.work_id != execution.accepted.work_id()
             || !execution.protected.matches_producer_publication(self)
-            || !matches!(&execution.turn, LocalRoutineTurn::Accepted(prompt)
-                if prompt.turn_id() == self.turn_id())
+            || execution.turn.accepted_turn_id() != Some(self.turn_id())
         {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
@@ -831,6 +830,9 @@ fn release_verified_scope_work(
 enum LocalRoutineTurn {
     Ready,
     Accepted(ScopedPrompt),
+    AwaitingTerminal {
+        turn_id: String,
+    },
     Received {
         turn_id: String,
         observed_at: DateTime<Utc>,
@@ -839,6 +841,50 @@ enum LocalRoutineTurn {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Refused(Box<RetainedNoSendRefusal>),
     Consumed,
+}
+
+impl LocalRoutineTurn {
+    fn accepted_turn_id(&self) -> Option<&str> {
+        match self {
+            Self::Accepted(prompt) => Some(prompt.turn_id()),
+            Self::AwaitingTerminal { turn_id } => Some(turn_id),
+            _ => None,
+        }
+    }
+}
+
+/// The original one-shot receiver, moved out of its accepted execution so
+/// the host need not hold that execution's validation lock while waiting.
+/// Its existing weak protection revokes the producer even if abandoned.
+pub struct RoutineTerminalWait {
+    prompt: ScopedPrompt,
+    protection: RoutineWorkProtection,
+}
+
+/// The completed original wait, including an unconfirmed result. Neither
+/// the time nor the (possibly absent) receipt can be supplied by a caller.
+pub struct RoutineTerminalObservation {
+    turn_id: String,
+    observed_at: DateTime<Utc>,
+    receipt: Option<ScopedTerminalReceipt>,
+    protection: RoutineWorkProtection,
+}
+
+impl RoutineTerminalWait {
+    pub async fn observe(self) -> RoutineTerminalObservation {
+        let Self { prompt, protection } = self;
+        let turn_id = prompt.turn_id().to_owned();
+        let receipt = prompt.terminal().await;
+        protection.deactivate_producer();
+        RoutineTerminalObservation {
+            turn_id,
+            // Time the host observed the exact response, not a fabricated
+            // earlier wall-clock prompt-send timestamp.
+            observed_at: Utc::now(),
+            receipt,
+            protection,
+        }
+    }
 }
 
 // The one actual irreversible no-send proof and immutable core settlement
@@ -1551,6 +1597,78 @@ impl StartedLocalRoutineExecution {
         Ok(turn_id)
     }
 
+    /// Transfer only the accepted prompt's original receiver after the
+    /// existing exact source/link check. The original execution keeps its
+    /// accepted turn identity for independent live producer validation.
+    pub(crate) async fn begin_terminal_wait(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<RoutineTerminalWait, RoutineBootRecoveryError> {
+        if !matches!(self.turn, LocalRoutineTurn::Accepted(_)) {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        let catalog_id = self.catalog_session_id()?;
+        let record = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        self.require_link(&record, &catalog_id)?;
+        let LocalRoutineTurn::Accepted(prompt) =
+            std::mem::replace(&mut self.turn, LocalRoutineTurn::Consumed)
+        else {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        };
+        self.turn = LocalRoutineTurn::AwaitingTerminal {
+            turn_id: prompt.turn_id().to_owned(),
+        };
+        Ok(RoutineTerminalWait {
+            prompt,
+            protection: self.protected.clone(),
+        })
+    }
+
+    /// Consume the exact original wait, not another execution's result.
+    /// Revocation already occurred at observation, independently of this
+    /// write and of whether the receiver yielded a definitive receipt.
+    pub(crate) async fn complete_terminal_wait(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        observation: RoutineTerminalObservation,
+    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
+        let LocalRoutineTurn::AwaitingTerminal { turn_id } = &self.turn else {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        };
+        if !self.protected.same_generation(&observation.protection)
+            || *turn_id != observation.turn_id
+        {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let RoutineTerminalObservation {
+            turn_id,
+            observed_at,
+            receipt,
+            protection: _,
+        } = observation;
+        let Some(receipt) = receipt else {
+            self.turn = LocalRoutineTurn::Consumed;
+            return Ok(None);
+        };
+        // Retain the original receipt before any fallible store or source
+        // check. A failed settlement may retry it, never another prompt.
+        self.turn = LocalRoutineTurn::Received {
+            turn_id,
+            observed_at,
+            receipt: Box::new(receipt),
+        };
+        self.settle_received_terminal(host, owner, lease, project_runtime)
+            .await
+    }
+
     /// Observe the exact accepted turn's opaque terminal receipt once.
     /// None means no definitive normal result, never a stopped/interrupted
     /// synthetic outcome. A verified protocol response proves the first
@@ -1564,37 +1682,27 @@ impl StartedLocalRoutineExecution {
         lease: &ProjectLease,
         project_runtime: &ProjectRuntime,
     ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        if !matches!(
-            self.turn,
-            LocalRoutineTurn::Accepted(_) | LocalRoutineTurn::Received { .. }
-        ) {
-            return Err(RoutineBootRecoveryError::TurnUnavailable);
-        }
-        let catalog_id = self.catalog_session_id()?;
-        let record = self
-            .verified_record(host, owner, lease, project_runtime)
-            .await?;
-        self.require_link(&record, &catalog_id)?;
         if matches!(self.turn, LocalRoutineTurn::Accepted(_)) {
-            let LocalRoutineTurn::Accepted(prompt) =
-                std::mem::replace(&mut self.turn, LocalRoutineTurn::Consumed)
-            else {
-                return Err(RoutineBootRecoveryError::TurnUnavailable);
-            };
-            let turn_id = prompt.turn_id().to_owned();
-            let receipt = prompt.terminal().await;
-            self.protected.deactivate_producer();
-            let Some(receipt) = receipt else {
-                return Ok(None);
-            };
-            self.turn = LocalRoutineTurn::Received {
-                turn_id,
-                // Time the host observed the exact response, not a
-                // fabricated earlier wall-clock prompt-send timestamp.
-                observed_at: Utc::now(),
-                receipt: Box::new(receipt),
-            };
+            let observation = self
+                .begin_terminal_wait(host, owner, lease, project_runtime)
+                .await?
+                .observe()
+                .await;
+            return self
+                .complete_terminal_wait(host, owner, lease, project_runtime, observation)
+                .await;
         }
+        self.settle_received_terminal(host, owner, lease, project_runtime)
+            .await
+    }
+
+    async fn settle_received_terminal(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
         let LocalRoutineTurn::Received {
             turn_id,
             observed_at,
@@ -1603,6 +1711,11 @@ impl StartedLocalRoutineExecution {
         else {
             return Err(RoutineBootRecoveryError::TurnUnavailable);
         };
+        let catalog_id = self.catalog_session_id()?;
+        let record = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        self.require_link(&record, &catalog_id)?;
         let result = self
             .record_terminal_receipt(
                 host,

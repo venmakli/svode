@@ -15,7 +15,8 @@ use crate::{
             AdmittedPreparedRoutineExecution, MarkedAutomaticStart,
             PreparedAutomaticAdmissionResult, PreparedLocalRoutineExecution,
             PreparedManualAdmissionResult, PreparedRemoteAdmissionResult, PreparedRemoteRefusal,
-            PreparedRoutineAdmissionError, RoutinePromptProducer, StartedLocalRoutineExecution,
+            PreparedRoutineAdmissionError, RoutinePromptProducer, RoutineTerminalObservation,
+            RoutineTerminalWait, StartedLocalRoutineExecution,
         },
         dispatch_preflight::{
             Readiness, ReadyExecutor, executor_readiness, property_dispatch_paths,
@@ -404,6 +405,42 @@ impl AcceptedCurrentRoutineExecution<'_> {
         &self.git_key
     }
 
+    /// Transfer the original receipt receiver to the host's waiter without
+    /// keeping this execution borrowed over the provider wait.
+    pub async fn begin_terminal_wait(
+        &mut self,
+    ) -> Result<RoutineTerminalWait, RoutineBootRecoveryError> {
+        let prepared = &mut self.prepared;
+        let gate = prepared.host.gate();
+        let claim = &prepared.selected.common.source.lease;
+        prepared
+            .execution
+            .begin_terminal_wait(&gate.host, &gate.owner, claim, prepared.host.runtime)
+            .await
+    }
+
+    /// Settle only the completed original wait in the existing Git group
+    /// context, with the same exactly-once close as the direct observer.
+    pub async fn complete_terminal_wait(
+        &mut self,
+        observation: RoutineTerminalObservation,
+    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
+        let prepared = &mut self.prepared;
+        let gate = prepared.host.gate();
+        let claim = &prepared.selected.common.source.lease;
+        let observe = prepared.execution.complete_terminal_wait(
+            &gate.host,
+            &gate.owner,
+            claim,
+            prepared.host.runtime,
+            observation,
+        );
+        let result =
+            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
+        self.close_git_for_terminal(result.as_ref());
+        Ok(result)
+    }
+
     /// Observe the actual original scoped receipt using the same admitted
     /// execution. Only its definitive, durably confirmed ordinary result
     /// ends the original Routine Git group. A retry can settle the retained
@@ -422,6 +459,11 @@ impl AcceptedCurrentRoutineExecution<'_> {
         );
         let result =
             crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
+        self.close_git_for_terminal(result.as_ref());
+        Ok(result)
+    }
+
+    fn close_git_for_terminal(&mut self, result: Option<&RoutineRunChangeResult>) {
         if matches!(
             result,
             Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
@@ -431,13 +473,14 @@ impl AcceptedCurrentRoutineExecution<'_> {
             // settlement, so no later observation can end this group again.
             // The different execution fence remains in the lifecycle
             // owner; retain the physical claim through ordinary Git close.
+            let prepared = &self.prepared;
+            let claim = &prepared.selected.common.source.lease;
             prepared
                 .host
                 .git
                 .end_turn_later_holding(self.git_key.clone(), Some(Arc::new(claim.clone())));
             self.git_close_scheduled = true;
         }
-        Ok(result)
     }
 
     /// Separately recheck the exact process scope and marked durable
