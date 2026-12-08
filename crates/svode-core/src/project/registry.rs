@@ -140,7 +140,17 @@ pub fn read(dir: &Path) -> Result<ProjectRegistry, RegistryError> {
         }
         Err(error) => return Err(error.into()),
     };
-    let mut registry: ProjectRegistry = serde_json::from_slice(&data)?;
+    parse(&data)
+}
+
+/// Startup recovery needs a complete existing registry: absence is not a
+/// verified empty installation. Use the same parsing/path policy as read.
+pub fn read_existing(dir: &Path) -> Result<ProjectRegistry, RegistryError> {
+    parse(&std::fs::read(file(dir))?)
+}
+
+fn parse(data: &[u8]) -> Result<ProjectRegistry, RegistryError> {
+    let mut registry: ProjectRegistry = serde_json::from_slice(data)?;
     normalize_paths(&mut registry);
     Ok(registry)
 }
@@ -368,6 +378,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read(dir.path()).unwrap(), ProjectRegistry::default());
         assert!(!file(dir.path()).exists());
+    }
+
+    #[test]
+    fn existing_registry_distinguishes_missing_malformed_and_explicit_empty() {
+        let config = tempfile::tempdir().unwrap();
+        assert!(read(config.path()).unwrap().spaces.is_empty());
+        assert!(
+            matches!(read_existing(config.path()), Err(RegistryError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(!file(config.path()).exists());
+        write(config.path(), &ProjectRegistry::default()).unwrap();
+        let bytes = std::fs::read(file(config.path())).unwrap();
+        assert_eq!(
+            read_existing(config.path()).unwrap(),
+            read(config.path()).unwrap()
+        );
+        assert_eq!(std::fs::read(file(config.path())).unwrap(), bytes);
+        std::fs::write(file(config.path()), b"partial registry").unwrap();
+        assert!(matches!(
+            read_existing(config.path()),
+            Err(RegistryError::Json(_))
+        ));
+        assert_eq!(
+            std::fs::read(file(config.path())).unwrap(),
+            b"partial registry"
+        );
     }
 
     #[test]

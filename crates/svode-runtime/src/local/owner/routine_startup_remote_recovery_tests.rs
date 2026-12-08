@@ -1043,3 +1043,108 @@ async fn startup_remote_acp_positive_clearance_keeps_unrelated_prior_fence() {
 
 #[path = "routine_startup_remote_property_recovery_tests.rs"]
 mod property;
+
+#[tokio::test]
+async fn complete_startup_native_mixed_remote_pre_row_claims_use_actual_read_only_history() {
+    use super::complete_startup::GlobalFixture;
+    use crate::project_runtime::StartupRecoveryState;
+    let remote = Remote::new().await;
+    let f = Fixture::new().await;
+    let project = f.project.clone();
+    let (access, snapshot) = remote.attach(&f).await;
+    let prior = observe_local_boot_session(&f.host).unwrap();
+    let (acp, acp_request, _) = prepare(&f, &remote, &access, &snapshot, prior, false).await;
+    let (property, request, attempt) = prepare_action(
+        &f,
+        &remote,
+        &access,
+        &snapshot,
+        prior,
+        true,
+        true,
+        "global-property",
+        "global-property-run",
+        "global-property-queue",
+    )
+    .await;
+    assert_eq!(
+        submit(&f, &remote, &access, &snapshot, &request, &attempt, true).await,
+        Some(true)
+    );
+    let refs = remote.refs().await;
+    let access_bytes = fs::read(f.config.join(ACCESS_STORE_FILE)).unwrap();
+    let page = fs::read(project.join("tasks/Item.md")).unwrap();
+    let marker_paths = [f.path(&acp), f.path(&property)];
+    remote.forbid_new_writes();
+    let startup = GlobalFixture::restart(f).await;
+    let changed = fixture_boot(startup.host.identity().machine.id);
+    // A missing Git capability cannot settle a pre-row intent or infer
+    // remote loss. Both retained scopes remain blocked.
+    let blocked = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| Ok(changed))
+        .await
+        .unwrap();
+    assert_eq!(blocked.state, StartupRecoveryState::Blocked);
+    assert_eq!(blocked.prior.unwrap().len(), 2);
+    assert!(marker_paths.iter().all(|path| path.exists()));
+    let pool = startup.inspect(&project).await;
+    assert_eq!(pending_remote_claims(&pool).await.unwrap().len(), 2);
+    assert!(read_run_by_id(&pool, RUN).await.unwrap().is_none());
+    assert!(
+        read_run_by_id(&pool, "global-property-run")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(pool);
+
+    let fresh_access = RepositoryAccessState::new();
+    let recovered = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(Some((&fresh_access, &remote.cli)), &|| {
+            Ok(changed)
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.state, StartupRecoveryState::Clean);
+    assert_eq!(recovered.prior, Some(vec![]));
+    assert!(marker_paths.iter().all(|path| !path.exists()));
+    let pool = startup.inspect(&project).await;
+    assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
+    assert!(read_run_by_id(&pool, RUN).await.unwrap().is_none());
+    assert_eq!(
+        schedule_state(&pool, ".", ROUTINE).await.unwrap(),
+        Some(schedule(acp_request.definition_fingerprint(), false))
+    );
+    let recovered_property = read_run_by_id(&pool, "global-property-run")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered_property.terminal_status,
+        Some(RoutineRunTerminalStatus::Failed)
+    );
+    assert_eq!(
+        recovered_property.reason_code,
+        Some(RoutineRunReasonCode::DispatchFailed)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM routine_event_queue WHERE queue_key='global-property-queue'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "failed"
+    );
+    assert_eq!(fs::read(project.join("tasks/Item.md")).unwrap(), page);
+    assert_eq!(
+        fs::read(startup.host.config_dir().join(ACCESS_STORE_FILE)).unwrap(),
+        access_bytes
+    );
+    assert_eq!(remote.refs().await, refs);
+    remote.assert_no_push();
+    startup.assert_no_ordinary_open().await;
+    assert!(!startup.lifecycle.has_pending_work());
+}

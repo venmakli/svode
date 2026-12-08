@@ -35,6 +35,10 @@ use crate::watcher::FileWatcher;
 mod startup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use startup::StartupGate;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use startup::{
+    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
+};
 
 const REINDEX_PARALLELISM: usize = 4;
 

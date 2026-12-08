@@ -196,6 +196,10 @@ struct RecoveryClaimFixture {
 
 impl RecoveryClaimFixture {
     async fn new() -> Self {
+        Self::new_with_anchor(false).await
+    }
+
+    async fn new_with_anchor(seed_anchor: bool) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::Builder::new()
@@ -218,6 +222,26 @@ impl RecoveryClaimFixture {
         }
         std::os::unix::fs::symlink(&project, &alias).unwrap();
         registry::add(&config, "unopened", alias.to_str().unwrap()).unwrap();
+        if seed_anchor {
+            // Seed the *existing* strict fresh fixture under a real previous
+            // elected owner. Drop that native endpoint while its owner clone
+            // retains election, so no unexpected socket/claim namespace is
+            // accepted by the strict test initializer.
+            let previous_host = Arc::new(RuntimeHost::open(&config).unwrap());
+            let LocalStart::Serve(previous_listener) =
+                local::start_or_connect(previous_host.clone())
+                    .await
+                    .unwrap()
+            else {
+                panic!("fresh fixture owner");
+            };
+            let previous_owner = previous_listener.owner().clone();
+            drop(previous_listener);
+            previous_owner
+                .initialize_fresh_routine_discovery_for_test(&previous_host)
+                .unwrap();
+            drop((previous_owner, previous_host));
+        }
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap()
         else {
@@ -463,4 +487,120 @@ async fn prepared_server_recovery_claim_refuses_ambiguity_foreign_owner_and_reta
     assert!(f.lifecycle.status().work.is_empty());
     f.assert_unopened(&f.project).await;
     f.assert_unopened(&f.replacement).await;
+}
+
+#[tokio::test]
+async fn complete_startup_actual_prepared_server_retains_claims_but_never_bootstraps_or_serves() {
+    use svode_runtime::project_runtime::StartupRecoveryState;
+
+    let f = RecoveryClaimFixture::new().await;
+    registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    assert!(!anchor.exists());
+    let other_host = RuntimeHost::open(&f.config).unwrap();
+    let foreign = LocalOwner::embedded(&other_host).unwrap();
+    let foreign_claim = foreign.claim_project(&f.replacement).unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Unknown);
+    assert_eq!(report.prior, None);
+    assert_eq!(report.projects.len(), 2);
+    assert!(
+        report
+            .projects
+            .iter()
+            .all(|project| project.state == StartupRecoveryState::Unknown)
+    );
+    assert!(f.placement.projects().owns_project(&f.project));
+    assert!(!f.placement.projects().owns_project(&f.replacement));
+    assert_eq!(
+        f.listener.owner().project_owner(&f.replacement).unwrap(),
+        Some(foreign.identity())
+    );
+    f.assert_unopened(&f.project).await;
+    f.assert_unopened(&f.replacement).await;
+    assert!(f.lifecycle.has_pending_work());
+    assert!(!f.lifecycle.stop_if_idle());
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert!(!anchor.exists());
+    drop((foreign_claim, foreign));
+
+    // A subsequent exact claim retention still cannot convert a missing
+    // startup anchor or missing registry into an empty installation.
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Unknown);
+    assert!(f.placement.projects().owns_project(&f.replacement));
+    fs::remove_file(registry::file(&f.config)).unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Unknown);
+    assert_eq!(report.prior, None);
+    assert!(!registry::file(&f.config).exists());
+    assert!(!anchor.exists());
+    f.assert_unopened(&f.project).await;
+    f.assert_unopened(&f.replacement).await;
+}
+
+#[tokio::test]
+async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verified_empty_installation()
+ {
+    use svode_core::routines::store_state::RoutineStoreState;
+    use svode_runtime::project_runtime::StartupRecoveryState;
+
+    for empty in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let owner = f.listener.owner();
+        if empty {
+            registry::remove(&f.config, "unopened").unwrap();
+        } else {
+            registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
+            // Seed actual existing local stores before the prepared driver;
+            // never initialize storage through that driver or an index open.
+            let previous = RoutineStoreState::new();
+            for root in [&f.project, &f.replacement] {
+                previous
+                    .get_or_create(&IndexKey::Root(root.clone()), root)
+                    .await
+                    .unwrap();
+            }
+            previous.close_all().await;
+        }
+        let anchor = f.config.join("routine-discovery-integrity-v1");
+        let anchor_bytes = fs::read(&anchor).unwrap();
+        let registry_bytes = fs::read(registry::file(&f.config)).unwrap();
+        let report = f.placement.recover_prepared_startup().await.unwrap();
+        assert_eq!(report.state, StartupRecoveryState::Clean);
+        assert_eq!(report.prior, Some(vec![]));
+        assert_eq!(report.projects.len(), if empty { 0 } else { 2 });
+        assert!(
+            report
+                .projects
+                .iter()
+                .all(|project| project.state == StartupRecoveryState::Clean)
+        );
+        for root in [&f.project, &f.replacement] {
+            assert_eq!(f.placement.projects().owns_project(root), !empty);
+            assert_eq!(
+                owner.project_owner(root).unwrap(),
+                (!empty).then(|| owner.identity())
+            );
+            assert!(!f.placement.serves(root));
+            assert!(!root.join(".svode/index.db").exists());
+            assert_eq!(database_path(root).exists(), !empty);
+        }
+        assert!(
+            f.placement
+                .projects()
+                .index()
+                .project_roots()
+                .await
+                .is_empty()
+        );
+        assert!(f.lifecycle.status().work.is_empty());
+        assert!(!f.lifecycle.has_pending_work());
+        assert_eq!(fs::read(anchor).unwrap(), anchor_bytes);
+        assert_eq!(fs::read(registry::file(&f.config)).unwrap(), registry_bytes);
+    }
 }

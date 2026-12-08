@@ -117,6 +117,9 @@ struct PriorRecoveryBoot<'a> {
     anchor: &'a RoutineDiscoveryCut,
     observation: LocalBootObservation,
     observe: &'a (dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    // Optional complete-driver diagnostic latch. Namespace/anchor failures
+    // are global unknown, unlike an individual old-owner or SQL refusal.
+    on_inventory_unknown: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl RoutineDiscoveryCut {
@@ -728,8 +731,10 @@ impl LocalOwner {
         namespace.recheck_continuity(anchor)
     }
 
-    #[cfg(test)]
-    pub(crate) fn initialize_fresh_routine_discovery_for_test(
+    /// Isolated fresh fixture only (including the server dev-dependency).
+    /// Not compiled into an ordinary production runtime.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn initialize_fresh_routine_discovery_for_test(
         &self,
         host: &RuntimeHost,
     ) -> Result<(), RoutineDiscoveryError> {
@@ -1355,14 +1360,44 @@ impl LocalOwner {
         // As for exact settled-row clearance, retain the same cache
         // generation and descriptor ownership transaction across the
         // atomic admission and any permitted marker removal.
-        let transaction = self.try_discovery_transaction(host)?;
-        let namespace = self.checked_discovery_namespace(host, &transaction)?;
-        let inventory = namespace.verify_continuity()?;
+        let inventory_error = |error| {
+            if let Some(notify) = prior_boot
+                .as_ref()
+                .and_then(|prior| prior.on_inventory_unknown)
+            {
+                notify();
+            }
+            error
+        };
+        let transaction = self
+            .try_discovery_transaction(host)
+            .map_err(inventory_error)?;
+        let namespace = self
+            .checked_discovery_namespace(host, &transaction)
+            .map_err(inventory_error)?;
+        let inventory = namespace.verify_continuity().map_err(inventory_error)?;
+        if let Some(prior) = &prior_boot
+            && prior.on_inventory_unknown.is_some()
+        {
+            // The complete driver selects each marker from a fresh exact
+            // snapshot, not just the anchor's durable file incarnation.
+            // Reprove that set inside the same namespace transaction before
+            // any row write; the subsequent checked effect owns its update.
+            prior
+                .anchor
+                .0
+                .same_as(&inventory.anchor)
+                .map_err(inventory_error)?;
+        }
         // The same native ownership transaction is already held. Calling
         // LocalOwner::instance_alive here would reacquire it and deadlock.
         let recheck_prior_owner = || -> Result<(), RoutineDiscoveryError> {
             if let Some(prior) = &prior_boot {
-                prior.anchor.0.same_incarnation(&inventory.anchor)?;
+                prior
+                    .anchor
+                    .0
+                    .same_incarnation(&inventory.anchor)
+                    .map_err(inventory_error)?;
                 if instance_alive_locked(&namespace.dir, binding.runtime.instance_id)? {
                     return Err(RoutineBootRecoveryError::OldOwnerLive.into());
                 }
@@ -1375,11 +1410,14 @@ impl LocalOwner {
         recheck()?;
         recheck_prior_owner()?;
         let name = marker_name(binding.intent_id);
-        let (current, observed) = namespace.read(&name, false)?;
+        let (current, observed) = namespace.read(&name, false).map_err(inventory_error)?;
         if current != marker.0 {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(inventory_error(RoutineDiscoveryError::Unverified));
         }
-        let snapshot = observed.metadata()?;
+        let snapshot = observed
+            .metadata()
+            .map_err(RoutineDiscoveryError::from)
+            .map_err(inventory_error)?;
         let check = || {
             let check = || -> Result<(), RoutineDiscoveryError> {
                 self.recheck_verified_discovery_namespace(
@@ -1387,12 +1425,21 @@ impl LocalOwner {
                     &transaction,
                     &namespace,
                     &inventory.anchor,
-                )?;
+                )
+                .map_err(inventory_error)?;
                 recheck()?;
                 recheck_prior_owner()?;
-                let (actual, file) = namespace.read(&name, false)?;
-                if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
-                    return Err(RoutineDiscoveryError::Unverified);
+                let (actual, file) = namespace.read(&name, false).map_err(inventory_error)?;
+                if actual != current
+                    || !same_snapshot(
+                        &snapshot,
+                        &file
+                            .metadata()
+                            .map_err(RoutineDiscoveryError::from)
+                            .map_err(inventory_error)?,
+                    )
+                {
+                    return Err(inventory_error(RoutineDiscoveryError::Unverified));
                 }
                 Ok(())
             };
@@ -1410,34 +1457,41 @@ impl LocalOwner {
             &transaction,
             &namespace,
             &inventory.anchor,
-        )?;
+        )
+        .map_err(inventory_error)?;
         if clear {
-            let after_anchor = namespace.unlink_observed(
-                &inventory.anchor,
-                &name,
-                &current,
-                &observed,
-                &snapshot,
-            )?;
+            let after_anchor = namespace
+                .unlink_observed(&inventory.anchor, &name, &current, &observed, &snapshot)
+                .map_err(inventory_error)?;
             recheck()?;
             self.recheck_verified_discovery_namespace(
                 host,
                 &transaction,
                 &namespace,
                 &after_anchor,
-            )?;
+            )
+            .map_err(inventory_error)?;
             return Ok((result, true));
         }
-        let (after, after_file) = namespace.read(&name, false)?;
-        if after != current || !same_snapshot(&snapshot, &after_file.metadata()?) {
-            return Err(RoutineDiscoveryError::Unverified);
+        let (after, after_file) = namespace.read(&name, false).map_err(inventory_error)?;
+        if after != current
+            || !same_snapshot(
+                &snapshot,
+                &after_file
+                    .metadata()
+                    .map_err(RoutineDiscoveryError::from)
+                    .map_err(inventory_error)?,
+            )
+        {
+            return Err(inventory_error(RoutineDiscoveryError::Unverified));
         }
         self.recheck_verified_discovery_namespace(
             host,
             &transaction,
             &namespace,
             &inventory.anchor,
-        )?;
+        )
+        .map_err(inventory_error)?;
         Ok((result, false))
     }
 
@@ -1500,6 +1554,7 @@ impl LocalOwner {
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
         remote: Option<(&RepositoryAccessState, &GitCli)>,
         current_startup: impl Fn() -> bool + Sync,
+        on_inventory_unknown: Option<&(dyn Fn() + Sync)>,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         if marker.action() != RoutineActionType::RunAgent
             || marker.runtime().instance_id == host.identity().instance_id
@@ -1519,6 +1574,7 @@ impl LocalOwner {
                     anchor,
                     observation,
                     observe: observe_boot,
+                    on_inventory_unknown,
                 }),
                 current_startup,
                 async |verified, check| {
@@ -1585,6 +1641,7 @@ impl LocalOwner {
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
         remote: Option<(&RepositoryAccessState, &GitCli)>,
         current_startup: impl Fn() -> bool + Sync,
+        on_inventory_unknown: Option<&(dyn Fn() + Sync)>,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         if marker.action() != RoutineActionType::UpdateProperties
             || marker.property_owner_boot_witness().is_none()
@@ -1604,6 +1661,7 @@ impl LocalOwner {
                     anchor,
                     observation,
                     observe: observe_boot,
+                    on_inventory_unknown,
                 }),
                 current_startup,
                 async |verified, check| {

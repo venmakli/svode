@@ -698,6 +698,15 @@ async fn admit_marker_property(
     intent: &RoutineDiscoveryIntent,
     id: &str,
 ) -> RoutineDiscoveryMarker {
+    admit_marker_property_with_boot(f, intent, id, None).await
+}
+
+async fn admit_marker_property_with_boot(
+    f: &Fixture,
+    intent: &RoutineDiscoveryIntent,
+    id: &str,
+    prior: Option<LocalBootObservation>,
+) -> RoutineDiscoveryMarker {
     let mut admission = f.admission(false, false);
     admission.owner.kind = RoutineOwnerKind::Collection;
     admission.owner.owner_path = "tasks".into();
@@ -705,6 +714,29 @@ async fn admit_marker_property(
         event: CollectionEvent::ItemCreated,
         entry_path: "tasks/Item.md".into(),
     };
+    if let Some(prior) = prior {
+        let (_, physical) = resolve_registered_routine_source(
+            &f.host,
+            &f.owner,
+            &f.lease,
+            &admission.project_id,
+            admission.runtime.machine_id,
+            &admission.owner,
+        )
+        .unwrap();
+        admission.property_owner_boot_witness = Some(Box::new(
+            PropertyOwnerBootWitness::new(
+                &admission,
+                "routine",
+                id,
+                intent.id(),
+                f.host.identity().owner(),
+                physical,
+                prior,
+            )
+            .unwrap(),
+        ));
+    }
     let definition = RoutineDefinition {
         name: Some("Property".into()),
         description: None,
@@ -2458,3 +2490,6 @@ async fn startup_property_recovery_unbound_old_marker_never_promoted() {
     assert_eq!(fs::read(path).unwrap(), bytes);
     startup.assert_fenced().await;
 }
+
+#[path = "routine_complete_startup_tests.rs"]
+mod complete_startup;

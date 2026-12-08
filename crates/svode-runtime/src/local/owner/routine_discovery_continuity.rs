@@ -380,7 +380,7 @@ impl Namespace {
         self.publish_anchor(expected_anchor, entries)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn initialize_fresh(&self) -> Result<AnchorObservation, RoutineDiscoveryError> {
         // The only initializer is confined to an explicit isolated fresh
         // fixture. In addition to that authorization, never adopt a prior

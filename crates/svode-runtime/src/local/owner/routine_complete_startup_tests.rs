@@ -1,0 +1,717 @@
+use super::*;
+use crate::lifecycle::*;
+use crate::project_runtime::{StartupRecoveryReport, StartupRecoveryState};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) struct GlobalFixture {
+    _root: tempfile::TempDir,
+    pub(super) host: Arc<RuntimeHost>,
+    pub(super) owner: LocalOwner,
+    pub(super) runtime: ProjectRuntime,
+    pub(super) lifecycle: Lifecycle,
+}
+
+impl GlobalFixture {
+    pub(super) async fn restart(f: Fixture) -> Self {
+        Self::restart_with(f, |_| ()).await.0
+    }
+
+    async fn restart_with<T>(f: Fixture, after_close: impl FnOnce(&RuntimeHost) -> T) -> (Self, T) {
+        let Fixture {
+            root,
+            config,
+            host,
+            owner,
+            lease,
+            runtime,
+            ..
+        } = f;
+        runtime.close_all(&NoEffects).await;
+        drop((runtime, lease, owner));
+        let retained = after_close(&host);
+        drop(host);
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let (runtime, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+            host.clone(),
+            owner.clone(),
+            Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            },
+        )
+        .unwrap();
+        assert!(runtime.index().project_roots().await.is_empty());
+        (
+            Self {
+                _root: root,
+                host,
+                owner,
+                runtime,
+                lifecycle,
+            },
+            retained,
+        )
+    }
+
+    fn work(&self, id: &str) -> Work {
+        Work::Operation {
+            operation: "fixture".into(),
+            address: crate::channel::RequestAddress::Project {
+                project: self.host.local_project_address(id.to_owned()),
+            },
+        }
+    }
+
+    pub(super) async fn inspect(&self, project: &Path) -> SqlitePool {
+        SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database_path(project))
+                .create_if_missing(false),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn assert_no_ordinary_open(&self) {
+        assert!(self.runtime.index().project_roots().await.is_empty());
+        assert!(self.lifecycle.status().work.is_empty());
+    }
+}
+
+fn state(report: &StartupRecoveryReport, id: &str) -> StartupRecoveryState {
+    report
+        .projects
+        .iter()
+        .find(|project| project.address.project_id == id)
+        .unwrap()
+        .state
+}
+
+fn relabel(f: &mut Fixture, id: &str) {
+    registry::remove(&f.config, &f.project_id).unwrap();
+    registry::add(&f.config, id, f.project.to_str().unwrap()).unwrap();
+    f.project_id = id.to_owned();
+}
+
+async fn add_clean(f: &Fixture, id: &str) -> PathBuf {
+    let project = f.project.with_file_name(id);
+    fs::create_dir_all(project.join(".svode")).unwrap();
+    fs::write(project.join(".svode/config.json"), r#"{"name":"Clean"}"#).unwrap();
+    registry::add(&f.config, id, project.to_str().unwrap()).unwrap();
+    let claim = f.owner.claim_project(&project).unwrap();
+    f.runtime
+        .open_claimed_project(&NoEffects, &project, claim)
+        .await
+        .unwrap();
+    f.runtime.await_index_tasks().await;
+    f.runtime
+        .routines()
+        .prepare_verified_initial(&IndexKey::Root(project.clone()), &project)
+        .await
+        .unwrap();
+    project
+}
+
+fn remove_indexes(projects: &[&Path]) {
+    for project in projects {
+        let index = project.join(".svode/index.db");
+        if index.exists() {
+            fs::remove_file(index).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_mixed_admitted_and_unopened_clean_sources_publish_only_after_readback()
+ {
+    let mut f = Fixture::new().await;
+    relabel(&mut f, "mixed");
+    let clean_before = add_clean(&f, "a-clean").await;
+    let clean_after = add_clean(&f, "z-clean").await;
+    let project = f.project.clone();
+    let child = project.join("child");
+    let key = IndexKey::Root(project.clone());
+    let generation = f
+        .runtime
+        .routines()
+        .observe_verified_incarnation(&key, &project)
+        .await
+        .unwrap();
+    let prior = observe_local_boot_session(&f.host).unwrap();
+    let acp = RoutineDiscoveryIntent::generate();
+    let property = RoutineDiscoveryIntent::generate();
+    admit_marker_acp_with_state(&f, &acp, "acp", false, true, true, prior).await;
+    admit_marker_property_with_boot(&f, &property, "property", Some(prior)).await;
+    let original_acp = read_run_by_id(&f.root_pool().await, "acp")
+        .await
+        .unwrap()
+        .unwrap();
+    let paths = [f.path(&acp), f.path(&property)];
+    let (startup, ()) = GlobalFixture::restart_with(f, |_| {
+        remove_indexes(&[&project, &child, &clean_before, &clean_after]);
+    })
+    .await;
+    for dir in [&project, &clean_before, &clean_after] {
+        assert!(!startup.runtime.owns_project(dir));
+    }
+    let changed = fixture_boot(startup.host.identity().machine.id);
+    let report = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            // The first unrelated source is already observed clean internally,
+            // but no project becomes admissible until the complete readback.
+            assert!(startup.lifecycle.admit(startup.work("a-clean")).is_err());
+            Ok(changed)
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    assert_eq!(report.prior, Some(vec![]));
+    assert_eq!(report.projects.len(), 3);
+    for id in ["a-clean", "mixed", "z-clean"] {
+        assert_eq!(state(&report, id), StartupRecoveryState::Clean);
+        drop(startup.lifecycle.admit(startup.work(id)).unwrap());
+    }
+    assert!(paths.iter().all(|path| !path.exists()));
+    startup.assert_no_ordinary_open().await;
+    for dir in [&project, &child, &clean_before, &clean_after] {
+        assert!(!dir.join(".svode/index.db").exists());
+    }
+    assert!(!startup.lifecycle.has_pending_work());
+    let pool = startup.inspect(&project).await;
+    let mut recovered_acp = read_run_by_id(&pool, "acp").await.unwrap().unwrap();
+    assert!(recovered_acp.scope_cessation_at.is_some());
+    recovered_acp.scope_cessation_at = original_acp.scope_cessation_at.clone();
+    assert_eq!(recovered_acp, original_acp);
+    let recovered = read_run_by_id(&pool, "property").await.unwrap().unwrap();
+    assert_eq!(
+        recovered.terminal_status,
+        Some(RoutineRunTerminalStatus::Failed)
+    );
+    assert_eq!(
+        recovered.reason_code,
+        Some(RoutineRunReasonCode::DispatchFailed)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM routine_event_queue WHERE queue_key='property'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "failed"
+    );
+    drop(pool);
+    // Subsequent ordinary open consumes this exact retained claim and
+    // verified existing store, not a new owner or a startup writer.
+    let claim = startup.owner.claim_project(&project).unwrap();
+    assert!(startup.runtime.owns_project_lease(&project, &claim));
+    startup
+        .runtime
+        .open_claimed_project(&NoEffects, &project, claim.clone())
+        .await
+        .unwrap();
+    assert!(startup.runtime.owns_project_lease(&project, &claim));
+    assert!(
+        startup
+            .runtime
+            .routines()
+            .observe_verified_incarnation(&key, &project)
+            .await
+            .unwrap()
+            == generation
+    );
+
+    // A completed driver may be observed again, but cannot attempt the
+    // already-clean project's previous recovery writer.
+    let again = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            panic!("clean project recovery replay")
+        })
+        .await
+        .unwrap();
+    assert_eq!(again.state, StartupRecoveryState::Clean);
+}
+
+#[tokio::test]
+async fn complete_startup_native_retained_same_boot_and_unbound_marker_do_not_preempt_other_recovery()
+ {
+    for unbound in [false, true] {
+        let mut f = Fixture::new().await;
+        relabel(&mut f, "mixed");
+        let clean = add_clean(&f, "clean").await;
+        let project = f.project.clone();
+        let current = observe_local_boot_session(&f.host).unwrap();
+        let mut intents = [
+            RoutineDiscoveryIntent::generate(),
+            RoutineDiscoveryIntent::generate(),
+        ];
+        intents.sort_by_key(|intent| intent.id());
+        let blocked = &intents[0];
+        let eligible = &intents[1];
+        let (blocked_run, eligible_run) = if unbound {
+            admit_marker_property(&f, blocked, "unbound").await;
+            admit_marker_acp_with_state(
+                &f,
+                eligible,
+                "eligible",
+                false,
+                true,
+                false,
+                fixture_boot(f.host.identity().machine.id),
+            )
+            .await;
+            ("unbound", "eligible")
+        } else {
+            // A property witness must be produced on the actual current
+            // boot. The ACP historical fixture supplies a distinct old
+            // boot without pretending the live property producer did.
+            admit_marker_property_with_boot(&f, blocked, "same-boot", Some(current)).await;
+            admit_marker_acp_with_state(
+                &f,
+                eligible,
+                "eligible",
+                false,
+                true,
+                false,
+                fixture_boot(f.host.identity().machine.id),
+            )
+            .await;
+            ("same-boot", "eligible")
+        };
+        let before = read_run_by_id(&f.root_pool().await, blocked_run)
+            .await
+            .unwrap()
+            .unwrap();
+        let blocked_path = f.path(blocked);
+        let eligible_path = f.path(eligible);
+        let bytes = fs::read(&blocked_path).unwrap();
+        let startup = GlobalFixture::restart(f).await;
+        let report = startup
+            .runtime
+            .recover_complete_startup(&RepositoryAccessState::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(report.state, StartupRecoveryState::Blocked);
+        assert_eq!(state(&report, "mixed"), StartupRecoveryState::Blocked);
+        assert_eq!(state(&report, "clean"), StartupRecoveryState::Clean);
+        let prior = report.prior.unwrap();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].intent_id, blocked.id());
+        assert_eq!(
+            prior[0].affected_projects,
+            vec![startup.host.local_project_address("mixed".into())]
+        );
+        assert_eq!(fs::read(&blocked_path).unwrap(), bytes);
+        assert!(!eligible_path.exists());
+        assert_eq!(
+            read_run_by_id(&startup.inspect(&project).await, blocked_run)
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert!(
+            read_run_by_id(&startup.inspect(&project).await, eligible_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_some()
+        );
+        assert!(startup.lifecycle.admit(startup.work("mixed")).is_err());
+        drop(startup.lifecycle.admit(startup.work("clean")).unwrap());
+        assert!(startup.runtime.owns_project(&clean));
+        assert!(startup.lifecycle.has_pending_work());
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_known_orphan_logical_retarget_and_physical_reregistration_are_scoped()
+ {
+    for mode in ["orphan", "logical", "physical", "removed-space"] {
+        let mut f = Fixture::new().await;
+        relabel(&mut f, "prior");
+        let replacement = add_clean(&f, "unrelated").await;
+        let child = mode == "removed-space";
+        let intent = RoutineDiscoveryIntent::generate();
+        admit_marker_acp_with_state(
+            &f,
+            &intent,
+            "old",
+            child,
+            true,
+            true,
+            fixture_boot(f.host.identity().machine.id),
+        )
+        .await;
+        let marker_path = f.path(&intent);
+        let bytes = fs::read(&marker_path).unwrap();
+        let old = f.project.clone();
+        match mode {
+            "orphan" => registry::remove(&f.config, "prior").unwrap(),
+            "logical" => {
+                registry::remove(&f.config, "prior").unwrap();
+                registry::remove(&f.config, "unrelated").unwrap();
+                registry::add(&f.config, "prior", replacement.to_str().unwrap()).unwrap();
+            }
+            "physical" => {
+                registry::remove(&f.config, "prior").unwrap();
+                registry::add(&f.config, "renamed", old.to_str().unwrap()).unwrap();
+            }
+            _ => fs::write(old.join(".svode/config.json"), r#"{"name":"Removed"}"#).unwrap(),
+        };
+        let startup = GlobalFixture::restart(f).await;
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| {
+                panic!("retarget/orphan cannot select prior writer")
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.state, StartupRecoveryState::Blocked);
+        let prior = report.prior.as_ref().unwrap();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].intent_id, intent.id());
+        let affected = match mode {
+            "orphan" => None,
+            "physical" => Some("renamed"),
+            _ => Some("prior"),
+        };
+        assert_eq!(
+            prior[0].affected_projects,
+            affected
+                .map(|id| startup.host.local_project_address(id.into()))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        if let Some(id) = affected {
+            assert_eq!(state(&report, id), StartupRecoveryState::Blocked);
+            assert!(startup.lifecycle.admit(startup.work(id)).is_err());
+        }
+        if mode != "logical" {
+            assert_eq!(state(&report, "unrelated"), StartupRecoveryState::Clean);
+            drop(startup.lifecycle.admit(startup.work("unrelated")).unwrap());
+        }
+        assert!(startup.lifecycle.has_pending_work()); // orphan is global Stop fence
+        assert_eq!(fs::read(marker_path).unwrap(), bytes);
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_foreign_claim_missing_or_corrupt_store_never_become_clean() {
+    for mode in ["foreign", "missing", "corrupt"] {
+        let mut f = Fixture::new().await;
+        relabel(&mut f, "uncertain");
+        let clean = add_clean(&f, "clean").await;
+        let root = f.project.clone();
+        let child_db = database_path(&root.join("child"));
+        let (startup, foreign) = GlobalFixture::restart_with(f, |old| match mode {
+            "foreign" => {
+                let owner = LocalOwner::embedded(old).unwrap();
+                let claim = owner.claim_project(&root).unwrap();
+                Some((owner, claim))
+            }
+            "missing" => {
+                fs::remove_file(&child_db).unwrap();
+                None
+            }
+            _ => {
+                fs::write(&child_db, b"not sqlite").unwrap();
+                None
+            }
+        })
+        .await;
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+            .await
+            .unwrap();
+        assert_eq!(
+            report.state,
+            if mode == "foreign" {
+                StartupRecoveryState::Blocked
+            } else {
+                StartupRecoveryState::Unknown
+            }
+        );
+        assert_eq!(report.prior, Some(vec![]));
+        assert_eq!(state(&report, "clean"), StartupRecoveryState::Clean);
+        assert_ne!(state(&report, "uncertain"), StartupRecoveryState::Clean);
+        assert!(startup.lifecycle.admit(startup.work("uncertain")).is_err());
+        drop(startup.lifecycle.admit(startup.work("clean")).unwrap());
+        assert!(startup.runtime.owns_project(&clean));
+        assert_eq!(startup.runtime.owns_project(&root), mode != "foreign");
+        if mode == "foreign" {
+            assert!(
+                startup
+                    .runtime
+                    .routines()
+                    .open_keys_for_project(&root)
+                    .await
+                    .is_empty()
+            );
+        } else if mode == "missing" {
+            assert!(!child_db.exists());
+        } else {
+            assert_eq!(fs::read(&child_db).unwrap(), b"not sqlite");
+        }
+        startup.assert_no_ordinary_open().await;
+        assert!(startup.lifecycle.has_pending_work());
+        drop(foreign);
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_global_unknown_after_earlier_clean_is_never_downgraded() {
+    for loss in ["anchor", "registry", "earlier-clean-store"] {
+        let mut f = Fixture::new().await;
+        relabel(&mut f, "b-recovery");
+        let early = add_clean(&f, "a-clean").await;
+        let late = add_clean(&f, "z-late").await;
+        let project = f.project.clone();
+        let intent = RoutineDiscoveryIntent::generate();
+        admit_marker_acp_with_state(
+            &f,
+            &intent,
+            "old",
+            false,
+            true,
+            false,
+            fixture_boot(f.host.identity().machine.id),
+        )
+        .await;
+        let marker = f.path(&intent);
+        let before = read_run_by_id(&f.root_pool().await, "old")
+            .await
+            .unwrap()
+            .unwrap();
+        let startup = GlobalFixture::restart(f).await;
+        let changed = fixture_boot(startup.host.identity().machine.id);
+        let changed_once = AtomicBool::new(false);
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| {
+                if !changed_once.swap(true, Ordering::SeqCst) {
+                    match loss {
+                        "anchor" => {
+                            fs::remove_file(integrity_anchor(startup.host.config_dir())).unwrap()
+                        }
+                        "registry" => {
+                            fs::remove_file(registry::file(startup.host.config_dir())).unwrap()
+                        }
+                        _ => {
+                            let db = database_path(&early);
+                            let original = db.with_extension("parked");
+                            fs::rename(&db, &original).unwrap();
+                            fs::copy(&original, &db).unwrap();
+                        }
+                    }
+                }
+                Ok(changed)
+            })
+            .await
+            .unwrap();
+        assert!(changed_once.load(Ordering::SeqCst));
+        assert_eq!(report.state, StartupRecoveryState::Unknown);
+        assert_eq!(report.prior, None);
+        for id in ["a-clean", "b-recovery", "z-late"] {
+            assert_eq!(state(&report, id), StartupRecoveryState::Unknown);
+            assert!(startup.lifecycle.admit(startup.work(id)).is_err());
+        }
+        assert!(
+            startup
+                .runtime
+                .routines()
+                .open_keys_for_project(&late)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            read_run_by_id(&startup.inspect(&project).await, "old")
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert!(marker.exists());
+        assert!(startup.lifecycle.has_pending_work());
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_verified_empty_is_not_missing_or_unknown_installation() {
+    for mode in [
+        "empty",
+        "missing-registry",
+        "unknown-anchor",
+        "alias",
+        "missing-root",
+    ] {
+        let f = Fixture::new().await;
+        let original = f.project.clone();
+        let config = f.config.clone();
+        let id = f.project_id.clone();
+        if matches!(mode, "empty" | "missing-registry" | "unknown-anchor") {
+            registry::remove(&config, &id).unwrap();
+        } else if mode == "alias" {
+            registry::add(&config, "alias", original.to_str().unwrap()).unwrap();
+        } else {
+            registry::add(
+                &config,
+                "missing",
+                original.with_file_name("unavailable").to_str().unwrap(),
+            )
+            .unwrap();
+        }
+        let (startup, ()) = GlobalFixture::restart_with(f, |_| {
+            if mode == "missing-registry" {
+                fs::remove_file(registry::file(&config)).unwrap();
+            } else if mode == "unknown-anchor" {
+                fs::remove_file(integrity_anchor(&config)).unwrap();
+            }
+        })
+        .await;
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+            .await
+            .unwrap();
+        if mode == "empty" {
+            assert_eq!(report.state, StartupRecoveryState::Clean);
+            assert_eq!(report.prior, Some(vec![]));
+            assert!(report.projects.is_empty());
+            assert!(!startup.lifecycle.has_pending_work());
+            assert!(startup.lifecycle.stop_if_idle());
+        } else {
+            assert_eq!(report.state, StartupRecoveryState::Unknown);
+            assert_eq!(report.prior, None);
+            assert!(startup.lifecycle.has_pending_work());
+            assert!(!startup.lifecycle.stop_if_idle());
+        }
+        // Missing/aliased registry cannot authorize arbitrary reads; a
+        // known available root may still be retained without opening it.
+        assert_eq!(
+            startup.runtime.owns_project(&original),
+            mode == "missing-root"
+        );
+        assert!(
+            startup
+                .runtime
+                .routines()
+                .open_keys_for_project(&original)
+                .await
+                .is_empty()
+        );
+        assert_eq!(registry::file(&config).exists(), mode != "missing-registry");
+        assert_eq!(integrity_anchor(&config).exists(), mode != "unknown-anchor");
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_native_matching_anchor_with_unexpected_prior_loss_fences_before_row_and_retry()
+ {
+    let f = Fixture::new().await;
+    let project = f.project.clone();
+    let mut intents = [
+        RoutineDiscoveryIntent::generate(),
+        RoutineDiscoveryIntent::generate(),
+    ];
+    intents.sort_by_key(|intent| intent.id());
+    let eligible = &intents[0];
+    let other = &intents[1];
+    admit_marker_acp_with_state(
+        &f,
+        eligible,
+        "selected",
+        false,
+        true,
+        false,
+        fixture_boot(f.host.identity().machine.id),
+    )
+    .await;
+    admit_marker_property(&f, other, "other").await;
+    let before = read_run_by_id(&f.root_pool().await, "selected")
+        .await
+        .unwrap()
+        .unwrap();
+    let selected_path = f.path(eligible);
+    let startup = GlobalFixture::restart(f).await;
+    let changed = fixture_boot(startup.host.identity().machine.id);
+    let changed_once = AtomicBool::new(false);
+    let report = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            if !changed_once.swap(true, Ordering::SeqCst) {
+                // Fault injection in this isolated namespace: emulate an
+                // unexpected matching anchor/marker update outside the driver's
+                // exact selected recovery. Keep the real native transaction and
+                // same anchor incarnation so mere continuity isn't enough.
+                let transaction = startup.owner.discovery_transaction(&startup.host).unwrap();
+                let namespace = startup
+                    .owner
+                    .checked_discovery_namespace(&startup.host, &transaction)
+                    .unwrap();
+                let inventory = namespace.verify_continuity().unwrap();
+                let name = marker_name(other.id());
+                let (record, observed) = namespace.read(&name, false).unwrap();
+                let snapshot = observed.metadata().unwrap();
+                namespace
+                    .unlink_observed(&inventory.anchor, &name, &record, &observed, &snapshot)
+                    .unwrap();
+            }
+            Ok(changed)
+        })
+        .await
+        .unwrap();
+    assert!(changed_once.load(Ordering::SeqCst));
+    assert_eq!(report.state, StartupRecoveryState::Unknown);
+    assert_eq!(report.prior, None);
+    assert!(selected_path.exists());
+    assert_eq!(
+        startup
+            .owner
+            .routine_discovery_inventory(&startup.host)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_run_by_id(&startup.inspect(&project).await, "selected")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert!(startup.lifecycle.has_pending_work());
+    // The newly matching set cannot silently replace the retained original
+    // cut on a retry, even with a positive boot observation.
+    let retry = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            panic!("unexpected prior loss is not a recovery cut")
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry.state, StartupRecoveryState::Unknown);
+    assert_eq!(retry.prior, None);
+    assert!(selected_path.exists());
+    assert_eq!(
+        read_run_by_id(&startup.inspect(&project).await, "selected")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    startup.assert_no_ordinary_open().await;
+}

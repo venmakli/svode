@@ -93,6 +93,28 @@ impl ProjectPlacement {
         Ok((placement, lifecycle))
     }
 
+    /// Explicit prepared startup only. Reuse this installation's elected
+    /// project owner and existing Git/access state; ordinary serve remains
+    /// unchanged, and an unavailable Git cannot prove a remote claim lost.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared startup driver; not selected by serve")
+    )]
+    pub(super) async fn recover_prepared_startup(
+        &self,
+    ) -> Result<
+        svode_runtime::project_runtime::StartupRecoveryReport,
+        svode_runtime::local::RoutineDiscoveryError,
+    > {
+        self.projects()
+            .recover_complete_startup(
+                &self.0.repositories.access,
+                self.0.repositories.cli.cli().ok(),
+            )
+            .await
+    }
+
     fn compose(
         identity: Arc<RuntimeHost>,
         data: &Path,

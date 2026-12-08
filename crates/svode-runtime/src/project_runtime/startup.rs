@@ -12,6 +12,7 @@ use svode_core::project::registry;
 use svode_core::routines::RoutineStoreError;
 use svode_core::routines::boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding};
 use svode_core::routines::model::{RoutineActionType, RoutineOwnerDescriptor, RoutineOwnerKind};
+use svode_core::routines::operational::RoutineRunChangeResult;
 use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
@@ -28,6 +29,11 @@ use crate::routine_execution::boot_witness::{
 };
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
+
+mod driver;
+pub use driver::{
+    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Registration {
@@ -155,10 +161,7 @@ impl StartupGate {
         skip_unavailable: bool,
     ) -> Result<Vec<Registration>, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
-        if !registry::file(self.host.config_dir()).is_file() {
-            return Err(unverified());
-        }
-        let registry = self.host.projects().map_err(|_| unverified())?;
+        let registry = registry::read_existing(self.host.config_dir()).map_err(|_| unverified())?;
         let mut ids = HashSet::new();
         let mut roots = HashSet::new();
         let mut physical = HashSet::new();
@@ -302,8 +305,17 @@ impl StartupGate {
         address: &ProjectAddress,
         registration: Registration,
     ) -> Result<(), RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
         let _scan = self.scan.lock().await;
+        self.retain_registered_claim_locked(address, registration)
+            .await
+    }
+
+    async fn retain_registered_claim_locked(
+        &self,
+        address: &ProjectAddress,
+        registration: Registration,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
         if self.registration_for_recovery_claim(address)? != registration {
             return Err(unverified());
         }
@@ -677,36 +689,17 @@ impl StartupGate {
             {
                 continue;
             }
-            match action {
-                RoutineActionType::RunAgent => {
-                    self.owner
-                        .recover_prior_marked_acp_after_boot(
-                            &self.host,
-                            &lease,
-                            runtime,
-                            &marker,
-                            &anchor,
-                            observe_boot,
-                            remote,
-                            current_startup,
-                        )
-                        .await?;
-                }
-                RoutineActionType::UpdateProperties => {
-                    self.owner
-                        .recover_prior_marked_property_after_boot(
-                            &self.host,
-                            &lease,
-                            runtime,
-                            &marker,
-                            &anchor,
-                            observe_boot,
-                            remote,
-                            current_startup,
-                        )
-                        .await?;
-                }
-            }
+            self.recover_prior_marker(
+                runtime,
+                &lease,
+                &marker,
+                &anchor,
+                observe_boot,
+                remote,
+                current_startup,
+                None,
+            )
+            .await?;
         }
         // Recovery/clearance alone is not a clean startup credential.
         // Re-read every applicable current verified store and the complete
@@ -715,6 +708,53 @@ impl StartupGate {
             return Err(unverified());
         }
         self.observe_initial(address, runtime.routines()).await
+    }
+
+    /// Both the single-action path and complete prepared driver invoke the
+    /// exact same native marker owner and operational writer.
+    async fn recover_prior_marker(
+        &self,
+        runtime: &ProjectRuntime,
+        lease: &ProjectLease,
+        marker: &RoutineDiscoveryMarker,
+        anchor: &RoutineDiscoveryCut,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
+        current_startup: impl Fn() -> bool + Sync,
+        on_inventory_unknown: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        match marker.action() {
+            RoutineActionType::RunAgent => {
+                self.owner
+                    .recover_prior_marked_acp_after_boot(
+                        &self.host,
+                        lease,
+                        runtime,
+                        marker,
+                        anchor,
+                        observe_boot,
+                        remote,
+                        current_startup,
+                        on_inventory_unknown,
+                    )
+                    .await
+            }
+            RoutineActionType::UpdateProperties => {
+                self.owner
+                    .recover_prior_marked_property_after_boot(
+                        &self.host,
+                        lease,
+                        runtime,
+                        marker,
+                        anchor,
+                        observe_boot,
+                        remote,
+                        current_startup,
+                        on_inventory_unknown,
+                    )
+                    .await
+            }
+        }
     }
 
     async fn observe_initial(
@@ -731,7 +771,47 @@ impl StartupGate {
             .ok_or_else(unverified)?;
         let lease = self.recovery_claim(&registration).ok_or_else(unverified)?;
         let target = self.target(address, &registrations, &lease)?;
-        let before = Arc::new(self.owner.begin_routine_discovery_cut(&self.host)?);
+        let claim = lease.observe_generation();
+        self.observe_exact_source(
+            address,
+            routines,
+            &registrations,
+            &lease,
+            &target,
+            claim,
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn observe_exact_source(
+        &self,
+        address: &ProjectAddress,
+        routines: &RoutineStoreState,
+        registrations: &[Registration],
+        lease: &ProjectLease,
+        target: &Target,
+        claim: crate::local::ProjectLeaseWitness,
+        complete_cut: Option<(&RoutineDiscoveryCut, &(dyn Fn() + Sync))>,
+        permit_clean: bool,
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let registration = &target.registration;
+        let inventory_error = |error| {
+            if let Some((_, notify)) = complete_cut {
+                notify();
+            }
+            error
+        };
+        let before = Arc::new(
+            self.owner
+                .begin_routine_discovery_cut(&self.host)
+                .map_err(inventory_error)?,
+        );
+        if let Some((cut, _)) = complete_cut {
+            cut.same_incarnation(&before).map_err(inventory_error)?;
+        }
         // Hold every current verified store under the existing per-key lock
         // through the complete source/marker recheck and gate publication.
         let mut stores = Vec::with_capacity(target.stores.len());
@@ -743,15 +823,19 @@ impl StartupGate {
             blocked |= store.has_recovery_blockers().await?;
             stores.push(store);
         }
-        let claim = lease.observe_generation();
         // Marker write and startup publication use the same actual namespace
         // transaction. No row is settled, no marker is removed.
-        self.owner
+        let mut entered = false;
+        let result = self
+            .owner
             .finish_routine_discovery_cut(&self.host, &before, |after| {
-                if self.registrations()? != registrations
-                    || self.target(address, &registrations, &lease)? != target
+                entered = true;
+                if self.registrations().map_err(inventory_error)? != registrations {
+                    return Err(inventory_error(unverified()));
+                }
+                if self.target(address, registrations, lease)? != *target
                     || !self
-                        .recovery_claim(&registration)
+                        .recovery_claim(registration)
                         .is_some_and(|current| current.matches_generation(&claim))
                 {
                     return Err(unverified());
@@ -759,21 +843,33 @@ impl StartupGate {
                 for store in &stores {
                     store.recheck_incarnation()?;
                 }
+                if complete_cut.is_some() {
+                    self.verify_complete_sources(registrations)
+                        .map_err(inventory_error)?;
+                }
                 let mut inventory = self.inventory.lock().unwrap();
                 if let Some(anchor) = &inventory.anchor {
-                    anchor.same_incarnation(&before)?;
+                    anchor.same_incarnation(&before).map_err(inventory_error)?;
                 }
                 let prior: Vec<_> = after
                     .into_iter()
-                    .filter(|marker| self.is_prior(marker, &registrations, &inventory))
+                    .filter(|marker| self.is_prior(marker, registrations, &inventory))
                     .collect();
-                let clean = !blocked
+                if complete_cut.is_some() && prior != inventory.prior {
+                    return Err(inventory_error(unverified()));
+                }
+                let clean = permit_clean
+                    && !blocked
                     && !prior
                         .iter()
-                        .any(|marker| Self::matches_prior(marker, &registration));
+                        .any(|marker| Self::matches_prior(marker, registration));
                 inventory.prior = prior;
                 inventory.anchor = Some(before.clone());
-                inventory.registrations = Some(registrations);
+                // The complete driver withholds ordinary admission until
+                // the final global readback, not a partial successful source.
+                if complete_cut.is_none() {
+                    inventory.registrations = Some(registrations.to_vec());
+                }
                 if clean {
                     inventory.clean.insert(
                         address.clone(),
@@ -785,7 +881,11 @@ impl StartupGate {
                     );
                 }
                 Ok(clean)
-            })
+            });
+        if !entered {
+            return result.map_err(inventory_error);
+        }
+        result
     }
 }
 
