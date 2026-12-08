@@ -502,6 +502,27 @@ async fn run_every_write_through_root(
         )
         .await
     );
+    refused!(
+        "fields::update_for_routine",
+        fields::update_for_routine(
+            fields::PageFieldUpdate {
+                space,
+                path: &at("Tasks/Item.md"),
+                project: Some(project_str),
+                values: &values,
+                intent: ItemFieldBatchIntent::Routine,
+            },
+            page_runtime(index, &nonces),
+            "membership-check-routine",
+            |_: Vec<PathBuf>| -> std::future::Ready<Result<Vec<PathBuf>, PageError>> {
+                panic!("foreign Space must be refused before RepositoryAccess")
+            },
+            || -> std::future::Ready<Result<(), PageError>> {
+                panic!("foreign Space must be refused before the permitted Routine effect")
+            },
+        )
+        .await
+    );
     for path in [at("Spec.md"), at("README.md")] {
         assert_refused(
             "write::write",
