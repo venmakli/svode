@@ -326,7 +326,14 @@ async fn every_read_capability_has_exactly_one_command() {
         assert_eq!(code, 0, "{args:?}: {value}");
         assert_eq!(value["ok"], true, "{args:?}");
         let asked = host.take_asked();
-        assert_eq!(asked, BTreeSet::from([tool.to_string()]), "{args:?}");
+        if tool == "get_svode_guide" {
+            // The guide must remain available without opening a host.
+            assert!(asked.is_empty(), "{args:?}: {asked:?}");
+            assert_eq!(value["guide"], catalog::guide_text());
+            assert!(value["filesFirst"].is_string());
+        } else {
+            assert_eq!(asked, BTreeSet::from([tool.to_string()]), "{args:?}");
+        }
         if tool == "read_page" {
             assert!(value["sourceVersion"].is_string());
         }

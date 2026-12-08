@@ -1331,6 +1331,9 @@ fn a_session_with_a_project_creates_another_and_keeps_its_own() {
     let project = &fixture.project;
     let base = fixture.temp.path().canonicalize().unwrap();
     let home = base.join("home");
+    // The prehost installation guard verifies the actual containing
+    // directory even when no installation exists yet.
+    fs::create_dir(&home).unwrap();
     let config = home.join(".config");
     let acme = base.join("acme");
     let before = snapshot(project);
@@ -1990,6 +1993,9 @@ fn every_served_tool_answers_with_a_result_in_one_session() {
     // The Project it creates is registered in a project list apart from
     // the user's own.
     let home = fixture.temp.path().join("home");
+    // The prehost installation guard verifies the actual containing
+    // directory even when no installation exists yet.
+    fs::create_dir(&home).unwrap();
     let config = home.join(".config");
     let mut live = Live::start_with(
         fixture.temp.path(),

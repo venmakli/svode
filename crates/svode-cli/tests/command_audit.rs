@@ -44,8 +44,9 @@ fn command_table_covers_every_leaf_command_of_the_grammar() {
 
 /// Each invocation runs through the public frame on a host that records
 /// what it is asked to serve and denies repository access, so no mutation
-/// writes anything. Every capability except the bridge-only ones is asked for by
-/// exactly one command, and every command asks for its own tools only.
+/// writes anything. Every capability except the bridge-only ones has exactly
+/// one command. The host-free guide returns the shared catalog text directly;
+/// all other commands ask only for their own tools.
 #[tokio::test]
 async fn every_catalog_capability_has_exactly_one_command() {
     let fixture = fixture();
@@ -66,7 +67,16 @@ async fn every_catalog_capability_has_exactly_one_command() {
             assert_eq!(asked, catalog_tools(), "{asked:?}");
             continue;
         }
-        assert_eq!(asked, expected, "{}", case.name);
+        if case.name == "guide" {
+            // Direct guide uses the same catalog capability without a host.
+            assert_eq!(expected, BTreeSet::from(["get_svode_guide".to_string()]));
+            assert!(asked.is_empty(), "{}: {asked:?}", case.name);
+            assert_eq!(exit, 0);
+            assert_eq!(value["guide"], catalog::guide_text());
+            assert!(value["filesFirst"].is_string());
+        } else {
+            assert_eq!(asked, expected, "{}", case.name);
+        }
         for tool in case.tools {
             if let Some(previous) = owner.insert(tool.to_string(), case.name) {
                 panic!("{tool} has two commands: {previous} and {}", case.name);
