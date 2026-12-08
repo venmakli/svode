@@ -143,7 +143,7 @@ mod tests {
         )
         .expect("import submodules");
 
-        let cfg = crate::space::config::read_space_config(project_path).expect("read root config");
+        let cfg = svode_core::space_config::read(project_path).expect("read root config");
         let spaces = cfg.spaces.expect("spaces");
 
         assert_eq!(imported, 1);

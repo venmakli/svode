@@ -87,9 +87,9 @@ impl RemoteRoutes {
         project: &str,
         space_id: Option<String>,
         space_path: Option<String>,
-    ) -> Result<crate::mcp::active::ActiveProjectContext, crate::AppError> {
-        use crate::mcp::active::ActiveProjectContext;
+    ) -> Result<svode_runtime::mcp::context::ActiveProjectContext, crate::AppError> {
         use std::path::Path;
+        use svode_runtime::mcp::context::ActiveProjectContext;
         let windows = self.windows.lock().unwrap();
         let route = windows
             .get(window)

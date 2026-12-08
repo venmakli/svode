@@ -1,23 +1,20 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-use super::active::{self, ActiveProjectContext, ActiveProjectState};
+use super::active::ActiveProjectState;
 use crate::git::GitState;
 use crate::index::IndexState;
 use crate::index::update::IndexUpdateState;
-use crate::space::config as space_config;
 use svode_mcp::protocol::IpcContextOverride;
+use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths};
 use svode_tools::error::ToolError;
 use svode_tools::host::{RequestTarget, RoutineCaller};
 use svode_tools::result::ToolCallResult;
 
-mod context;
 mod dispatch;
 
-#[cfg(test)]
-use context::resolve_project_root_for_cwd;
 pub(crate) use dispatch::DesktopMcpHost;
 pub use dispatch::call_tool_with_context;
 
@@ -34,55 +31,68 @@ fn request_target(
     }
 }
 
+// Decode addressing only; the caller's Routine provenance remains with Desktop.
+fn caller_paths(context: Option<&IpcContextOverride>) -> CallerPaths<'_> {
+    context.map_or_else(CallerPaths::default, |context| {
+        CallerPaths::from_text(
+            context.project_path.as_deref(),
+            context.caller_cwd.as_deref(),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scaffold_test_space(path: &Path, name: &str) {
-        svode_core::project::scaffold::scaffold(
-            path,
-            name,
-            "",
-            "",
-            svode_core::project::scaffold::Storage::Inherited,
+    #[tokio::test]
+    async fn public_project_paths_match_the_desktop_active_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("Project Пример");
+        let child = project.join("Child Space");
+        std::fs::create_dir_all(project.join(".svode")).unwrap();
+        std::fs::create_dir_all(child.join(".svode")).unwrap();
+        std::fs::write(
+            project.join(".svode/config.json"),
+            r#"{"name":"Project","spaces":[{"id":"child","path":"Child Space","repo":null}]}"#,
         )
-        .expect("scaffold space");
-    }
-
-    #[test]
-    fn registry_context_resolution_uses_registered_root_for_child_space_cwd() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let config_dir = temp.path().join("app-data");
-        let project = temp.path().join("project");
-        let child = project.join("child");
-        let nested = child.join("nested");
-        std::fs::create_dir_all(&nested).expect("nested dir");
-        scaffold_test_space(&project, "Project");
-        scaffold_test_space(&child, "Child");
-        svode_core::project::registry::add(&config_dir, "project", &project.to_string_lossy())
-            .expect("register project");
-
-        let root =
-            resolve_project_root_for_cwd(Some(&config_dir), &nested).expect("resolve project root");
-
-        assert_eq!(
-            root.canonicalize().expect("root canonical"),
-            project.canonicalize().expect("project canonical")
-        );
-    }
-
-    #[test]
-    fn ancestor_context_resolution_uses_highest_svode_space_without_registry() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let project = temp.path().join("project");
-        let child = project.join("child");
-        let nested = child.join("nested");
-        std::fs::create_dir_all(&nested).expect("nested dir");
-        scaffold_test_space(&project, "Project");
-        scaffold_test_space(&child, "Child");
-
-        let root = resolve_project_root_for_cwd(None, &nested).expect("resolve project root");
-
-        assert_eq!(root, project);
+        .unwrap();
+        std::fs::write(child.join(".svode/config.json"), r#"{"name":"Child"}"#).unwrap();
+        let caller = child.canonicalize().unwrap();
+        let context = svode_runtime::mcp::context::resolve_context(
+            None,
+            CallerPaths {
+                project_path: Some(&project),
+                caller_cwd: Some(&caller),
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(context.active_space_id.as_deref(), Some("child"));
+        let target = request_target(&context, None);
+        let host = svode_tools::standalone::StandaloneHost::new("test");
+        let result = svode_tools::dispatch::call_tool(
+            &host,
+            Some(&target),
+            "get_project_info",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let info = result.structured_content.unwrap();
+        assert_eq!(info["projectPath"], context.project_path);
+        assert_eq!(info["activeSpacePath"], context.active_space_path);
+        assert_eq!(info["spaces"][0]["path"], context.project_path);
+        assert_eq!(info["spaces"][1]["path"], context.active_space_path);
+        let result = svode_tools::dispatch::call_tool(
+            &host,
+            Some(&target),
+            "list_spaces",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.structured_content.unwrap()["spaces"], info["spaces"]);
     }
 }

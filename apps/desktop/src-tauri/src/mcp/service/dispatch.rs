@@ -14,6 +14,7 @@ use svode_tools::host::{
 };
 
 use crate::project_runtime::ProjectRuntimeState;
+use svode_runtime::mcp::context::{caller_addresses_project, resolve_context};
 use svode_runtime::project_sessions::RequestSession;
 
 pub async fn call_tool_with_context(
@@ -22,17 +23,18 @@ pub async fn call_tool_with_context(
     args: Value,
     context_override: Option<IpcContextOverride>,
 ) -> ToolCallResult {
-    let resolved_context =
-        match super::context::resolve_context_override(&app, context_override.as_ref()) {
-            Ok(context) => context,
-            Err(error) => return ToolCallResult::business_error(error),
-        };
-
-    // Freeze the desktop active context for the whole request. The request
-    // resolves the same active Space even if the user changes selection
-    // while the tool call is in flight.
-    let request_context =
-        freeze_request_context(resolved_context, &app.state::<ActiveProjectState>());
+    // The list of Projects lives in the config directory, where Desktop
+    // writes it. Freeze the active selection once if the caller paths do
+    // not already address a project.
+    let config_dir = app.path().app_config_dir().ok();
+    let request_context = match resolve_context(
+        config_dir.as_deref(),
+        caller_paths(context_override.as_ref()),
+        || app.state::<ActiveProjectState>().get(),
+    ) {
+        Ok(context) => context,
+        Err(error) => return ToolCallResult::business_error(error.into()),
+    };
 
     let (routine_caller, routine_work) =
         match resolve_routine_caller(&app, context_override.as_ref(), request_context.as_ref()) {
@@ -269,9 +271,9 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
         created: &svode_core::project::root::ProjectCreated,
     ) -> svode_tools::host::NextRequests {
         svode_tools::host::NextRequests::ByCallerDirectory {
-            addresses_created: super::context::caller_addresses_project(
+            addresses_created: caller_addresses_project(
                 self.project_list_dir().as_deref(),
-                self.caller.as_ref(),
+                caller_paths(self.caller.as_ref()),
                 &created.path,
             ),
         }
@@ -503,13 +505,6 @@ fn managed_version_work(
     Ok((Some(caller), work))
 }
 
-fn freeze_request_context(
-    resolved_context: Option<ActiveProjectContext>,
-    active_state: &ActiveProjectState,
-) -> Option<ActiveProjectContext> {
-    resolved_context.or_else(|| active_state.get())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,7 +521,8 @@ mod tests {
     fn desktop_selection_change_does_not_replace_frozen_request_context() {
         let state = ActiveProjectState::new();
         state.set(context("first"));
-        let target = freeze_request_context(None, &state)
+        let target = resolve_context(None, CallerPaths::default(), || state.get())
+            .unwrap()
             .map(|context| request_target(&context, None))
             .unwrap();
 
@@ -545,9 +541,26 @@ mod tests {
         let state = ActiveProjectState::new();
         state.set(context("desktop"));
 
-        let frozen = freeze_request_context(Some(context("caller")), &state).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        std::fs::create_dir_all(project.join(".svode")).unwrap();
+        std::fs::write(project.join(".svode/config.json"), r#"{"name":"Caller"}"#).unwrap();
+        let frozen = resolve_context(
+            None,
+            CallerPaths {
+                project_path: Some(project),
+                caller_cwd: None,
+            },
+            || state.get(),
+        )
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(frozen.active_space_id.as_deref(), Some("caller"));
+        assert_eq!(
+            frozen.project_path,
+            svode_core::system_path::user_facing_path(&project.canonicalize().unwrap())
+        );
+        assert_eq!(frozen.active_space_id, None);
     }
 }
 

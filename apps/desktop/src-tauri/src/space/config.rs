@@ -4,11 +4,6 @@ use crate::error::AppError;
 
 use super::types::SpaceConfig;
 
-/// Read space config from {space_path}/.svode/config.json.
-pub fn read_space_config(path: &Path) -> Result<SpaceConfig, AppError> {
-    Ok(svode_core::space_config::read(path)?)
-}
-
 /// Write space config to {space_path}/.svode/config.json, keeping the keys
 /// this version does not know as they are in the file.
 #[cfg(test)]

@@ -1,3 +1,4 @@
+pub mod context;
 pub mod host;
 use serde::Serialize;
 use svode_connect::{DoctorReport, Status};

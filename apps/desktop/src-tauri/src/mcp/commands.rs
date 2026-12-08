@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State, Window};
 
-use super::active::{self, ActiveProjectContext, ActiveProjectState};
+use super::active::ActiveProjectState;
 use crate::AppError;
 use crate::runtime::{LocalRuntime, RuntimeSignals};
+use svode_runtime::mcp::context::{ActiveProjectContext, build_context};
 use svode_runtime::mcp::host::{McpConfigState, McpHost};
 use svode_runtime::signals::Signal;
 
@@ -51,7 +52,7 @@ pub fn mcp_set_active_context(
         state.clear_window(window.label());
         return Err(error);
     }
-    let context = active::build_context(project_path, active_space_id, active_space_path)?;
+    let context = build_context(project_path, active_space_id, active_space_path)?;
     state.set_for_window(window.label(), context.clone());
     Ok(context)
 }
