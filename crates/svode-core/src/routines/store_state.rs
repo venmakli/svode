@@ -723,6 +723,59 @@ impl VerifiedDiscoveryStore<'_> {
             .await
     }
 
+    /// Record this marked live ACP receipt through the same verified
+    /// incarnation and existing ordinary outcome writer. The caller
+    /// proves the opaque receipt; no process cessation is inferred.
+    pub async fn record_marked_protocol_outcome(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        before: &super::model::RoutineRunRecord,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        outcome: super::operational::RoutineProtocolOutcome,
+        detail: &str,
+        witness: &crate::process::execution_scope::ExecutionScopeWitness,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        use super::{
+            model::RoutineActionType,
+            operational::{self, RoutineRunChangeResult},
+        };
+        self.require_ordinary()?;
+        let check = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        check()?;
+        if expected.action != RoutineActionType::RunAgent
+            || expected.execution_scope_id != Some(witness.observation().id)
+            || !operational::matches_discovery_identity(before, expected)
+            || !before
+                .admission
+                .as_ref()
+                .and_then(|admission| admission.boot_witness.as_ref())
+                .is_some_and(|boot| boot.matches_physical(expected.physical))
+        {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let Some(source_session_id) = before.source_session_id.as_deref() else {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        };
+        operational::record_admitted_run_protocol_outcome_checked(
+            &self.entry.pool,
+            expected.run_id,
+            expected.runtime,
+            observed_at,
+            outcome,
+            source_session_id,
+            &before.agent_session_id,
+            Some(detail),
+            witness,
+            Some(before),
+            check,
+        )
+        .await
+    }
+
     /// The same current marked scope's exact live cessation transaction.
     /// Never a startup proof or an independent pool; only the actual
     /// non-persistable native scope generation can perform this write.

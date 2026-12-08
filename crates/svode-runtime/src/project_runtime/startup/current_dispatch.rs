@@ -388,15 +388,11 @@ pub enum CurrentRoutinePromptResult<'a> {
 }
 
 pub struct AcceptedCurrentRoutineExecution<'a> {
-    #[expect(
-        dead_code,
-        reason = "original scoped execution for ordinary settlement"
-    )]
     prepared: Box<PreparedCurrentRoutineExecution<'a>>,
     git_key: String,
-    #[expect(dead_code, reason = "original Version Work for ordinary settlement")]
     version_work: Option<VersionWork>,
     turn_id: String,
+    git_close_scheduled: bool,
 }
 
 impl AcceptedCurrentRoutineExecution<'_> {
@@ -406,6 +402,67 @@ impl AcceptedCurrentRoutineExecution<'_> {
 
     pub fn git_key(&self) -> &str {
         &self.git_key
+    }
+
+    /// Observe the actual original scoped receipt using the same admitted
+    /// execution. Only its definitive, durably confirmed ordinary result
+    /// ends the original Routine Git group. A retry can settle the retained
+    /// receipt after a store failure, never resend the prompt.
+    pub async fn observe_terminal(
+        &mut self,
+    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
+        let prepared = &mut self.prepared;
+        let gate = prepared.host.gate();
+        let claim = &prepared.selected.common.source.lease;
+        let observe = prepared.execution.observe_terminal(
+            &gate.host,
+            &gate.owner,
+            claim,
+            prepared.host.runtime,
+        );
+        let result =
+            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
+        if matches!(
+            result,
+            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
+        ) && !self.git_close_scheduled
+        {
+            // The original receipt was consumed on successful exact
+            // settlement, so no later observation can end this group again.
+            // The different execution fence remains in the lifecycle
+            // owner; retain the physical claim through ordinary Git close.
+            prepared
+                .host
+                .git
+                .end_turn_later_holding(self.git_key.clone(), Some(Arc::new(claim.clone())));
+            self.git_close_scheduled = true;
+        }
+        Ok(result)
+    }
+
+    /// Separately recheck the exact process scope and marked durable
+    /// release. Ordinary history, Git close and root exit are not proof.
+    pub async fn release_after_process_cessation(
+        &self,
+    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        // A terminal write may have committed while its exact receipt
+        // readback failed. Do not retire the original protection before
+        // the same retained receipt has scheduled its own Git close;
+        // the close itself need not finish before positive scope release.
+        if !self.git_close_scheduled {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let prepared = &self.prepared;
+        let gate = prepared.host.gate();
+        prepared
+            .execution
+            .release_after_process_cessation(
+                &gate.host,
+                &gate.owner,
+                &prepared.selected.common.source.lease,
+                prepared.host.runtime,
+            )
+            .await
     }
 }
 
@@ -642,6 +699,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
                     git_key,
                     version_work,
                     turn_id,
+                    git_close_scheduled: false,
                 }))
             }
             Err(error) => self.refuse(error.to_string(), Some(git_key)).await,

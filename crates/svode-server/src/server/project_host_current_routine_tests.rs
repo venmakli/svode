@@ -78,7 +78,15 @@ while IFS= read -r line; do
     case "$line" in
         *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
         *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
-        *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"; printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+        *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"
+            mode=end
+            if [ -f "$0.terminal-mode" ]; then mode=$(cat "$0.terminal-mode"); fi
+            case "$mode" in
+                cancelled) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id";;
+                error) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture error"}}\n' "$id";;
+                lost) exit 0;;
+                *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+            esac;;
     esac
 done
 "#).unwrap();
@@ -2771,7 +2779,13 @@ async fn await_current_fixture_prompt(program: &Path, prompt: &str) {
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn actual_prepared_server_current_prompt_manual_original_git_work_and_callback() {
-    use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_core::{
+        git::versions::turns,
+        routines::{
+            model::RoutineRunTerminalStatus,
+            operational::{RoutineRunChangeResult, read_run_by_id},
+        },
+    };
     use svode_runtime::project_runtime::{
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
@@ -2840,7 +2854,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
             Ok(())
         })
         .await;
-    let CurrentRoutinePromptResult::Accepted(accepted) = accepted else {
+    let CurrentRoutinePromptResult::Accepted(mut accepted) = accepted else {
         match accepted {
             CurrentRoutinePromptResult::Refused(refused) => {
                 panic!("actual prompt refused: {}", refused.detail)
@@ -2900,11 +2914,346 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     // Acceptance does not close the Routine's original Version group,
     // even after the actual scoped task has received a protocol response.
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
-    // Later ordinary settlement owns the group; this fixture only
-    // retires its disposable Git turn after verifying the held group.
-    f.placement
-        .git_service()
-        .end_turn_later_holding(accepted.git_key().to_owned(), None);
+    assert_eq!(
+        accepted.observe_terminal().await.unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    let terminal = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.first_prompt_at.is_some());
+    assert!(terminal.has_unreleased_execution_scope());
+    assert_eq!(terminal.admission, record.admission);
+    // Ordinary completion closes precisely the period that held the
+    // provider's content, without waiting for process-scope cessation.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = cli
+                .exec_redacted(&f.project, &["show", "HEAD:RoutineResult.md"])
+                .await
+                .unwrap();
+            if result.exit_code == 0 && !turns::holds(&f.project) {
+                assert_eq!(result.stdout.trim(), "Routine result");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!turns::holds(&f.project));
+    assert!(turns::work_for_turn(accepted.git_key()).is_none());
+    assert!(accepted.observe_terminal().await.is_err());
+    assert_eq!(
+        accepted.release_after_process_cessation().await.unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
+        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(row)) if *row == terminal
+    ));
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(terminal)
+    );
+    assert_eq!(f.lifecycle.status().work[0].id, work_id);
+    assert_eq!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() {
+    use svode_core::{
+        git::versions::turns,
+        routines::{
+            model::{RoutineRunReasonCode, RoutineRunTerminalStatus},
+            operational::{RoutineRunChangeResult, read_run_by_id},
+        },
+    };
+    use svode_runtime::project_runtime::{
+        CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
+    };
+
+    for (mode, expected, reason) in [
+        (
+            "cancelled",
+            Some(RoutineRunTerminalStatus::Stopped),
+            Some(RoutineRunReasonCode::Cancelled),
+        ),
+        (
+            "error",
+            Some(RoutineRunTerminalStatus::Failed),
+            Some(RoutineRunReasonCode::AgentError),
+        ),
+        ("lost", None, None),
+    ] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (_, program, routine_id) = seed_current_fixture(&f).await;
+        fs::write(program.with_extension("terminal-mode"), mode).unwrap();
+        open_clean_current_fixture(&f).await;
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("original native scope");
+        };
+        let prompt = handoff.prompt().to_owned();
+        let record = handoff.record().clone();
+        let work_id = handoff.work_id();
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let CurrentRoutinePromptResult::Accepted(mut accepted) =
+            handoff.accept_prompt(|_| Ok(())).await
+        else {
+            panic!("actual original prompt");
+        };
+        await_current_fixture_prompt(&program, &prompt).await;
+        let outcome = accepted.observe_terminal().await;
+        let current = read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.terminal_status, expected, "{mode}");
+        assert_eq!(current.reason_code, reason, "{mode}");
+        if expected.is_some() {
+            assert_eq!(outcome.unwrap(), Some(RoutineRunChangeResult::Applied));
+            assert!(current.first_prompt_at.is_some());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while turns::work_for_turn(accepted.git_key()).is_some() || turns::holds(&f.project)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(turns::work_for_turn(accepted.git_key()).is_none());
+        } else {
+            // A closed transport has no ordinary terminal receipt, even
+            // if the root process is already gone.
+            assert!(!matches!(
+                outcome,
+                Ok(Some(
+                    RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+                ))
+            ));
+            assert!(current.first_prompt_at.is_none());
+            assert!(turns::work_for_turn(accepted.git_key()).is_some());
+        }
+        assert!(current.has_unreleased_execution_scope());
+        assert!(accepted.observe_terminal().await.is_err());
+        assert_eq!(f.lifecycle.status().work[0].id, work_id);
+        assert_eq!(
+            f.listener
+                .owner()
+                .routine_discovery_inventory(&f.host)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            accepted.release_after_process_cessation().await,
+            Ok(RoutineRunChangeResult::InvalidTransition) | Err(_)
+        ));
+        assert_eq!(
+            read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+            Some(current)
+        );
+        // Test cleanup of the deliberately unresolved ordinary group,
+        // not a successful receipt, execution release or replay.
+        if expected.is_none() {
+            f.placement
+                .git_service()
+                .end_turn_later_holding(accepted.git_key().to_owned(), None);
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and_retries_only_receipt()
+ {
+    use svode_core::{
+        git::versions::turns,
+        routines::{
+            model::RoutineRunTerminalStatus,
+            operational::{RoutineRunChangeResult, read_run_by_id},
+        },
+    };
+    use svode_runtime::project_runtime::{
+        CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
+    };
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("original native scope");
+    };
+    let prompt = handoff.prompt().to_owned();
+    let record = handoff.record().clone();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let CurrentRoutinePromptResult::Accepted(mut accepted) =
+        handoff.accept_prompt(|_| Ok(())).await
+    else {
+        panic!("actual original prompt");
+    };
+    await_current_fixture_prompt(&program, &prompt).await;
+    let before = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let retained = f.lifecycle.status();
+    assert_eq!(
+        accepted.release_after_process_cessation().await.unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(accepted.observe_terminal().await.is_err());
+    // Before original receipt readback schedules Git close, release is
+    // prohibited even on stale source. It cannot consume the receipt or
+    // original Work or attempt the native release.
+    assert_eq!(
+        accepted.release_after_process_cessation().await.unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(f.lifecycle.status(), retained);
+    assert!(turns::work_for_turn(accepted.git_key()).is_some());
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(before.clone())
+    );
+    assert!(!database_path(&f.replacement).exists());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+
+    // Observe the existing native ownership transaction while the exact
+    // same SQLite writer is deliberately held. The stale registration
+    // appears *after* the live marked receipt's outer source check.
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.config.join(".rt/p"))
+        .unwrap();
+    let mut observation = Box::pin(accepted.observe_terminal());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = &mut observation => panic!("terminal observation escaped the held writer"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            match lock.try_lock() {
+                Ok(()) => lock.unlock().unwrap(),
+                Err(std::fs::TryLockError::WouldBlock) => break,
+                Err(error) => panic!("native namespace probe: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    writer.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), &mut observation)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    drop(observation);
+    assert!(turns::work_for_turn(accepted.git_key()).is_some());
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(before.clone())
+    );
+    assert!(!database_path(&f.replacement).exists());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+
+    sqlx::query("CREATE TRIGGER fixture_terminal_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture terminal failure'); END")
+        .execute(&pool).await.unwrap();
+    assert!(accepted.observe_terminal().await.is_err());
+    assert_eq!(
+        accepted.release_after_process_cessation().await.unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(f.lifecycle.status(), retained);
+    assert!(turns::work_for_turn(accepted.git_key()).is_some());
+    let pending = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending, before);
+    assert!(pending.has_unreleased_execution_scope());
+    sqlx::query("DROP TRIGGER fixture_terminal_failure")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.observe_terminal().await.unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    let terminal = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.has_unreleased_execution_scope());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while turns::work_for_turn(accepted.git_key()).is_some() || turns::holds(&f.project) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(turns::work_for_turn(accepted.git_key()).is_none());
+    assert!(accepted.observe_terminal().await.is_err());
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(terminal)
+    );
+    // Retry used the one retained opaque receipt, not another provider call.
+    await_current_fixture_prompt(&program, &prompt).await;
 }
 
 #[tokio::test]

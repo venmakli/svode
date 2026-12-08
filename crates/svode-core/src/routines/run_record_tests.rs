@@ -1983,6 +1983,165 @@ async fn invalid_release_metadata_without_bound_terminal_outcome_is_not_readable
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn live_marked_protocol_outcome_checks_original_row_and_rolls_back_both_facts() {
+    use crate::process::execution_scope::ExecutionScopePlan;
+    use std::{cell::Cell, ffi::OsStr};
+
+    for (outcome, status, first_prompt) in [
+        (
+            RoutineProtocolOutcome::Completed,
+            RoutineRunTerminalStatus::Done,
+            Some(ENDED),
+        ),
+        (
+            RoutineProtocolOutcome::CancelledBeforePrompt,
+            RoutineRunTerminalStatus::Stopped,
+            None,
+        ),
+        (
+            RoutineProtocolOutcome::TerminalAgentError,
+            RoutineRunTerminalStatus::Failed,
+            Some(ENDED),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = pool(&temp.path().join("routines.db")).await;
+        let mut admission = metadata();
+        let scope = boot_scope(&admission, "live");
+        let prior = LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4())
+            .unwrap();
+        let boot = RoutineBootWitness::new_bound(scope.clone(), prior, physical_binding()).unwrap();
+        let plan = ExecutionScopePlan::new();
+        admission.boot_witness = Some(boot.clone());
+        admission.execution_scope_id = Some(plan.id());
+        admit_run(
+            &db,
+            run("live", &definition(), &admission, Some(Uuid::new_v4())),
+        )
+        .await
+        .unwrap();
+        let prepared = plan
+            .command(
+                OsStr::new("/bin/sh"),
+                &["-c".into(), "read -r input".into()],
+            )
+            .prepare()
+            .await
+            .unwrap();
+        let witness = prepared.witness().clone();
+        assert_eq!(
+            bind_admitted_execution_scope(&db, &scope, &boot, &witness)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let tree = prepared.activate().await.unwrap();
+        assert_eq!(
+            change_admitted_run(
+                &db,
+                "live",
+                admission.runtime,
+                time(LATER),
+                RoutineRunChange::LinkSession {
+                    source_session_id: "native",
+                    agent_session_id: "codex:native"
+                }
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let before = record(&db, "live").await;
+        let checks = Cell::new(0);
+        let refused = record_admitted_run_protocol_outcome_checked(
+            &db,
+            "live",
+            admission.runtime,
+            time(ENDED),
+            outcome,
+            "native",
+            "codex:native",
+            Some("confirmed"),
+            &witness,
+            Some(&before),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    Err(RoutineStoreError::General(
+                        "current marked source unavailable".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(checks.get(), 3);
+        // The final source recheck is inside the same writer; neither
+        // prompt proof nor terminal result becomes visible on refusal.
+        assert_eq!(record(&db, "live").await, before);
+        assert_eq!(
+            record_admitted_run_protocol_outcome_checked(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                outcome,
+                "native",
+                "codex:native",
+                Some("confirmed"),
+                &witness,
+                Some(&before),
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let terminal = record(&db, "live").await;
+        assert_eq!(terminal.terminal_status, Some(status));
+        assert_eq!(terminal.first_prompt_at.as_deref(), first_prompt);
+        assert!(terminal.has_unreleased_execution_scope());
+        for (original, detail, result) in [
+            (
+                &before,
+                "confirmed",
+                RoutineRunChangeResult::InvalidTransition,
+            ),
+            (
+                &terminal,
+                "different receipt",
+                RoutineRunChangeResult::InvalidTransition,
+            ),
+            (&terminal, "confirmed", RoutineRunChangeResult::Settled),
+        ] {
+            assert_eq!(
+                record_admitted_run_protocol_outcome_checked(
+                    &db,
+                    "live",
+                    admission.runtime,
+                    time(ENDED),
+                    outcome,
+                    "native",
+                    "codex:native",
+                    Some(detail),
+                    &witness,
+                    Some(original),
+                    || Ok(())
+                )
+                .await
+                .unwrap(),
+                result
+            );
+            assert_eq!(record(&db, "live").await, terminal);
+        }
+        tree.kill().await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_retains_fence() {
     use crate::process::execution_scope::ExecutionScopePlan;
     use std::ffi::OsStr;

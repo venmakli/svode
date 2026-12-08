@@ -1583,9 +1583,42 @@ pub async fn record_admitted_run_protocol_outcome(
     detail: Option<&str>,
     witness: &crate::process::execution_scope::ExecutionScopeWitness,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    record_admitted_run_protocol_outcome_checked(
+        pool,
+        id,
+        writer,
+        observed_at,
+        outcome,
+        source_session_id,
+        agent_session_id,
+        detail,
+        witness,
+        None,
+        || Ok(()),
+    )
+    .await
+}
+
+/// The marked live owner's exact source/cache check is repeated under the
+/// SQLite writer. For this path the same receipt's first-prompt evidence
+/// and ordinary terminal result commit together, never releasing a scope.
+pub(super) async fn record_admitted_run_protocol_outcome_checked(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    outcome: RoutineProtocolOutcome,
+    source_session_id: &str,
+    agent_session_id: &str,
+    detail: Option<&str>,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    matching: Option<&RoutineRunRecord>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(record) = run_by_id(&mut transaction, id).await? else {
+    recheck()?;
+    let Some(mut record) = run_by_id(&mut transaction, id).await? else {
         return Ok(NotFound);
     };
     if record
@@ -1601,20 +1634,12 @@ pub async fn record_admitted_run_protocol_outcome(
         || agent_session_id.is_empty()
         || record.source_session_id.as_deref() != Some(source_session_id)
         || record.agent_session_id != agent_session_id
+        || matching.is_some_and(|matching| matching != &record)
     {
         return Ok(InvalidTransition);
     }
-    if record.terminal_status.is_some() {
+    if matching.is_none() && record.terminal_status.is_some() {
         return Ok(Settled);
-    }
-    // The receipt distinguishes the exact local accepted cancellation
-    // before prompt dispatch from a confirmed protocol cancellation.
-    // Never fabricate a first-prompt marker to record the former.
-    if record.first_prompt_at.is_none()
-        != (outcome == RoutineProtocolOutcome::CancelledBeforePrompt)
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
-    {
-        return Ok(InvalidTransition);
     }
     let (status, reason) = match outcome {
         RoutineProtocolOutcome::Completed => (RoutineRunTerminalStatus::Done, None),
@@ -1627,6 +1652,64 @@ pub async fn record_admitted_run_protocol_outcome(
             Some(RoutineRunReasonCode::AgentError),
         ),
     };
+    // The receipt distinguishes the exact local accepted cancellation
+    // before prompt dispatch from a confirmed protocol cancellation.
+    // Never fabricate a first-prompt marker to record the former.
+    let before_prompt = outcome == RoutineProtocolOutcome::CancelledBeforePrompt;
+    let time = timestamp(observed_at);
+    let expected_prompt = (!before_prompt).then_some(time.as_str());
+    let expected = if matching.is_some() {
+        validate_inventory_admission(&record)?;
+        if record.scope_cessation_at.is_some()
+            || (record.first_prompt_at.is_some()
+                && record.first_prompt_at.as_deref() != expected_prompt)
+        {
+            return Ok(InvalidTransition);
+        }
+        Some(RoutineRunRecord {
+            first_prompt_at: expected_prompt.map(str::to_owned),
+            terminal_status: Some(status),
+            terminal_exit_code: None,
+            terminal_reason: detail.map(bounded_text),
+            reason_code: reason.clone(),
+            terminal_observed_at: Some(time.clone()),
+            session_status: None,
+            launch_refusal: None,
+            updated_at: time.clone(),
+            ..record.clone()
+        })
+    } else {
+        if record.first_prompt_at.is_none() != before_prompt {
+            return Ok(InvalidTransition);
+        }
+        None
+    };
+    if !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await? {
+        return Ok(InvalidTransition);
+    }
+    recheck()?;
+    if record.terminal_status.is_some() {
+        return Ok(if expected.as_ref() == Some(&record) {
+            Settled
+        } else {
+            InvalidTransition
+        });
+    }
+    if expected.is_some() && !before_prompt && record.first_prompt_at.is_none() {
+        let first = apply_run_change(
+            &mut transaction,
+            &record,
+            observed_at,
+            RoutineRunChange::FirstPrompt,
+            false,
+        )
+        .await?;
+        if first != Applied {
+            return Ok(first);
+        }
+        record.first_prompt_at = Some(time.clone());
+        record.updated_at = time;
+    }
     let result = apply_run_change(
         &mut transaction,
         &record,
@@ -1640,6 +1723,16 @@ pub async fn record_admitted_run_protocol_outcome(
         false,
     )
     .await?;
+    if let Some(expected) = expected {
+        if result != Applied
+            || run_by_id(&mut transaction, id).await?.as_ref() != Some(&expected)
+            || !super::automatic_admission::recovery_action_permitted(&mut transaction, &expected)
+                .await?
+        {
+            return Ok(InvalidTransition);
+        }
+        recheck()?;
+    }
     transaction.commit().await?;
     Ok(result)
 }

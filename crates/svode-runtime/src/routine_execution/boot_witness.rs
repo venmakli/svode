@@ -1589,6 +1589,52 @@ impl StartedLocalRoutineExecution {
             .verified_record(host, owner, lease, project_runtime)
             .await?;
         self.require_link(&record, &catalog_id)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(marker) = &self.discovery_marker {
+            let current = || {
+                self.observe_binding(host, owner, lease, project_runtime)
+                    .is_ok()
+                    && receipt.is_for(&self.agents, &self.connection, &self.session, turn_id)
+                    && self
+                        .scope_witness()
+                        .is_ok_and(|scope| scope.observation() == receipt.scope().observation())
+            };
+            let result = owner
+                .record_live_marked_protocol_outcome(
+                    host,
+                    lease,
+                    project_runtime,
+                    marker,
+                    &record,
+                    observed_at,
+                    outcome,
+                    detail,
+                    &witness,
+                    &current,
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::local::RoutineDiscoveryError::Store(error) => {
+                        RoutineBootRecoveryError::Store(error)
+                    }
+                    _ => RoutineBootRecoveryError::WrongScope,
+                })?;
+            if matches!(
+                result,
+                RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+            ) {
+                let after = self
+                    .verified_record(host, owner, lease, project_runtime)
+                    .await?;
+                self.require_link(&after, &catalog_id)?;
+                if !current()
+                    || !recorded_receipt_matches(&after, outcome, detail, &time, expected_prompt)
+                {
+                    return Ok(Some(RoutineRunChangeResult::InvalidTransition));
+                }
+            }
+            return Ok(Some(result));
+        }
         // Reuse a committed result only if it is the same actual receipt's
         // expected history, not another terminal path racing settlement.
         let settled = |record: &RoutineRunRecord| {

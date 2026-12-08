@@ -943,7 +943,10 @@ mod property;
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_event() {
-    use svode_core::git::versions::turns;
+    use svode_core::{
+        git::versions::turns,
+        routines::{model::RoutineRunTerminalStatus, operational::RoutineRunChangeResult},
+    };
     use svode_runtime::project_runtime::CurrentRoutinePromptResult;
 
     for remote in [false, true] {
@@ -973,7 +976,7 @@ async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_ev
                     Ok(())
                 })
                 .await;
-            let CurrentRoutinePromptResult::Accepted(accepted) = result else {
+            let CurrentRoutinePromptResult::Accepted(mut accepted) = result else {
                 match result {
                     CurrentRoutinePromptResult::Refused(refused) => {
                         panic!("actual automatic prompt refused: {}", refused.detail)
@@ -1010,9 +1013,36 @@ async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_ev
             }
             assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
             assert_eq!(x.f.lifecycle.status().work[0].id, work_id);
-            x.f.placement
-                .git_service()
-                .end_turn_later_holding(accepted.git_key().to_owned(), None);
+            assert_eq!(
+                accepted.observe_terminal().await.unwrap(),
+                Some(RoutineRunChangeResult::Applied)
+            );
+            let terminal = read_run_by_id(&x.pool, &record.routine_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                terminal.terminal_status,
+                Some(RoutineRunTerminalStatus::Done)
+            );
+            assert!(terminal.has_unreleased_execution_scope());
+            assert!(terminal.first_prompt_at.is_some());
+            if event {
+                assert_eq!(
+                    x.event_state().await,
+                    ("completed".into(), Some(record.routine_run_id.clone()))
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while turns::work_for_turn(accepted.git_key()).is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
+            assert_eq!(x.f.lifecycle.status().work[0].id, work_id);
+            assert!(accepted.observe_terminal().await.is_err());
         }
     }
 }

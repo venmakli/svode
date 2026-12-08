@@ -1853,6 +1853,46 @@ impl LocalOwner {
         Ok(result)
     }
 
+    /// Use the same retained marker and verified store for only the
+    /// original ordinary ACP terminal receipt. Never select clearance.
+    pub(crate) async fn record_live_marked_protocol_outcome(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        before: &RoutineRunRecord,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        outcome: svode_core::routines::operational::RoutineProtocolOutcome,
+        detail: &str,
+        witness: &svode_core::process::execution_scope::ExecutionScopeWitness,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        let (result, _) = Box::pin(self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, _markers, check| {
+                let result = verified
+                    .record_marked_protocol_outcome(
+                        &marker.0.binding.discovery_identity(),
+                        before,
+                        observed_at,
+                        outcome,
+                        detail,
+                        witness,
+                        check,
+                    )
+                    .await?;
+                Ok((result, false))
+            },
+        ))
+        .await?;
+        Ok(result)
+    }
+
     /// The actual marked ACP live scope release uses the existing guarded
     /// marker/store transaction. The positive native proof is essential to
     /// the only writer; an already released row alone is not that proof.
