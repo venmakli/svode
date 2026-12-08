@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::mcp::context::ActiveProjectContext;
+use crate::project_sessions::{PreparedLocalMcpRequest, ProtectedSessionError};
+use svode_core::runtime::session::SharedProjectSessionServices;
 use svode_core::{page::resolve_space_target, system_path};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -172,6 +174,24 @@ impl PreparedLocalMcpClaim {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
+    }
+
+    /// Distinct addressed targets may share one exact physical owner and
+    /// native claim (e.g. a registered root and its explicit child alias).
+    /// Each original target must still pass its own current gate recheck.
+    pub(crate) fn same_owner_generation(&self, other: &Self) -> bool {
+        self.gate.ptr_eq(&other.gate)
+            && self.snapshot.owner_root() == other.snapshot.owner_root()
+            && self
+                .lease
+                .matches_generation(&other.lease.observe_generation())
+            && match (&self.ephemeral, &other.ephemeral) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => {
+                    self.snapshot.registered_owner() == other.snapshot.registered_owner()
+                }
+                _ => false,
+            }
     }
 }
 
@@ -482,6 +502,59 @@ impl ProjectRuntime {
             return Err(unverified());
         }
         Ok(())
+    }
+}
+
+impl ProjectRuntime {
+    /// Prepared selection of the same short owner or existing served index,
+    /// from an already verified local physical claim. No project/cache/pool
+    /// is opened and the result is not an operation permit.
+    pub async fn prepare_local_mcp_request(
+        &self,
+        claim: PreparedLocalMcpClaim,
+        services: SharedProjectSessionServices,
+    ) -> Result<PreparedLocalMcpRequest, ProtectedSessionError> {
+        self.recheck_local_mcp_claim(&claim)?;
+        let _lifecycle = self
+            .lifecycle_gate(claim.owner_project())
+            .lock_owned()
+            .await;
+        self.recheck_local_mcp_claim(&claim)?;
+        let served = self.prepared_mcp_served_owner(&claim).await?;
+        self.sessions
+            .prepare_protected(self, claim, services, served)
+            .await
+    }
+
+    pub async fn recheck_local_mcp_request(
+        &self,
+        request: &PreparedLocalMcpRequest,
+    ) -> Result<(), ProtectedSessionError> {
+        // The lease already prevents a protected handover. Do not wait on
+        // a lifecycle gate whose closer is waiting for this same request.
+        let root = request.owner_project();
+        let served = self.index.is_project_open(root).await;
+        if served != self.served_roots.lock().unwrap().contains(root) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        if served && !self.startup_allows_path(root) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        self.sessions.recheck_protected(self, request, served).await
+    }
+
+    async fn prepared_mcp_served_owner(
+        &self,
+        claim: &PreparedLocalMcpClaim,
+    ) -> Result<bool, ProtectedSessionError> {
+        let root = claim.owner_project();
+        let served = self.index.is_project_open(root).await;
+        if served != self.served_roots.lock().unwrap().contains(root)
+            || (served && (claim.is_ephemeral() || !self.startup_allows_path(root)))
+        {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        Ok(served)
     }
 }
 

@@ -932,3 +932,154 @@ async fn ephemeral_native_lost_anchor_after_complete_publication_revokes_prepare
     assert!(!database_path(&outside).exists());
     startup.assert_no_ordinary_open().await;
 }
+
+#[tokio::test]
+async fn protected_short_native_registered_open_and_retire_drain_exact_short_or_served_entry() {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+    use svode_core::{
+        actors::resolver::ActorCatalogState, git::state::GitRuntime,
+        page::nonce::WriteNonceRegistry, runtime::session::SharedProjectSessionServices,
+    };
+
+    // Existing actual prepared registered-store fixture. The short
+    // selection itself never opens an index or operational store.
+    let f = Fixture::new().await;
+    let root = f.project.clone();
+    let child = root.join("child");
+    let startup = GlobalFixture::restart(f).await;
+    assert_eq!(
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no markers"))
+            .await
+            .unwrap()
+            .state,
+        StartupRecoveryState::Clean
+    );
+    let services = SharedProjectSessionServices {
+        git: Arc::new(GitRuntime::without_cli()),
+        access: Arc::new(RepositoryAccessState::new()),
+        nonces: Arc::new(WriteNonceRegistry::new()),
+        actors: Arc::new(ActorCatalogState::new()),
+        access_store: startup.host.config_dir().join("repository-access.json"),
+    };
+    let target = |path: &Path| {
+        resolve_context(
+            Some(startup.host.config_dir()),
+            CallerPaths {
+                project_path: Some(path),
+                caller_cwd: None,
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let claim = startup
+        .runtime
+        .prepare_local_mcp_claim(&target(&root))
+        .await
+        .unwrap();
+    let short = startup
+        .runtime
+        .prepare_local_mcp_request(claim, services.clone())
+        .await
+        .unwrap();
+    assert!(!short.uses_served_index());
+    assert!(short.shares_services(&startup.runtime, &services));
+    assert!(startup.runtime.index().project_roots().await.is_empty());
+
+    // The existing actual ordinary open must not create/replace its index
+    // while the short request still owns it, even after bounded timeout.
+    assert!(
+        startup
+            .runtime
+            .open_claimed_project(
+                &NoEffects,
+                &root,
+                startup.owner.claim_project(&root).unwrap()
+            )
+            .await
+            .is_err()
+    );
+    assert!(startup.runtime.index().project_roots().await.is_empty());
+    startup
+        .runtime
+        .recheck_local_mcp_request(&short)
+        .await
+        .unwrap();
+    drop(short);
+    startup.runtime.sessions().close(&root).await;
+    startup
+        .runtime
+        .open_claimed_project(
+            &NoEffects,
+            &root,
+            startup.owner.claim_project(&root).unwrap(),
+        )
+        .await
+        .unwrap();
+    startup.runtime.await_index_tasks().await;
+    assert!(startup.runtime.index().is_project_open(&root).await);
+
+    let root_claim = startup
+        .runtime
+        .prepare_local_mcp_claim(&target(&root))
+        .await
+        .unwrap();
+    let child_claim = startup
+        .runtime
+        .prepare_local_mcp_claim(&target(&child))
+        .await
+        .unwrap();
+    let first = startup
+        .runtime
+        .prepare_local_mcp_request(root_claim, services.clone())
+        .await
+        .unwrap();
+    let second = startup
+        .runtime
+        .prepare_local_mcp_request(child_claim, services.clone())
+        .await
+        .unwrap();
+    assert!(first.uses_served_index() && second.uses_served_index());
+    assert!(first.same_entry(&second));
+    assert!(second.shares_services(&startup.runtime, &services));
+    assert_eq!(second.owner_project(), root);
+    assert_eq!(
+        second.target().project_path,
+        svode_core::system_path::user_facing_path(&child)
+    );
+
+    // No service/cache/store retirement while an accepted prepared
+    // served-index holder is still active.
+    startup
+        .runtime
+        .close_project(&NoEffects, &root, false)
+        .await;
+    assert!(startup.runtime.index().is_project_open(&root).await);
+    assert!(startup.runtime.owns_project(&root));
+    startup
+        .runtime
+        .recheck_local_mcp_request(&second)
+        .await
+        .unwrap();
+    drop((first, second));
+    // Closing the entry is not closing the already served owner.
+    startup.runtime.sessions().close(&root).await;
+    assert!(startup.runtime.index().is_project_open(&root).await);
+    assert!(
+        !startup
+            .runtime
+            .routines()
+            .open_keys_for_project(&root)
+            .await
+            .is_empty()
+    );
+    startup
+        .runtime
+        .close_project(&NoEffects, &root, false)
+        .await;
+    assert!(!startup.runtime.index().is_project_open(&root).await);
+    assert!(startup.lifecycle.status().work.is_empty());
+}

@@ -36,7 +36,7 @@ struct Installation {
     signals: Arc<SignalSubscriptions>,
     git: Arc<GitService>,
     autocommit: AutocommitService,
-    nonces: WriteNonceRegistry,
+    nonces: Arc<WriteNonceRegistry>,
     setup: AgentSetupHost,
     variables: svode_runtime::variables::VariableState,
     context: svode_runtime::agent_context::state::AgentContextState,
@@ -51,8 +51,8 @@ struct Installation {
 
 struct Repositories {
     cli: Arc<GitRuntime>,
-    access: RepositoryAccessState,
-    actors: ActorCatalogState,
+    access: Arc<RepositoryAccessState>,
+    actors: Arc<ActorCatalogState>,
 }
 
 impl ProjectPlacement {
@@ -147,6 +147,36 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Prepared short-owner composition only, with this placement's actual
+    /// existing operational handles; no Agent route or Work admission.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared local MCP Work/dispatch follows later")
+    )]
+    pub(super) async fn prepare_local_mcp_request(
+        &self,
+        claim: svode_runtime::project_runtime::PreparedLocalMcpClaim,
+    ) -> Result<
+        svode_runtime::project_sessions::PreparedLocalMcpRequest,
+        svode_runtime::project_sessions::ProtectedSessionError,
+    > {
+        self.projects()
+            .prepare_local_mcp_request(claim, self.short_session_services())
+            .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn short_session_services(&self) -> svode_core::runtime::session::SharedProjectSessionServices {
+        svode_core::runtime::session::SharedProjectSessionServices {
+            git: self.0.repositories.cli.clone(),
+            access: self.0.repositories.access.clone(),
+            actors: self.0.repositories.actors.clone(),
+            nonces: self.0.nonces.clone(),
+            access_store: self.identity().config_dir().join(ACCESS_STORE_FILE),
+        }
+    }
+
     fn compose(
         identity: Arc<RuntimeHost>,
         data: &Path,
@@ -175,8 +205,8 @@ impl ProjectPlacement {
         });
         let repositories = Arc::new(Repositories {
             cli: Arc::new(GitRuntime::new()),
-            access: RepositoryAccessState::with_observer(signals.clone()),
-            actors: ActorCatalogState::new(),
+            access: Arc::new(RepositoryAccessState::with_observer(signals.clone())),
+            actors: Arc::new(ActorCatalogState::new()),
         });
         Self(Arc::new_cyclic(|installation| {
             let git = Arc::new(GitService::new(
@@ -196,7 +226,7 @@ impl ProjectPlacement {
                 repositories,
                 autocommit: git.autocommit(),
                 git,
-                nonces: WriteNonceRegistry::default(),
+                nonces: Arc::new(WriteNonceRegistry::default()),
                 setup,
                 variables: Default::default(),
                 context: svode_runtime::agent_context::state::AgentContextState::new(),

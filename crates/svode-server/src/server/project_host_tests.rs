@@ -607,3 +607,51 @@ async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verifi
 
 #[path = "project_host_current_routine_tests.rs"]
 mod current_routine;
+
+#[tokio::test]
+async fn protected_short_native_actual_server_placement_uses_same_host_services_without_open() {
+    use svode_runtime::mcp::context::{CallerPaths, resolve_context};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.prior, Some(vec![]));
+    let outside = &f.replacement;
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    let target = resolve_context(
+        Some(&f.config),
+        CallerPaths {
+            project_path: Some(outside),
+            caller_cwd: None,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let claim = f
+        .placement
+        .projects()
+        .prepare_local_mcp_claim(&target)
+        .await
+        .unwrap();
+    let request = f.placement.prepare_local_mcp_request(claim).await.unwrap();
+    assert!(!request.uses_served_index());
+    assert!(request.shares_services(
+        f.placement.projects(),
+        &f.placement.short_session_services()
+    ));
+    assert_eq!(request.owner_project(), outside);
+    f.placement
+        .projects()
+        .recheck_local_mcp_request(&request)
+        .await
+        .unwrap();
+    f.assert_unopened(outside).await;
+    drop(request);
+    assert_eq!(
+        f.listener.owner().project_owner(outside).unwrap(),
+        Some(f.listener.owner().identity())
+    );
+    f.placement.projects().sessions().close(outside).await;
+    assert!(f.listener.owner().project_owner(outside).unwrap().is_none());
+    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    f.assert_unopened(outside).await;
+}

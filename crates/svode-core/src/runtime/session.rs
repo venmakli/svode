@@ -46,15 +46,41 @@ pub enum SessionError {
     OtherProject { bound: String, requested: String },
 }
 
+/// Service handles of an already composed placement. A protected short
+/// session owns only its index; it must not create another operational
+/// Routine, Git, access, nonce or actor owner.
+#[derive(Clone)]
+pub struct SharedProjectSessionServices {
+    pub git: Arc<GitRuntime>,
+    pub access: Arc<RepositoryAccessState>,
+    pub nonces: Arc<WriteNonceRegistry>,
+    pub actors: Arc<ActorCatalogState>,
+    pub access_store: PathBuf,
+}
+
+impl SharedProjectSessionServices {
+    pub fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.git, &other.git)
+            && Arc::ptr_eq(&self.access, &other.access)
+            && Arc::ptr_eq(&self.nonces, &other.nonces)
+            && Arc::ptr_eq(&self.actors, &other.actors)
+            && self.access_store == other.access_store
+    }
+}
+
 pub struct ProjectSession {
     project: OnceCell<PathBuf>,
     index: IndexRuntimeState,
     updates: IndexUpdateState,
     routines: Arc<RoutineStoreState>,
-    nonces: WriteNonceRegistry,
-    actors: ActorCatalogState,
-    git: OnceLock<GitRuntime>,
-    access: RepositoryAccessState,
+    nonces: Arc<WriteNonceRegistry>,
+    actors: Arc<ActorCatalogState>,
+    git: OnceLock<Arc<GitRuntime>>,
+    access: Arc<RepositoryAccessState>,
+    // Only standalone/default sessions own their Routine cache. The
+    // placement closes its shared protected cache at its own boundary.
+    owns_routines: bool,
+    access_store: Option<PathBuf>,
     index_checks: Mutex<HashMap<IndexKey, Arc<Mutex<()>>>>,
 }
 
@@ -73,12 +99,52 @@ impl ProjectSession {
             index: IndexRuntimeState::default(),
             updates: IndexUpdateState::new(routines.clone()),
             routines,
-            nonces: WriteNonceRegistry::new(),
-            actors: ActorCatalogState::new(),
+            nonces: Arc::new(WriteNonceRegistry::new()),
+            actors: Arc::new(ActorCatalogState::new()),
             git: OnceLock::new(),
-            access: RepositoryAccessState::new(),
+            access: Arc::new(RepositoryAccessState::new()),
+            owns_routines: true,
+            access_store: None,
             index_checks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Unbound, short-owned index over the placement's exact operational
+    /// owners. Constructing it neither opens a project nor creates a pool.
+    pub fn with_shared_services(
+        routines: Arc<RoutineStoreState>,
+        services: SharedProjectSessionServices,
+    ) -> Self {
+        Self {
+            project: OnceCell::new(),
+            index: IndexRuntimeState::default(),
+            updates: IndexUpdateState::new(routines.clone()),
+            routines,
+            nonces: services.nonces,
+            actors: services.actors,
+            git: OnceLock::from(services.git),
+            access: services.access,
+            owns_routines: false,
+            access_store: Some(services.access_store),
+            index_checks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn shares_services(
+        &self,
+        routines: &Arc<RoutineStoreState>,
+        services: &SharedProjectSessionServices,
+    ) -> bool {
+        !self.owns_routines
+            && Arc::ptr_eq(&self.routines, routines)
+            && self
+                .git
+                .get()
+                .is_some_and(|git| Arc::ptr_eq(git, &services.git))
+            && Arc::ptr_eq(&self.access, &services.access)
+            && Arc::ptr_eq(&self.nonces, &services.nonces)
+            && Arc::ptr_eq(&self.actors, &services.actors)
+            && self.access_store.as_ref() == Some(&services.access_store)
     }
 
     /// Binds the session to `project` on first use, reading its portable
@@ -132,7 +198,7 @@ impl ProjectSession {
 
     /// Git runtime of the session; the Git CLI is detected on first use.
     pub fn git(&self) -> &GitRuntime {
-        self.git.get_or_init(GitRuntime::new)
+        self.git.get_or_init(|| Arc::new(GitRuntime::new()))
     }
 
     /// Prepares the pools of `keys` for an index-backed read and reports
@@ -209,7 +275,7 @@ impl ProjectSession {
             .verify_requested(
                 self.git().cli()?,
                 space_path,
-                &access_store()?,
+                &self.access_store()?,
                 false,
                 |_| {},
             )
@@ -224,7 +290,7 @@ impl ProjectSession {
         space_path: &Path,
     ) -> Result<RepositoryAccessSnapshot, GitError> {
         self.access
-            .snapshot(self.git().cli()?, space_path, &access_store()?)
+            .snapshot(self.git().cli()?, space_path, &self.access_store()?)
             .await
     }
 
@@ -233,7 +299,7 @@ impl ProjectSession {
     /// evidence allow it.
     pub async fn require_mutation(&self, repository: &Path) -> Result<(), GitError> {
         self.access
-            .require_mutation(self.git().cli()?, repository, &access_store()?)
+            .require_mutation(self.git().cli()?, repository, &self.access_store()?)
             .await
             .map(|_| ())
     }
@@ -242,7 +308,7 @@ impl ProjectSession {
     /// store, after a write of this process reached it.
     pub async fn record_writable_evidence(&self, repository: &Path) -> Result<(), GitError> {
         self.access
-            .record_writable_evidence(self.git().cli()?, repository, &access_store()?)
+            .record_writable_evidence(self.git().cli()?, repository, &self.access_store()?)
             .await
             .map(|_| ())
     }
@@ -273,16 +339,20 @@ impl ProjectSession {
     /// session stays bound; closing twice is harmless.
     pub async fn close(&self) {
         if let Some(project) = self.project() {
-            self.routines.close_project(project).await;
+            if self.owns_routines {
+                self.routines.close_project(project).await;
+            }
             self.index.close_project(project).await;
         }
     }
-}
-
-fn access_store() -> Result<PathBuf, GitError> {
-    super::device::repository_access_store().ok_or_else(|| {
-        GitError::General("the device-local Svode settings directory is unavailable".into())
-    })
+    fn access_store(&self) -> Result<PathBuf, GitError> {
+        self.access_store
+            .clone()
+            .or_else(super::device::repository_access_store)
+            .ok_or_else(|| {
+                GitError::General("the device-local Svode settings directory is unavailable".into())
+            })
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +414,39 @@ mod tests {
         assert!(session.index().existing_pool(&child).await.is_none());
         session.close().await;
         assert_eq!(files(&root), before);
+    }
+
+    #[tokio::test]
+    async fn protected_short_shared_services_close_does_not_close_existing_routine_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        project(&root);
+        let routines = Arc::new(RoutineStoreState::new());
+        // Existing separate fixture owner's pool, not opened by the short
+        // session. Verify the same owner remains live after short close.
+        let key = IndexKey::Root(root.clone());
+        let pool = routines.get_or_create(&key, &root).await.unwrap();
+        let services = SharedProjectSessionServices {
+            git: Arc::new(GitRuntime::without_cli()),
+            access: Arc::new(RepositoryAccessState::new()),
+            nonces: Arc::new(WriteNonceRegistry::new()),
+            actors: Arc::new(ActorCatalogState::new()),
+            access_store: root.join("access.json"),
+        };
+        let session = ProjectSession::with_shared_services(routines.clone(), services.clone());
+        assert!(session.shares_services(&routines, &services));
+        assert!(std::ptr::eq(session.routine_stores(), routines.as_ref()));
+        assert!(std::ptr::eq(session.git(), services.git.as_ref()));
+        assert!(std::ptr::eq(session.nonces(), services.nonces.as_ref()));
+        assert!(std::ptr::eq(session.actors(), services.actors.as_ref()));
+        session.open_project(&root).await.unwrap(); // cache only
+        session.close().await;
+        assert!(!pool.is_closed());
+        assert_eq!(routines.open_keys_for_project(&root).await, [key]);
+        assert!(!session.index().is_project_open(&root).await);
+        assert!(!root.join(".svode/index.db").exists());
+        routines.close_all().await;
+        assert!(pool.is_closed());
     }
 
     #[tokio::test]

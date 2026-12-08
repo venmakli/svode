@@ -281,13 +281,21 @@ impl ProjectRuntime {
         } else {
             RoutineStoreState::new()
         });
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let sessions = if startup.is_some() {
+            ProjectSessions::protected()
+        } else {
+            ProjectSessions::new()
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let sessions = ProjectSessions::new();
         Self {
             index,
             storage: Default::default(),
             apps: AppProcessState::default(),
             updates: IndexUpdateState::new(routines.clone()),
             routines,
-            sessions: ProjectSessions::new(),
+            sessions,
             watchers: FileWatcher::default(),
             served_roots: Mutex::default(),
             claims,
@@ -434,6 +442,12 @@ impl ProjectRuntime {
             sessions: ProjectSessions::with_idle(idle),
             ..Self::default()
         }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn protected_session_idle_for_test(&mut self, idle: std::time::Duration) {
+        assert!(self.sessions.is_protected());
+        self.sessions = ProjectSessions::with_policy(idle, true);
     }
 
     #[cfg(test)]
@@ -585,6 +599,16 @@ impl ProjectRuntime {
         {
             return Err(crate::local::LocalError::UnknownOwner(project.to_path_buf()).into());
         }
+        // A protected ordinary open is a real writer handover. The
+        // existing short/served request owner must drain before any pool
+        // is opened or replaced; a bounded wait is not permission.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(gate) = &self.startup
+            && (!self.sessions.close_at(project).await
+                || !gate.allows_project_open(project, &claim))
+        {
+            return Err(crate::local::LocalError::UnknownOwner(project.to_path_buf()).into());
+        }
         {
             let mut claims = self.claims.lock().unwrap();
             if self.routines.is_protected() {
@@ -699,6 +723,11 @@ impl ProjectRuntime {
         if !should_close() || !self.startup_allows_path(project) {
             return;
         }
+        if self.sessions.is_protected()
+            && (!self.sessions.close_at(project).await || !self.startup_allows_path(project))
+        {
+            return;
+        }
         host.retire_web_sources(project);
         if stop_apps {
             self.apps.stop_project(project);
@@ -759,6 +788,9 @@ impl ProjectRuntime {
         {
             return;
         }
+        if self.sessions.is_protected() && !self.sessions.drain_all().await {
+            return;
+        }
         self.apps.kill_all();
         self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
@@ -767,8 +799,9 @@ impl ProjectRuntime {
         for project in projects {
             self.close_project(host, &project, false).await;
         }
-        self.sessions.close_all().await;
-        self.routines.close_all().await;
+        if self.sessions.drain_all().await {
+            self.routines.close_all().await;
+        }
     }
 
     /// Retain precisely the project chosen for a terminal, not overlapping Projects.
@@ -977,9 +1010,18 @@ impl ProjectRuntime {
         project: &Path,
         external: bool,
     ) -> Result<SpacesChange, PageSourceError> {
-        let change = self.index.spaces_change(project).await?;
+        let mut change = self.index.spaces_change(project).await?;
         if change.is_empty() {
             return Ok(change);
+        }
+        if self.sessions.is_protected() {
+            if !self.sessions.close_at(project).await {
+                return Err(PageSourceError::Access(project.display().to_string()));
+            }
+            change = self.index.spaces_change(project).await?;
+            if change.is_empty() {
+                return Ok(change);
+            }
         }
         let ready = change_ready_dirs(project, &change);
         if self.startup_allows_path(project) {
