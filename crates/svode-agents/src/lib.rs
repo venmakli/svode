@@ -27,6 +27,8 @@ pub mod turns;
 pub mod writer;
 
 pub use error::{AgentRuntimeError, SettingRefusal};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use runtime::SessionConnectionRootObservation;
 pub use runtime::{
     AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, ConnectionId,
     ConnectionLease, ConnectionStatus, ExistingSessionDirectory, LaunchEnvironment, LaunchRefused,

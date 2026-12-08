@@ -287,3 +287,86 @@ fn native_process_direct_invocation_matches_exact_args_and_initial_physical_cwd(
     drop(child);
     assert!(!source.matches_current_argv(&generation, &args));
 }
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+async fn native_owned_root_generation_rejects_foreign_exec_and_exit() {
+    // Real native fixtures rather than protected Apple system images
+    // (their dynamic code validity is not guaranteed on macOS).
+    use crate::process::ProcessTree;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("root.c");
+    std::fs::write(
+        &source,
+        b"#include <stdio.h>\n#include <unistd.h>\nint main(int argc, char **argv) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; if (argc > 1) { if (fgetc(stdin) == EOF) return 2; execl(argv[1], argv[1], (char *)0); return 3; } while (fgetc(stdin) != EOF) {} return 0; }\n",
+    ).unwrap();
+    let first = root.join("first");
+    let next = root.join("next");
+    make_fixture(&source, &first, b'A');
+    make_fixture(&source, &next, b'B');
+
+    let mut command = tokio::process::Command::new(&first);
+    command
+        .arg(&next)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut tree = ProcessTree::spawn(&mut command).unwrap();
+    let mut input = tree.child().stdin.take().unwrap();
+    let mut output = tree.child().stdout.take().unwrap();
+    assert_eq!(output.read_u8().await.unwrap(), b'A');
+    let observed = tree.observe_root_generation().unwrap();
+    let again = tree.observe_root_generation().unwrap();
+    assert!(observed.same_root_generation(&again));
+    assert!(tree.is_current_root_generation(&observed));
+    assert_eq!(std::sync::Arc::strong_count(&tree.signal), 1);
+
+    let mut command = tokio::process::Command::new(&next);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut foreign = ProcessTree::spawn(&mut command).unwrap();
+    assert_eq!(
+        foreign
+            .child()
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_u8()
+            .await
+            .unwrap(),
+        b'B'
+    );
+    let foreign_root = foreign.observe_root_generation().unwrap();
+    assert!(!foreign_root.same_root_generation(&observed));
+    assert!(!foreign.is_current_root_generation(&observed));
+    assert!(!tree.is_current_root_generation(&foreign_root));
+    foreign.kill().await;
+    assert!(foreign_root.tree.upgrade().is_none());
+
+    // The same actual child handle execs a different signed image.
+    // A readiness byte from that image confirms exec completed.
+    input.write_all(b"x").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), output.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'B'
+    );
+    let replacement = tree.observe_root_generation().unwrap();
+    assert_eq!(replacement.process.pid(), observed.process.pid());
+    assert!(!observed.same_root_generation(&replacement));
+    assert!(!tree.is_current_root_generation(&observed));
+    assert!(tree.is_current_root_generation(&replacement));
+
+    drop(input);
+    tokio::time::timeout(std::time::Duration::from_secs(5), tree.root_exit())
+        .await
+        .unwrap();
+    // An unreaped but exited root is not live native evidence.
+    assert!(tree.observe_root_generation().is_none());
+    assert!(!tree.is_current_root_generation(&replacement));
+    tree.kill().await;
+    assert!(observed.tree.upgrade().is_none());
+}

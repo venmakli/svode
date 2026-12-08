@@ -7834,3 +7834,400 @@ async fn canonical_managed_turn_refused_custody_has_no_callback_or_provider_prom
     assert_eq!(after.phase, TurnPhase::None);
     agent.silent().await;
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native_connection_root {
+    use super::*;
+
+    // Actual stdio ACP over the existing spawned connection, not a
+    // ProcessTree attached to the scripted in-memory transport. Two
+    // sessions on the same launch can both have an outstanding prompt.
+    fn peer(dir: &Path) -> AcpLaunch {
+        let dir = dir.canonicalize().unwrap();
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_connection_root.c");
+        let agent = dir.join("peer");
+        let replacement = dir.join("replacement");
+        #[cfg(target_os = "macos")]
+        let compiler = "/usr/bin/clang";
+        #[cfg(target_os = "linux")]
+        let compiler = "/usr/bin/cc";
+        for (executable, define) in [(&agent, None), (&replacement, Some("-DROOT_REPLACEMENT"))] {
+            assert!(
+                std::process::Command::new(compiler)
+                    .arg("-O2")
+                    .args(define)
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(executable)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            #[cfg(target_os = "macos")]
+            assert!(
+                std::process::Command::new("/usr/bin/codesign")
+                    .args([
+                        "--force",
+                        "--sign",
+                        "-",
+                        "--timestamp=none",
+                        "--identifier",
+                        "app.svode.qa.acp-root"
+                    ])
+                    .arg(executable)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        AcpLaunch {
+            program: agent,
+            args: vec![replacement.to_str().unwrap().to_owned()],
+            cwd: dir,
+            ..launch()
+        }
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture condition");
+    }
+
+    async fn confirmed_session(
+        runtime: &AgentRuntime,
+        connection: ConnectionId,
+        dir: &Path,
+    ) -> SessionKey {
+        let key = runtime.new_session(connection, dir, &[]).await.unwrap();
+        let mut watch = runtime.watch(&key).unwrap();
+        runtime
+            .prompt(&key, &[PromptPart::text("confirm")])
+            .unwrap();
+        follow(&mut watch, idle).await;
+        key
+    }
+
+    fn begin(runtime: &AgentRuntime, key: &SessionKey, text: &str) -> SessionTurnWitness {
+        let writer = runtime.observe_canonical_session_writer(key).unwrap();
+        let mut accepted = None;
+        let turn = runtime
+            .prompt_canonical_observed(
+                &writer,
+                &[PromptPart::text(text)],
+                None,
+                None,
+                None,
+                || true,
+                |witness| accepted = Some(witness),
+            )
+            .unwrap();
+        let witness = accepted.unwrap();
+        assert_eq!(witness.turn_id(), turn);
+        assert!(runtime.is_current_session_turn(&witness));
+        witness
+    }
+
+    async fn stop(runtime: &AgentRuntime, key: &SessionKey) {
+        let mut watch = runtime.watch(key).unwrap();
+        runtime.cancel(key).unwrap();
+        follow(&mut watch, idle).await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_connection_root_tracks_exact_turn_not_pooled_work_and_adds_no_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::new(RuntimeConfig {
+            // Native executable startup under concurrent compile/sign
+            // fixtures need not complete inside an 80ms idle budget.
+            connection_idle: Duration::from_secs(2),
+            ..Default::default()
+        });
+        let plan = peer(dir.path());
+        let lease = runtime.acquire(plan.clone()).await.unwrap();
+        let second_lease = runtime.acquire(plan).await.unwrap();
+        let id = lease.connection();
+        assert_eq!(second_lease.connection(), id);
+        let first = confirmed_session(&runtime, id, dir.path()).await;
+        let second = confirmed_session(&runtime, id, dir.path()).await;
+        assert_ne!(first, second);
+        let first_turn = begin(&runtime, &first, "hold");
+        let second_turn = begin(&runtime, &second, "hold");
+        until(|| dir.path().join("1").exists() && dir.path().join("2").exists()).await;
+
+        let connection = runtime.connection(id).unwrap();
+        let session = runtime.session(&first).unwrap();
+        let counts = || {
+            (
+                connection.holds.load(Ordering::Acquire),
+                Arc::strong_count(&runtime.inner),
+                Arc::strong_count(&connection),
+                Arc::strong_count(&session),
+            )
+        };
+        let before = counts();
+        let first_root = runtime
+            .observe_session_connection_root(&first_turn)
+            .unwrap();
+        let second_root = runtime
+            .observe_session_connection_root(&second_turn)
+            .unwrap();
+        assert!(runtime.is_current_session_connection_root(&first_root));
+        assert!(runtime.is_current_session_connection_root(&second_root));
+        assert_eq!(
+            counts(),
+            before,
+            "observations retain no strong owners or leases"
+        );
+        assert!(first_root.root.same_root_generation(&second_root.root));
+        assert_ne!(first_root.turn.session(), second_root.turn.session());
+        assert_ne!(first_root.turn.turn_id(), second_root.turn.turn_id());
+
+        // Even an actual separate runtime with the same numeric connection
+        // ID and canonical session key cannot adopt the observation.
+        let other_dir = tempfile::tempdir().unwrap();
+        let foreign = AgentRuntime::default();
+        let foreign_lease = foreign.acquire(peer(other_dir.path())).await.unwrap();
+        assert_eq!(foreign_lease.connection(), id);
+        let foreign_key = confirmed_session(&foreign, id, other_dir.path()).await;
+        assert_eq!(foreign_key, first);
+        let foreign_turn = begin(&foreign, &foreign_key, "hold");
+        until(|| other_dir.path().join("1").exists()).await;
+        let foreign_root = foreign
+            .observe_session_connection_root(&foreign_turn)
+            .unwrap();
+        assert!(!foreign_root.root.same_root_generation(&first_root.root));
+        assert!(!foreign.is_current_session_connection_root(&first_root));
+        assert!(
+            foreign
+                .observe_session_connection_root(&first_turn)
+                .is_none()
+        );
+        assert!(!runtime.is_current_session_connection_root(&foreign_root));
+        foreign.shutdown().await;
+
+        {
+            // Contended/unknown tree evidence denies without waiting,
+            // even while the exact current writer and turn remain live.
+            let _busy = connection.process.lock().await;
+            assert!(runtime.is_current_session_turn(&first_turn));
+            assert!(
+                runtime
+                    .observe_session_connection_root(&first_turn)
+                    .is_none()
+            );
+            assert!(!runtime.is_current_session_connection_root(&first_root));
+        }
+        assert!(runtime.is_current_session_connection_root(&first_root));
+        stop(&runtime, &first).await;
+        assert!(!runtime.is_current_session_connection_root(&first_root));
+        assert!(
+            runtime
+                .observe_session_connection_root(&first_turn)
+                .is_none()
+        );
+        assert!(runtime.is_current_session_connection_root(&second_root));
+
+        let later = begin(&runtime, &first, "hold");
+        until(|| {
+            std::fs::read_to_string(dir.path().join("1"))
+                .is_ok_and(|text| text.lines().count() == 2)
+        })
+        .await;
+        let later_root = runtime.observe_session_connection_root(&later).unwrap();
+        assert!(later_root.root.same_root_generation(&first_root.root));
+        assert!(!runtime.is_current_session_connection_root(&first_root));
+        assert!(runtime.is_current_session_connection_root(&later_root));
+        stop(&runtime, &first).await;
+        stop(&runtime, &second).await;
+        drop(session);
+        drop(connection);
+        drop(second_lease);
+        drop(lease);
+        until(|| {
+            runtime
+                .connection_status(id)
+                .is_none_or(|status| status.state == ConnectionState::Closed)
+        })
+        .await;
+        assert!(!runtime.is_current_session_connection_root(&later_root));
+        assert!(!runtime.is_current_session_connection_root(&second_root));
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_connection_root_cannot_be_reminted_after_exec_in_same_owned_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let lease = runtime.acquire(peer(dir.path())).await.unwrap();
+        let key = confirmed_session(&runtime, lease.connection(), dir.path()).await;
+        let turn = begin(&runtime, &key, "switch");
+        until(|| dir.path().join("ready").exists()).await;
+        let observed = runtime.observe_session_connection_root(&turn).unwrap();
+        let connection = runtime.connection(lease.connection()).unwrap();
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        // Actual new loaded image in this same owned child. The fixture
+        // leaves the stdio pipes open and the projection's turn active.
+        until(|| dir.path().join("switched").exists()).await;
+        let replacement = connection
+            .process
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .observe_root_generation()
+            .unwrap();
+        assert!(!observed.root.same_root_generation(&replacement));
+        assert!(runtime.is_current_session_turn(&turn));
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        // The exact old image may return via exec on the same PID. That
+        // does not revive the already retired initialized root evidence.
+        std::fs::write(dir.path().join("back"), b"").unwrap();
+        until(|| dir.path().join("returned").exists()).await;
+        let returned = connection
+            .process
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .observe_root_generation()
+            .unwrap();
+        assert!(!replacement.same_root_generation(&returned));
+        assert!(runtime.is_current_session_turn(&turn));
+        assert!(connection.initialized_root.lock().unwrap().is_none());
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_connection_root_rejects_actual_root_exit_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = peer(dir.path());
+        let lease = runtime.acquire(plan.clone()).await.unwrap();
+        let id = lease.connection();
+        let key = confirmed_session(&runtime, id, dir.path()).await;
+        let turn = begin(&runtime, &key, "exit-root");
+        until(|| dir.path().join("ready").exists()).await;
+        let observed = runtime.observe_session_connection_root(&turn).unwrap();
+        let connection = runtime.connection(id).unwrap();
+        let root_exit = {
+            let process = connection.process.lock().await;
+            process.as_ref().unwrap().root_exit()
+        };
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), root_exit)
+            .await
+            .unwrap();
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        until(|| runtime.connection_status(id).unwrap().state == ConnectionState::Closed).await;
+
+        // Actual replacement with the identical plan and key is a fresh
+        // session/writer/connection generation, not a revived old turn.
+        let next = runtime.acquire(plan).await.unwrap();
+        assert_ne!(next.connection(), id);
+        let reopened = confirmed_session(&runtime, next.connection(), dir.path()).await;
+        assert_eq!(reopened, key);
+        let later = begin(&runtime, &reopened, "hold");
+        until(|| dir.path().join("1").exists()).await;
+        let later_root = runtime.observe_session_connection_root(&later).unwrap();
+        assert!(!later_root.root.same_root_generation(&observed.root));
+        assert!(runtime.is_current_session_connection_root(&later_root));
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_connection_root_rejects_actual_transport_closure_and_absent_native_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let lease = runtime.acquire(peer(dir.path())).await.unwrap();
+        let key = confirmed_session(&runtime, lease.connection(), dir.path()).await;
+        let turn = begin(&runtime, &key, "close-wire");
+        until(|| dir.path().join("ready").exists()).await;
+        let observed = runtime.observe_session_connection_root(&turn).unwrap();
+        let connection = runtime.connection(lease.connection()).unwrap();
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        until(|| connection.rpc.while_open(|| ()).is_none()).await;
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        runtime.shutdown().await;
+
+        // An existing live canonical turn on an attach-only transport
+        // still cannot manufacture native process evidence.
+        let runtime = AgentRuntime::default();
+        let (id, key, mut agent) = session(&runtime).await;
+        confirm_session_writer(&runtime, id, &key, &mut agent).await;
+        let turn = begin(&runtime, &key, "hold");
+        agent.expect("session/prompt").await;
+        assert!(runtime.is_current_session_turn(&turn));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        runtime.shutdown().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_connection_root_scoped_live_turn_is_not_cessation_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let claim = runtime
+            .writers()
+            .claim_launch("native-root-fixture", Writer::Acp)
+            .unwrap();
+        let lease = runtime
+            .connect_prepared(peer(dir.path()), ExecutionScopePlan::new(), |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        let key = runtime
+            .new_launch_session(
+                lease.connection(),
+                dir.path(),
+                &LaunchValues::default(),
+                claim,
+            )
+            .await
+            .unwrap();
+        let mut turn = None;
+        let prompt = runtime
+            .prompt_scoped_observed(
+                &lease,
+                &key,
+                &[PromptPart::text("hold")],
+                None,
+                None,
+                |witness| {
+                    turn = Some(witness);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let turn = turn.unwrap();
+        until(|| dir.path().join("1").exists()).await;
+        let scope = lease.execution_scope().unwrap();
+        assert_eq!(turn.execution_scope(), Some(scope.observation()));
+        let observed = runtime.observe_session_connection_root(&turn).unwrap();
+        assert!(runtime.is_current_session_connection_root(&observed));
+        assert!(scope.confirmed_cessation().is_none());
+        runtime.cancel(&key).unwrap();
+        let receipt = scoped_terminal(prompt).await.unwrap();
+        assert_eq!(receipt.outcome(), StopReason::Cancelled);
+        assert!(receipt.scope().confirmed_cessation().is_none());
+        assert!(!runtime.is_current_session_connection_root(&observed));
+        assert!(runtime.observe_session_connection_root(&turn).is_none());
+        runtime.shutdown().await;
+    }
+}

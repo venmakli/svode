@@ -147,6 +147,13 @@ impl NativeExecutableSource {
         native::observe_executable_source(path)
     }
 
+    /// The image actually loaded by an already observed owned child.
+    /// Unlike direct invocation evidence, this does not select a launch
+    /// source or attest the invocation (a wrapper may be the root).
+    pub(super) fn observe_loaded(process: &NativeProcessObservation) -> Option<Self> {
+        native::observe_loaded_executable(process)
+    }
+
     /// Recheck the same live generation and its actual native image against
     /// the originally observed source, not just a pathname on disk.
     pub fn matches_loaded(&self, process: &NativeProcessObservation) -> bool {

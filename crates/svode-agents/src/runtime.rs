@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use svode_core::agent_adapters::AgentAdapterKind;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::process::ProcessTreeRootObservation;
 use svode_core::process::{
     ProcessTree, TreeStop,
     execution_scope::{ExecutionScopeObservation, ExecutionScopePlan, ExecutionScopeWitness},
@@ -419,6 +421,7 @@ impl FirstPromptSelection {
 /// at fresh turn admission. The projection, not a catalogue row or the
 /// session's last turn ID, determines whether it remains current. It does
 /// not hold the runtime, writer, connection or a separate turn task.
+#[derive(Clone)]
 pub struct SessionTurnWitness {
     writer: SessionWriterWitness,
     turn_id: String,
@@ -441,6 +444,17 @@ impl SessionTurnWitness {
     pub fn execution_scope(&self) -> Option<&ExecutionScopeObservation> {
         self.scope.as_ref()
     }
+}
+
+/// A sampled observation of this actual initialized connection's native
+/// root and exact current session turn. Neither the tree nor the turn,
+/// session, writer, connection or runtime is kept alive. Two pooled
+/// sessions may have the same root; this is not unique-work attribution,
+/// accepted-peer provenance, tool authority or a cessation receipt.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct SessionConnectionRootObservation {
+    turn: SessionTurnWitness,
+    root: ProcessTreeRootObservation,
 }
 
 /// An accepted scoped prompt, not another owner of its task. The task
@@ -660,6 +674,12 @@ struct Connection {
     info: Mutex<Option<AgentInfo>>,
     /// The agent process with its descendants until the connection closes.
     process: tokio::sync::Mutex<Option<ProcessTree>>,
+    /// The sampled actual native root after successful initialization.
+    /// Unknown evidence stays absent; ordinary behavior does not depend
+    /// on it. Retired on an unverified native recheck, never reestablished
+    /// for this connection even if an old image later returns.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    initialized_root: Mutex<Option<ProcessTreeRootObservation>>,
     execution_scope: Option<ExecutionScopeWitness>,
     /// Kills that tree without the `process` lock.
     stop: Option<TreeStop>,
@@ -824,6 +844,14 @@ impl AgentRuntime {
                 message,
             });
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Ok(process) = connection.process.try_lock()
+            && let Ok(mut initialized_root) = connection.initialized_root.try_lock()
+        {
+            *initialized_root = process
+                .as_ref()
+                .and_then(ProcessTree::observe_root_generation);
+        }
         Ok(id)
     }
 
@@ -864,6 +892,8 @@ impl AgentRuntime {
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
             process: tokio::sync::Mutex::new(process),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            initialized_root: Mutex::new(None),
             execution_scope,
             stop,
             stderr: Arc::new(Mutex::new(Vec::new())),
@@ -1077,6 +1107,80 @@ impl AgentRuntime {
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Prepare native evidence only from an actual admitted and still live
+    /// canonical turn, against its own initialized connection root.
+    /// Call outside the prompt admission callback (which holds its locks).
+    /// Native evidence is optional even for an ordinary live ACP turn.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn observe_session_connection_root(
+        &self,
+        turn: &SessionTurnWitness,
+    ) -> Option<SessionConnectionRootObservation> {
+        if !self.is_current_session_turn(turn) {
+            return None;
+        }
+        let connection = turn.writer.connection.upgrade()?;
+        let observed = SessionConnectionRootObservation {
+            turn: turn.clone(),
+            root: connection.initialized_root.try_lock().ok()?.clone()?,
+        };
+        self.is_current_session_connection_root(&observed)
+            .then_some(observed)
+    }
+
+    /// Check live turn, owning tree and sampled root again. Never take
+    /// the process lock while holding the canonical route/turn/RPC locks:
+    /// termination also needs those owners. A contended, absent or changed
+    /// tree refuses rather than waiting. Recheck the same turn and RPC
+    /// after native observation; there is no durable fence or authority
+    /// inferred from the sampled result.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn is_current_session_connection_root(
+        &self,
+        observed: &SessionConnectionRootObservation,
+    ) -> bool {
+        if !self.is_current_session_turn(&observed.turn) {
+            return false;
+        }
+        let Some(connection) = observed.turn.writer.connection.upgrade() else {
+            return false;
+        };
+        // Serialize native samples with the actual tree owner. Only the
+        // successful connection initialization can establish a baseline.
+        // A known changed image/generation must never remint evidence, even
+        // if the same image appears again later on this child handle.
+        {
+            let Ok(process) = connection.process.try_lock() else {
+                return false;
+            };
+            let Ok(mut initialized) = connection.initialized_root.try_lock() else {
+                return false;
+            };
+            if !initialized
+                .as_ref()
+                .is_some_and(|root| observed.root.same_root_generation(root))
+            {
+                return false;
+            }
+            if !process
+                .as_ref()
+                .is_some_and(|tree| tree.is_current_root_generation(&observed.root))
+            {
+                initialized.take();
+                return false;
+            }
+        };
+        self.is_current_session_turn(&observed.turn)
+            && connection
+                .initialized_root
+                .try_lock()
+                .is_ok_and(|initialized| {
+                    initialized
+                        .as_ref()
+                        .is_some_and(|root| observed.root.same_root_generation(root))
+                })
     }
 
     /// Inspect the same exact canonical route under the existing writer

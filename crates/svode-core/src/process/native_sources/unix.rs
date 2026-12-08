@@ -341,6 +341,22 @@ pub(super) fn observe_executable_source(path: &Path) -> Option<NativeExecutableS
     })
 }
 
+pub(super) fn observe_loaded_executable(
+    process: &NativeProcessObservation,
+) -> Option<NativeExecutableSource> {
+    if !process.is_current() {
+        return None;
+    }
+    let Presence::Present(loaded) = platform::loaded_path(process.pid()) else {
+        return None;
+    };
+    if loaded.deleted {
+        return None;
+    }
+    let source = observe_executable_source(&loaded.path)?;
+    matches_loaded(&source, process).then_some(source)
+}
+
 pub(super) fn matches_loaded(
     source: &NativeExecutableSource,
     process: &NativeProcessObservation,
