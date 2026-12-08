@@ -235,6 +235,18 @@ fn host_architecture() -> &'static str {
 
 use crate::InstallError;
 
+mod historical_standby;
+pub(crate) use historical_standby::HistoricalStandbyAdjustment;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use historical_standby::HistoricalStandbyTemporary;
+#[cfg(test)]
+pub(crate) use historical_standby::fixture_adjusted_pending;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use historical_standby::{
+    HistoricalStandbyFile, HistoricalStandbyLaunchers, HistoricalStandbyRuntime,
+    HistoricalStandbySelection, HistoricalStandbyState,
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
@@ -256,6 +268,12 @@ pub(crate) struct Pending {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_restart_origin: Option<HistoricalRestartOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "historical_standby::deserialize_present"
+    )]
+    pub historical_standby_adjustment: Option<Box<HistoricalStandbyAdjustment>>,
 }
 
 /// Exact nonsecret witness in a historical Booting journal. Merely reading
@@ -340,13 +358,25 @@ impl PendingJournal {
                     .ok_or_else(legacy_completion_unverified)?;
                 origin.validate()?;
             }
+            if value.get("historical_standby_adjustment").is_some() {
+                pending
+                    .historical_standby_adjustment
+                    .as_deref()
+                    .ok_or_else(legacy_completion_unverified)?
+                    .validate(&pending)?;
+            }
             Ok(Self::Ordinary(pending))
         }
     }
 
     pub(crate) fn ordinary(self) -> Result<Pending, InstallError> {
         match self {
-            Self::Ordinary(pending) if pending.historical_restart_origin.is_none() => Ok(pending),
+            Self::Ordinary(pending)
+                if pending.historical_restart_origin.is_none()
+                    && pending.historical_standby_adjustment.is_none() =>
+            {
+                Ok(pending)
+            }
             Self::Ordinary(_) => Err(legacy_completion_unverified()),
             Self::Legacy(_) => Err(legacy_transition_pending()),
         }

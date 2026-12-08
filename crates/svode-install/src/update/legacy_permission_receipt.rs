@@ -1161,6 +1161,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         fixture.layout.write_pending(&ordinary).unwrap();
         let bytes = fs::read(fixture.journal()).unwrap();
@@ -1437,6 +1438,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
         assert!(provider.prepare().is_err());
@@ -2005,6 +2007,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
         assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());

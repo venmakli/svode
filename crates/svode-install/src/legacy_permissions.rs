@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{DesktopRuntime, InstallError, Layout, LegacyRetiredInventory};
+use crate::{DesktopRuntime, InstallError, Layout, LegacyRetiredInventory, ObservedIdentity};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod config_target;
@@ -42,19 +42,6 @@ impl LegacyStablePermissionObservation {
     pub fn verify_released_predecessor(&self) -> Result<(), InstallError> {
         crate::legacy_catalog::verify(self)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObservedIdentity {
-    pub device: u64,
-    pub inode: u64,
-    pub uid: u32,
-    pub gid: u32,
-    pub mode: u32,
-    pub links: u64,
-    pub size: u64,
-    pub modified: (i64, i64),
-    pub changed: (i64, i64),
 }
 
 impl ObservedIdentity {

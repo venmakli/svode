@@ -217,6 +217,7 @@ impl FixtureInstall {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         });
         self.write(&state)
     }
@@ -416,7 +417,17 @@ impl FixtureInstall {
     }
 
     fn read(&self) -> Result<State, InstallError> {
-        read_json(&self.root.join(STATE))
+        let state: State = read_json(&self.root.join(STATE))?;
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.historical_standby_adjustment.is_some())
+        {
+            return Err(invalid(
+                "Historical standby adjustment is not a Windows fixture operation",
+            ));
+        }
+        Ok(state)
     }
 
     fn write(&self, state: &State) -> Result<(), InstallError> {
@@ -471,6 +482,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn historical_failed_standby_schema_windows_fixture_refuses_reserved_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join("svode-fixture-standby-schema").join(".rt");
+        fs::create_dir_all(&directory).unwrap();
+        let install = FixtureInstall::at(&directory).unwrap();
+        let state = State {
+            enabled: true,
+            launcher: "fixture".into(),
+            active: "desktop-1.0.0-a".into(),
+            pending: Some(crate::host_inspection::fixture_adjusted_pending()),
+        };
+        install.write(&state).unwrap();
+        let path = directory.join(STATE);
+        let bytes = fs::read(&path).unwrap();
+        assert!(install.status().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut malformed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        malformed["pending"]["historical_standby_adjustment"] = serde_json::Value::Null;
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(install.status().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn prepared_windows_packages_share_pending_fence_and_recover_previous() {
         let parent = tempfile::Builder::new()
             .prefix("svode-fixture-")
@@ -492,6 +528,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         install
             .write(&State {

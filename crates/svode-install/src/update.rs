@@ -2247,6 +2247,7 @@ fn waiting_pending(
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     })
 }
 
@@ -2572,6 +2573,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         let binding = legacy_binding();
         let inventory = LegacyRetiredInventory {
@@ -2681,6 +2683,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         };
         layout.write_pending(&pending).unwrap();
         let first = fs::read(&path).unwrap();
@@ -2714,6 +2717,7 @@ mod tests {
             confirmation: None,
             error: None,
             historical_restart_origin: None,
+            historical_standby_adjustment: None,
         });
         assert_eq!(
             layout

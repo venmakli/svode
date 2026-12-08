@@ -223,7 +223,7 @@ fn origin_digest(
 // An exact comparison here rejects even a same-content replacement of a
 // previously checked leaf/receipt/image. No additional snapshot on disk.
 fn cut_digest(cut: &HistoricalCut) -> Result<[u8; CUT_BYTES], InstallError> {
-    if cut.staged.is_some() {
+    if cut.staged.is_some() || cut.adjustment_stage.is_some() {
         return Err(unverified());
     }
     let mut hash = Sha256::new();

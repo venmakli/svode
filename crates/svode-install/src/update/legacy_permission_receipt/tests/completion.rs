@@ -8,6 +8,7 @@ use crate::legacy_transition::LegacyCompletion;
 use crate::update::legacy_completion::{COMPLETED_RECEIPT, JournalClassification};
 use crate::{resolve_launch, take_desktop_ownership, uninstall_standalone};
 
+mod failed_standby;
 mod restart_transfer;
 mod standalone_author;
 mod standalone_pending;
@@ -1783,6 +1784,7 @@ fn historical_ordinary_read_desktop_pending_exact_native_phases() {
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     assert_prepared_ordinary(&fixture, &previous, Some(&standby), None);
     for phase in [
@@ -1868,6 +1870,7 @@ fn historical_ordinary_read_standalone_pending_selector_transition() {
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert_prepared_ordinary(&fixture, &previous, Some(&previous), Some(&pending));
@@ -2001,6 +2004,7 @@ fn historical_ordinary_read_exact_pre_record_and_complete_stage() {
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert!(classify_completed(&fixture).is_err()); // a named staging directory is not a published candidate
@@ -2024,6 +2028,7 @@ fn historical_ordinary_read_refuses_unknown_pending_lineage_and_receipt() {
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert_prepared_ordinary(&fixture, &previous, None, Some(&pending));
@@ -2206,6 +2211,7 @@ fn historical_desktop_author_creates_only_owned_immutable_candidate_with_live_ro
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     let receipt = snapshot(&completed(&fixture));
@@ -2344,6 +2350,7 @@ fn historical_desktop_author_ordinary_pending_version_and_phase_rules() {
         confirmation: None,
         error: None,
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     let lower = DesktopRuntime {
         version: "0.0.11",
@@ -2473,6 +2480,7 @@ fn historical_desktop_author_refuses_stale_actual_topology_even_if_fresh_read_va
                         confirmation: None,
                         error: None,
                         historical_restart_origin: None,
+                        historical_standby_adjustment: None,
                     }),
                 )
                 .unwrap(),
@@ -2626,6 +2634,7 @@ fn pending_fixture(
         confirmation: None,
         error: (phase == Phase::Failed).then(|| "previous restart failed".into()),
         historical_restart_origin: None,
+        historical_standby_adjustment: None,
     };
     write_ordinary_fixture_pending(fixture, &pending);
     (previous, candidate, pending)

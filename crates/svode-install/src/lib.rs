@@ -64,8 +64,10 @@ pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use legacy_permissions::{
     LegacyAppConfigPermissionObservation, LegacyStablePermissionObservation, ObservedContent,
-    ObservedEntry, ObservedIdentity,
+    ObservedEntry,
 };
+#[cfg(unix)]
+pub use legacy_transition::ObservedIdentity;
 pub use legacy_transition::{
     LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation, LegacyBootPlatform,
     LegacyReceiptAdvance, LegacyRetiredInventory, LegacyTransitionBinding,

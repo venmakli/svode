@@ -49,6 +49,7 @@ impl PreparedHistoricalOrdinary<'_> {
         interrupt: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
     ) -> Result<bool, InstallError> {
         self.reobserve(layout)?;
+        self.require_no_failed_standby_adjustment()?;
         let Some(pending) = self.pending().cloned() else {
             return Ok(false);
         };

@@ -16,7 +16,7 @@ mod historical_ordinary;
 pub use historical_ordinary::PreparedHistoricalInheritedOrigin;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(in crate::update) use historical_ordinary::{
-    PublicationCheckpoint, ReservationCheckpoint, RestartTransferCheckpoint,
+    FailedStandbyCut, PublicationCheckpoint, ReservationCheckpoint, RestartTransferCheckpoint,
 };
 
 /// The only transient allowance is a borrowed actual writer-created leaf.
@@ -212,7 +212,7 @@ impl Layout {
                 // merely the currently selected pointer.
                 self.require_no_legacy_evidence(directory)?;
                 if matches!(&ordinary, Some(PendingJournal::Ordinary(pending))
-                    if pending.historical_restart_origin.is_some())
+                    if pending.historical_restart_origin.is_some() || pending.historical_standby_adjustment.is_some())
                 {
                     return Err(unverified());
                 }

@@ -138,6 +138,22 @@ pub enum LegacyTransitionProgress {
     RetiredTopology,
 }
 
+/// Native identity values in exact historical receipt bindings. Observation
+/// remains Unix-only; the bounded wire shape is host-free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub links: u64,
+    pub size: u64,
+    pub modified: (i64, i64),
+    pub changed: (i64, i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PhysicalDirectory {
