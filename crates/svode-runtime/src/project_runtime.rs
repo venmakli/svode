@@ -15,6 +15,8 @@ use svode_core::index::state::IndexRuntimeState;
 use svode_core::index::update::{IndexUpdateError, IndexUpdateState};
 use svode_core::page::PageSourceError;
 use svode_core::routines::RoutineStoreError;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::routines::store_state::StartupRoutineStoreHold;
 use svode_core::routines::store_state::{RoutineStoreScopeGuard, RoutineStoreState};
 use svode_core::runtime::session::SessionError;
 use svode_core::system_path;
@@ -136,7 +138,12 @@ enum IndexJob {
 
 impl Default for ProjectRuntime {
     fn default() -> Self {
-        Self::with_routine_policy(false, false)
+        Self::with_routine_policy(
+            false,
+            Arc::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
+        )
     }
 }
 
@@ -146,6 +153,8 @@ impl Default for ProjectRuntime {
 struct ClaimedRoutineStoreScope {
     claims: Weak<Claims>,
     index: IndexRuntimeState,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    startup: Weak<StartupGate>,
 }
 
 impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
@@ -211,28 +220,54 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
             Ok(Box::new(claim) as Box<dyn Send + Sync>)
         })
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hold_startup(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        self.startup
+            .upgrade()
+            .ok_or_else(|| {
+                RoutineStoreError::General("Startup source scope is unavailable".into())
+            })?
+            .hold_store(key, space_dir)
+    }
 }
 
 impl ProjectRuntime {
     /// Prepared standalone composition only. The ordinary embedded and
     /// remote defaults and Stage 9 request sessions remain unchanged.
     pub fn prepared_routines() -> Self {
-        Self::with_routine_policy(true, false)
+        Self::with_routine_policy(
+            true,
+            Arc::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
+        )
     }
 
-    fn with_routine_policy(protected: bool, startup_existing: bool) -> Self {
+    fn with_routine_policy(
+        protected: bool,
+        claims: Arc<Claims>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))] startup: Option<Arc<StartupGate>>,
+    ) -> Self {
         let index = IndexRuntimeState::default();
-        let claims = Arc::new(Mutex::default());
         let routines = Arc::new(if protected {
             let scope = Arc::new(ClaimedRoutineStoreScope {
                 claims: Arc::downgrade(&claims),
                 index: index.clone(),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                startup: startup.as_ref().map(Arc::downgrade).unwrap_or_default(),
             });
-            if startup_existing {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if startup.is_some() {
                 RoutineStoreState::protected_startup_recovery(scope)
             } else {
                 RoutineStoreState::protected_initial_open(scope)
             }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            RoutineStoreState::protected_initial_open(scope)
         } else {
             RoutineStoreState::new()
         });
@@ -249,7 +284,7 @@ impl ProjectRuntime {
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            startup: None,
+            startup,
         }
     }
 }

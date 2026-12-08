@@ -5,12 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const RUN: &str = "prior-acp";
 
 async fn startup_pool(startup: &StartupFixture) -> SqlitePool {
-    startup
-        .runtime
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
-        .await
-        .unwrap()
+    startup.inspect_pool().await
 }
 
 async fn prior_record(f: &Fixture) -> svode_core::routines::model::RoutineRunRecord {

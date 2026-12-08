@@ -19,6 +19,23 @@ pub trait RoutineStoreScopeGuard: Send + Sync {
         key: &'a IndexKey,
         space_dir: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>>;
+
+    /// Default/ordinary hosts cannot authorize startup-only source recovery.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hold_startup(
+        &self,
+        _key: &IndexKey,
+        _space_dir: &Path,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        Err(unavailable_file())
+    }
+}
+
+/// A retained exact registered source claim, independently reobserved
+/// during the same startup store hold. It grants no ordinary store access.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub trait StartupRoutineStoreHold: Send + Sync {
+    fn recheck(&self) -> Result<(), RoutineStoreError>;
 }
 
 #[derive(Default)]
@@ -51,6 +68,7 @@ pub struct VerifiedDiscoveryStore<'a> {
     identity: DatabaseIncarnation,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _scope: Option<Box<dyn Send + Sync>>,
+    startup_scope: Option<Box<dyn StartupRoutineStoreHold>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -81,12 +99,35 @@ impl VerifiedDiscoveryStore<'_> {
         if self.entry.pool.is_closed() {
             return Err(unavailable_file());
         }
+        if let Some(startup) = &self.startup_scope {
+            startup.recheck()?;
+            if !self
+                .identity
+                .matches_existing_recovery_store(self.space_dir)
+            {
+                return Err(unavailable_file());
+            }
+        }
         verify_storage_directory(self.space_dir)?;
         self.store.use_cached(
             self.space_dir,
             self.entry.clone(),
             ReopenPolicy::VerifiedCurrent,
         )?;
+        Ok(())
+    }
+
+    fn require_ordinary(&self) -> Result<(), RoutineStoreError> {
+        if self.startup_scope.is_some() {
+            return Err(unavailable_file());
+        }
+        Ok(())
+    }
+
+    fn require_startup(&self) -> Result<(), RoutineStoreError> {
+        if self.startup_scope.is_none() {
+            return Err(unavailable_file());
+        }
         Ok(())
     }
 
@@ -111,6 +152,7 @@ impl VerifiedDiscoveryStore<'_> {
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
     {
+        self.require_ordinary()?;
         use super::{automatic_admission, operational};
         if intent_id.is_nil() {
             return Err(unavailable_file());
@@ -209,6 +251,7 @@ impl VerifiedDiscoveryStore<'_> {
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
         recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
     ) -> Result<MarkedRemotePrepareStoreResult, RoutineStoreError> {
+        self.require_ordinary()?;
         use super::automatic_admission::{
             MarkedRemoteSubmission, PrepareRemoteResult, remote_marked::prepare_marked_remote,
         };
@@ -263,6 +306,7 @@ impl VerifiedDiscoveryStore<'_> {
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
         recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
     ) -> Result<MarkedRemoteResolveStoreResult, RoutineStoreError> {
+        self.require_ordinary()?;
         use super::automatic_admission::remote_marked::MarkedRemoteResolved;
         verify_marked_property_intent(submitted.request().run()?.admission, intent_id)?;
         if !submitted.matches_marker(self.identity, intent_id)
@@ -299,6 +343,7 @@ impl VerifiedDiscoveryStore<'_> {
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<Option<super::automatic_admission::PermittedPropertyAction>, RoutineStoreError>
     {
+        self.require_ordinary()?;
         if !action.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
@@ -326,6 +371,7 @@ impl VerifiedDiscoveryStore<'_> {
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.require_ordinary()?;
         if !action.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
@@ -356,6 +402,7 @@ impl VerifiedDiscoveryStore<'_> {
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.require_ordinary()?;
         if !permit.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
@@ -387,6 +434,7 @@ impl VerifiedDiscoveryStore<'_> {
         observed_at: chrono::DateTime<chrono::Utc>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.require_startup()?;
         self.recheck_incarnation()?;
         let verify = || {
             self.recheck_incarnation()?;
@@ -411,6 +459,7 @@ impl VerifiedDiscoveryStore<'_> {
         observed_at: chrono::DateTime<chrono::Utc>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.require_startup()?;
         self.recheck_incarnation()?;
         let verify = || {
             self.recheck_incarnation()?;
@@ -448,6 +497,7 @@ impl VerifiedDiscoveryStore<'_> {
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<Option<super::automatic_admission::PriorRemoteRecovery>, RoutineStoreError> {
+        self.require_startup()?;
         if intent_id.is_nil() {
             return Err(unavailable_file());
         }
@@ -1137,9 +1187,89 @@ impl RoutineStoreState {
             identity,
             _guard: guard,
             _scope: scope,
+            startup_scope: None,
         };
         store.recheck_incarnation()?;
         Ok(store)
+    }
+
+    /// Obtain only an existing, verified current store under the same
+    /// physical claim and cache lock, before ordinary index readiness.
+    /// The resulting guard has recovery/inspection, never live admission.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn hold_startup_discovery_store<'a>(
+        &'a self,
+        key: &IndexKey,
+        space_dir: &'a Path,
+    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+        if !self.startup_existing_only {
+            return Err(unavailable_file());
+        }
+        let scope = self
+            .protected_scope
+            .as_ref()
+            .ok_or_else(unavailable_file)?
+            .hold_startup(key, space_dir)?;
+        scope.recheck()?;
+        let identity = inspect_database_file(space_dir)?.ok_or_else(unavailable_file)?;
+        if !identity.matches_existing_recovery_store(space_dir) {
+            return Err(unavailable_file());
+        }
+        let dir = self.protected_dir(space_dir)?;
+        let guard = self.key_lock(key).await.lock_owned().await;
+        let recheck = || {
+            scope.recheck()?;
+            self.require_protected_dir(space_dir, dir.as_ref())?;
+            if !identity.matches_existing_recovery_store(space_dir) {
+                return Err(unavailable_file());
+            }
+            Ok(())
+        };
+        recheck()?;
+        let entry = if let Some(entry) = self.cached(key).await {
+            self.use_cached(space_dir, entry.clone(), ReopenPolicy::VerifiedCurrent)?;
+            entry
+        } else {
+            let (pool, verified_file) = Self::open_existing_verified(space_dir, identity).await?;
+            let mut pools = self.pools.lock().await;
+            if let Err(error) = recheck() {
+                // The candidate was never published. Do not reopen, repair
+                // or touch whatever file/source now occupies the pathname.
+                drop(pools);
+                pool.close().await;
+                return Err(error);
+            }
+            let entry = CachedRoutinePool {
+                pool,
+                verified_file,
+                protected_dir: dir.clone(),
+            };
+            pools.insert(key.clone(), entry.clone());
+            entry
+        };
+        if entry.verified_file != Some(identity) {
+            return Err(unavailable_file());
+        }
+        let store = VerifiedDiscoveryStore {
+            store: self,
+            space_dir,
+            entry,
+            identity,
+            _guard: guard,
+            _scope: None,
+            startup_scope: Some(scope),
+        };
+        store.recheck_incarnation()?;
+        Ok(store)
+    }
+
+    async fn key_lock(&self, key: &IndexKey) -> Arc<Mutex<()>> {
+        self.open_locks
+            .lock()
+            .await
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     async fn cached(&self, key: &IndexKey) -> Option<CachedRoutinePool> {
@@ -1158,6 +1288,17 @@ impl RoutineStoreState {
         policy: ReopenPolicy,
     ) -> Result<SqlitePool, RoutineStoreError> {
         self.require_protected_dir(space_dir, entry.protected_dir.as_ref())?;
+        if self.startup_existing_only {
+            verify_initialization_paths(space_dir)?;
+            if !authority::storage_was_created(space_dir)?
+                || authority::recovery_required(space_dir)?
+                || entry.verified_file.is_none()
+                || observe_database_file(space_dir) != entry.verified_file
+            {
+                return Err(unavailable_file());
+            }
+            return Ok(entry.pool);
+        }
         if self.is_protected() && policy.verify_file() && authority::recovery_required(space_dir)? {
             return Err(unavailable_file());
         }
@@ -1187,13 +1328,7 @@ impl RoutineStoreState {
                 return self.use_cached(space_dir, entry, policy);
             }
         }
-        let lock = {
-            let mut locks = self.open_locks.lock().await;
-            locks
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let lock = self.key_lock(key).await;
         let _guard = lock.lock().await;
         let _current = self.hold_scope(key, space_dir).await?;
         if policy.prepare_initial() {
@@ -1296,7 +1431,8 @@ impl RoutineStoreState {
             {
                 return Err(unavailable_file());
             }
-            return Self::open_current(space_dir, ReopenPolicy::VerifiedCurrent, false).await;
+            return Self::open_existing_verified(space_dir, before.ok_or_else(unavailable_file)?)
+                .await;
         }
         let allow_create = matches!(
             policy,
@@ -1337,6 +1473,32 @@ impl RoutineStoreState {
                 }
             }
         }
+    }
+
+    async fn open_existing_verified(
+        space_dir: &Path,
+        identity: DatabaseIncarnation,
+    ) -> Result<(SqlitePool, Option<DatabaseIncarnation>), RoutineStoreError> {
+        verify_initialization_paths(space_dir)?;
+        if !authority::storage_was_created(space_dir)? || authority::recovery_required(space_dir)? {
+            return Err(unavailable_file());
+        }
+        require_same_incarnation(space_dir, identity)?;
+        let pool = storage::reopen_existing_pool(&storage::database_path(space_dir)).await?;
+        let checked = || {
+            verify_initialization_paths(space_dir)?;
+            if !authority::storage_was_created(space_dir)?
+                || authority::recovery_required(space_dir)?
+            {
+                return Err(unavailable_file());
+            }
+            require_same_incarnation(space_dir, identity)
+        };
+        if let Err(error) = checked() {
+            pool.close().await;
+            return Err(error);
+        }
+        Ok((pool, Some(identity)))
     }
 
     async fn open_current(
@@ -1395,13 +1557,7 @@ impl RoutineStoreState {
     }
 
     pub async fn close_key(&self, key: &IndexKey) {
-        let lock = {
-            let mut locks = self.open_locks.lock().await;
-            locks
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let lock = self.key_lock(key).await;
         let _guard = lock.lock().await;
         if let Some(pool) = self.pools.lock().await.remove(key) {
             tracing::info!(?key, "closing routines pool");
@@ -1492,6 +1648,11 @@ mod prepared_tests {
 
     fn fixture() -> (tempfile::TempDir, IndexKey) {
         let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::create_dir(root.path().join(".svode")).unwrap();
         let key = IndexKey::Root(root.path().to_path_buf());
         (root, key)
@@ -1520,6 +1681,289 @@ mod prepared_tests {
                 }
                 Ok(Box::new(()) as Box<dyn Send + Sync>)
             })
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[derive(Default)]
+    struct TestStartupScope {
+        current: Arc<std::sync::atomic::AtomicBool>,
+        ready: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct TestStartupHold(Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl StartupRoutineStoreHold for TestStartupHold {
+        fn recheck(&self) -> Result<(), RoutineStoreError> {
+            if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(unavailable_file());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl RoutineStoreScopeGuard for TestStartupScope {
+        fn hold<'a>(
+            &'a self,
+            key: &'a IndexKey,
+            space_dir: &'a Path,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if key.project() != space_dir
+                    || !self.ready.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(unavailable_file());
+                }
+                Ok(Box::new(()) as Box<dyn Send + Sync>)
+            })
+        }
+
+        fn hold_startup(
+            &self,
+            key: &IndexKey,
+            space_dir: &Path,
+        ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+            if key.project() != space_dir {
+                return Err(unavailable_file());
+            }
+            let hold = TestStartupHold(self.current.clone());
+            hold.recheck()?;
+            Ok(Box::new(hold))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn startup_existing_only_reuses_lock_cache_and_separates_ordinary_authority() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (root, key) = fixture();
+        let dir = root.path();
+        let old = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+        old.prepare_verified_initial(&key, dir).await.unwrap();
+        let original = old.observe_verified_incarnation(&key, dir).await.unwrap();
+        old.close_key(&key).await;
+        let scope = Arc::new(TestStartupScope::default());
+        scope.current.store(true, SeqCst);
+        let store = RoutineStoreState::protected_startup_recovery(scope.clone());
+        let verified = store.hold_startup_discovery_store(&key, dir).await.unwrap();
+        assert!(verified.incarnation() == original);
+        assert!(!verified.has_recovery_blockers().await.unwrap());
+        assert!(verified.require_ordinary().is_err());
+        assert!(verified.require_startup().is_ok());
+        assert!(store.get_or_create(&key, dir).await.is_err());
+        assert!(
+            store
+                .hold_verified_discovery_store(&key, dir)
+                .await
+                .is_err()
+        );
+
+        // Same key lock retains the source throughout a queued open. A
+        // changed claim cannot be substituted for the original attempt.
+        let cached = store.cached(&key).await.unwrap().pool;
+        let mut queued = Box::pin(store.hold_startup_discovery_store(&key, dir));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        scope.current.store(false, SeqCst);
+        assert!(verified.recheck_incarnation().is_err());
+        drop(verified);
+        assert!(queued.await.is_err());
+        assert!(!cached.is_closed());
+
+        // After ordinary readiness the same store/cache and no startup
+        // permission are available; closing the owner closes both handles.
+        scope.ready.store(true, SeqCst);
+        let ordinary = store.get_or_create(&key, dir).await.unwrap();
+        let guard = store
+            .hold_verified_discovery_store(&key, dir)
+            .await
+            .unwrap();
+        assert!(guard.incarnation() == original);
+        assert!(guard.require_ordinary().is_ok());
+        assert!(guard.require_startup().is_err());
+        drop(guard);
+        store.close_key(&key).await;
+        assert!(cached.is_closed() && ordinary.is_closed());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn startup_existing_only_cold_open_rejects_file_replaced_while_waiting_for_key() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (root, key) = fixture();
+        let dir = root.path();
+        let old = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+        old.prepare_verified_initial(&key, dir).await.unwrap();
+        old.close_key(&key).await;
+        let scope = Arc::new(TestStartupScope::default());
+        scope.current.store(true, SeqCst);
+        let store = RoutineStoreState::protected_startup_recovery(scope);
+        let held = store.key_lock(&key).await.lock_owned().await;
+        let mut queued = Box::pin(store.hold_startup_discovery_store(&key, dir));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        let path = storage::database_path(dir);
+        let original = path.with_extension("original");
+        fs::rename(&path, &original).unwrap();
+        fs::copy(&original, &path).unwrap();
+        drop(held);
+        assert!(queued.await.is_err());
+        assert!(store.cached(&key).await.is_none());
+        assert!(original.is_file() && path.is_file());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn startup_existing_only_refuses_missing_corrupt_old_and_modified_schema_without_repair()
+    {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use std::sync::atomic::Ordering::SeqCst;
+        for mode in [
+            "absent",
+            "corrupt",
+            "old",
+            "modified",
+            "missing-table",
+            "unmarked",
+            "non-wal",
+        ] {
+            let (root, key) = fixture();
+            let dir = root.path();
+            let db_path = storage::database_path(dir);
+            let authority_path = dir.join(".svode/local.json");
+            let old = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+            let pool = old.prepare_verified_initial(&key, dir).await.unwrap();
+            // Hold a single schema writer for the fixture DDL, avoiding
+            // stale statement/schema views on a different pool connection.
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            match mode {
+                "old" => {
+                    sqlx::query("DROP INDEX idx_routine_runs_unsettled")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    sqlx::query("ALTER TABLE routine_runs DROP COLUMN scope_cessation_at")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                "modified" => {
+                    sqlx::query("DROP INDEX idx_routine_runs_unsettled")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    sqlx::query("CREATE UNIQUE INDEX idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE terminal_status IS NULL").execute(&mut *tx).await.unwrap();
+                }
+                "missing-table" => {
+                    sqlx::query("DROP TABLE routine_event_queue")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                _ => (),
+            }
+            tx.commit().await.unwrap();
+            old.close_key(&key).await;
+            if mode == "non-wal" {
+                let current = SqlitePool::connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&db_path)
+                        .create_if_missing(false),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    sqlx::query_scalar::<_, String>("PRAGMA journal_mode=DELETE")
+                        .fetch_one(&current)
+                        .await
+                        .unwrap(),
+                    "delete"
+                );
+                current.close().await;
+            }
+            match mode {
+                "absent" => fs::remove_file(&db_path).unwrap(),
+                "corrupt" => fs::write(&db_path, b"not sqlite").unwrap(),
+                "unmarked" => fs::remove_file(&authority_path).unwrap(),
+                _ => (),
+            }
+            let schema = async || {
+                let pool = SqlitePool::connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&db_path)
+                        .create_if_missing(false),
+                )
+                .await
+                .unwrap();
+                let schema = sqlx::query_scalar::<_, String>(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+                schema
+            };
+            let before_schema = if matches!(mode, "old" | "modified" | "missing-table") {
+                Some(schema().await)
+            } else {
+                None
+            };
+            let authority = fs::read(&authority_path).ok();
+            let scope = Arc::new(TestStartupScope::default());
+            scope.current.store(true, SeqCst);
+            let store = RoutineStoreState::protected_startup_recovery(scope.clone());
+            assert!(
+                store.hold_startup_discovery_store(&key, dir).await.is_err(),
+                "{mode}"
+            );
+            assert!(store.cached(&key).await.is_none());
+            // The post-clean ordinary protected policy must not migrate
+            // or repair these stores either.
+            scope.ready.store(true, SeqCst);
+            assert!(store.get_or_create(&key, dir).await.is_err(), "{mode}");
+            assert!(
+                store.prepare_verified_initial(&key, dir).await.is_err(),
+                "{mode}"
+            );
+            assert_eq!(fs::read(&authority_path).ok(), authority, "{mode}");
+            if let Some(before) = before_schema {
+                assert_eq!(schema().await, before, "{mode}");
+            }
+            if mode == "absent" {
+                assert!(!db_path.exists());
+            }
+            if mode == "corrupt" {
+                assert_eq!(fs::read(&db_path).unwrap(), b"not sqlite");
+            }
+            if mode == "non-wal" {
+                let current = SqlitePool::connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&db_path)
+                        .create_if_missing(false),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+                        .fetch_one(&current)
+                        .await
+                        .unwrap(),
+                    "delete"
+                );
+                current.close().await;
+            }
         }
     }
 

@@ -59,6 +59,7 @@ impl Fixture {
             .prefix("rd-")
             .tempdir_in("/tmp")
             .unwrap();
+        fs::set_permissions(root.path(), Permissions::from_mode(0o700)).unwrap();
         let base = root.path().canonicalize().unwrap();
         let config = base.join("cfg");
         let project = base.join("project");
@@ -1515,11 +1516,37 @@ impl StartupFixture {
             },
         )
         .unwrap();
-        let lease = owner.claim_project(&project).unwrap();
-        runtime
-            .open_claimed_project(&NoEffects, &project, lease)
-            .await
-            .unwrap();
+        let unbound = owner.claim_project(&project).unwrap();
+        assert!(
+            runtime
+                .routines()
+                .hold_startup_discovery_store(&IndexKey::Root(project.clone()), &project)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .open_claimed_project(&NoEffects, &project, unbound.clone())
+                .await
+                .is_err()
+        );
+        runtime.claim_startup_project(&address).await.unwrap();
+        assert!(runtime.owns_project_lease(&project, &unbound));
+        assert!(runtime.index().project_roots().await.is_empty());
+        assert!(
+            runtime
+                .routines()
+                .open_keys_for_project(&project)
+                .await
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .routines()
+                .reopen_current_verified(&IndexKey::Root(project.clone()), &project)
+                .await
+                .is_err()
+        );
         (
             Self {
                 _root: root,
@@ -1532,6 +1559,26 @@ impl StartupFixture {
             },
             retained,
         )
+    }
+
+    // Independent SQL assertions and injected writer contention only.
+    // This is not the production recovery pool or ordinary reader route.
+    async fn inspect_pool(&self) -> SqlitePool {
+        sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database_path(&self.project))
+                .create_if_missing(false),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn open_clean(&self) {
+        let claim = self.owner.claim_project(&self.project).unwrap();
+        self.runtime
+            .open_claimed_project(&NoEffects, &self.project, claim)
+            .await
+            .unwrap();
     }
 
     fn operation(&self, name: &str) -> crate::lifecycle::Work {
@@ -1645,6 +1692,7 @@ async fn startup_recovery_clean_exact_claim_allows_prepared_admission() {
             .await
             .unwrap()
     );
+    startup.open_clean().await;
     let operation = startup
         .lifecycle
         .admit(startup.operation("terminal"))
@@ -1657,6 +1705,168 @@ async fn startup_recovery_clean_exact_claim_allows_prepared_admission() {
     assert!(startup.lifecycle.stop_if_idle());
     startup.runtime.close_all(&NoEffects).await;
     assert!(!startup.runtime.owns_project(&startup.project));
+}
+
+#[tokio::test]
+async fn startup_existing_store_scope_uses_exact_registered_root_and_space_without_index() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let project = f.project.clone();
+    let child = project.join("child");
+    let startup = StartupFixture::restart_with(f, id, || {
+        // Remove only derived index files after the old owner's close.
+        // Startup must recover from the preexisting routine DBs, not
+        // accidentally recreate an index to obtain ordinary authority.
+        for dir in [&project, &child] {
+            let index = dir.join(".svode/index.db");
+            if index.exists() {
+                fs::remove_file(index).unwrap();
+            }
+        }
+    })
+    .await;
+    let store = startup.runtime.routines();
+    let root_key = IndexKey::Root(project.clone());
+    let child_key = IndexKey::Space {
+        project: project.clone(),
+        space_id: "child".into(),
+    };
+    for (key, wrong) in [(&root_key, &child), (&child_key, &project)] {
+        assert!(
+            store
+                .hold_startup_discovery_store(key, wrong)
+                .await
+                .is_err()
+        );
+    }
+    let foreign = IndexKey::Root(child.clone());
+    assert!(
+        store
+            .hold_startup_discovery_store(&foreign, &child)
+            .await
+            .is_err()
+    );
+
+    // Actual lease can exist but ordinary open/reads still have no
+    // authority until the original complete startup cut is clean.
+    let lease = startup.owner.claim_project(&project).unwrap();
+    assert!(
+        startup
+            .runtime
+            .open_claimed_project(&NoEffects, &project, lease.clone())
+            .await
+            .is_err()
+    );
+    assert!(store.get_or_create(&root_key, &project).await.is_err());
+    assert!(
+        store
+            .hold_verified_discovery_store(&root_key, &project)
+            .await
+            .is_err()
+    );
+    let root_store = store
+        .hold_startup_discovery_store(&root_key, &project)
+        .await
+        .unwrap();
+    let child_store = store
+        .hold_startup_discovery_store(&child_key, &child)
+        .await
+        .unwrap();
+    let original_root = root_store.incarnation();
+    let original_child = child_store.incarnation();
+    assert!(!root_store.has_recovery_blockers().await.unwrap());
+    assert!(!child_store.has_recovery_blockers().await.unwrap());
+    drop((root_store, child_store));
+    assert!(store.get_or_create(&root_key, &project).await.is_err());
+    assert!(startup.lifecycle.status().work.is_empty());
+    assert!(
+        startup
+            .runtime
+            .observe_startup_project(&startup.address)
+            .await
+            .unwrap()
+    );
+    assert!(startup.runtime.index().project_roots().await.is_empty());
+    assert!(!project.join(".svode/index.db").exists());
+    assert!(!child.join(".svode/index.db").exists());
+
+    startup.open_clean().await;
+    assert!(startup.runtime.owns_project_lease(&project, &lease));
+    assert!(
+        store
+            .observe_verified_incarnation(&root_key, &project)
+            .await
+            .unwrap()
+            == original_root
+    );
+    assert!(
+        store
+            .observe_verified_incarnation(&child_key, &child)
+            .await
+            .unwrap()
+            == original_child
+    );
+    assert!(
+        store
+            .hold_startup_discovery_store(&root_key, &project)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn startup_existing_store_scope_rechecks_held_and_waiting_sources() {
+    for mode in ["registry", "space", "database"] {
+        let f = Fixture::new().await;
+        let id = f.project_id.clone();
+        let startup = StartupFixture::restart(f, id).await;
+        let child = startup.project.join("child");
+        let key = IndexKey::Space {
+            project: startup.project.clone(),
+            space_id: "child".into(),
+        };
+        let store = startup.runtime.routines();
+        let guard = store
+            .hold_startup_discovery_store(&key, &child)
+            .await
+            .unwrap();
+        let mut pending = Box::pin(store.hold_startup_discovery_store(&key, &child));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut pending)
+                .await
+                .is_err()
+        );
+        match mode {
+            "registry" => {
+                registry::mutate(startup.host.config_dir(), |registry| {
+                    registry.spaces[0].path = child.to_str().unwrap().to_owned()
+                })
+                .unwrap();
+            }
+            "space" => fs::write(
+                startup.project.join(".svode/config.json"),
+                r#"{"name":"Project"}"#,
+            )
+            .unwrap(),
+            _ => {
+                let old = child.join(".svode/routines-original.db");
+                fs::rename(database_path(&child), &old).unwrap();
+                fs::copy(&old, database_path(&child)).unwrap();
+            }
+        }
+        assert!(guard.recheck_incarnation().is_err(), "{mode}");
+        drop(guard);
+        assert!(pending.await.is_err(), "{mode}");
+        assert!(
+            store
+                .hold_startup_discovery_store(&key, &child)
+                .await
+                .is_err(),
+            "{mode}"
+        );
+        assert!(startup.lifecycle.has_pending_work());
+        assert!(startup.runtime.index().project_roots().await.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1677,12 +1887,7 @@ async fn startup_recovery_prior_normal_outcome_keeps_fence() {
     );
     startup.assert_fenced().await;
     assert_eq!(fs::read(marker_path).unwrap(), bytes);
-    let pool = startup
-        .runtime
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
-        .await
-        .unwrap();
+    let pool = startup.inspect_pool().await;
     assert_eq!(
         svode_core::routines::operational::read_recovery_blockers(&pool)
             .await
@@ -1967,7 +2172,7 @@ async fn startup_recovery_partial_scan_space_retarget_refuses_publication() {
     let guard = startup
         .runtime
         .routines()
-        .hold_verified_discovery_store(&key, &child)
+        .hold_startup_discovery_store(&key, &child)
         .await
         .unwrap();
     let mut observation = Box::pin(startup.runtime.observe_startup_project(&startup.address));
@@ -2107,6 +2312,7 @@ async fn startup_recovery_current_marked_work_is_not_historical_inventory() {
             .await
             .unwrap()
     );
+    startup.open_clean().await;
     admission.runtime.instance_id = startup.host.identity().instance_id;
     admission.initiator = RoutineRunInitiator::Explicit {
         caller: startup.host.identity().owner(),
@@ -2241,12 +2447,7 @@ async fn startup_property_recovery_unbound_old_marker_never_promoted() {
             .await
             .is_err()
     );
-    let pool = startup
-        .runtime
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
-        .await
-        .unwrap();
+    let pool = startup.inspect_pool().await;
     assert_eq!(
         read_run_by_id(&pool, "legacy-property")
             .await

@@ -9,9 +9,12 @@ use svode_core::git::{access::RepositoryAccessState, cli::GitCli};
 use svode_core::index::IndexKey;
 use svode_core::page::{SpaceReadiness, registered_spaces, space_reference_status};
 use svode_core::project::registry;
+use svode_core::routines::RoutineStoreError;
 use svode_core::routines::boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding};
 use svode_core::routines::model::{RoutineActionType, RoutineOwnerDescriptor, RoutineOwnerKind};
-use svode_core::routines::store_state::{DatabaseIncarnation, RoutineStoreState};
+use svode_core::routines::store_state::{
+    DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
+};
 
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
@@ -60,6 +63,47 @@ struct Target {
     registration: Registration,
     spaces: Vec<SpaceRegistration>,
     stores: Vec<StoreSource>,
+}
+
+/// A non-index store hold retains the exact registered recovery-only
+/// generation and complete target; it cannot keep a replaced gate alive.
+struct StartupStoreHold {
+    gate: Weak<StartupGate>,
+    address: ProjectAddress,
+    registrations: Vec<Registration>,
+    target: Target,
+    lease: ProjectLease,
+}
+
+fn unavailable_startup_source() -> RoutineStoreError {
+    RoutineStoreError::General(
+        "Startup Routines source is not an exact retained registered recovery claim".into(),
+    )
+}
+
+impl StartupRoutineStoreHold for StartupStoreHold {
+    fn recheck(&self) -> Result<(), RoutineStoreError> {
+        let gate = self.gate.upgrade().ok_or_else(unavailable_startup_source)?;
+        if gate
+            .inventory
+            .lock()
+            .unwrap()
+            .clean
+            .contains_key(&self.address)
+            || !gate
+                .registrations()
+                .is_ok_and(|current| current == self.registrations)
+            || !gate
+                .recovery_claim(&self.target.registration)
+                .is_some_and(|claim| claim.matches_generation(&self.lease.observe_generation()))
+            || !gate
+                .target(&self.address, &self.registrations, &self.lease)
+                .is_ok_and(|target| target == self.target)
+        {
+            return Err(unavailable_startup_source());
+        }
+        Ok(())
+    }
 }
 
 struct CleanProject {
@@ -335,57 +379,61 @@ impl StartupGate {
             return false;
         }
 
-        // The prior prepared fixture path may still open an unbound claim.
-        // For a registered recovery-only claim, ordinary open must instead
-        // consume that exact lease only after a clean cut. A retarget cannot
-        // use a new path or ID to bypass an existing retained witness.
-        let Some(claims) = self.claims.upgrade() else {
-            return false;
-        };
-        let bound: Vec<_> = claims
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|entry| entry.startup_registration.clone())
-            .collect();
-        if bound.is_empty() {
-            return true;
-        }
+        // Ordinary open consumes this exact retained startup lease only
+        // after a clean cut. There is no unbound preclean ordinary path.
         let Ok(registrations) = self.registrations() else {
             return false;
         };
         let Some(registration) = registrations.iter().find(|entry| entry.root == root) else {
             return false;
         };
-        for previous in bound
-            .iter()
-            .filter(|bound| bound.conflicts_with(registration))
-        {
-            if previous != registration
-                || !self
-                    .claim(registration)
-                    .is_some_and(|current| current.matches_generation(&lease.observe_generation()))
-                || !self.allows_project(&self.host.local_project_address(registration.id.clone()))
-            {
-                return false;
-            }
-        }
-        true
+        self.recovery_claim(registration)
+            .is_some_and(|current| current.matches_generation(&lease.observe_generation()))
+            && self.allows_project(&self.host.local_project_address(registration.id.clone()))
     }
 
-    fn claim(&self, registration: &Registration) -> Option<ProjectLease> {
+    fn recovery_claim(&self, registration: &Registration) -> Option<ProjectLease> {
         self.claims
             .upgrade()?
             .lock()
             .unwrap()
             .get(&registration.root)
-            .filter(|entry| {
-                entry
-                    .startup_registration
-                    .as_ref()
-                    .is_none_or(|bound| bound == registration)
-            })
+            .filter(|entry| entry.startup_registration.as_ref() == Some(registration))
             .map(|entry| entry.lease.clone())
+    }
+
+    pub(super) fn hold_store(
+        self: &Arc<Self>,
+        key: &IndexKey,
+        space_dir: &Path,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        let denied = unavailable_startup_source;
+        let registrations = self.registrations().map_err(|_| denied())?;
+        let registration = registrations
+            .iter()
+            .find(|entry| entry.root == key.project())
+            .ok_or_else(denied)?;
+        let address = self.host.local_project_address(registration.id.clone());
+        let lease = self.recovery_claim(registration).ok_or_else(denied)?;
+        let target = self
+            .target(&address, &registrations, &lease)
+            .map_err(|_| denied())?;
+        if !target
+            .stores
+            .iter()
+            .any(|source| &source.key == key && source.dir == space_dir)
+        {
+            return Err(denied());
+        }
+        let hold = StartupStoreHold {
+            gate: Arc::downgrade(self),
+            address,
+            registrations,
+            target,
+            lease,
+        };
+        hold.recheck()?;
+        Ok(Box::new(hold))
     }
 
     fn is_current(
@@ -394,7 +442,7 @@ impl StartupGate {
         registrations: &[Registration],
         clean: &CleanProject,
     ) -> bool {
-        let Some(lease) = self.claim(&clean.target.registration) else {
+        let Some(lease) = self.recovery_claim(&clean.target.registration) else {
             return false;
         };
         lease.matches_generation(&clean.claim)
@@ -597,7 +645,7 @@ impl StartupGate {
             .iter()
             .find(|entry| entry.id == address.project_id)
             .ok_or_else(unverified)?;
-        let lease = self.claim(registration).ok_or_else(unverified)?;
+        let lease = self.recovery_claim(registration).ok_or_else(unverified)?;
         let claim = lease.observe_generation();
         let target = self.target(address, &registrations, &lease)?;
         let (anchor, markers) = self.owner.read_prior_recovery_inventory(&self.host)?;
@@ -616,7 +664,7 @@ impl StartupGate {
                     .target(address, &registrations, &lease)
                     .is_ok_and(|current| current == target)
                 && self
-                    .claim(registration)
+                    .recovery_claim(registration)
                     .is_some_and(|current| current.matches_generation(&claim))
         };
         for marker in markers {
@@ -681,7 +729,7 @@ impl StartupGate {
             .find(|entry| entry.id == address.project_id)
             .cloned()
             .ok_or_else(unverified)?;
-        let lease = self.claim(&registration).ok_or_else(unverified)?;
+        let lease = self.recovery_claim(&registration).ok_or_else(unverified)?;
         let target = self.target(address, &registrations, &lease)?;
         let before = Arc::new(self.owner.begin_routine_discovery_cut(&self.host)?);
         // Hold every current verified store under the existing per-key lock
@@ -690,7 +738,7 @@ impl StartupGate {
         let mut blocked = false;
         for source in &target.stores {
             let store = routines
-                .hold_verified_discovery_store(&source.key, &source.dir)
+                .hold_startup_discovery_store(&source.key, &source.dir)
                 .await?;
             blocked |= store.has_recovery_blockers().await?;
             stores.push(store);
@@ -703,7 +751,7 @@ impl StartupGate {
                 if self.registrations()? != registrations
                     || self.target(address, &registrations, &lease)? != target
                     || !self
-                        .claim(&registration)
+                        .recovery_claim(&registration)
                         .is_some_and(|current| current.matches_generation(&claim))
                 {
                     return Err(unverified());
@@ -755,11 +803,11 @@ impl ProjectRuntime {
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let mut projects = Self::with_routine_policy(true, true);
-        let gate = Arc::new(StartupGate::new(host.clone(), owner, &projects.claims));
+        let claims = Arc::default();
+        let gate = Arc::new(StartupGate::new(host.clone(), owner, &claims));
         let lifecycle =
             Lifecycle::with_startup_gate(host.identity().instance_id, guarantees, gate.clone());
-        projects.startup = Some(gate);
+        let projects = Self::with_routine_policy(true, claims, Some(gate));
         Ok((projects, lifecycle))
     }
 
@@ -959,8 +1007,8 @@ impl ProjectRuntime {
         .await
     }
 
-    /// Initial observation uses only the existing current physical claim and
-    /// opened verified stores. A refused old claim or partial inventory cannot
+    /// Initial observation uses only the existing registered recovery-only
+    /// physical claim and verified existing stores, without ordinary open. A refused old claim or partial inventory cannot
     /// authorize a new Work, and a retry never creates a replacement store.
     pub async fn observe_startup_project(
         &self,
@@ -1054,12 +1102,12 @@ mod tests {
         runtime.claim_startup_project(&address).await.unwrap();
         let gate = runtime.startup.as_ref().unwrap();
         let registration = gate.registration_for_recovery_claim(&address).unwrap();
-        let first = gate.claim(&registration).unwrap();
+        let first = gate.recovery_claim(&registration).unwrap();
         let generation = first.observe_generation();
         drop(first);
         runtime.claim_startup_project(&address).await.unwrap();
         assert!(
-            gate.claim(&registration)
+            gate.recovery_claim(&registration)
                 .unwrap()
                 .matches_generation(&generation)
         );

@@ -1323,10 +1323,17 @@ impl LocalOwner {
             self.verify_live_property_marker(host, marker)?;
         }
         let source = self.observe_marker_source(host, lease, runtime, marker)?;
-        let verified = runtime
-            .routines()
-            .hold_verified_discovery_store(&source.index_key, &source.space_path)
-            .await?;
+        let verified = if prior_boot.is_some() {
+            runtime
+                .routines()
+                .hold_startup_discovery_store(&source.index_key, &source.space_path)
+                .await?
+        } else {
+            runtime
+                .routines()
+                .hold_verified_discovery_store(&source.index_key, &source.space_path)
+                .await?
+        };
         if verified.incarnation() != binding.database {
             return Err(RoutineDiscoveryError::Unverified);
         }

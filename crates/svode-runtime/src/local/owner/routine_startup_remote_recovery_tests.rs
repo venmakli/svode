@@ -348,12 +348,7 @@ async fn submit(
 }
 
 async fn pool(startup: &StartupFixture) -> SqlitePool {
-    startup
-        .runtime
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
-        .await
-        .unwrap()
+    startup.inspect_pool().await
 }
 
 async fn recover(

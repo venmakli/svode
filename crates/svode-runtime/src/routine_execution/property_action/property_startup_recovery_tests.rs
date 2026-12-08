@@ -71,16 +71,17 @@ impl Startup {
             },
         )
         .unwrap();
-        let claim = owner.claim_project(&project).unwrap();
-        runtime
-            .open_claimed_project(&NoEffects, &project, claim)
-            .await
-            .unwrap();
-        let pool = runtime
-            .routines()
-            .reopen_current_verified(&IndexKey::Root(project.clone()), &project)
-            .await
-            .unwrap();
+        runtime.claim_startup_project(&address).await.unwrap();
+        assert!(runtime.index().project_roots().await.is_empty());
+        assert!(runtime.routines().open_keys_for_project(&project).await.is_empty());
+        assert!(runtime.routines().reopen_current_verified(&IndexKey::Root(project.clone()), &project).await.is_err());
+        // Independent SQL fixture observation/contended writer, never a
+        // preclean ordinary-open authority in the production recovery owner.
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(svode_core::routines::storage::database_path(&project))
+                .create_if_missing(false)
+        ).await.unwrap();
         let startup = Self {
             _root,
             project,
@@ -735,7 +736,7 @@ async fn startup_property_recovery_native_post_commit_retry_reproves_boot_and_in
     let verified = startup
         .runtime
         .routines()
-        .hold_verified_discovery_store(&IndexKey::Root(startup.project.clone()), &startup.project)
+        .hold_startup_discovery_store(&IndexKey::Root(startup.project.clone()), &startup.project)
         .await
         .unwrap();
     assert!(!verified.read_exact_settlement(&exact).await.unwrap());

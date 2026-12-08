@@ -100,6 +100,87 @@ pub async fn reopen_current_pool(db_path: &Path) -> Result<SqlitePool, RoutineSt
     }
 }
 
+/// Startup can inspect and settle only an already current store. The normal
+/// v1 reopen's additive DDL is not permission to migrate startup evidence.
+pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, RoutineStoreError> {
+    // Do not assign journal_mode in the connect options: even a rejected
+    // old/non-WAL file must not be converted into a new journal mode.
+    let pool = connect_with(connect_options(db_path, false)).await?;
+    let verified = async {
+        let unavailable = || {
+            RoutineStoreError::General(format!(
+                "routines database is not an existing current store: {}",
+                db_path.display()
+            ))
+        };
+        if schema_status(&pool).await? != SchemaStatus::Current
+            || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM schema_version")
+                .fetch_one(&pool)
+                .await?
+                != 1
+            || sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await?
+                != "wal"
+        {
+            return Err(unavailable());
+        }
+        let present =
+            sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('routine_runs')")
+                .fetch_all(&pool)
+                .await?;
+        if RUN_COLUMNS
+            .iter()
+            .any(|column| !present.iter().any(|name| name == column))
+        {
+            return Err(unavailable());
+        }
+        // SQLite omits IF NOT EXISTS in its catalog. Require the very same
+        // admission constraints/intent table the existing migration installs,
+        // not merely a version number or any index with the expected name.
+        let normalized = |sql: &str| {
+            let mut literal = false;
+            sql.replacen(" IF NOT EXISTS ", " ", 1)
+                .chars()
+                .filter(|character| {
+                    if *character == '\'' {
+                        literal = !literal;
+                    }
+                    literal || !character.is_ascii_whitespace()
+                })
+                .collect::<String>()
+        };
+        let definitions =
+            sqlx::query_scalar::<_, String>("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+                .fetch_all(&pool)
+                .await?;
+        let definitions: Vec<_> = definitions.iter().map(|sql| normalized(sql)).collect();
+        for required in BASE_SCHEMA_DDL
+            .iter()
+            .copied()
+            .chain(run_admission_indexes().iter().map(String::as_str))
+            .chain(AUTOMATIC_ADMISSION_DDL)
+        {
+            if !definitions.contains(&normalized(required)) {
+                return Err(unavailable());
+            }
+        }
+        let check = sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+            .fetch_all(&pool)
+            .await?;
+        if check != ["ok"] {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = verified {
+        pool.close().await;
+        return Err(error);
+    }
+    Ok(pool)
+}
+
 async fn replace_unreadable(
     db_path: &Path,
     previously_created: bool,
@@ -131,13 +212,20 @@ async fn connect(db_path: &Path, create_if_missing: bool) -> Result<SqlitePool, 
     if create_if_missing && let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let options = SqliteConnectOptions::new()
+    connect_with(connect_options(db_path, create_if_missing).journal_mode(SqliteJournalMode::Wal))
+        .await
+}
+
+fn connect_options(db_path: &Path, create_if_missing: bool) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(create_if_missing)
-        .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .busy_timeout(Duration::from_secs(5))
-        .pragma("cache_size", "-4000");
+        .pragma("cache_size", "-4000")
+}
+
+async fn connect_with(options: SqliteConnectOptions) -> Result<SqlitePool, RoutineStoreError> {
     Ok(SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(options)
@@ -268,19 +356,9 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     Ok(())
 }
 
-pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
-    match schema_status(pool).await? {
-        SchemaStatus::Current => return add_run_columns(pool).await,
-        SchemaStatus::Uninitialized => {}
-        SchemaStatus::Unsupported(found) => {
-            return Err(RoutineStoreError::General(format!(
-                "unsupported routines database schema (found {found:?}, expected {SCHEMA_VERSION})"
-            )));
-        }
-    }
-    let ddl = [
-        "CREATE TABLE schema_version (version INTEGER NOT NULL)",
-        r#"
+const BASE_SCHEMA_DDL: &[&str] = &[
+    "CREATE TABLE schema_version (version INTEGER NOT NULL)",
+    r#"
         CREATE TABLE routine_definitions (
             owner_path TEXT NOT NULL,
             routine_id TEXT NOT NULL,
@@ -290,15 +368,15 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             PRIMARY KEY (owner_path, routine_id)
         )
         "#,
-        "CREATE INDEX idx_routine_definitions_owner ON routine_definitions(owner_path)",
-        r#"
+    "CREATE INDEX idx_routine_definitions_owner ON routine_definitions(owner_path)",
+    r#"
         CREATE TABLE routine_observation_baseline (
             entry_path TEXT PRIMARY KEY,
             snapshot_json TEXT NOT NULL,
             observed_at TEXT NOT NULL
         )
         "#,
-        r#"
+    r#"
         CREATE TABLE routine_runs (
             routine_run_id TEXT PRIMARY KEY,
             routine_id TEXT NOT NULL,
@@ -330,9 +408,9 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             scope_cessation_at TEXT
         )
         "#,
-        "CREATE INDEX idx_routine_runs_owner_routine ON routine_runs(owner_path, routine_id, created_at DESC)",
-        "CREATE INDEX idx_routine_runs_launch ON routine_runs(launch_id)",
-        r#"
+    "CREATE INDEX idx_routine_runs_owner_routine ON routine_runs(owner_path, routine_id, created_at DESC)",
+    "CREATE INDEX idx_routine_runs_launch ON routine_runs(launch_id)",
+    r#"
         CREATE TABLE routine_schedule_state (
             owner_path TEXT NOT NULL,
             routine_id TEXT NOT NULL,
@@ -342,8 +420,8 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             PRIMARY KEY (owner_path, routine_id)
         )
         "#,
-        "CREATE TABLE routine_owner_roots (owner_path TEXT PRIMARY KEY)",
-        r#"
+    "CREATE TABLE routine_owner_roots (owner_path TEXT PRIMARY KEY)",
+    r#"
         CREATE TABLE routine_automatic_leases (
             run_key TEXT PRIMARY KEY,
             routine_id TEXT NOT NULL,
@@ -351,7 +429,7 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             expires_at TEXT NOT NULL
         )
         "#,
-        r#"
+    r#"
         CREATE TABLE routine_remote_claims (
             run_key TEXT PRIMARY KEY,
             owner_path TEXT NOT NULL,
@@ -361,8 +439,8 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             claimed_at TEXT NOT NULL
         )
         "#,
-        "CREATE INDEX idx_routine_remote_claims_owner_routine ON routine_remote_claims(owner_path, routine_id, claimed_at DESC)",
-        r#"
+    "CREATE INDEX idx_routine_remote_claims_owner_routine ON routine_remote_claims(owner_path, routine_id, claimed_at DESC)",
+    r#"
         CREATE TABLE routine_event_queue (
             queue_key TEXT PRIMARY KEY,
             event_key TEXT NOT NULL,
@@ -377,10 +455,21 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             state TEXT NOT NULL DEFAULT 'pending'
         )
         "#,
-        "CREATE INDEX idx_routine_event_queue_pending ON routine_event_queue(state, observed_at)",
-        "CREATE INDEX idx_routine_event_queue_event ON routine_event_queue(event_key)",
-    ];
-    for statement in ddl {
+    "CREATE INDEX idx_routine_event_queue_pending ON routine_event_queue(state, observed_at)",
+    "CREATE INDEX idx_routine_event_queue_event ON routine_event_queue(event_key)",
+];
+
+pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+    match schema_status(pool).await? {
+        SchemaStatus::Current => return add_run_columns(pool).await,
+        SchemaStatus::Uninitialized => {}
+        SchemaStatus::Unsupported(found) => {
+            return Err(RoutineStoreError::General(format!(
+                "unsupported routines database schema (found {found:?}, expected {SCHEMA_VERSION})"
+            )));
+        }
+    }
+    for statement in BASE_SCHEMA_DDL {
         sqlx::query(statement).execute(pool).await?;
     }
     for statement in run_admission_indexes() {
