@@ -328,6 +328,10 @@ pub(crate) fn legacy_completion_unverified() -> InstallError {
 }
 
 impl Pending {
+    pub(crate) fn confirm(&mut self, confirmation: String) {
+        self.confirmation = Some(confirmation);
+    }
+
     pub(crate) fn fail(&mut self, error: &InstallError) {
         self.phase = Phase::Failed;
         self.confirmation = None;

@@ -10,8 +10,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod publication;
+mod reservation;
 #[cfg(test)]
 pub(in crate::update) use publication::PublicationCheckpoint;
+#[cfg(test)]
+pub(in crate::update) use reservation::ReservationCheckpoint;
 
 /// Verified data in the classifier, not admission: e.g. an unlocked launcher
 /// can classify this shape only to refuse it.

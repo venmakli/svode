@@ -322,7 +322,7 @@ impl Layout {
     pub fn confirm_update(&self, id: &str, confirmation: String) -> Result<(), InstallError> {
         let _transaction = self.installation_lock()?;
         let mut pending = self.waiting_update(id)?;
-        pending.confirmation = Some(confirmation);
+        pending.confirm(confirmation);
         self.write_pending(&pending)
     }
 
@@ -347,15 +347,19 @@ impl Layout {
         };
         reserve_update(
             pending,
-            |pending| {
-                self.require_previous(pending)?;
-                self.pending_runtime(&pending.candidate)
-                    .and_then(|candidate| validate_runtime(&candidate))
-            },
+            |pending| self.validate_restart_candidate(pending),
             |pending| self.write_pending(pending),
             decide,
             has_work,
         )
+    }
+
+    // The same actual native validation used before ordinary and prepared
+    // historical reservation. No version probe or runtime start here.
+    fn validate_restart_candidate(&self, pending: &Pending) -> Result<(), InstallError> {
+        self.require_previous(pending)?;
+        self.pending_runtime(&pending.candidate)
+            .and_then(|candidate| validate_runtime(&candidate))
     }
 
     /// Serializes ordinary idle exit with a writer staging the next bundle.

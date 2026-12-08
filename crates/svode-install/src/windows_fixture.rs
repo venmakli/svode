@@ -227,7 +227,7 @@ impl FixtureInstall {
             .as_mut()
             .filter(|pending| pending.phase == Phase::Waiting && pending.candidate == slot)
             .ok_or_else(|| invalid("The staged update changed"))?;
-        pending.confirmation = Some(confirmation);
+        pending.confirm(confirmation);
         self.write(&state)
     }
 

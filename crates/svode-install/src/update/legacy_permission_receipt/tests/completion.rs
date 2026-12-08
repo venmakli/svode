@@ -4302,3 +4302,658 @@ fn historical_idle_known_native_write_and_partial_probe_failure_restore_before_f
     assert_restored_pending(&fixture, &previous, &failed);
     assert_eq!(fs::read(probe).unwrap(), b"x");
 }
+
+fn native_prior_lease(fixture: &Bootstrap) -> RuntimeLease {
+    let root = File::open(fixture.layout.root()).unwrap();
+    root.lock_shared().unwrap();
+    RuntimeLease(root)
+}
+
+fn stable_reservation_namespace(
+    fixture: &Bootstrap,
+) -> (
+    (Vec<u8>, crate::ObservedIdentity),
+    crate::ObservedIdentity,
+    Option<crate::ObservedIdentity>,
+    String,
+    String,
+    std::collections::BTreeMap<PathBuf, String>,
+) {
+    (
+        snapshot(&completed(fixture)),
+        identity(&fixture.layout.root().join(layout::CURRENT)),
+        fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|_| identity(&fixture.layout.root().join(layout::STANDALONE))),
+        crate::legacy_retirement::historical_tree_fingerprint(&fixture.layout.root().join("bin"))
+            .unwrap(),
+        crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join(".legacy-retired"),
+        )
+        .unwrap(),
+        runtime_fingerprints(fixture),
+    )
+}
+
+#[test]
+fn historical_restart_confirm_and_reserve_same_native_shared_lease() {
+    if !isolated("historical_restart_confirm_and_reserve_same_native_shared_lease") {
+        return;
+    }
+    for standalone in [false, true] {
+        let fixture = historical_ordinary_fixture();
+        let (pending, probe) = if standalone {
+            let (_, _, pending, probe) =
+                historical_standalone_pending(&fixture, Phase::Waiting, true);
+            (pending, probe)
+        } else {
+            let standby = ordinary_image(
+                &fixture,
+                RuntimeKind::Standalone,
+                "0.0.20",
+                b"retained standby",
+            );
+            fixture.layout.set_standalone(&standby).unwrap();
+            publication_pending(&fixture)
+        };
+        let lease = native_prior_lease(&fixture);
+        let fd = lease.0.as_raw_fd();
+        let stable = stable_reservation_namespace(&fixture);
+        let pending_before = identity(&fixture.journal());
+        let mut expected = pending.clone();
+        expected.confirm("exact prior inventory".into());
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            // Confirmation and reservation borrow this actual native shared
+            // root descriptor; neither takes an idle lease or releases it.
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &lease.0)
+                .unwrap();
+            let confirmed = read
+                .confirm_waiting(&fixture.layout, "exact prior inventory".into())
+                .unwrap();
+            assert!(confirmed.pending() == Some(&expected));
+            assert!(actual_ordinary_pending(&fixture) == expected);
+            assert_ne!(identity(&fixture.journal()).inode, pending_before.inode);
+            assert_eq!(mode(&fixture.journal()), 0o600);
+            assert_eq!(stable_reservation_namespace(&fixture), stable);
+            assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+
+            let decided = confirmed
+                .reserve_waiting(
+                    &fixture.layout,
+                    |token| {
+                        assert_eq!(token, Some("exact prior inventory"));
+                        let durable = actual_ordinary_pending(&fixture);
+                        assert!(durable.phase == Phase::Retiring);
+                        assert_eq!(durable.candidate, pending.candidate);
+                        assert_eq!(durable.confirmation.as_deref(), token);
+                        assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+                        assert_eq!(stable_reservation_namespace(&fixture), stable);
+                        true
+                    },
+                    || panic!("confirmed work uses the actual decision, not has_work"),
+                )
+                .unwrap()
+                .expect("exact Retiring handoff");
+            expected.phase = Phase::Retiring;
+            assert!(decided.pending() == Some(&expected));
+            assert_eq!(
+                decided.lineage(),
+                completed_record(&fixture)
+                    .migration_lineage_sha256
+                    .as_deref()
+                    .unwrap()
+            );
+            assert_eq!(
+                runtime_id(decided.current()).unwrap(),
+                pending.previous.as_deref().unwrap()
+            );
+            assert!(
+                decided
+                    .runtime(&pending.candidate)
+                    .unwrap()
+                    .image_sha256
+                    .is_some()
+            );
+            assert_eq!(lease.0.as_raw_fd(), fd);
+            assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+        }
+        assert!(actual_ordinary_pending(&fixture) == expected);
+        assert_eq!(stable_reservation_namespace(&fixture), stable);
+        assert!(!probe.exists()); // no version probe, publication, or new runtime start
+        assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+        drop(lease);
+        assert_denied(&fixture);
+        assert!(
+            fixture
+                .layout
+                .confirm_update(&pending.candidate, "not enabled".into())
+                .is_err()
+        );
+        assert!(
+            fixture
+                .layout
+                .reserve_restart(
+                    |_| panic!("no positive production decision"),
+                    || panic!("no production callback")
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn historical_restart_no_effect_work_phase_and_denied_confirmation_reset() {
+    if !isolated("historical_restart_no_effect_work_phase_and_denied_confirmation_reset") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let lease = native_prior_lease(&fixture);
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        assert!(
+            read.reserve_waiting(
+                &fixture.layout,
+                |_| panic!("no pending"),
+                || panic!("no pending")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        assert!(
+            read.confirm_waiting(&fixture.layout, "no candidate".into())
+                .is_err()
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+    }
+    drop(lease);
+    let (pending, probe) = publication_pending(&fixture);
+    let lease = native_prior_lease(&fixture);
+    let stable = stable_reservation_namespace(&fixture);
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            read.reserve_waiting(
+                &fixture.layout,
+                |_| panic!("unconfirmed live work"),
+                || {
+                    calls.set(calls.get() + 1);
+                    true
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(installation_fingerprint(&fixture), before);
+
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let confirmed = read
+            .confirm_waiting(&fixture.layout, "stale inventory".into())
+            .unwrap();
+        let confirmed_slot = identity(&fixture.journal());
+        let mut retiring_slot = None;
+        assert!(
+            confirmed
+                .reserve_waiting(
+                    &fixture.layout,
+                    |token| {
+                        assert_eq!(token, Some("stale inventory"));
+                        assert!(actual_ordinary_pending(&fixture).phase == Phase::Retiring);
+                        retiring_slot = Some(identity(&fixture.journal()));
+                        assert_ne!(retiring_slot.as_ref().unwrap().inode, confirmed_slot.inode);
+                        false
+                    },
+                    || panic!("confirmed denied decision must not query work first")
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(actual_ordinary_pending(&fixture) == pending);
+        assert_ne!(
+            identity(&fixture.journal()).inode,
+            retiring_slot.unwrap().inode
+        );
+        assert_eq!(stable_reservation_namespace(&fixture), stable);
+
+        // Without queued consent, an idle actual lifecycle decision receives
+        // None and still persists Retiring before accepting.
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let retiring = read
+            .reserve_waiting(
+                &fixture.layout,
+                |token| {
+                    assert!(token.is_none());
+                    assert!(actual_ordinary_pending(&fixture).phase == Phase::Retiring);
+                    true
+                },
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(retiring.pending().unwrap().phase == Phase::Retiring);
+        let before = installation_fingerprint(&fixture);
+        assert!(
+            retiring
+                .reserve_waiting(
+                    &fixture.layout,
+                    |_| panic!("already retiring"),
+                    || panic!("already retiring")
+                )
+                .unwrap()
+                .is_none()
+        );
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        assert!(
+            read.confirm_waiting(&fixture.layout, "already retiring".into())
+                .is_err()
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+        assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    }
+    assert!(!probe.exists());
+    drop(lease);
+    assert_denied(&fixture);
+
+    for phase in [Phase::Booting, Phase::Failed] {
+        let fixture = historical_ordinary_fixture();
+        historical_desktop_pending_phase(&fixture, phase);
+        let lease = native_prior_lease(&fixture);
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        assert!(
+            read.reserve_waiting(
+                &fixture.layout,
+                |_| panic!("non-Waiting"),
+                || panic!("non-Waiting")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        assert!(
+            read.confirm_waiting(&fixture.layout, "non-Waiting".into())
+                .is_err()
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+    }
+}
+
+#[test]
+fn historical_restart_refuses_mixed_selected_stale_or_unknown_validation() {
+    use crate::update::legacy_completion::ReservationCheckpoint as At;
+    if !isolated("historical_restart_refuses_mixed_selected_stale_or_unknown_validation") {
+        return;
+    }
+    for change in [
+        "mixed",
+        "selected",
+        "standby-swapped",
+        "stale-pending",
+        "stale-image",
+        "has-work",
+        "validation",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (previous, candidate, pending, probe) = if change == "standby-swapped" {
+            historical_standalone_pending(&fixture, Phase::Waiting, true)
+        } else {
+            historical_desktop_pending_phase(&fixture, Phase::Waiting)
+        };
+        match change {
+            "mixed" => fs::copy(
+                candidate.binary(LAUNCHER_BINARY),
+                fixture.layout.launcher("svode"),
+            )
+            .map(|_| ())
+            .unwrap(),
+            "selected" => select_pending_candidate(&fixture, &candidate),
+            "standby-swapped" => {
+                install_fixture_launchers(&fixture, &candidate);
+                fixture.layout.set_standalone(&candidate).unwrap();
+            }
+            _ => {}
+        }
+        let lease = native_prior_lease(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &lease.0)
+                .unwrap();
+            match change {
+                "stale-pending" => fixture
+                    .layout
+                    .write_pending_journal_at(&lease.0, &PendingJournal::Ordinary(pending.clone()))
+                    .unwrap(),
+                "stale-image" => fs::write(
+                    candidate.binary(crate::SERVER_BINARY),
+                    b"unknown modified image",
+                )
+                .unwrap(),
+                _ => {}
+            }
+            let before = installation_fingerprint(&fixture);
+            let slot = snapshot(&fixture.journal());
+            let result = match change {
+                "has-work" => read.reserve_waiting(
+                    &fixture.layout,
+                    |_| panic!("unknown work decision"),
+                    || {
+                        // Actual callback boundary changed the prior selector.
+                        fixture.layout.activate(&previous).unwrap();
+                        true
+                    },
+                ),
+                "validation" => read.reserve_waiting_with_interruption(
+                    &fixture.layout,
+                    |_| panic!("unknown validation cannot decide"),
+                    || false,
+                    || {
+                        // The real native validator has run. Its evidence
+                        // is no longer unchanged, so even a typed error is
+                        // not a definitive Failed publication.
+                        fs::write(
+                            candidate.binary(crate::SERVER_BINARY),
+                            b"changed during validation",
+                        )
+                        .unwrap();
+                        Err(InstallError::new(
+                            "INVALID_RUNTIME",
+                            "fixture validation fault",
+                        ))
+                    },
+                    |_, at, _| {
+                        assert!(at != At::BeforeRename);
+                        panic!("unknown validation must not write")
+                    },
+                ),
+                _ => read.reserve_waiting(
+                    &fixture.layout,
+                    |_| panic!("refused prior cut"),
+                    || panic!("refused prior cut"),
+                ),
+            };
+            assert!(result.is_err(), "{change}");
+            assert_eq!(snapshot(&fixture.journal()), slot, "{change}");
+            if !matches!(change, "has-work" | "validation") {
+                assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+            }
+            if matches!(change, "mixed" | "selected" | "standby-swapped") {
+                let read = fixture
+                    .layout
+                    .prepare_historical_ordinary(&transaction, &lease.0)
+                    .unwrap();
+                assert!(
+                    read.confirm_waiting(&fixture.layout, "must not queue".into())
+                        .is_err()
+                );
+                assert_eq!(installation_fingerprint(&fixture), before);
+            }
+            assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+        }
+        assert!(!probe.exists());
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        drop(lease);
+        assert_denied(&fixture);
+    }
+}
+
+#[test]
+fn historical_restart_fixture_known_validator_failure_uses_actual_failed_writer() {
+    if !isolated("historical_restart_fixture_known_validator_failure_uses_actual_failed_writer") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let (pending, probe) = publication_pending(&fixture);
+    let lease = native_prior_lease(&fixture);
+    let stable = stable_reservation_namespace(&fixture);
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &lease.0)
+            .unwrap();
+        let confirmed = read
+            .confirm_waiting(&fixture.layout, "prior confirmation".into())
+            .unwrap();
+        let fault = InstallError::new("INVALID_RUNTIME", "injected known validator failure");
+        let old_inode = identity(&fixture.journal()).inode;
+        // This is a deterministic test-only typed validator fault after the
+        // actual shared native validation, not a native image corruption.
+        let result = confirmed.reserve_waiting_with_interruption(
+            &fixture.layout,
+            |_| panic!("known validation failure must not decide"),
+            || panic!("confirmed"),
+            || Err(fault.clone()),
+            |phase, _, _| {
+                assert!(phase == Phase::Failed);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(result.err().unwrap(), fault);
+        let mut failed = pending.clone();
+        failed.fail(&fault);
+        assert!(actual_ordinary_pending(&fixture) == failed);
+        assert_ne!(identity(&fixture.journal()).inode, old_inode);
+        assert_eq!(stable_reservation_namespace(&fixture), stable);
+        assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    }
+    assert!(!probe.exists());
+    drop(lease);
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_restart_unknown_decision_cannot_reset_or_return_positive_handoff() {
+    if !isolated("historical_restart_unknown_decision_cannot_reset_or_return_positive_handoff") {
+        return;
+    }
+    for accepted in [true, false] {
+        let fixture = historical_ordinary_fixture();
+        let (pending, probe) = publication_pending(&fixture);
+        let prior = fixture.layout.active().unwrap();
+        let lease = native_prior_lease(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &lease.0)
+                .unwrap();
+            let confirmed = read
+                .confirm_waiting(&fixture.layout, "stale callback".into())
+                .unwrap();
+            let mut durable = None;
+            let result = confirmed.reserve_waiting(
+                &fixture.layout,
+                |token| {
+                    assert_eq!(token, Some("stale callback"));
+                    let actual = actual_ordinary_pending(&fixture);
+                    assert!(actual.phase == Phase::Retiring);
+                    assert_eq!(actual.candidate, pending.candidate);
+                    if accepted {
+                        fixture.layout.activate(&prior).unwrap(); // same target, foreign selector identity
+                    } else {
+                        fixture
+                            .layout
+                            .write_pending_journal_at(&lease.0, &PendingJournal::Ordinary(actual))
+                            .unwrap();
+                    }
+                    durable = Some(snapshot(&fixture.journal()));
+                    accepted
+                },
+                || panic!("confirmed"),
+            );
+            assert!(result.is_err(), "decision={accepted}");
+            assert_eq!(snapshot(&fixture.journal()), durable.unwrap());
+            assert!(actual_ordinary_pending(&fixture).phase == Phase::Retiring);
+            assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+        }
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert!(!probe.exists());
+        drop(lease);
+        assert_denied(&fixture);
+    }
+}
+
+#[test]
+fn historical_restart_confirmation_and_retiring_reset_exact_journal_interruption() {
+    use crate::update::legacy_completion::ReservationCheckpoint as At;
+    if !isolated("historical_restart_confirmation_and_retiring_reset_exact_journal_interruption") {
+        return;
+    }
+    for change in [
+        "confirm-temp",
+        "confirm-post",
+        "retiring-temp",
+        "retiring-post",
+        "reset-temp",
+        "reset-post",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (pending, probe) = publication_pending(&fixture);
+        let lease = native_prior_lease(&fixture);
+        let stable = stable_reservation_namespace(&fixture);
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &lease.0)
+                .unwrap();
+            let mut affected = false;
+            let mut unknown_temp = None;
+            let mut observed_slot = None;
+            let mut expected = pending.clone();
+            if change.starts_with("confirm") {
+                let slot = snapshot(&fixture.journal());
+                let result = read.confirm_waiting_with_interruption(
+                    &fixture.layout,
+                    "confirmed".into(),
+                    |at, path| {
+                        if (change == "confirm-temp" && at == At::BeforeRename)
+                            || (change == "confirm-post" && at == At::AfterRename)
+                        {
+                            affected = true;
+                            if change == "confirm-temp" {
+                                fs::write(path, b"torn confirmation").unwrap();
+                                unknown_temp = Some((path.to_owned(), identity(path)));
+                                return Ok(());
+                            }
+                            return Err(interrupted());
+                        }
+                        Ok(())
+                    },
+                );
+                assert!(result.is_err());
+                if change == "confirm-post" {
+                    expected.confirm("confirmed".into());
+                    assert!(actual_ordinary_pending(&fixture) == expected);
+                } else {
+                    assert_eq!(snapshot(&fixture.journal()), slot);
+                }
+            } else {
+                let confirmed = read
+                    .confirm_waiting(&fixture.layout, "confirmed".into())
+                    .unwrap();
+                expected.confirm("confirmed".into());
+                let calls = std::cell::Cell::new(0);
+                let result = confirmed.reserve_waiting_with_interruption(
+                    &fixture.layout,
+                    |token| {
+                        assert_eq!(token, Some("confirmed"));
+                        calls.set(calls.get() + 1);
+                        false
+                    },
+                    || panic!("confirmed"),
+                    || Ok(()),
+                    |phase, at, path| {
+                        let target_phase = if change.starts_with("retiring") {
+                            Phase::Retiring
+                        } else {
+                            Phase::Waiting
+                        };
+                        let target_at = if change.ends_with("temp") {
+                            At::BeforeRename
+                        } else {
+                            At::AfterRename
+                        };
+                        if phase == target_phase && at == target_at {
+                            affected = true;
+                            if change.ends_with("temp") {
+                                observed_slot = Some(snapshot(&fixture.journal()));
+                                fs::write(path, b"torn phase").unwrap();
+                                unknown_temp = Some((path.to_owned(), identity(path)));
+                                return Ok(());
+                            }
+                            return Err(interrupted());
+                        }
+                        Ok(())
+                    },
+                );
+                assert!(result.is_err());
+                if change.starts_with("reset") {
+                    assert_eq!(calls.get(), 1);
+                } else {
+                    assert_eq!(calls.get(), 0);
+                }
+                match change {
+                    "retiring-temp" => {}
+                    "retiring-post" | "reset-temp" => expected.phase = Phase::Retiring,
+                    "reset-post" => expected.confirmation = None,
+                    _ => unreachable!(),
+                }
+                assert!(actual_ordinary_pending(&fixture) == expected, "{change}");
+                if let Some(slot) = observed_slot {
+                    assert_eq!(snapshot(&fixture.journal()), slot);
+                }
+            }
+            assert!(affected, "{change}");
+            if let Some((path, exact)) = unknown_temp {
+                assert_eq!(identity(&path), exact);
+            }
+            assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+            assert_eq!(stable_reservation_namespace(&fixture), stable);
+        }
+        assert!(!probe.exists());
+        drop(lease);
+        assert_denied(&fixture);
+    }
+}
