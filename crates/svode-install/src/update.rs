@@ -2555,9 +2555,14 @@ mod tests {
 
     #[test]
     fn ordinary_pending_schema_and_legacy_progress_are_mutually_exclusive() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = tempfile::tempdir().unwrap();
         let layout = Layout::at(tmp.path().join(".svode"));
         fs::create_dir(layout.root()).unwrap();
+        // This fixture exercises the strict ordinary legacy journal, not the
+        // separate shared-root bootstrap permission transition.
+        fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o755)).unwrap();
         let path = layout.root().join(PENDING);
         let pending = Pending {
             candidate: "standalone-next".to_owned(),
