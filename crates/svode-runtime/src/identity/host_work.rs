@@ -86,6 +86,27 @@ impl AcceptedHostWorkWitness {
         LocalOwner::physical_directory_key(cwd).is_ok_and(|current| current == self.source.cwd)
     }
 
+    /// Immutable comparison of the host/source that actually accepted this
+    /// exclusive turn, not its current path spelling. An old idle writer
+    /// keeps only these values (no Work/claim), so the same verified
+    /// physical source may reopen after the former Work hold has ended.
+    pub(crate) fn exclusive_source(&self) -> svode_agents::ExclusiveSourceStamp {
+        let mut parts = vec![
+            self.work.instance_id.to_string(),
+            self.work.project.machine_id.to_string(),
+            self.work.project.project_id.clone(),
+            self.source.account.participant_id.to_string(),
+            self.source.account.device_id.to_string(),
+            self.source
+                .space_id
+                .as_ref()
+                .map_or_else(|| "root".to_owned(), |id| format!("space:{id}")),
+        ];
+        parts.extend(self.source.physical.clone());
+        parts.push(self.source.cwd.clone());
+        svode_agents::ExclusiveSourceStamp::from_comparison_parts(parts)
+    }
+
     pub fn project(&self) -> &ProjectAddress {
         &self.work.project
     }

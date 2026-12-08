@@ -336,9 +336,54 @@ impl AgentSessionCatalog {
         agents: &AgentSessionHost,
         terminals: Option<Arc<dyn CatalogTerminals>>,
     ) -> Result<SessionOpening, AppError> {
+        let target = self
+            .read_chat_target(project_path, session_id, intent, agents, terminals, None)
+            .await?;
+        let Some((target, native)) = target else {
+            return Ok(SessionOpening::Unsupported);
+        };
+        Ok(agents
+            .open_session(
+                &target.agent,
+                &target.key,
+                target.directory(),
+                target.liveness,
+                target.turn_open,
+                intent,
+                &settings,
+                native.as_ref(),
+            )
+            .await?)
+    }
+
+    // The same native/catalogue selection feeds the ordinary read/attach
+    // and the prepared continuation. A catalogue target is never Work
+    // authority; its caller must validate the actual admitted physical source.
+    pub(super) async fn read_chat_target(
+        &self,
+        project_path: String,
+        session_id: String,
+        intent: OpenIntent,
+        agents: &AgentSessionHost,
+        terminals: Option<Arc<dyn CatalogTerminals>>,
+        exclude_writer: Option<&svode_agents::identity::SessionKey>,
+    ) -> Result<
+        Option<(
+            chat::ChatTarget,
+            Option<svode_agents::native_settings::NativeSessionSettings>,
+        )>,
+        AppError,
+    > {
         let state = self.clone();
-        let sessions = agents.runtime().sessions();
-        let target = run_blocking(move || {
+        let mut sessions = agents.runtime().sessions();
+        if let Some(key) = exclude_writer {
+            // The prepared host separately owns the exact writer. Do not
+            // overlay its managed projection onto native/terminal facts:
+            // that would hide newly observed external activity during
+            // an awaited load/retirement. Ordinary chat is unchanged.
+            sessions.retain(|session| &session.key != key);
+        }
+        run_blocking(move || {
             let target = chat::chat_target(
                 &state,
                 project_path,
@@ -355,22 +400,7 @@ impl AgentSessionCatalog {
                 (target, native)
             }))
         })
-        .await?;
-        let Some((target, native)) = target else {
-            return Ok(SessionOpening::Unsupported);
-        };
-        Ok(agents
-            .open_session(
-                &target.agent,
-                &target.key,
-                target.directory(),
-                target.liveness,
-                target.turn_open,
-                intent,
-                &settings,
-                native.as_ref(),
-            )
-            .await?)
+        .await
     }
 
     /// The existing catalogue read used to choose a local re-entry action.

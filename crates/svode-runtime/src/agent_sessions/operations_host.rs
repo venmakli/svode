@@ -258,6 +258,184 @@ pub async fn prompt_canonical_managed(
     accepted.ok_or(RuntimeError::OperationOutcomeUnknown)
 }
 
+/// Prepared continuation of the original already-admitted canonical Work
+/// on a newly acquired exclusive connection. Only its exact prior idle
+/// exclusive writer may be retired. Neither the catalogue nor the caller
+/// supplies an alternate session/Work, and no draft/new send is possible.
+pub async fn prompt_canonical_managed_exclusive(
+    host: &impl AgentHost,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    work: WorkLease,
+    claim: ProjectLease,
+    intent: OpenIntent,
+    settings: &[SettingValue],
+    prompt: &[PromptPart],
+    mark: Option<TurnMark>,
+    admission: Option<&dyn PromptAdmission>,
+) -> Result<AcceptedExclusiveManagedStart, RuntimeError> {
+    let identity = host.identity_host();
+    let sessions = host.sessions();
+    let runtime = sessions.runtime();
+    let observed = identity.observe_accepted_agent_work(lifecycle, owner, &work, &claim)?;
+    let Work::AgentTurn {
+        session: Some(key), ..
+    } = observed.work()
+    else {
+        return Err(RuntimeError::AddressDenied);
+    };
+    if intent == OpenIntent::Read {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let key = key.clone();
+    let source = observed.exclusive_source();
+    // Freeze the actual old writer observation before awaited target and
+    // launch resolution. A later writer under that key is not this owner.
+    let prior = runtime
+        .observe_idle_exclusive_writer(&key)
+        .map_err(AppError::from)?;
+    if prior.as_ref().is_some_and(|prior| {
+        !prior.matches_source(&source)
+            || !matches_canonical_work(&observed, prior.session(), prior.workdir())
+    }) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let project = identity
+        .resolve_project(observed.project())
+        .map_err(|_| RuntimeError::AddressDenied)?;
+    let agent = AgentId::parse(&key.agent).map_err(|_| RuntimeError::AddressDenied)?;
+    let session_id = catalog_session_id(&agent, &key);
+    let catalogue = host.session_catalog();
+    let read_target = async || {
+        catalogue
+            .read_chat_target(
+                project.path.clone(),
+                session_id.clone(),
+                intent,
+                sessions,
+                host.catalog_terminals(),
+                Some(&key),
+            )
+            .await
+    };
+    let (target, _) = read_target().await?.ok_or(RuntimeError::AddressDenied)?;
+    identity.validate_accepted_agent_work(lifecycle, owner, &claim, &observed)?;
+    if target.agent != key.agent || !matches_canonical_work(&observed, &target.key, &target.cwd) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    host.prepare_turn(&target.cwd, mark).await?;
+    identity.validate_accepted_agent_work(lifecycle, owner, &claim, &observed)?;
+
+    // One original claim/Work hold, transferred only to the actual accepted
+    // task, and weak observations kept for the callbacks. No second Work.
+    let hold = Arc::new((claim, work));
+    let pending = Mutex::new(Some(observed));
+    let accepted = Mutex::new(None);
+    let denied = std::sync::atomic::AtomicBool::new(false);
+    let refuse = || {
+        denied.store(true, std::sync::atomic::Ordering::Relaxed);
+        provisional_refused()
+    };
+    let verify = |key: &SessionKey, cwd: &Path| {
+        let pending = pending.lock().unwrap();
+        let work = pending.as_ref().ok_or_else(&refuse)?;
+        identity
+            .validate_accepted_agent_work(lifecycle, owner, &hold.0, work)
+            .map_err(|_| refuse())?;
+        if !matches_canonical_work(work, key, cwd) {
+            return Err(refuse());
+        }
+        Ok(())
+    };
+    let recheck = async || {
+        let (current, _) = read_target()
+            .await
+            .map_err(|_| refuse())?
+            .ok_or_else(&refuse)?;
+        // Liveness/turn-open evidence can change while a launch or close
+        // awaits. Do not reinterpret the earlier one-attempt consent or
+        // the directory/adapter mapping against a changed target.
+        if current != target {
+            return Err(refuse());
+        }
+        verify(&current.key, &current.cwd)
+    };
+    let result = sessions
+        .send_exclusive_continuation_observed(
+            &key,
+            target.directory(),
+            target.liveness,
+            target.turn_open,
+            intent,
+            prior.as_ref(),
+            source,
+            settings,
+            prompt,
+            mark,
+            Some(hold.clone()),
+            admission,
+            recheck,
+            verify,
+            || {
+                let current = pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|work| work.is_current_work(lifecycle, &hold.0));
+                if !current {
+                    denied.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                current
+            },
+            |turn| {
+                *accepted.lock().unwrap() = pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|work| AcceptedCanonicalTurn { work, turn });
+            },
+        )
+        .await;
+    let accepted = accepted.into_inner().unwrap();
+    let canonical = match result {
+        Ok(SessionStart::Started { session, turn_id }) => {
+            let accepted = accepted.ok_or(RuntimeError::OperationOutcomeUnknown)?;
+            if accepted.session() != &session || accepted.turn_id() != turn_id {
+                return Err(RuntimeError::OperationOutcomeUnknown);
+            }
+            accepted
+        }
+        Ok(SessionStart::Unavailable { reason }) if accepted.is_none() => {
+            return Ok(AcceptedExclusiveManagedStart::Unavailable { reason });
+        }
+        _ if accepted.is_some() => return Err(RuntimeError::OperationOutcomeUnknown),
+        Err(_) if denied.load(std::sync::atomic::Ordering::Relaxed) => {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Err(error) => return Err(AppError::from(error).into()),
+        Ok(_) => return Err(RuntimeError::OperationOutcomeUnknown),
+    };
+
+    // The actual accepted turn owns its original hold. Unknown native
+    // root evidence isn't a refused prompt or permission to replay.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let native_root = runtime
+        .observe_exclusive_session_connection_root(&canonical.turn)
+        .filter(|root| {
+            validate_exclusive_root(
+                &canonical, root, identity, lifecycle, owner, &hold.0, runtime,
+            )
+            .is_ok()
+        });
+    Ok(AcceptedExclusiveManagedStart::Started(Box::new(
+        AcceptedExclusiveTurn {
+            canonical,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_root,
+        },
+    )))
+}
+
 /// Result of the prepared in-process first send. An unavailable launch
 /// preserves the ordinary start reason and carries no managed observation.
 pub enum AcceptedManagedStart {
@@ -382,6 +560,15 @@ fn provisional_refused() -> AgentRuntimeError {
 }
 
 impl FirstPromptObserver for ManagedFirstPrompt {
+    fn exclusive_source(&self) -> Option<svode_agents::ExclusiveSourceStamp> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .map(AcceptedHostWorkWitness::exclusive_source)
+    }
+
     fn verify_selected(&self, session: &SessionKey, cwd: &Path) -> Result<(), AgentRuntimeError> {
         let mut state = self.state.lock().unwrap();
         let valid = state.pending.as_ref().is_some_and(|work| {

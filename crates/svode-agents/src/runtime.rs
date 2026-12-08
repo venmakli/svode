@@ -441,6 +441,40 @@ impl ExclusiveContinuedSelection {
     }
 }
 
+/// Host-owned immutable comparison data only. The agent runtime never
+/// interprets the parts, owns a host claim, or uses this as authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExclusiveSourceStamp(Box<[String]>);
+
+impl ExclusiveSourceStamp {
+    pub fn from_comparison_parts(parts: Vec<String>) -> Self {
+        Self(parts.into_boxed_slice())
+    }
+}
+
+/// A weak observation of the actual idle, previously accepted exclusive writer.
+/// It permits only a rechecked exact retirement, never a prompt or a
+/// replacement of another writer under the same canonical key.
+pub struct IdleExclusiveWriter {
+    writer: SessionWriterWitness,
+    kind: ExclusiveSessionKind,
+    source: Option<ExclusiveSourceStamp>,
+}
+
+impl IdleExclusiveWriter {
+    pub fn matches_source(&self, source: &ExclusiveSourceStamp) -> bool {
+        self.source.as_ref() == Some(source)
+    }
+
+    pub fn session(&self) -> &SessionKey {
+        self.writer.session()
+    }
+
+    pub fn workdir(&self) -> &Path {
+        self.writer.workdir()
+    }
+}
+
 /// A weak observation produced only by the actual canonical prompt owner
 /// at fresh turn admission. The projection, not a catalogue row or the
 /// session's last turn ID, determines whether it remains current. It does
@@ -610,6 +644,7 @@ impl CanonicalPromptMode {
 struct CanonicalPromptRequest<'a> {
     writer: &'a SessionWriterWitness,
     mode: CanonicalPromptMode,
+    exclusive_source: Option<ExclusiveSourceStamp>,
     current: Box<dyn Fn() -> bool + 'a>,
     verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + 'a>>,
     accepted: Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>,
@@ -734,6 +769,10 @@ const EXCLUSIVE_CONTINUED_SELECTED: u8 = 3;
 const EXCLUSIVE_CONTINUED_SPENT: u8 = 4;
 const EXCLUSIVE_CONTINUED_RETIRING: u8 = 5;
 const EXCLUSIVE_CONTINUED_RETIRED: u8 = 6;
+const EXCLUSIVE_FIRST_RETIRING: u8 = 7;
+const EXCLUSIVE_FIRST_RETIRED: u8 = 8;
+const EXCLUSIVE_FIRST_ACCEPTED: u8 = 9;
+const EXCLUSIVE_CONTINUED_ACCEPTED: u8 = 10;
 
 impl ExclusiveSessionKind {
     fn selected(self) -> u8 {
@@ -749,16 +788,37 @@ impl ExclusiveSessionKind {
             Self::Continued => EXCLUSIVE_CONTINUED_SPENT,
         }
     }
+
+    fn accepted(self) -> u8 {
+        match self {
+            Self::First => EXCLUSIVE_FIRST_ACCEPTED,
+            Self::Continued => EXCLUSIVE_CONTINUED_ACCEPTED,
+        }
+    }
+
+    fn retiring(self) -> u8 {
+        match self {
+            Self::First => EXCLUSIVE_FIRST_RETIRING,
+            Self::Continued => EXCLUSIVE_CONTINUED_RETIRING,
+        }
+    }
+
+    fn retired(self) -> u8 {
+        match self {
+            Self::First => EXCLUSIVE_FIRST_RETIRED,
+            Self::Continued => EXCLUSIVE_CONTINUED_RETIRED,
+        }
+    }
 }
 
 /// One explicit cleanup owns provider close. Dropping an unfinished
 /// cleanup leaves the exact acquisition retired, never promptable again;
 /// its same original selection may finish cleanup if the writer survives.
-struct ContinuedRetirement<'a>(&'a AtomicU8);
+struct ExclusiveRetirement<'a>(&'a AtomicU8, ExclusiveSessionKind);
 
-impl Drop for ContinuedRetirement<'_> {
+impl Drop for ExclusiveRetirement<'_> {
     fn drop(&mut self) {
-        self.0.store(EXCLUSIVE_CONTINUED_RETIRED, Ordering::Release);
+        self.0.store(self.1.retired(), Ordering::Release);
     }
 }
 
@@ -779,6 +839,9 @@ struct Connection {
     /// whether a selected new/draft session or an actual canonical
     /// load/resume. Neither a refusal nor a terminal turn resets it.
     exclusive: Option<AtomicU8>,
+    /// Comparison-only original accepted host source, set once with
+    /// the exact exclusive acceptance. No extra Work, claim or owner.
+    exclusive_source: std::sync::OnceLock<ExclusiveSourceStamp>,
     rpc: Arc<RpcClient>,
     state: Mutex<ConnectionState>,
     info: Mutex<Option<AgentInfo>>,
@@ -1029,6 +1092,7 @@ impl AgentRuntime {
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
             exclusive: exclusive.then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
+            exclusive_source: std::sync::OnceLock::new(),
             rpc,
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
@@ -1223,6 +1287,99 @@ impl AgentRuntime {
             let witness = self.session_writer_witness(id, key, session, connection, claim)?;
             connection.rpc.while_open(|| witness)
         })
+    }
+
+    /// Observe an exclusive writer that has already admitted its one
+    /// turn and is now idle. A current ordinary/foreign/active writer,
+    /// or an unspent or retiring selection, is never a release candidate.
+    /// No-writer is checked against the actual registry, not a catalogue.
+    pub fn observe_idle_exclusive_writer(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<IdleExclusiveWriter>, AgentRuntimeError> {
+        let Some(writer) = self.inner.writers.writer(key) else {
+            return Ok(None);
+        };
+        if writer != Writer::Acp {
+            return Err(AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive { writer },
+            });
+        }
+        let session = self.session(key)?;
+        let projection = session.projection.lock().unwrap();
+        if projection.turn_active() {
+            return Err(AgentRuntimeError::TurnActive);
+        }
+        let id = *self
+            .inner
+            .connections
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, connection)| Arc::ptr_eq(connection, &session.connection))
+            .ok_or(AgentRuntimeError::WriterRequired)?
+            .0;
+        self.with_session_writer(id, key, |current, connection, claim| {
+            if !Arc::ptr_eq(current, &session) || connection.execution_scope.is_some() {
+                return None;
+            }
+            let kind = [ExclusiveSessionKind::First, ExclusiveSessionKind::Continued]
+                .into_iter()
+                .find(|kind| connection.is_exclusive_accepted(*kind))?;
+            let writer = self.session_writer_witness(id, key, current, connection, claim)?;
+            connection.rpc.while_open(|| IdleExclusiveWriter {
+                writer,
+                kind,
+                source: connection.exclusive_source.get().cloned(),
+            })
+        })
+        .map(Some)
+        .ok_or(AgentRuntimeError::WriterRequired)
+    }
+
+    /// Retire only the exact preceding idle writer. The projection,
+    /// route/registry and peer locks serialize retirement with prompt
+    /// admission; a stale or already consumed observation cannot retire
+    /// another writer or be retried as an unowned acquisition.
+    pub async fn retire_idle_exclusive_writer(
+        &self,
+        idle: &IdleExclusiveWriter,
+    ) -> Result<(), AgentRuntimeError> {
+        self.retire_idle_exclusive_writer_if_current(idle, || true)
+            .await
+    }
+
+    pub(crate) async fn retire_idle_exclusive_writer_if_current(
+        &self,
+        idle: &IdleExclusiveWriter,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), AgentRuntimeError> {
+        let writer = &idle.writer;
+        let session = writer
+            .session
+            .upgrade()
+            .ok_or(AgentRuntimeError::WriterRequired)?;
+        let retirement = {
+            let projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            self.with_current_prompt_writer(writer, &session, false, None, || {
+                if !current() {
+                    return Err(AgentRuntimeError::WriterRequired);
+                }
+                session
+                    .connection
+                    .begin_exclusive_retirement(idle.kind, true)
+            })
+            .ok_or(AgentRuntimeError::WriterRequired)??
+        };
+        let exact = self.finish_exclusive_retirement(writer, &session).await;
+        drop(retirement);
+        if !exact {
+            return Err(AgentRuntimeError::WriterRequired);
+        }
+        Ok(())
     }
 
     /// Re-read the exact live turn and writer generation together. A
@@ -2928,6 +3085,25 @@ impl AgentRuntime {
         if session.writer.lock().unwrap().is_none() {
             return Ok(());
         }
+        if session
+            .connection
+            .is_exclusive_accepted(ExclusiveSessionKind::First)
+        {
+            let idle = self
+                .observe_idle_exclusive_writer(key)?
+                .ok_or(AgentRuntimeError::WriterRequired)?;
+            if !idle.writer.session.ptr_eq(&Arc::downgrade(&session)) {
+                return Err(AgentRuntimeError::WriterRequired);
+            }
+            return self.retire_idle_exclusive_writer(&idle).await;
+        }
+        if session.connection.is_exclusive_first_retiring()
+            || session
+                .connection
+                .is_exclusive_spent(ExclusiveSessionKind::First)
+        {
+            return Err(AgentRuntimeError::ConnectionTaken);
+        }
         if session.connection.is_exclusive_continued() {
             // Newly selected continued acquisitions have an exact
             // generation retirement boundary, never key-only cleanup.
@@ -2968,26 +3144,37 @@ impl AgentRuntime {
             }) {
                 return Ok(());
             }
-            session.connection.begin_continued_retirement()?
+            session
+                .connection
+                .begin_exclusive_retirement(ExclusiveSessionKind::Continued, false)?
         };
+        self.finish_exclusive_retirement(writer, &session).await;
+        drop(retirement);
+        Ok(())
+    }
+
+    async fn finish_exclusive_retirement(
+        &self,
+        writer: &SessionWriterWitness,
+        session: &Arc<Session>,
+    ) -> bool {
         // Never address a replacement on another route. As for an exact
         // selected draft, an unknown old route retires only its local claim.
         let exact_route = self.session(&writer.key).ok().is_some_and(|current| {
-            Arc::ptr_eq(&current, &session)
+            Arc::ptr_eq(&current, session)
                 && session
                     .connection
                     .session(&session.acp_id)
-                    .is_some_and(|routed| Arc::ptr_eq(&routed, &session))
+                    .is_some_and(|routed| Arc::ptr_eq(&routed, session))
         });
         if exact_route {
-            self.close_session(&session).await;
+            self.close_session(session).await;
         } else {
             session.end();
-            session.connection.forget(&session.acp_id, &session);
+            session.connection.forget(&session.acp_id, session);
         }
-        drop(retirement);
         self.inner.catalog.changed(&session.connection.agent);
-        Ok(())
+        exact_route
     }
 
     /// The host that hears the start and end of every turn this runtime
@@ -3157,6 +3344,8 @@ impl AgentRuntime {
             mark,
             hold,
             admission,
+            None,
+            None,
             current,
             accepted,
         )
@@ -3182,6 +3371,36 @@ impl AgentRuntime {
             mark,
             hold,
             admission,
+            None,
+            None,
+            current,
+            accepted,
+        )
+    }
+
+    /// The host can revalidate its accepted physical Work before and
+    /// after the ordinary custody boundary, outside route/writer/RPC locks.
+    pub(crate) fn prompt_exclusive_continued_verified(
+        &self,
+        selected: &ExclusiveContinuedSelection,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        source: ExclusiveSourceStamp,
+        verify: impl Fn() -> Result<(), AgentRuntimeError>,
+        current: impl Fn() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_continuation_observed(
+            &selected.writer,
+            CanonicalPromptMode::ExclusiveContinuation,
+            parts,
+            mark,
+            hold,
+            admission,
+            Some(source),
+            Some(Box::new(verify)),
             current,
             accepted,
         )
@@ -3195,6 +3414,8 @@ impl AgentRuntime {
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
         admission: Option<&dyn prompt::PromptAdmission>,
+        exclusive_source: Option<ExclusiveSourceStamp>,
+        verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + '_>>,
         current: impl Fn() -> bool,
         accepted: impl FnOnce(SessionTurnWitness),
     ) -> Result<String, AgentRuntimeError> {
@@ -3210,8 +3431,9 @@ impl AgentRuntime {
             Some(CanonicalPromptRequest {
                 writer,
                 mode,
+                exclusive_source,
                 current: Box::new(current),
-                verify_selected: None,
+                verify_selected,
                 accepted: Box::new(|witness| {
                     accepted(witness);
                     Ok(())
@@ -3233,6 +3455,7 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
+        exclusive_source: Option<ExclusiveSourceStamp>,
         verify_selected: impl Fn() -> Result<(), AgentRuntimeError>,
         current: impl Fn() -> bool,
         consume: impl FnOnce() -> bool,
@@ -3253,6 +3476,7 @@ impl AgentRuntime {
             Some(CanonicalPromptRequest {
                 writer: &selected.writer,
                 mode: CanonicalPromptMode::First,
+                exclusive_source,
                 current: Box::new(current),
                 verify_selected: Some(Box::new(verify_selected)),
                 accepted: Box::new(|witness| {
@@ -3492,6 +3716,14 @@ impl AgentRuntime {
                     } else {
                         projection.begin_turn(&turn_id, &text, segments);
                         (canonical.accepted)(witness)?;
+                    }
+                    if let Some(kind) = canonical.mode.exclusive_kind() {
+                        // The same commit owns the accepted marker and
+                        // actual turn. Spending started preparation, not
+                        // proof that this generation ever accepted Work.
+                        session
+                            .connection
+                            .mark_exclusive_accepted(kind, canonical.exclusive_source);
                     }
                     Ok::<_, AgentRuntimeError>(())
                 })
@@ -4230,12 +4462,36 @@ impl Connection {
             .is_some_and(|state| state.load(Ordering::Acquire) == kind.spent())
     }
 
+    fn is_exclusive_accepted(&self, kind: ExclusiveSessionKind) -> bool {
+        self.exclusive
+            .as_ref()
+            .is_some_and(|state| state.load(Ordering::Acquire) == kind.accepted())
+    }
+
+    // The exact canonical prompt commit calls this only under the same
+    // projection, current writer and RPC locks after spend/currentness.
+    fn mark_exclusive_accepted(
+        &self,
+        kind: ExclusiveSessionKind,
+        source: Option<ExclusiveSourceStamp>,
+    ) {
+        if let Some(state) = &self.exclusive {
+            debug_assert_eq!(state.load(Ordering::Acquire), kind.spent());
+            if let Some(source) = source {
+                let recorded = self.exclusive_source.set(source).is_ok();
+                debug_assert!(recorded);
+            }
+            state.store(kind.accepted(), Ordering::Release);
+        }
+    }
+
     fn is_exclusive_continued(&self) -> bool {
         self.exclusive.as_ref().is_some_and(|state| {
             matches!(
                 state.load(Ordering::Acquire),
                 EXCLUSIVE_CONTINUED_SELECTED
                     | EXCLUSIVE_CONTINUED_SPENT
+                    | EXCLUSIVE_CONTINUED_ACCEPTED
                     | EXCLUSIVE_CONTINUED_RETIRING
                     | EXCLUSIVE_CONTINUED_RETIRED
             )
@@ -4270,23 +4526,35 @@ impl Connection {
             .map_err(|_| AgentRuntimeError::ConnectionTaken)
     }
 
-    fn begin_continued_retirement(&self) -> Result<ContinuedRetirement<'_>, AgentRuntimeError> {
+    fn is_exclusive_first_retiring(&self) -> bool {
+        self.exclusive.as_ref().is_some_and(|state| {
+            matches!(
+                state.load(Ordering::Acquire),
+                EXCLUSIVE_FIRST_RETIRING | EXCLUSIVE_FIRST_RETIRED
+            )
+        })
+    }
+
+    fn begin_exclusive_retirement(
+        &self,
+        kind: ExclusiveSessionKind,
+        accepted_only: bool,
+    ) -> Result<ExclusiveRetirement<'_>, AgentRuntimeError> {
         let state = self
             .exclusive
             .as_ref()
             .ok_or(AgentRuntimeError::WriterRequired)?;
         state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                matches!(
-                    current,
-                    EXCLUSIVE_CONTINUED_SELECTED
-                        | EXCLUSIVE_CONTINUED_SPENT
-                        | EXCLUSIVE_CONTINUED_RETIRED
-                )
-                .then_some(EXCLUSIVE_CONTINUED_RETIRING)
+                (current == kind.accepted()
+                    || (!accepted_only
+                        && (current == kind.selected()
+                            || current == kind.spent()
+                            || current == kind.retired())))
+                .then_some(kind.retiring())
             })
             .map_err(|_| AgentRuntimeError::ConnectionTaken)?;
-        Ok(ContinuedRetirement(state))
+        Ok(ExclusiveRetirement(state, kind))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4294,7 +4562,7 @@ impl Connection {
         self.exclusive.as_ref().is_some_and(|state| {
             matches!(
                 state.load(Ordering::Acquire),
-                EXCLUSIVE_FIRST_SPENT | EXCLUSIVE_CONTINUED_SPENT
+                EXCLUSIVE_FIRST_ACCEPTED | EXCLUSIVE_CONTINUED_ACCEPTED
             )
         })
     }

@@ -1874,7 +1874,8 @@ mod canonical_managed {
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::agent_sessions::operations_host::{
-        AcceptedExclusiveManagedStart, AcceptedExclusiveTurn, start_provisional_managed_exclusive,
+        AcceptedExclusiveManagedStart, AcceptedExclusiveTurn, prompt_canonical_managed_exclusive,
+        start_provisional_managed_exclusive,
     };
     use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, catalog::AgentSession};
     use crate::error::AppError;
@@ -1886,7 +1887,7 @@ mod canonical_managed {
     use crate::local::{LocalOwner, ProjectLease};
     use crate::stream::Stream;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use svode_agents::activity::TurnPhase;
     use svode_agents::host::{AgentSetupHost, sessions::AgentClientId};
     use svode_agents::prompt::PromptAdmission;
@@ -1898,6 +1899,7 @@ mod canonical_managed {
         sessions: Arc<AgentSessionHost>,
         client: AgentClientId,
         prepared: AtomicUsize,
+        catalog: AgentSessionCatalog,
     }
 
     impl AgentHost for Host {
@@ -1911,10 +1913,10 @@ mod canonical_managed {
             unreachable!()
         }
         fn session_catalog(&self) -> AgentSessionCatalog {
-            unreachable!()
+            self.catalog.clone()
         }
         fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
-            unreachable!()
+            None
         }
         fn agent_client(&self) -> AgentClientId {
             self.client
@@ -2005,6 +2007,44 @@ mod canonical_managed {
         }
     }
 
+    struct ChangingPlanner {
+        launch: AcpLaunch,
+        changed: Arc<AtomicBool>,
+    }
+
+    impl LaunchPlanner for ChangingPlanner {
+        fn catalog_agents(&self) -> Vec<String> {
+            vec![self.launch.agent.clone()]
+        }
+        fn plan<'a>(&'a self, agent: &'a str) -> PlanFuture<'a> {
+            Box::pin(async move {
+                if self.launch.agent != agent {
+                    return Err(LaunchUnavailable::NotSupported);
+                }
+                let mut launch = self.launch.clone();
+                if self.changed.load(Ordering::SeqCst) {
+                    launch
+                        .env
+                        .insert("SVODE_FIXTURE_CHANGED".into(), "true".into());
+                }
+                Ok(launch)
+            })
+        }
+        fn plan_draft(&self, _: svode_agents::custom::CustomAgentDefinition) -> PlanFuture<'_> {
+            self.plan("draft")
+        }
+        fn declarations(&self) -> Vec<(String, svode_agents::AgentInfo)> {
+            Vec::new()
+        }
+        fn keep_declared<'a>(
+            &'a self,
+            _: &'a AcpLaunch,
+            _: &'a svode_agents::AgentInfo,
+        ) -> KeepFuture<'a> {
+            Box::pin(async {})
+        }
+    }
+
     struct Fixture {
         _temp: tempfile::TempDir,
         root: PathBuf,
@@ -2018,6 +2058,7 @@ mod canonical_managed {
         address: ProjectAddress,
         key: SessionKey,
         observer: Arc<Observer>,
+        launch_changed: Arc<AtomicBool>,
     }
 
     fn write_config(path: &Path, config: &str) {
@@ -2034,6 +2075,16 @@ mod canonical_managed {
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         fn new_native(change_root: bool) -> Self {
+            Self::new_native_mode(change_root, false)
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn new_native_continued(change_root: bool) -> Self {
+            Self::new_native_mode(change_root, true)
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn new_native_mode(change_root: bool, list: bool) -> Self {
             Self::new_with_launch(|launch, temp| {
                 let source = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/exclusive_first_host.c");
@@ -2082,6 +2133,7 @@ mod canonical_managed {
                     std::fs::write(&change, b"change").unwrap();
                 }
                 launch.program = program;
+                launch.lists_catalog = list;
                 launch.args = [temp.join("calls"), temp.join("reply"), change, replacement]
                     .into_iter()
                     .map(|path| path.to_str().unwrap().to_owned())
@@ -2145,8 +2197,18 @@ done"#;
             launch.cwd = cwd.clone();
             launch.draft_session = svode_agents::drafts::DraftSession::Deleted;
             configure(&mut launch, temp.path());
-            let (sessions, _) = super::owner(&runtime, vec![("codex", Ok(launch))]);
+            let launch_changed = Arc::new(AtomicBool::new(false));
+            let sessions = Arc::new(AgentSessionHost::new(
+                runtime,
+                ChangingPlanner {
+                    launch,
+                    changed: launch_changed.clone(),
+                },
+                tokio::runtime::Handle::current(),
+            ));
             let client = sessions.open_client();
+            let catalog =
+                AgentSessionCatalog::with_home(temp.path().join("home")).for_host(&identity);
             Self {
                 _temp: temp,
                 root,
@@ -2158,6 +2220,7 @@ done"#;
                     sessions,
                     client,
                     prepared: AtomicUsize::new(0),
+                    catalog,
                 },
                 owner,
                 claim,
@@ -2165,6 +2228,7 @@ done"#;
                 address,
                 key: SessionKey::from_acp("codex", "h1", true),
                 observer,
+                launch_changed,
             }
         }
 
@@ -2316,6 +2380,99 @@ done"#;
         }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn list_session(&self, key: &SessionKey) {
+            std::fs::write(
+                format!("{}.catalog", self.gate.display()),
+                serde_json::json!({"sessions":[{"sessionId":key.session_id,
+                    "cwd":self.cwd,"title":"Existing canonical session",
+                    "updatedAt":chrono::Utc::now().to_rfc3339()}]})
+                .to_string(),
+            )
+            .unwrap();
+            let _catalog = self.host.sessions.hold_catalog(self.host.client).unwrap();
+            assert!(
+                self.host
+                    .sessions
+                    .raise_catalog_agent("codex")
+                    .await
+                    .unwrap()
+            );
+            settle(self.host.catalog.acp_lists.refresh(self.runtime())).await;
+            assert!(
+                self.host
+                    .catalog
+                    .acp_lists
+                    .reads()
+                    .iter()
+                    .any(|read| read.sessions.iter().any(|session| session.key == *key))
+            );
+            // The same production read model admits only scoped complete
+            // catalogue rows, including a real parseable activity time.
+            let agent = svode_core::agent_adapters::AgentId::parse(&key.agent).unwrap();
+            let id = crate::agent_sessions::catalog_session_id(&agent, key);
+            let (target, _) = self
+                .host
+                .catalog
+                .read_chat_target(
+                    self.root.to_string_lossy().into_owned(),
+                    id,
+                    OpenIntent::Send,
+                    &self.host.sessions,
+                    None,
+                    Some(key),
+                )
+                .await
+                .unwrap()
+                .expect("actual complete listed source");
+            assert_eq!(&target.key, key);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn continue_exclusive(
+            &self,
+            work: WorkLease,
+            claim: ProjectLease,
+            settings: &[svode_agents::SettingValue],
+            custody: Option<&dyn PromptAdmission>,
+        ) -> Result<AcceptedExclusiveManagedStart, RuntimeError> {
+            prompt_canonical_managed_exclusive(
+                &self.host,
+                &self.lifecycle,
+                &self.owner,
+                work,
+                claim,
+                OpenIntent::Send,
+                settings,
+                &[PromptPart::text("Continue exclusive")],
+                Some(TurnMark::AgentCommits),
+                custody,
+            )
+            .await
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn finish_exclusive(&self, accepted: &AcceptedExclusiveTurn, count: usize) {
+            self.reply(1);
+            self.until(|| {
+                self.runtime()
+                    .watch(accepted.canonical().session())
+                    .is_ok_and(|sub| {
+                        sub.snapshot.turn.phase == TurnPhase::None
+                            && sub.snapshot.turn.turn_id.as_deref()
+                                == Some(accepted.canonical().turn_id())
+                    })
+                    && self.observer.ended.lock().unwrap().len() == count
+            })
+            .await;
+            std::fs::remove_file(format!("{}.1", self.gate.display())).unwrap();
+            // The ordinary observer owns any extra Git/task-end hold until
+            // it completes; do not manufacture cessation by dropping it.
+            let hold = self.observer.ended.lock().unwrap()[count - 1].1.take();
+            assert!(hold.is_some());
+            drop(hold);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         async fn exclusive_draft(&self, client: AgentClientId) -> (u64, SessionKey) {
             let draft = self
                 .host
@@ -2363,6 +2520,679 @@ done"#;
             panic!("actual exclusive first prompt was not started")
         };
         *turn
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_retires_only_idle_first_and_continued_generations() {
+        let fixture = Fixture::new_native_continued(false);
+        let first = started_exclusive(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+        );
+        let key = first.canonical().session().clone();
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        assert!(fixture.validate_exclusive(&first).is_ok());
+        assert!(
+            fixture
+                .continue_exclusive(
+                    fixture.work(Some(key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    &[],
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !calls(&fixture.log)
+                .iter()
+                .any(|call| call == "session/close")
+        );
+        fixture.finish_exclusive(&first, 1).await;
+        fixture.list_session(&key).await;
+        let stale = fixture
+            .runtime()
+            .observe_idle_exclusive_writer(&key)
+            .unwrap()
+            .unwrap();
+        let wrong = fixture.work(Some(key.clone()), &fixture.root.join("Other"));
+        assert!(matches!(
+            fixture
+                .continue_exclusive(wrong, fixture.claim.clone(), &[], None)
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert!(
+            !calls(&fixture.log)
+                .iter()
+                .any(|call| call == "session/close")
+        );
+        let mut previous = first;
+        for count in [2, 3] {
+            let work = fixture.work(Some(key.clone()), &fixture.cwd);
+            let id = fixture
+                .host
+                .identity
+                .observe_accepted_agent_work(
+                    &fixture.lifecycle,
+                    &fixture.owner,
+                    &work,
+                    &fixture.claim,
+                )
+                .unwrap()
+                .work_id();
+            let custody = Custody {
+                host: &fixture.host,
+                accepted: Mutex::default(),
+            };
+            let selected = started_exclusive(
+                fixture
+                    .continue_exclusive(
+                        work,
+                        fixture.claim.clone(),
+                        &[svode_agents::SettingValue {
+                            setting: "model".into(),
+                            value: "next".into(),
+                        }],
+                        Some(&custody),
+                    )
+                    .await,
+            );
+            assert_eq!(selected.canonical().session(), &key);
+            assert_eq!(selected.canonical().work_id(), id);
+            assert_eq!(selected.canonical().work().space_id(), Some("child"));
+            assert_eq!(fixture.lifecycle.status().work.len(), 1);
+            assert_eq!(fixture.lifecycle.status().work[0].id, id);
+            assert!(fixture.validate_exclusive(&selected).is_ok());
+            assert!(fixture.validate_exclusive(&previous).is_err());
+            assert_eq!(
+                custody.accepted.lock().unwrap().as_slice(),
+                &[(key.clone(), selected.canonical().turn_id().to_owned())]
+            );
+            fixture.until(|| fixture.prompt_count() == count).await;
+            let snapshot = fixture.runtime().watch(&key).unwrap().snapshot;
+            assert_eq!(
+                snapshot.history.source,
+                svode_agents::activity::HistorySource::Replay
+            );
+            assert!(snapshot.history.available);
+            assert!(
+                snapshot
+                    .items
+                    .iter()
+                    .any(|item| item.summary.contains("Earlier history"))
+            );
+            assert_eq!(snapshot.settings[0].current_value, "next");
+            // A stale observation cannot close a later writer, nor turn
+            // the canonical key into a new/draft session.
+            assert!(
+                fixture
+                    .runtime()
+                    .retire_idle_exclusive_writer(&stale)
+                    .await
+                    .is_err()
+            );
+            assert!(fixture.validate_exclusive(&selected).is_ok());
+            let methods = calls(&fixture.log);
+            assert_eq!(
+                methods.iter().filter(|call| *call == "session/new").count(),
+                1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|call| *call == "session/load")
+                    .count(),
+                count - 1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|call| *call == "session/close")
+                    .count(),
+                count - 1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|call| *call == "session/set_config_option")
+                    .count(),
+                count - 1
+            );
+            fixture.finish_exclusive(&selected, count).await;
+            previous = selected;
+        }
+        let loaded = calls(Path::new(&format!("{}.loaded", fixture.gate.display())));
+        assert_eq!(loaded, vec![key.session_id.clone(), key.session_id.clone()]);
+        let pids = calls(Path::new(&format!("{}.load-pids", fixture.gate.display())));
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
+        assert!(!key.session_id.starts_with(&format!("new{}-", pids[0])));
+        assert!(!key.session_id.starts_with(&format!("new{}-", pids[1])));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_fresh_existing_source_keeps_accepted_work_when_root_unknown()
+     {
+        let fixture = Fixture::new_native_continued(true);
+        fixture.list_session(&fixture.key).await;
+        let work = fixture.work(Some(fixture.key.clone()), &fixture.cwd);
+        let id = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap()
+            .work_id();
+        let accepted = started_exclusive(
+            fixture
+                .continue_exclusive(work, fixture.claim.clone(), &[], None)
+                .await,
+        );
+        assert_eq!(accepted.canonical().work_id(), id);
+        assert_eq!(accepted.canonical().session(), &fixture.key);
+        assert!(accepted.native_root().is_none());
+        assert!(fixture.validate(accepted.canonical()).is_ok());
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/load")
+                .count(),
+            1
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "fixture/root-changed")
+                .count(),
+            1
+        );
+        assert!(
+            !methods
+                .iter()
+                .any(|call| call == "session/new" || call == "session/close")
+        );
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        fixture.finish_exclusive(&accepted, 1).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_refuses_ordinary_pty_and_competing_old_generation() {
+        let fixture = Fixture::new_native_continued(false);
+        fixture.list_session(&fixture.key).await;
+        let pty = fixture
+            .runtime()
+            .writers()
+            .claim(
+                &fixture.key,
+                Writer::Pty,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .continue_exclusive(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    &[],
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        drop(pty);
+        fixture.open(OpenIntent::Send).await;
+        let before = calls(&fixture.log);
+        assert!(
+            fixture
+                .continue_exclusive(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    &[],
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(before, calls(&fixture.log));
+        fixture
+            .runtime()
+            .release_session(&fixture.key)
+            .await
+            .unwrap();
+        let first = started_exclusive(
+            fixture
+                .continue_exclusive(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    &[],
+                    None,
+                )
+                .await,
+        );
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        fixture.finish_exclusive(&first, 1).await;
+        // Both observe the same old idle writer before their initial
+        // awaited catalogue reads. Only one can retire it and send.
+        let (left, right) = tokio::join!(
+            fixture.continue_exclusive(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                None,
+            ),
+            fixture.continue_exclusive(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                None,
+            ),
+        );
+        let winner = match (left, right) {
+            (Ok(AcceptedExclusiveManagedStart::Started(winner)), Err(_))
+            | (Err(_), Ok(AcceptedExclusiveManagedStart::Started(winner))) => winner,
+            _ => panic!("exactly one continuation accepted"),
+        };
+        fixture.until(|| fixture.prompt_count() == 2).await;
+        assert!(fixture.validate_exclusive(&winner).is_ok());
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/close")
+                .count(),
+            2
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/load")
+                .count(),
+            3
+        );
+        assert!(!methods.iter().any(|call| call == "session/new"));
+        fixture.finish_exclusive(&winner, 2).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_refuses_physical_retarget_during_actual_load() {
+        let fixture = Fixture::new_native_continued(false);
+        fixture.list_session(&fixture.key).await;
+        let wait = PathBuf::from(format!("{}.load-wait", fixture.gate.display()));
+        let loaded = PathBuf::from(format!("{}.loaded", fixture.gate.display()));
+        std::fs::write(&wait, b"wait").unwrap();
+        let (result, _) = tokio::join!(
+            fixture.continue_exclusive(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                None,
+            ),
+            async {
+                fixture.until(|| loaded.exists()).await;
+                std::fs::rename(&fixture.cwd, fixture.root.join("Old")).unwrap();
+                write_config(&fixture.cwd, r#"{"name":"Replacement"}"#);
+                std::fs::remove_file(wait).unwrap();
+            },
+        );
+        assert!(matches!(result, Err(RuntimeError::AddressDenied)));
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/load")
+                .count(),
+            1
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/close")
+                .count(),
+            1
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.runtime().writers().writer(&fixture.key).is_none());
+        assert!(fixture.lifecycle.status().work.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_refuses_changed_launch_after_actual_load() {
+        let fixture = Fixture::new_native_continued(false);
+        fixture.list_session(&fixture.key).await;
+        let wait = PathBuf::from(format!("{}.load-wait", fixture.gate.display()));
+        let loaded = PathBuf::from(format!("{}.loaded", fixture.gate.display()));
+        std::fs::write(&wait, b"wait").unwrap();
+        let (result, _) = tokio::join!(
+            fixture.continue_exclusive(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                None,
+            ),
+            async {
+                fixture.until(|| loaded.exists()).await;
+                fixture.launch_changed.store(true, Ordering::SeqCst);
+                std::fs::remove_file(wait).unwrap();
+            },
+        );
+        assert!(result.is_err());
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/load")
+                .count(),
+            1
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/close")
+                .count(),
+            1
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.runtime().writers().writer(&fixture.key).is_none());
+        assert!(fixture.lifecycle.status().work.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_resume_only_reopens_exact_original_work() {
+        let fixture = Fixture::new_native_continued(false);
+        std::fs::write(format!("{}.resume-mode", fixture.gate.display()), b"resume").unwrap();
+        fixture.list_session(&fixture.key).await;
+        let work = fixture.work(Some(fixture.key.clone()), &fixture.cwd);
+        let id = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap()
+            .work_id();
+        let accepted = started_exclusive(
+            fixture
+                .continue_exclusive(
+                    work,
+                    fixture.claim.clone(),
+                    &[svode_agents::SettingValue {
+                        setting: "model".into(),
+                        value: "next".into(),
+                    }],
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(accepted.canonical().work_id(), id);
+        assert_eq!(accepted.canonical().session(), &fixture.key);
+        assert!(fixture.validate_exclusive(&accepted).is_ok());
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        let snapshot = fixture.runtime().watch(&fixture.key).unwrap().snapshot;
+        assert_eq!(
+            snapshot.history.source,
+            svode_agents::activity::HistorySource::None
+        );
+        assert!(!snapshot.history.available);
+        assert!(
+            !snapshot
+                .items
+                .iter()
+                .any(|item| item.summary.contains("Earlier history"))
+        );
+        assert_eq!(snapshot.settings[0].current_value, "next");
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/resume")
+                .count(),
+            1
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/set_config_option")
+                .count(),
+            1
+        );
+        assert!(
+            !methods
+                .iter()
+                .any(|call| call == "session/new" || call == "session/load")
+        );
+        fixture.finish_exclusive(&accepted, 1).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_refuses_replaced_old_physical_source_even_at_same_path() {
+        let fixture = Fixture::new_native_continued(false);
+        let old = started_exclusive(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+        );
+        let key = old.canonical().session().clone();
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        fixture.finish_exclusive(&old, 1).await;
+        fixture.list_session(&key).await;
+        // The old exact idle writer has the same canonical key and path
+        // spelling, but that path now addresses another physical Space.
+        std::fs::rename(&fixture.cwd, fixture.root.join("RetiredSpace")).unwrap();
+        write_config(&fixture.cwd, r#"{"name":"Replacement"}"#);
+        let work = fixture.work(Some(key.clone()), &fixture.cwd);
+        let current = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap();
+        let idle = fixture
+            .runtime()
+            .observe_idle_exclusive_writer(&key)
+            .unwrap()
+            .unwrap();
+        assert!(!idle.matches_source(&current.exclusive_source()));
+        assert!(current.matches_workdir(idle.workdir()));
+        let before = calls(&fixture.log);
+        assert!(matches!(
+            fixture
+                .continue_exclusive(work, fixture.claim.clone(), &[], None)
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert_eq!(before, calls(&fixture.log));
+        assert_eq!(fixture.runtime().writers().writer(&key), Some(Writer::Acp));
+        assert!(fixture.lifecycle.status().work.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_refuses_unstamped_idle_low_level_writer() {
+        let fixture = Fixture::new_native_continued(false);
+        // The actual low-level first selection may be used for its own
+        // isolated owner, but does not record a managed host source.
+        let accepted = Arc::new(Mutex::new(None::<svode_agents::SessionTurnWitness>));
+        let delivered = accepted.clone();
+        let result = fixture
+            .host
+            .sessions
+            .start_session_exclusive_observed(
+                fixture.host.client,
+                "codex",
+                &fixture.cwd,
+                &[],
+                &[PromptPart::text("Low level")],
+                None,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(move |turn| {
+                    *delivered.lock().unwrap() = Some(turn);
+                }),
+            )
+            .await
+            .unwrap();
+        let svode_agents::host::sessions::SessionStart::Started {
+            session: key,
+            turn_id,
+        } = result
+        else {
+            panic!("fixture first turn not accepted");
+        };
+        assert!(accepted.lock().unwrap().is_some());
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        fixture.reply(1);
+        fixture
+            .until(|| {
+                fixture.runtime().watch(&key).is_ok_and(|sub| {
+                    sub.snapshot.turn.phase == TurnPhase::None
+                        && sub.snapshot.turn.turn_id.as_deref() == Some(turn_id.as_str())
+                })
+            })
+            .await;
+        fixture.list_session(&key).await;
+        let work = fixture.work(Some(key.clone()), &fixture.cwd);
+        let witness = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap();
+        assert!(
+            !fixture
+                .runtime()
+                .observe_idle_exclusive_writer(&key)
+                .unwrap()
+                .unwrap()
+                .matches_source(&witness.exclusive_source())
+        );
+        let before = calls(&fixture.log);
+        assert!(matches!(
+            fixture
+                .continue_exclusive(work, fixture.claim.clone(), &[], None)
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert_eq!(before, calls(&fixture.log));
+        assert_eq!(fixture.runtime().writers().writer(&key), Some(Writer::Acp));
+        assert!(fixture.lifecycle.status().work.is_empty());
+        // Ordinary low-level exact cleanup remains available.
+        fixture.runtime().release_session(&key).await.unwrap();
+        assert!(fixture.runtime().writers().writer(&key).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn continued_exclusive_native_rechecks_external_liveness_after_actual_load() {
+        use std::io::Write;
+        let fixture = Fixture::new_native_continued(false);
+        let key = SessionKey::from_acp("codex", "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", true);
+        let rollout = fixture.host.catalog.home_dir().join(format!(
+            ".codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-{}.jsonl",
+            key.session_id,
+        ));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let before = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        let records = [
+            serde_json::json!({"type":"session_meta", "timestamp":before, "payload":{
+                "id":key.session_id, "cwd":fixture.cwd, "originator":"codex",
+            }}),
+            serde_json::json!({"type":"event_msg", "timestamp":before,
+                "payload":{"type":"task_complete","turn_id":"old"}}),
+        ];
+        std::fs::write(&rollout, format!("{}\n{}\n", records[0], records[1])).unwrap();
+        fixture.list_session(&key).await;
+        let wait = PathBuf::from(format!("{}.load-wait", fixture.gate.display()));
+        let loaded = PathBuf::from(format!("{}.loaded", fixture.gate.display()));
+        std::fs::write(&wait, b"wait").unwrap();
+        let (result, _) = tokio::join!(
+            fixture.continue_exclusive(
+                fixture.work(Some(key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                None,
+            ),
+            async {
+                fixture.until(|| loaded.exists()).await;
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&rollout)
+                    .unwrap();
+                writeln!(
+                    log,
+                    "{}",
+                    serde_json::json!({"type":"event_msg",
+                    "timestamp":chrono::Utc::now().to_rfc3339(),
+                    "payload":{"type":"task_started","turn_id":"external"}})
+                )
+                .unwrap();
+                drop(log);
+                std::fs::remove_file(wait).unwrap();
+            },
+        );
+        assert!(matches!(result, Err(RuntimeError::AddressDenied)));
+        let methods = calls(&fixture.log);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/load")
+                .count(),
+            1
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|call| *call == "session/close")
+                .count(),
+            1
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.runtime().writers().writer(&key).is_none());
+        assert!(fixture.lifecycle.status().work.is_empty());
+        let (target, _) = fixture
+            .host
+            .catalog
+            .read_chat_target(
+                fixture.root.to_string_lossy().into_owned(),
+                format!("codex:{}", key.session_id),
+                OpenIntent::Send,
+                &fixture.host.sessions,
+                None,
+                Some(&key),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(target.turn_open);
+        assert_eq!(target.liveness, ExternalLiveness::ExternalActive);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

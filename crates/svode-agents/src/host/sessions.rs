@@ -33,7 +33,8 @@ use crate::turns::{TurnHold, TurnMark};
 use crate::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
 use crate::{
     AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, ConnectionLease,
-    ExistingSessionDirectory, LaunchRefused, LaunchValues, SessionSubscription, SessionTurnWitness,
+    ExclusiveContinuedSelection, ExclusiveSourceStamp, ExistingSessionDirectory,
+    IdleExclusiveWriter, LaunchRefused, LaunchValues, SessionSubscription, SessionTurnWitness,
     SettingValue,
 };
 use svode_core::agent_adapters::AgentAdapterKind;
@@ -232,6 +233,12 @@ pub trait FirstPromptObserver: Send + Sync {
         true
     }
 
+    // The actual prepared host may contribute immutable comparison
+    // metadata at acceptance; other first-prompt observers need none.
+    fn exclusive_source(&self) -> Option<ExclusiveSourceStamp> {
+        None
+    }
+
     /// The callback must consume the exact selection only when its own
     /// checks agree, and commit its remaining in-process state without a
     /// fallible step after consumption. Returning Ok without consuming
@@ -262,7 +269,36 @@ struct PreparedFirstPrompt {
     accepted: Arc<dyn FirstPromptObserver>,
 }
 
-/// What creating a session from a draft did.
+/// A selected but not yet accepted existing session must retire on
+/// refusal or cancellation of its asynchronous host preparation. The
+/// selection itself remains weak; cleanup uses the existing exact owner.
+struct PendingContinuedSelection {
+    runtime: AgentRuntime,
+    executor: Handle,
+    selected: Option<ExclusiveContinuedSelection>,
+}
+
+impl PendingContinuedSelection {
+    async fn close(&mut self) {
+        if let Some(selected) = &self.selected {
+            let _ = self.runtime.release_exclusive_continued(selected).await;
+        }
+        self.selected.take();
+    }
+}
+
+impl Drop for PendingContinuedSelection {
+    fn drop(&mut self) {
+        if let Some(selected) = self.selected.take() {
+            let runtime = self.runtime.clone();
+            self.executor.spawn(async move {
+                let _ = runtime.release_exclusive_continued(&selected).await;
+            });
+        }
+    }
+}
+
+/// What starting an actual session turn did.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(
     tag = "outcome",
@@ -270,8 +306,7 @@ struct PreparedFirstPrompt {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionStart {
-    /// The agent created the session and the runtime accepted its first
-    /// prompt as turn `turn_id`.
+    /// The actual session accepted its prompt as turn `turn_id`.
     Started {
         session: SessionKey,
         turn_id: String,
@@ -1165,6 +1200,7 @@ impl AgentSessionHost {
                 turn_hold,
                 version_work,
                 admission,
+                prepared.accepted.exclusive_source(),
                 || {
                     prepared
                         .accepted
@@ -1368,13 +1404,7 @@ impl AgentSessionHost {
                 }
             }
         }
-        let unknown = match intent {
-            OpenIntent::Read => UnknownLiveness::NotConfirmed,
-            // A turn another process may still run is attached only once
-            // the user confirms it.
-            OpenIntent::Send if turn_open => UnknownLiveness::NotConfirmed,
-            OpenIntent::Send | OpenIntent::Confirmed => UnknownLiveness::Confirmed,
-        };
+        let unknown = unknown_liveness(intent, turn_open);
         let attached = self
             .runtime
             .open_session(
@@ -1387,6 +1417,140 @@ impl AgentSessionHost {
             )
             .await;
         opening(attached, session, liveness, turn_open)
+    }
+
+    /// Compose the actual existing open/send owners on one fresh exclusive
+    /// launch. The host supplies an exact (possibly absent) old writer
+    /// observation matched to its already-admitted Work, and rechecks that
+    /// physical source and native liveness after waiting. This path never
+    /// converts an ordinary attachment or a selected but unaccepted prompt
+    /// into an exclusive continuation.
+    pub async fn send_exclusive_continuation_observed(
+        &self,
+        session: &SessionKey,
+        directory: ExistingSessionDirectory<'_>,
+        liveness: ExternalLiveness,
+        turn_open: bool,
+        intent: OpenIntent,
+        prior: Option<&IdleExclusiveWriter>,
+        source: ExclusiveSourceStamp,
+        settings: &[SettingValue],
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn crate::prompt::PromptAdmission>,
+        recheck: impl AsyncFn() -> Result<(), AgentRuntimeError>,
+        verify: impl Fn(&SessionKey, &Path) -> Result<(), AgentRuntimeError>,
+        current: impl Fn() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<SessionStart, AgentRuntimeError> {
+        if intent == OpenIntent::Read
+            || prior
+                .is_some_and(|prior| prior.session() != session || !prior.matches_source(&source))
+        {
+            return Err(AgentRuntimeError::WriterRequired);
+        }
+        let unknown = unknown_liveness(intent, turn_open);
+        let refusal = match (liveness, unknown) {
+            (ExternalLiveness::ExternalActive, _) => Some(WriterRefusal::ExternalActive),
+            (ExternalLiveness::Unknown, UnknownLiveness::NotConfirmed) => {
+                Some(WriterRefusal::ConfirmationRequired)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return Err(AgentRuntimeError::WriterRefused { refusal });
+        }
+        let launch = match self.planner.plan(&session.agent).await {
+            Ok(launch) => launch,
+            Err(reason) => return Ok(SessionStart::Unavailable { reason }),
+        };
+        recheck().await?;
+        if let Some(prior) = prior {
+            self.runtime
+                .retire_idle_exclusive_writer_if_current(prior, &current)
+                .await?;
+            self.recheck_continued_launch(&launch).await?;
+            recheck().await?;
+        }
+        // No key-only cleanup, even when a competing writer appeared while
+        // retirement/plan resolution was in flight. The actual registry
+        // still atomically arbitrates the subsequent open.
+        if let Some(writer) = self.runtime.writers().writer(session) {
+            return Err(AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive { writer },
+            });
+        }
+        let lease = self
+            .acquire_planned(&launch, DraftMode::Exclusive)
+            .await
+            .map_err(|error| match error {
+                ConnectRefusal::Failed(error) => error,
+                ConnectRefusal::Unavailable(_) => AgentRuntimeError::ConnectionTaken,
+            })?;
+        self.recheck_continued_launch(&launch).await?;
+        recheck().await?;
+        let selected = self
+            .runtime
+            .open_exclusive_session(&lease, session, directory, liveness, unknown, settings)
+            .await?;
+        let mut cleanup = PendingContinuedSelection {
+            runtime: self.runtime.clone(),
+            executor: self.executor.clone(),
+            selected: Some(selected),
+        };
+        let ready = async {
+            self.recheck_continued_launch(&launch).await?;
+            recheck().await
+        }
+        .await;
+        if let Err(error) = ready {
+            cleanup.close().await;
+            return Err(error);
+        }
+        let mut admitted = false;
+        let selected = cleanup
+            .selected
+            .as_ref()
+            .expect("exact continued selection");
+        let result = self.runtime.prompt_exclusive_continued_verified(
+            selected,
+            parts,
+            mark,
+            hold,
+            admission,
+            source,
+            || verify(selected.session(), selected.workdir()),
+            current,
+            |turn| {
+                admitted = true;
+                accepted(turn);
+            },
+        );
+        // A successful or already-admitted prompt is owned by its existing
+        // turn task, even if the caller cannot establish the native root.
+        if admitted || result.is_ok() {
+            cleanup.selected.take();
+        } else {
+            cleanup.close().await;
+        }
+        result.map(|turn_id| SessionStart::Started {
+            session: session.clone(),
+            turn_id,
+        })
+    }
+
+    async fn recheck_continued_launch(&self, launch: &AcpLaunch) -> Result<(), AgentRuntimeError> {
+        if self
+            .planner
+            .plan(&launch.agent)
+            .await
+            .is_ok_and(|current| &current == launch)
+        {
+            Ok(())
+        } else {
+            Err(AgentRuntimeError::ConnectionTaken)
+        }
     }
 
     /// A session the opening read without a writer, with the declared values
@@ -1665,6 +1829,16 @@ fn selection_refused() -> AgentRuntimeError {
 
 /// The opening outcome of a runtime call; refusals the chat shows as states
 /// are outcomes, other errors stay errors.
+fn unknown_liveness(intent: OpenIntent, turn_open: bool) -> UnknownLiveness {
+    match intent {
+        OpenIntent::Read => UnknownLiveness::NotConfirmed,
+        // A turn another process may still run is attached only once
+        // the user confirms it.
+        OpenIntent::Send if turn_open => UnknownLiveness::NotConfirmed,
+        OpenIntent::Send | OpenIntent::Confirmed => UnknownLiveness::Confirmed,
+    }
+}
+
 fn opening(
     result: Result<(), AgentRuntimeError>,
     session: &SessionKey,

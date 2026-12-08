@@ -1,4 +1,4 @@
-// Isolated native ACP wire fixture for the accepting host's first prompt.
+// Isolated native ACP wire fixture for the accepting host's first and continued prompts.
 // No provider, credentials, profile or network access.
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,18 +19,25 @@ static void created(unsigned long long id, int count) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5 || argc > 6)
+    if (argc < 5 || argc > 7)
         return 92;
     const char *log = argv[1], *gate = argv[2], *change = argv[3], *replacement = argv[4];
+    const char *settings_old = "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"old\",\"options\":[{\"value\":\"old\",\"name\":\"Old\"},{\"value\":\"next\",\"name\":\"Next\"}]}]}";
+    const char *settings_next = "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"next\",\"options\":[{\"value\":\"old\",\"name\":\"Old\"},{\"value\":\"next\",\"name\":\"Next\"}]}]}";
     char line[16384];
     int sessions = 0, prompts = 0;
 #ifdef ROOT_REPLACEMENT
-    if (argc != 6)
+    if (argc != 6 && argc != 7)
         return 93;
     // This is the same actual child and pipes, but another loaded native
-    // image. Complete the outstanding session/new without another call.
+    // image. Complete the outstanding session/new or load without another call.
     mark(log, "fixture/root-changed");
-    created(strtoull(argv[5], NULL, 10), ++sessions);
+    if (argc == 7 && strcmp(argv[6], "load") == 0) {
+        printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{}}\n", strtoull(argv[5], NULL, 10));
+        fflush(stdout);
+    } else {
+        created(strtoull(argv[5], NULL, 10), ++sessions);
+    }
 #else
     if (argc != 5)
         return 94;
@@ -48,7 +55,13 @@ int main(int argc, char **argv) {
         *end = '\0';
         mark(log, method);
         if (strcmp(method, "initialize") == 0) {
-            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"close\":{},\"delete\":{}}},\"agentInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n", id);
+            char mode[4096];
+            if (snprintf(mode, sizeof(mode), "%s.resume-mode", gate) >= sizeof(mode))
+                return 107;
+            const char *capabilities = access(mode, F_OK) == 0 ?
+                "{\"sessionCapabilities\":{\"resume\":{},\"list\":{},\"close\":{},\"delete\":{}}}" :
+                "{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{},\"delete\":{}}}";
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":%s,\"agentInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n", id, capabilities);
         } else if (strcmp(method, "session/new") == 0) {
 #ifndef ROOT_REPLACEMENT
             // initialize has already replied and the actual connection
@@ -61,6 +74,54 @@ int main(int argc, char **argv) {
             }
 #endif
             created(id, ++sessions);
+        } else if (strcmp(method, "session/list") == 0) {
+            char path[4096], result[16384];
+            if (snprintf(path, sizeof(path), "%s.catalog", gate) >= sizeof(path))
+                return 100;
+            FILE *file = fopen(path, "r");
+            const char *body = "{\"sessions\":[]}";
+            if (file) {
+                if (!fgets(result, sizeof(result), file) || fclose(file) != 0)
+                    return 101;
+                body = result;
+            }
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, body);
+        } else if (strcmp(method, "session/load") == 0 || strcmp(method, "session/resume") == 0) {
+            // Log the exact requested existing session id independently of
+            // the method trace, not a codec or catalogue stand-in.
+            char *session = strstr(end + 1, "\"sessionId\":\"");
+            if (!session)
+                return 102;
+            session += strlen("\"sessionId\":\"");
+            char *session_end = strchr(session, '"');
+            if (!session_end)
+                return 103;
+            *session_end = '\0';
+            char path[4096], wait[4096];
+            if (snprintf(path, sizeof(path), "%s.loaded", gate) >= sizeof(path)
+                || snprintf(wait, sizeof(wait), "%s.load-wait", gate) >= sizeof(wait))
+                return 104;
+            mark(path, session);
+            char pid[32];
+            snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+            if (snprintf(path, sizeof(path), "%s.load-pids", gate) >= sizeof(path))
+                return 106;
+            mark(path, pid);
+            while (access(wait, F_OK) == 0)
+                usleep(10000);
+#ifndef ROOT_REPLACEMENT
+            if (access(change, F_OK) == 0) {
+                char request[32];
+                snprintf(request, sizeof(request), "%llu", id);
+                execl(replacement, replacement, log, gate, change, replacement, request, "load", (char *)0);
+                return 105;
+            }
+#endif
+            if (strcmp(method, "session/load") == 0)
+                printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Earlier history\"}}}}\n", session);
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, settings_old);
+        } else if (strcmp(method, "session/set_config_option") == 0) {
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, settings_next);
         } else if (strcmp(method, "session/prompt") == 0) {
             char reply[4096];
             if (snprintf(reply, sizeof(reply), "%s.%d", gate, ++prompts) >= sizeof(reply))
@@ -69,8 +130,7 @@ int main(int argc, char **argv) {
                 usleep(10000);
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"stopReason\":\"end_turn\"}}\n", id);
         } else if (strcmp(method, "session/close") == 0 ||
-                   strcmp(method, "session/delete") == 0 ||
-                   strcmp(method, "session/load") == 0) {
+                   strcmp(method, "session/delete") == 0) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{}}\n", id);
         }
         if (fflush(stdout) != 0)

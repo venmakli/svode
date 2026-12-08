@@ -7981,6 +7981,7 @@ mod native_connection_root {
                 None,
                 None,
                 None,
+                None,
                 || Ok(()),
                 || true,
                 || true,
@@ -8003,6 +8004,7 @@ mod native_connection_root {
                 .prompt_selected_first(
                     selected,
                     &[PromptPart::text("replay")],
+                    None,
                     None,
                     None,
                     None,
@@ -8941,6 +8943,9 @@ mod native_connection_root {
                 );
                 assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
                 reject_continued_replay(&runtime, &selected);
+                // Spent before custody/acceptance is not an idle old
+                // accepted generation that a later host turn may retire.
+                assert!(runtime.observe_idle_exclusive_writer(&key).is_err());
                 assert_eq!(
                     runtime.watch(&key).unwrap().snapshot.turn.phase,
                     TurnPhase::None
@@ -8978,6 +8983,7 @@ mod native_connection_root {
             )
             .await
             .unwrap();
+        assert!(runtime.observe_idle_exclusive_writer(&key).is_err());
         std::fs::write(dir.path().join("pause-close"), b"").unwrap();
         let mut release = Box::pin(runtime.release_exclusive_continued(&selected));
         tokio::select! {
@@ -9515,6 +9521,7 @@ mod native_connection_root {
             runtime.prompt_selected_first(
                 &selected,
                 &[PromptPart::text("refused")],
+                None,
                 None,
                 None,
                 None,
