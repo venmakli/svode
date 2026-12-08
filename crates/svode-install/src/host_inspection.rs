@@ -375,10 +375,14 @@ impl Pending {
     }
 
     pub(crate) fn fail(&mut self, error: &InstallError) {
+        self.fail_reason(error.to_string());
+    }
+
+    pub(crate) fn fail_reason(&mut self, reason: String) {
         self.phase = Phase::Failed;
         self.confirmation = None;
         self.historical_restart_origin = None;
-        self.error = Some(error.to_string());
+        self.error = Some(reason);
     }
 
     pub(crate) fn report(self, candidate: RuntimeRecord) -> PendingUpdate {

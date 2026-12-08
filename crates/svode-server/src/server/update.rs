@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,11 @@ use svode_runtime::lifecycle::{Lifecycle, LifecycleStatus};
 
 use super::{Result, join, print_json, status};
 
-const RESTART_ENV: &str = "SVODE_INSTALL_RESTART";
+mod handoff;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod historical;
+
+use handoff::{RESTART_ENV, RestartDescriptor, inheritable};
 
 pub(super) struct Installed {
     layout: Layout,
@@ -87,37 +91,22 @@ pub(super) struct Restart {
 
 impl Restart {
     pub(super) fn from_environment() -> Result<Option<Self>> {
-        let Some(value) = std::env::var_os(RESTART_ENV) else {
+        let Some(descriptor) = RestartDescriptor::read()? else {
             return Ok(None);
         };
-        // SAFETY: called from main before starting the executor or workers.
-        // Normal descendants must not inherit the private handoff.
-        unsafe { std::env::remove_var(RESTART_ENV) };
-        let (id, descriptor) = value
-            .to_str()
-            .and_then(|value| value.rsplit_once(':'))
-            .ok_or("Invalid installation restart handoff")?;
-        let descriptor = descriptor.parse::<RawFd>()?;
         let layout = Layout::user()?;
         let expected = fs::metadata(layout.root())?;
-        let mut actual = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: fstat writes the initialized stat only when it succeeds.
-        if descriptor < 3 || unsafe { libc::fstat(descriptor, actual.as_mut_ptr()) } != 0 {
-            return Err("Invalid installation restart descriptor".into());
-        }
-        // SAFETY: the successful fstat initialized the stat.
-        let actual = unsafe { actual.assume_init() };
+        let actual = descriptor.inspect()?;
         #[allow(clippy::unnecessary_cast)]
         if actual.st_dev as u64 != expected.dev() || actual.st_ino as u64 != expected.ino() {
             return Err("Installation restart descriptor belongs to another directory".into());
         }
-        inheritable(descriptor, false)?;
         // SAFETY: exec transferred this private directory descriptor to the
         // new process; its identity was verified above, no other File owns it.
-        let lease = unsafe { File::from_raw_fd(descriptor) };
+        let (id, lease) = unsafe { descriptor.take()? };
         Ok(Some(Self {
             layout,
-            id: id.to_owned(),
+            id,
             inherited: Some(lease),
         }))
     }
@@ -172,24 +161,6 @@ fn restart_command(executable: &Path) -> Command {
         .args(std::env::args_os().skip(1))
         .env_remove(RESTART_ENV);
     command
-}
-
-fn inheritable(descriptor: RawFd, inherit: bool) -> io::Result<()> {
-    // SAFETY: fcntl gets and changes flags of a verified owned descriptor.
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let flags = if inherit {
-        flags & !libc::FD_CLOEXEC
-    } else {
-        flags | libc::FD_CLOEXEC
-    };
-    // SAFETY: F_SETFD takes the flags returned by F_GETFD.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 pub(super) fn supervisor_executable(executable: PathBuf) -> PathBuf {

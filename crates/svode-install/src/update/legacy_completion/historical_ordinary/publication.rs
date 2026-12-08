@@ -271,6 +271,94 @@ impl PreparedHistoricalRestart {
     }
 }
 
+impl PreparedHistoricalInheritedOrigin {
+    /// Complete the exact inherited Booting operation without reacquiring a
+    /// root lease. The host's source guard makes additional native image
+    /// observations; it cannot reconstruct this one-use origin.
+    pub fn finish_prepared(
+        self,
+        mut require_loaded_source: impl FnMut() -> Result<(), InstallError>,
+    ) -> Result<RuntimeLease, InstallError> {
+        require_loaded_source()?;
+        let read = self.read()?;
+        let pending = read.pending().cloned().ok_or_else(unverified)?;
+        let candidate = read.current().clone();
+        let previous = read
+            .runtime(pending.previous.as_deref().ok_or_else(unverified)?)
+            .cloned()
+            .ok_or_else(unverified)?;
+        require_loaded_source()?;
+        let mut publisher = IdlePublication {
+            layout: &self.layout,
+            read,
+            pending,
+            candidate,
+            previous,
+            intent: Intent::Forward,
+            known_failure: false,
+            interrupt: |_, _: &Path| require_loaded_source(),
+        };
+        // The same descriptor-bound removal/readback as idle completion.
+        // Booting is already published; no selector writes or GC here.
+        publisher.remove_completed_pending()?;
+        drop(publisher);
+        require_loaded_source()?;
+        Ok(RuntimeLease(self.root))
+    }
+
+    /// Roll back only the exact inherited candidate whose startup failed.
+    /// Releasing this root is not proof that another reader is gone.
+    pub fn cancel_prepared(
+        self,
+        reason: &str,
+        mut require_loaded_source: impl FnMut() -> Result<(), InstallError>,
+    ) -> Result<PathBuf, InstallError> {
+        require_loaded_source()?;
+        self.recheck()?;
+        require_loaded_source()?;
+        let Self {
+            layout,
+            transaction,
+            root,
+            verified,
+        } = self;
+        RuntimeLease(root).release(layout.root())?;
+        let idle = layout.try_idle_installation()?.ok_or_else(|| {
+            InstallError::new(
+                "INSTALL_RUNTIME_BUSY",
+                "Another runtime is serving the installation",
+            )
+        })?;
+        let read = layout.prepare_historical_ordinary(&transaction, &idle)?;
+        if read.verified.cut != verified.cut {
+            return Err(unverified());
+        }
+        let pending = read.pending().cloned().ok_or_else(unverified)?;
+        let candidate = read.current().clone();
+        let previous = read
+            .runtime(pending.previous.as_deref().ok_or_else(unverified)?)
+            .cloned()
+            .ok_or_else(unverified)?;
+        let binary = previous.server_binary();
+        require_loaded_source()?;
+        let mut publisher = IdlePublication {
+            layout: &layout,
+            read,
+            pending,
+            candidate,
+            previous,
+            intent: Intent::Restore,
+            known_failure: false,
+            interrupt: |_, _: &Path| require_loaded_source(),
+        };
+        publisher.restore_previous()?;
+        publisher.record_failed_reason(reason.to_owned(), true)?;
+        drop(publisher);
+        require_loaded_source()?;
+        Ok(binary)
+    }
+}
+
 struct IdlePublication<'layout, 'cut, F> {
     layout: &'layout Layout,
     read: PreparedHistoricalOrdinary<'cut>,
@@ -427,7 +515,8 @@ where
     }
 
     // The same descriptor-bound forward publisher serves idle completion
-    // and prepared native restart. Only idle completion may remove Pending.
+    // and prepared native restart. Removing Pending is a separate exact
+    // idle-completion or inherited-finish boundary.
     fn publish_forward(&mut self) -> Result<(), InstallError> {
         if self.current_is_candidate() {
             // Retiring with mixed launchers or an already-restored standby
@@ -525,6 +614,10 @@ where
     }
 
     fn record_failed(&mut self, error: &InstallError, restored: bool) -> Result<(), InstallError> {
+        self.record_failed_reason(error.to_string(), restored)
+    }
+
+    fn record_failed_reason(&mut self, reason: String, restored: bool) -> Result<(), InstallError> {
         self.read.reobserve(self.layout)?;
         if restored {
             self.require_complete_selection()?;
@@ -534,7 +627,7 @@ where
             return Err(unverified());
         }
         let mut failed = self.pending.clone();
-        failed.fail(error);
+        failed.fail_reason(reason);
         self.write_phase_exact(failed)
     }
 

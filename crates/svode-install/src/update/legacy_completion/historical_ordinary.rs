@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod inherited_origin;
+pub use inherited_origin::PreparedHistoricalInheritedOrigin;
 mod publication;
 mod reservation;
 #[cfg(test)]

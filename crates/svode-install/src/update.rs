@@ -47,7 +47,7 @@ mod legacy_completion;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ordinary_removal;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use legacy_completion::guard_effective_account_ingress;
+pub use legacy_completion::{PreparedHistoricalInheritedOrigin, guard_effective_account_ingress};
 
 /// A transient leaf owned only by the same durable journal writer. A
 /// historical re-observation may tolerate this exact file, not any prefix
@@ -467,9 +467,7 @@ impl Layout {
         if let Some(previous) = &previous {
             previous.verify_image()?;
         }
-        pending.phase = Phase::Failed;
-        pending.confirmation = None;
-        pending.error = Some(reason.to_owned());
+        pending.fail_reason(reason.to_owned());
         self.write_pending(&pending)?;
         Ok(previous.map(|runtime| runtime.server_binary()))
     }

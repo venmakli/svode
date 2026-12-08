@@ -614,7 +614,14 @@ fn historical_restart_transfer_unknown_phase_leaf_or_shared_ack_retains_exact_bo
 }
 
 fn actual_origin_handoff(fixture: &Bootstrap) -> (Pending, File, File, PathBuf, File) {
-    let (mut pending, _) = publication_pending(fixture);
+    let (pending, _) = publication_pending(fixture);
+    origin_handoff_for_pending(fixture, pending)
+}
+
+fn origin_handoff_for_pending(
+    fixture: &Bootstrap,
+    mut pending: Pending,
+) -> (Pending, File, File, PathBuf, File) {
     let mut prior = Some(native_prior_lease(fixture));
     let mut prepared = fixture
         .layout
@@ -976,4 +983,154 @@ fn historical_restart_origin_valid_claim_consumes_native_right_exactly_once() {
     drop(acquired);
     assert!(fixture.layout.try_idle_installation().unwrap().is_some());
     assert!(actual_ordinary_pending(&fixture) == pending); // no activation/finish
+}
+
+/// This paired native fixture deliberately depends on an actual scoped
+/// server test executable, not a shell probe or synthetic loaded proof.
+/// Build with cargo test -p svode-server --test historical_restart_candidate
+/// --no-run and pass the resulting executable to this exact ignored test.
+#[test]
+#[ignore = "requires the paired native svode-server candidate executable"]
+fn historical_inherited_candidate_actual_native_transitions() {
+    use std::os::unix::process::CommandExt;
+    const ARTIFACT: &str = "SVODE_TEST_HISTORICAL_CANDIDATE_BIN";
+    const CASE: &str = "SVODE_TEST_HISTORICAL_CANDIDATE_CASE";
+    const STAGE: &str = "SVODE_TEST_HISTORICAL_CANDIDATE_PUBLISH";
+    const REPORT: &str = "SVODE_TEST_HISTORICAL_CANDIDATE_REPORT";
+    let artifact = PathBuf::from(std::env::var_os(ARTIFACT).expect("paired native server fixture"))
+        .canonicalize()
+        .unwrap();
+    let name = format!(
+        "{}::historical_inherited_candidate_actual_native_transitions",
+        module_path!().split_once("::").unwrap().1
+    );
+    if std::env::var(STAGE).as_deref() == Ok(&name) {
+        // SAFETY: this isolated publisher process owns its fixture umask.
+        unsafe { libc::umask(0o002) };
+        let case = std::env::var(CASE).unwrap();
+        let fixture = historical_ordinary_fixture();
+        let previous = fixture.layout.active().unwrap().server_binary();
+        let original = fs::read(&artifact).unwrap();
+        svode_testkit::write_executable(fixture.bin.join(crate::SERVER_BINARY), &original).unwrap();
+        fs::write(fixture.bin.join(LAUNCHER_BINARY), b"later native launcher").unwrap();
+        let pending = stage_historical_waiting(
+            &fixture,
+            &DesktopRuntime {
+                version: "0.0.13",
+                ..fixture.desktop()
+            },
+        );
+        let (pending, transaction, root, binary, channel) =
+            origin_handoff_for_pending(&fixture, pending);
+        assert_eq!(fs::read(&binary).unwrap(), original);
+        assert_cloexec(&transaction);
+        assert_cloexec(&root);
+        assert_cloexec(&channel);
+        fs::write(
+            PathBuf::from(std::env::var_os(REPORT).unwrap()),
+            fixture.layout.root().as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        let foreign = if case == "foreign-root" {
+            Some(File::open(fixture.layout.root()).unwrap())
+        } else {
+            None
+        };
+        let inherited = foreign.as_ref().unwrap_or(&channel);
+        inherit_only(inherited);
+        let candidate_id = if case == "wrong-candidate" {
+            "foreign candidate"
+        } else {
+            &pending.candidate
+        };
+        // The real candidate executable is itself the accepting Rust test
+        // owner, and honors the existing --version probe. In the negative
+        // loaded-source case the original artifact contains the same bytes
+        // but is not the verified candidate generation.
+        let executable = if case == "wrong-loaded" {
+            artifact
+        } else {
+            binary.clone()
+        };
+        let error = Command::new(executable)
+            .env(CASE, &case)
+            .env(
+                "SVODE_INSTALL_RESTART",
+                format!("{candidate_id}:{}", inherited.as_raw_fd()),
+            )
+            .env(
+                "SVODE_TEST_HISTORICAL_CANDIDATE_ROOT",
+                fixture.layout.root(),
+            )
+            .env(
+                "SVODE_TEST_HISTORICAL_CANDIDATE_PID",
+                std::process::id().to_string(),
+            )
+            .env("SVODE_TEST_HISTORICAL_CANDIDATE_BINARY", &binary)
+            .env("SVODE_TEST_HISTORICAL_CANDIDATE_PREVIOUS", previous)
+            .exec();
+        panic!("disposable candidate exec failed: {error}");
+    }
+    let cases = [
+        "finish",
+        "cancel",
+        "busy",
+        "journal-replaced",
+        "source-replaced",
+        "wrong-loaded",
+        "wrong-candidate",
+        "foreign-root",
+        "abandoned",
+    ];
+    // A native failure may leave subsequent cases unrun. Allow exact
+    // failed/unrun-only retries instead of repeating successful cases.
+    let only = std::env::var("SVODE_TEST_HISTORICAL_CANDIDATE_ONLY").ok();
+    if let Some(only) = &only {
+        assert!(only.split(',').all(|case| cases.contains(&case)));
+    }
+    for case in cases {
+        if only
+            .as_ref()
+            .is_some_and(|selection| !selection.split(',').any(|selected| selected == case))
+        {
+            continue;
+        }
+        // Outer owner cleans the nested temporary dirs after same-PID exec.
+        let scratch = tempfile::tempdir().unwrap();
+        let report = scratch.path().join("fixture-root");
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--include-ignored"])
+                .env(STAGE, &name)
+                .env(CASE, case)
+                .env(REPORT, &report)
+                .env("TMPDIR", scratch.path())
+                .status()
+                .unwrap()
+                .success(),
+            "{case}"
+        );
+        if case == "abandoned" {
+            use std::os::unix::ffi::OsStringExt;
+            let layout = Layout::at(PathBuf::from(std::ffi::OsString::from_vec(
+                fs::read(report).unwrap(),
+            )));
+            let transaction = layout.installation_lock().unwrap();
+            let root = File::open(layout.root()).unwrap();
+            let read = layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            let mut pending = read.pending().unwrap().clone();
+            let previous = pending.previous.clone().unwrap();
+            assert!(pending.phase == Phase::Booting);
+            assert!(!read.recover_idle(&layout).unwrap());
+            pending.fail(&interrupted_restart());
+            let read = layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            assert!(read.pending() == Some(&pending));
+            assert_eq!(runtime_id(read.current()).unwrap(), previous);
+        }
+        eprintln!("native inherited candidate case {case}: PASS");
+    }
 }

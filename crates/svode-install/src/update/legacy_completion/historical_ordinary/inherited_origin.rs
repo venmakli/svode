@@ -86,27 +86,43 @@ impl RestartOriginWriter {
 }
 
 /// Result of a current, one-use, exact origin observation. It owns the
-/// real kernel-carried shared root and current existing parent transaction;
-/// no public entrypoint, serving, finish or cancel is enabled by this type.
-#[allow(
-    dead_code,
-    reason = "prepared inherited origin; server consumer follows"
-)]
-pub(in crate::update) struct PreparedHistoricalInheritedOrigin {
-    transaction: File,
-    root: File,
-    verified: Box<VerifiedHistorical>,
+/// real kernel-carried shared root and current existing parent transaction.
+/// Only a prepared accepting server can supply its separate loaded-source
+/// verification before finish/cancel; this type never elects or serves.
+pub struct PreparedHistoricalInheritedOrigin {
+    pub(super) layout: Layout,
+    pub(super) transaction: File,
+    pub(super) root: File,
+    pub(super) verified: Box<VerifiedHistorical>,
 }
 
-#[allow(
-    dead_code,
-    reason = "prepared inherited origin; server consumer follows"
-)]
 impl PreparedHistoricalInheritedOrigin {
-    pub(in crate::update) fn candidate_binary(&self) -> PathBuf {
+    pub fn candidate_binary(&self) -> PathBuf {
         self.verified.runtimes[&self.verified.current].server_binary()
     }
 
+    pub fn recheck(&self) -> Result<(), InstallError> {
+        self.read().map(|_| ())
+    }
+
+    pub(super) fn read(&self) -> Result<PreparedHistoricalOrdinary<'_>, InstallError> {
+        let current = self
+            .layout
+            .prepare_historical_ordinary(&self.transaction, &self.root)?;
+        if current.verified.cut != self.verified.cut
+            || current.pending().is_none_or(|pending| {
+                pending.phase != Phase::Booting
+                    || pending.historical_restart_origin.is_none()
+                    || pending.candidate != current.verified.current
+            })
+            || !current.incomplete_stages().is_empty()
+        {
+            return Err(unverified());
+        }
+        Ok(current)
+    }
+
+    #[cfg(test)]
     pub(in crate::update) fn root(&self) -> &File {
         &self.root
     }
@@ -115,15 +131,11 @@ impl PreparedHistoricalInheritedOrigin {
 impl Layout {
     /// Consume only the anonymous inherited channel. A caller root fd,
     /// root path, runtime ID or durable witness alone cannot yield a hold.
-    /// The eventual server owner must consume this before starting the
+    /// The accepting server owner must consume this before starting the
     /// executor or any descendant: macOS cannot atomically set CLOEXEC
     /// on SCM_RIGHTS receipt. Its verified loaded native image is a
     /// separate gate before finish/cancel.
-    #[allow(
-        dead_code,
-        reason = "prepared inherited origin; server consumer follows"
-    )]
-    pub(in crate::update) fn take_historical_restart_origin(
+    pub fn take_historical_restart_origin(
         &self,
         candidate: &str,
         channel: File,
@@ -172,6 +184,7 @@ impl Layout {
         // one-use close. Its delivered native root alone retains the hold.
         drop(channel);
         Ok(PreparedHistoricalInheritedOrigin {
+            layout: self.clone(),
             transaction,
             root,
             verified,

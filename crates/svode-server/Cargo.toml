@@ -31,3 +31,10 @@ svode-testkit = { path = "../svode-testkit" }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+# Paired with the installer historical restart native fixture. The ordinary
+# test invocation is inert; only the disposable exact fixture exec exercises it.
+[[test]]
+name = "historical_restart_candidate"
+path = "tests/historical_restart_candidate.rs"
+harness = false
