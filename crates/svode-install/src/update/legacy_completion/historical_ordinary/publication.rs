@@ -251,7 +251,7 @@ impl PreparedHistoricalRestart {
         let mut booting = publisher.pending.clone();
         booting.phase = Phase::Booting;
         let (origin_writer, origin) = RestartOriginWriter::prepare(&publisher.read, &booting)?;
-        booting.historical_restart_origin = Some(origin);
+        booting.historical_restart_origin = Some(Box::new(origin));
         publisher.write_phase_exact(booting)?;
         // The same prior validation, stable leaf writer, and exact
         // known-failure rollback as idle publication, WITHOUT pending

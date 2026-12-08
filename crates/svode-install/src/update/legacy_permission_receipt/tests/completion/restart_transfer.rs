@@ -910,6 +910,12 @@ fn historical_restart_origin_reserved_schema_never_downgrades_to_ordinary() {
     }
     let fixture = historical_ordinary_fixture();
     let (pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+    // The optional origin indirection changes only Pending's in-memory
+    // size, never the exact nonsecret origin bytes used by its digest.
+    assert_eq!(
+        serde_json::to_vec(&pending.historical_restart_origin).unwrap(),
+        serde_json::to_vec(&pending.historical_restart_origin.as_deref()).unwrap(),
+    );
     let json = serde_json::to_value(&pending).unwrap();
     let bytes = serde_json::to_vec(&pending).unwrap();
     assert!(PendingJournal::decode(&bytes).unwrap().ordinary().is_err());

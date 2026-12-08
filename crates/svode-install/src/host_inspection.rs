@@ -267,7 +267,7 @@ pub(crate) struct Pending {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub historical_restart_origin: Option<HistoricalRestartOrigin>,
+    pub historical_restart_origin: Option<Box<HistoricalRestartOrigin>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
