@@ -938,6 +938,99 @@ async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_reta
 mod property;
 
 #[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_current_custody_automatic_live_peer() {
+    use svode_core::{git::versions::turns, routines::operational::RoutineRunChangeResult};
+    use svode_runtime::project_runtime::CurrentRoutinePromptResult;
+    let x = AutomaticRoutineFixture::new(false).await;
+    let (mut listener, reply, end, trace) = current_native_custody_fixture(&x.f, false).await;
+    let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
+        panic!("actual automatic scope");
+    };
+    let record = handoff.record().clone();
+    let early = accept_current_fixture_peer(&mut listener).await;
+    let mut producer = None;
+    let CurrentRoutinePromptResult::Accepted(mut accepted) = handoff
+        .accept_prompt(|p| {
+            producer = Some(p);
+            Ok(())
+        })
+        .await
+    else {
+        panic!("actual prompt");
+    };
+    let producer = producer.unwrap();
+    let late = accept_current_fixture_peer(&mut listener).await;
+    assert!(
+        !early
+            .matches_current_owned_routine_peer(
+                &producer,
+                &x.f.lifecycle,
+                x.f.listener.owner(),
+                x.f.placement.projects()
+            )
+            .await
+    );
+    let matches = || {
+        late.matches_current_owned_routine_peer(
+            &producer,
+            &x.f.lifecycle,
+            x.f.listener.owner(),
+            x.f.placement.projects(),
+        )
+    };
+    assert!(matches().await);
+    // Convenience observer must also release the validation lock while
+    // waiting for this exact automatic provider response.
+    let key = accepted.git_key().to_owned();
+    let mut observe = Box::pin(accepted.observe_terminal());
+    tokio::select! {
+        _ = &mut observe => panic!("actual provider reply still gated"),
+        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), matches())
+            .await
+            .unwrap()
+    );
+    fs::write(reply, "done").unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), observe)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    assert!(!matches().await);
+    assert!(
+        read_run_by_id(&x.pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .has_unreleased_execution_scope()
+    );
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count(),
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while turns::work_for_turn(&key).is_some() || turns::holds(&x.f.project) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
+    drop(accepted);
+    fs::write(end, "end").unwrap();
+    x.f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"

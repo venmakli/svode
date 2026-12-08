@@ -195,7 +195,8 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch<'a>,
         svode_runtime::project_runtime::CurrentAutomaticDispatchError,
     > {
-        self.projects()
+        self.0
+            .projects
             .prepare_current_automatic_acp_dispatch(
                 &self.0.lifecycle,
                 self.git_service(),
@@ -292,7 +293,8 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::PreparedCurrentManualDispatch<'a>,
         svode_runtime::project_runtime::CurrentManualDispatchError,
     > {
-        self.projects()
+        self.0
+            .projects
             .prepare_current_manual_dispatch(
                 &self.0.lifecycle,
                 self.git_service(),

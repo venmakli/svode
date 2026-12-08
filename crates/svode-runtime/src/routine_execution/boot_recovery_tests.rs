@@ -1854,6 +1854,14 @@ async fn actual_native_routine_peer_frozen_accept_and_original_row_work_fence() 
         assert!(!x.matches_peer(&early, &producer).await);
         assert_eq!(producer.native_root().is_none(), change_root);
         assert_eq!(x.matches_peer(&late, &cut[0]).await, !change_root);
+        // The raw original individual validator still works, but this
+        // lower-level fixture never published actual current dispatch
+        // custody. A native match alone must not supply an owned candidate.
+        assert!(
+            !late
+                .matches_current_owned_routine_peer(&cut[0], &x.lifecycle, &x.owner, &x.runtime)
+                .await
+        );
         producer
             .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
             .await

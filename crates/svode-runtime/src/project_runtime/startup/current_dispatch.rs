@@ -241,7 +241,7 @@ pub type PreparedCurrentManualExecution<'a> = PreparedCurrentRoutineExecution<'a
 /// claim (not a second admission). The next slice must consume this actual
 /// handoff for the Git Work, prompt and settlement task.
 pub struct PreparedCurrentRoutineExecution<'a> {
-    execution: StartedLocalRoutineExecution,
+    custody: Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
     record: RoutineRunRecord,
     prompt: String,
     selected: CurrentAcpSelection,
@@ -251,9 +251,9 @@ pub struct PreparedCurrentRoutineExecution<'a> {
 }
 
 struct CurrentAcpHost<'a> {
-    runtime: &'a ProjectRuntime,
+    runtime: &'a Arc<ProjectRuntime>,
     lifecycle: &'a Lifecycle,
-    git: &'a GitService,
+    git: &'a Arc<GitService>,
     access: &'a RepositoryAccessState,
     setup: &'a AgentSetupHost,
 }
@@ -384,19 +384,58 @@ impl CurrentAcpHost<'_> {
 /// eventual history outcome, cessation or a public Launched response.
 /// The next settlement owner consumes the existing execution and Git group.
 pub enum CurrentRoutinePromptResult<'a> {
-    Accepted(Box<AcceptedCurrentRoutineExecution<'a>>),
+    Accepted(Box<AcceptedCurrentRoutineExecution>),
     Refused(Box<CurrentRoutinePromptRefusal<'a>>),
 }
 
-pub struct AcceptedCurrentRoutineExecution<'a> {
-    prepared: Box<PreparedCurrentRoutineExecution<'a>>,
-    git_key: String,
+/// One original scoped execution and its original Git settlement state. The
+/// protected Work retains this allocation only at successful prompt
+/// publication. It owns no Lifecycle, ProjectRuntime, GitService or WorkLease
+/// back-reference; the actual accepted handoff owns those placement handles.
+pub(crate) struct CurrentRoutineExecutionCustody {
+    pub(crate) execution: StartedLocalRoutineExecution,
+    git_key: Option<Arc<str>>,
     version_work: Option<VersionWork>,
-    turn_id: String,
     git_close_scheduled: bool,
 }
 
-impl AcceptedCurrentRoutineExecution<'_> {
+impl CurrentRoutineExecutionCustody {
+    fn close_git_for_terminal(
+        &mut self,
+        result: Option<&RoutineRunChangeResult>,
+        git: &GitService,
+        claim: &ProjectLease,
+    ) {
+        if matches!(
+            result,
+            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
+        ) && !self.git_close_scheduled
+        {
+            // The original receipt was consumed on successful exact
+            // settlement. Retain the physical claim through ordinary Git
+            // close, independently of the different execution fence.
+            let key = self.git_key.as_ref().expect("accepted original Git group");
+            git.end_turn_later_holding(key.to_string(), Some(Arc::new(claim.clone())));
+            self.git_close_scheduled = true;
+            // The existing turn job owns the grouped Git context until
+            // close. A retained terminal fence must not keep this extra
+            // VersionWork admission indefinitely after ordinary close.
+            self.version_work = None;
+        }
+    }
+}
+
+pub struct AcceptedCurrentRoutineExecution {
+    custody: Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+    runtime: Arc<ProjectRuntime>,
+    git: Arc<GitService>,
+    claim: ProjectLease,
+    work: WorkLease,
+    git_key: Arc<str>,
+    turn_id: String,
+}
+
+impl AcceptedCurrentRoutineExecution {
     pub fn turn_id(&self) -> &str {
         &self.turn_id
     }
@@ -405,17 +444,33 @@ impl AcceptedCurrentRoutineExecution<'_> {
         &self.git_key
     }
 
+    fn gate(&self) -> &Arc<StartupGate> {
+        self.runtime
+            .startup
+            .as_ref()
+            .expect("original startup gate")
+    }
+
+    fn ensure_retained_custody(&self) -> Result<(), RoutineBootRecoveryError> {
+        if self.work.retains_routine_custody(&self.custody) {
+            Ok(())
+        } else {
+            Err(RoutineBootRecoveryError::WrongScope)
+        }
+    }
+
     /// Transfer the original receipt receiver to the host's waiter without
-    /// keeping this execution borrowed over the provider wait.
+    /// keeping this execution's validation lock over the provider wait.
     pub async fn begin_terminal_wait(
         &mut self,
     ) -> Result<RoutineTerminalWait, RoutineBootRecoveryError> {
-        let prepared = &mut self.prepared;
-        let gate = prepared.host.gate();
-        let claim = &prepared.selected.common.source.lease;
-        prepared
+        self.ensure_retained_custody()?;
+        let gate = self.gate();
+        self.custody
+            .lock()
+            .await
             .execution
-            .begin_terminal_wait(&gate.host, &gate.owner, claim, prepared.host.runtime)
+            .begin_terminal_wait(&gate.host, &gate.owner, &self.claim, &self.runtime)
             .await
     }
 
@@ -425,62 +480,57 @@ impl AcceptedCurrentRoutineExecution<'_> {
         &mut self,
         observation: RoutineTerminalObservation,
     ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        let prepared = &mut self.prepared;
-        let gate = prepared.host.gate();
-        let claim = &prepared.selected.common.source.lease;
-        let observe = prepared.execution.complete_terminal_wait(
+        self.ensure_retained_custody()?;
+        let gate = self.gate();
+        let mut custody = self.custody.lock().await;
+        let version_work = custody.version_work.clone();
+        let observe = custody.execution.complete_terminal_wait(
             &gate.host,
             &gate.owner,
-            claim,
-            prepared.host.runtime,
+            &self.claim,
+            &self.runtime,
             observation,
         );
-        let result =
-            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
-        self.close_git_for_terminal(result.as_ref());
+        let result = crate::identity::scope_version_work(version_work, observe).await?;
+        custody.close_git_for_terminal(result.as_ref(), &self.git, &self.claim);
         Ok(result)
     }
 
-    /// Observe the actual original scoped receipt using the same admitted
-    /// execution. Only its definitive, durably confirmed ordinary result
-    /// ends the original Routine Git group. A retry can settle the retained
-    /// receipt after a store failure, never resend the prompt.
+    /// Observe the original receipt once or retry only its retained
+    /// settlement. Even a direct observer never holds the custody lock
+    /// while waiting for the provider response.
     pub async fn observe_terminal(
         &mut self,
     ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        let prepared = &mut self.prepared;
-        let gate = prepared.host.gate();
-        let claim = &prepared.selected.common.source.lease;
-        let observe = prepared.execution.observe_terminal(
-            &gate.host,
-            &gate.owner,
-            claim,
-            prepared.host.runtime,
-        );
-        let result =
-            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
-        self.close_git_for_terminal(result.as_ref());
-        Ok(result)
-    }
-
-    fn close_git_for_terminal(&mut self, result: Option<&RoutineRunChangeResult>) {
-        if matches!(
-            result,
-            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
-        ) && !self.git_close_scheduled
-        {
-            // The original receipt was consumed on successful exact
-            // settlement, so no later observation can end this group again.
-            // The different execution fence remains in the lifecycle
-            // owner; retain the physical claim through ordinary Git close.
-            let prepared = &self.prepared;
-            let claim = &prepared.selected.common.source.lease;
-            prepared
-                .host
-                .git
-                .end_turn_later_holding(self.git_key.clone(), Some(Arc::new(claim.clone())));
-            self.git_close_scheduled = true;
-        }
+        self.ensure_retained_custody()?;
+        let wait = {
+            let gate = self.gate();
+            let mut custody = self.custody.lock().await;
+            match custody
+                .execution
+                .begin_terminal_wait(&gate.host, &gate.owner, &self.claim, &self.runtime)
+                .await
+            {
+                Ok(wait) => wait,
+                Err(RoutineBootRecoveryError::TurnUnavailable) => {
+                    // Under this same lock no Accepted state can appear
+                    // between the missing-wait check and a receipt-only retry.
+                    let version_work = custody.version_work.clone();
+                    let observe = custody.execution.settle_received_terminal(
+                        &gate.host,
+                        &gate.owner,
+                        &self.claim,
+                        &self.runtime,
+                    );
+                    let result = crate::identity::scope_version_work(version_work, observe).await?;
+                    custody.close_git_for_terminal(result.as_ref(), &self.git, &self.claim);
+                    return Ok(result);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let observation = wait.observe().await;
+        self.complete_terminal_wait(observation).await
     }
 
     /// Separately recheck the exact process scope and marked durable
@@ -488,23 +538,18 @@ impl AcceptedCurrentRoutineExecution<'_> {
     pub async fn release_after_process_cessation(
         &self,
     ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        self.ensure_retained_custody()?;
+        let custody = self.custody.lock().await;
         // A terminal write may have committed while its exact receipt
-        // readback failed. Do not retire the original protection before
-        // the same retained receipt has scheduled its own Git close;
-        // the close itself need not finish before positive scope release.
-        if !self.git_close_scheduled {
+        // readback failed. Only the same retained receipt can schedule
+        // its own Git close before positive scope release.
+        if !custody.git_close_scheduled {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         }
-        let prepared = &self.prepared;
-        let gate = prepared.host.gate();
-        prepared
+        let gate = self.gate();
+        custody
             .execution
-            .release_after_process_cessation(
-                &gate.host,
-                &gate.owner,
-                &prepared.selected.common.source.lease,
-                prepared.host.runtime,
-            )
+            .release_after_process_cessation(&gate.host, &gate.owner, &self.claim, &self.runtime)
             .await
     }
 }
@@ -530,6 +575,9 @@ impl CurrentRoutinePromptRefusal<'_> {
         let prepared = &self.prepared;
         let gate = prepared.host.gate();
         prepared
+            .custody
+            .lock()
+            .await
             .execution
             .settle_no_send_refusal(
                 &gate.host,
@@ -554,12 +602,23 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
         &self.selected.common.candidate.definition
     }
 
-    pub fn session(&self) -> &svode_agents::identity::SessionKey {
-        self.execution.session()
+    pub fn session(&self) -> svode_agents::identity::SessionKey {
+        // Prepared still has exclusive custody; this is display identity,
+        // not an additional execution or a copy of its authority.
+        self.custody
+            .try_lock()
+            .expect("exclusive preprompt custody")
+            .execution
+            .session()
+            .clone()
     }
 
     pub fn work_id(&self) -> u64 {
-        self.execution.original_work_id()
+        self.custody
+            .try_lock()
+            .expect("exclusive preprompt custody")
+            .execution
+            .original_work_id()
     }
 
     pub fn owner(&self) -> &ResolvedRoutineOwner {
@@ -579,7 +638,10 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
             .verify_selection(&self.selected, &self.origin, &self.record)
             .await?;
         let gate = self.host.gate();
-        self.execution
+        self.custody
+            .lock()
+            .await
+            .execution
             .verify_ready_prompt(
                 &gate.host,
                 &gate.owner,
@@ -600,7 +662,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
     }
 
     async fn refuse(
-        mut self: Box<Self>,
+        self: Box<Self>,
         detail: String,
         git_key: Option<String>,
     ) -> CurrentRoutinePromptResult<'a> {
@@ -608,21 +670,25 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
         // Only the actual original Ready owner can prove a no-send before
         // its attempt. The acceptance path already retains its own exact
         // pre-task refusal if proved; never infer it from this error.
-        let ready_abort = if self.execution.ready_for_first_prompt() {
-            Some(
-                self.execution
-                    .abort_before_prompt(
-                        &gate.host,
-                        &gate.owner,
-                        &self.selected.common.source.lease,
-                        self.host.runtime,
-                        RoutineScopedNoSendReason::DispatchFailed,
-                        &detail,
-                    )
-                    .await,
-            )
-        } else {
-            None
+        let ready_abort = {
+            let mut custody = self.custody.lock().await;
+            if custody.execution.ready_for_first_prompt() {
+                Some(
+                    custody
+                        .execution
+                        .abort_before_prompt(
+                            &gate.host,
+                            &gate.owner,
+                            &self.selected.common.source.lease,
+                            self.host.runtime,
+                            RoutineScopedNoSendReason::DispatchFailed,
+                            &detail,
+                        )
+                        .await,
+                )
+            } else {
+                None
+            }
         };
         if let Some(key) = git_key {
             self.host.git.end_turn_later_holding(
@@ -637,11 +703,24 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
         }))
     }
 
+    /// Non-owning test observation of this exact allocation, not a Work
+    /// id or a new settlement handle. It can detect a retained-entry cycle
+    /// after the actual handoff and installation owners have been dropped.
+    #[cfg(feature = "test-support")]
+    pub fn custody_liveness_for_test(&self) -> impl Fn() -> bool + use<> {
+        let witness = Arc::downgrade(&self.custody);
+        move || witness.strong_count() != 0
+    }
+
     /// Isolated native fixture observes the actual canonical link writer
     /// wait on this original scope, without modifying its transaction.
     #[cfg(feature = "test-support")]
     pub fn observe_link_wait_for_test(&mut self, notify: Arc<tokio::sync::Notify>) {
-        self.execution.observe_link_wait_for_test(notify);
+        self.custody
+            .try_lock()
+            .expect("exclusive preprompt custody")
+            .execution
+            .observe_link_wait_for_test(notify);
     }
 
     /// Consume the exact elected prepared execution once. The same
@@ -649,7 +728,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
     /// Git preparation, the canonical link and actual scoped prompt.
     /// No external route or public dispatch result is established here.
     pub async fn accept_prompt(
-        mut self: Box<Self>,
+        self: Box<Self>,
         observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
     ) -> CurrentRoutinePromptResult<'a> {
         let before_git = async {
@@ -677,6 +756,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
             Ok(work) => work,
             Err(error) => return self.refuse(error.to_string(), None).await,
         };
+        let git_key: Arc<str> = git_key.into();
         let accept = async {
             // Never recursively hold the repository lock during the
             // common Git preparation. Re-enter the same project/repo
@@ -705,7 +785,14 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
             let record = &self.record;
             let claim = &selected.common.source.lease;
             let hold: TurnHold = Arc::new(claim.clone());
-            self.execution
+            let mut custody = self.custody.lock().await;
+            // This exact allocation is published with the original Work
+            // only on actual prompt acceptance. It already holds original
+            // Git settlement state when the provider can first send.
+            custody.git_key = Some(git_key.clone());
+            custody.version_work = version_work.clone();
+            custody
+                .execution
                 .accept_current_prompt_observed(
                     &gate.host,
                     &gate.owner,
@@ -713,6 +800,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
                     host.runtime,
                     &[PromptPart::text(self.prompt.clone())],
                     Some(hold),
+                    self.custody.clone(),
                     observe,
                     async |pool, linked| {
                         host.verify_selection(selected, origin, record)
@@ -738,14 +826,19 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
         match result {
             Ok(turn_id) => {
                 CurrentRoutinePromptResult::Accepted(Box::new(AcceptedCurrentRoutineExecution {
-                    prepared: self,
+                    custody: self.custody,
+                    runtime: self.host.runtime.clone(),
+                    git: self.host.git.clone(),
+                    claim: self.selected.common.source.lease.clone(),
+                    work: self.work,
                     git_key,
-                    version_work,
                     turn_id,
-                    git_close_scheduled: false,
                 }))
             }
-            Err(error) => self.refuse(error.to_string(), Some(git_key)).await,
+            Err(error) => {
+                self.refuse(error.to_string(), Some(git_key.to_string()))
+                    .await
+            }
         }
     }
 }
@@ -1203,7 +1296,12 @@ impl CurrentAcpSelection {
                     }
                 };
                 Ok(Box::new(PreparedCurrentRoutineExecution {
-                    execution,
+                    custody: Arc::new(tokio::sync::Mutex::new(CurrentRoutineExecutionCustody {
+                        execution,
+                        git_key: None,
+                        version_work: None,
+                        git_close_scheduled: false,
+                    })),
                     record,
                     prompt,
                     selected: self,
@@ -1425,9 +1523,9 @@ impl ProjectRuntime {
     /// Interface can initiate this slice; future OwnerDevice delivery must
     /// independently authorize its caller and pass that exact identity.
     pub async fn prepare_current_manual_dispatch<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         lifecycle: &'a Lifecycle,
-        git_service: &'a GitService,
+        git_service: &'a Arc<GitService>,
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
@@ -1629,9 +1727,9 @@ impl ProjectRuntime {
     /// schedule/event identifier. Consume the same private locked selector
     /// rather than accepting a previously observed neutral intent.
     pub async fn prepare_current_automatic_acp_dispatch<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         lifecycle: &'a Lifecycle,
-        git_service: &'a GitService,
+        git_service: &'a Arc<GitService>,
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,

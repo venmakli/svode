@@ -2780,6 +2780,306 @@ async fn await_current_fixture_prompt(program: &Path, prompt: &str) {
     assert_eq!(wire["params"]["prompt"][0]["text"], prompt);
 }
 
+// Reuse the native wire fixture used by the original individual scoped
+// peer tests, now launched by the actual current server's custom plan.
+async fn current_native_custody_fixture(
+    f: &RecoveryClaimFixture,
+    change_root: bool,
+) -> (local::AgentListener, PathBuf, PathBuf, PathBuf) {
+    use svode_agents::custom::CustomAgentDefinition;
+    use svode_core::default_agent::DefaultAgent;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../svode-runtime/tests/fixtures/exclusive_first_host.c");
+    let program = f.config.join("native-provider");
+    let replacement = f.config.join("native-replacement");
+    #[cfg(target_os = "macos")]
+    let compiler = "/usr/bin/clang";
+    #[cfg(target_os = "linux")]
+    let compiler = "/usr/bin/cc";
+    for (binary, define) in [(&program, None), (&replacement, Some("-DROOT_REPLACEMENT"))] {
+        let mut command = std::process::Command::new(compiler);
+        command.arg("-O2");
+        if let Some(define) = define {
+            command.arg(define);
+        }
+        assert!(
+            command
+                .arg(&source)
+                .arg("-o")
+                .arg(binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--timestamp=none",
+                    "--identifier",
+                    "app.svode.qa.routine-custody"
+                ])
+                .arg(binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let trace = f.config.join("native-wire");
+    let reply = f.config.join("native-reply");
+    let change = f.config.join("native-change");
+    let end = f.config.join("native-peer-end");
+    if change_root {
+        fs::write(&change, "change").unwrap();
+    }
+    let (custom, _) = f
+        .placement
+        .setup()
+        .add_custom_agent(
+            CustomAgentDefinition {
+                name: "Native custody fixture".into(),
+                command: program.to_str().unwrap().to_owned(),
+                args: [&trace, &reply, &change, &replacement]
+                    .into_iter()
+                    .map(|p| p.to_str().unwrap().to_owned())
+                    .collect(),
+                env: [
+                    (
+                        "SVODE_FIXTURE_AGENT_SOCKET".into(),
+                        f.config.join(".rt/as").to_str().unwrap().to_owned(),
+                    ),
+                    (
+                        "SVODE_FIXTURE_PEER_END".into(),
+                        end.to_str().unwrap().to_owned(),
+                    ),
+                ]
+                .into(),
+            },
+            false,
+        )
+        .unwrap();
+    f.placement
+        .setup()
+        .set_default_agent(Some(&DefaultAgent {
+            agent: custom.id.agent_id().clone(),
+            settings: vec![],
+        }))
+        .unwrap();
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    (listener, f.config.join("native-reply.1"), end, trace)
+}
+
+async fn accept_current_fixture_peer(listener: &mut local::AgentListener) -> local::AcceptedAgent {
+    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_receipt() {
+    use svode_core::{
+        git::versions::turns,
+        routines::operational::{RoutineRunChangeResult, read_run_by_id},
+    };
+    use svode_runtime::project_runtime::{
+        CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
+    };
+    for change_root in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (_, _, routine_id) = seed_current_fixture(&f).await;
+        let (mut listener, reply, end, trace) =
+            current_native_custody_fixture(&f, change_root).await;
+        open_clean_current_fixture(&f).await;
+        let (mut accepted, record, early, producer, liveness) = {
+            let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+            let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+                actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                    .await
+                    .unwrap()
+            else {
+                panic!("original scope");
+            };
+            let record = handoff.record().clone();
+            let liveness = handoff.custody_liveness_for_test();
+            assert!(liveness());
+            let early = accept_current_fixture_peer(&mut listener).await;
+            assert!(early.routine_publications().unwrap().is_empty());
+            let mut publication = None;
+            let CurrentRoutinePromptResult::Accepted(accepted) = handoff
+                .accept_prompt(|p| {
+                    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+                    publication = Some(p);
+                    Ok(())
+                })
+                .await
+            else {
+                panic!("actual prompt");
+            };
+            (accepted, record, early, publication.unwrap(), liveness)
+            // Accepted must outlive the actual caller/preprompt borrows.
+        };
+        assert!(liveness());
+        let late = accept_current_fixture_peer(&mut listener).await;
+        assert_eq!(late.routine_publications().unwrap().len(), 1);
+        assert_eq!(producer.native_root().is_none(), change_root);
+        assert!(
+            !early
+                .matches_current_owned_routine_peer(
+                    &producer,
+                    &f.lifecycle,
+                    f.listener.owner(),
+                    f.placement.projects()
+                )
+                .await
+        );
+        let matches = || {
+            late.matches_current_owned_routine_peer(
+                &producer,
+                &f.lifecycle,
+                f.listener.owner(),
+                f.placement.projects(),
+            )
+        };
+        assert_eq!(matches().await, !change_root);
+        let wait = accepted.begin_terminal_wait().await.unwrap();
+        let mut wait = Box::pin(wait.observe());
+        tokio::select! {
+            _ = &mut wait => panic!("actual provider reply still gated"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), matches())
+                .await
+                .unwrap(),
+            !change_root
+        );
+        let different_lifecycle = svode_runtime::lifecycle::Lifecycle::new(
+            f.host.identity().instance_id,
+            foreground_spec(vec![]).guarantees,
+        );
+        assert!(
+            !late
+                .matches_current_owned_routine_peer(
+                    &producer,
+                    &different_lifecycle,
+                    f.listener.owner(),
+                    f.placement.projects()
+                )
+                .await
+        );
+        let _foreign_stream = tokio::net::UnixStream::connect(f.config.join(".rt/as"))
+            .await
+            .unwrap();
+        let foreign = accept_current_fixture_peer(&mut listener).await;
+        assert!(
+            !foreign
+                .matches_current_owned_routine_peer(
+                    &producer,
+                    &f.lifecycle,
+                    f.listener.owner(),
+                    f.placement.projects()
+                )
+                .await
+        );
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let before = read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.terminal_status.is_none());
+        if !change_root {
+            fs::remove_file(&f.alias).unwrap();
+            std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+            assert!(!matches().await);
+            fs::remove_file(&f.alias).unwrap();
+            std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+            assert!(matches().await);
+        }
+        assert_eq!(f.lifecycle.status().work[0].id, producer.work_id());
+        let key = accepted.git_key().to_owned();
+        assert!(turns::work_for_turn(&key).is_some());
+        sqlx::query("CREATE TRIGGER fixture_custody_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture custody failure'); END").execute(&pool).await.unwrap();
+        fs::write(reply, "done").unwrap();
+        let observation = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap();
+        assert!(!matches().await);
+        assert!(accepted.complete_terminal_wait(observation).await.is_err());
+        assert_eq!(
+            read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+            Some(before)
+        );
+        assert!(turns::work_for_turn(&key).is_some());
+        assert!(liveness());
+        sqlx::query("DROP TRIGGER fixture_custody_failure")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.observe_terminal().await.unwrap(),
+            Some(RoutineRunChangeResult::Applied)
+        );
+        assert!(accepted.observe_terminal().await.is_err());
+        let terminal = read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(terminal.has_unreleased_execution_scope());
+        assert_eq!(
+            terminal.terminal_status,
+            Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
+        );
+        assert_eq!(
+            fs::read_to_string(trace)
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "session/prompt")
+                .count(),
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while turns::work_for_turn(&key).is_some() || turns::holds(&f.project) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!matches().await);
+        drop(accepted);
+        assert!(
+            liveness(),
+            "same holder must remain in retained original Work"
+        );
+        assert_eq!(f.lifecycle.status().work[0].id, producer.work_id());
+        fs::write(end, "end").unwrap();
+        f.placement.agents().shutdown().await;
+        drop(f);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while liveness() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("original holder must not form a strong Lifecycle/placement cycle");
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(
     target_os = "linux",
@@ -3454,6 +3754,8 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
     else {
         panic!("original native scope");
     };
+    let liveness = handoff.custody_liveness_for_test();
+    assert!(liveness());
     let record = handoff.record().clone();
     let work_id = handoff.work_id();
     let pool = f
@@ -3504,6 +3806,11 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
             .unwrap()
             .len(),
         1
+    );
+    drop(refusal);
+    assert!(
+        !liveness(),
+        "a refused actual callback never attaches custody to retained Work"
     );
 }
 

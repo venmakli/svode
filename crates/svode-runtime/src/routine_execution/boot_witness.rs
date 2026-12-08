@@ -2,6 +2,8 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::project_runtime::CurrentRoutineExecutionCustody;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 use svode_agents::{
@@ -1374,6 +1376,8 @@ impl StartedLocalRoutineExecution {
             parts,
             mark,
             hold,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
             None::<fn(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
             async |_, _| Ok(()),
         )
@@ -1402,6 +1406,8 @@ impl StartedLocalRoutineExecution {
             parts,
             mark,
             hold,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
             Some(observe),
             async |_, _| Ok(()),
         )
@@ -1419,6 +1425,7 @@ impl StartedLocalRoutineExecution {
         project_runtime: &ProjectRuntime,
         parts: &[PromptPart],
         hold: Option<TurnHold>,
+        custody: Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
         observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
         recheck: impl AsyncFnOnce(
             &SqlitePool,
@@ -1433,6 +1440,7 @@ impl StartedLocalRoutineExecution {
             parts,
             None,
             hold,
+            Some(custody),
             Some(observe),
             recheck,
         )
@@ -1448,6 +1456,9 @@ impl StartedLocalRoutineExecution {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))] custody: Option<
+            Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+        >,
         observe: Option<impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
         recheck: impl AsyncFnOnce(
             &SqlitePool,
@@ -1555,6 +1566,8 @@ impl StartedLocalRoutineExecution {
                         self.accepted.agent_work_witness(),
                         lease,
                         producer,
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        custody,
                     ) {
                         return Err(AgentRuntimeError::WriterRequired);
                     }
@@ -1696,7 +1709,7 @@ impl StartedLocalRoutineExecution {
             .await
     }
 
-    async fn settle_received_terminal(
+    pub(crate) async fn settle_received_terminal(
         &mut self,
         host: &RuntimeHost,
         owner: &LocalOwner,

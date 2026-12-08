@@ -30,6 +30,8 @@ use crate::error::AppError;
 use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::project_runtime::CurrentRoutineExecutionCustody;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, ProtectedSessionError};
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -185,6 +187,11 @@ struct WorkEntry {
     // The same accepted scoped producer on its original protected Work.
     // Cloning its observation retains no claim, process or scope hold.
     routine_prompt: Option<RoutinePromptProducer>,
+    // The one original current execution with its Git settlement state.
+    // Attached only with successful actual scoped publication. It has no
+    // WorkLease/strong Lifecycle link, and snapshots never clone this hold.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    routine_custody: Option<Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>>,
     // Positively observed native direct command on the original terminal
     // Operation. No new Work, claim, process or status authority.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -242,6 +249,8 @@ impl WorkEntry {
             protection: None,
             exclusive_turn: None,
             routine_prompt: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            routine_custody: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             terminal_capture: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -843,6 +852,7 @@ impl Lifecycle {
                 protection: None,
                 exclusive_turn: None,
                 routine_prompt: None,
+                routine_custody: None,
                 terminal_capture: None,
                 local_mcp: Some(request.clone()),
                 manual_operation: None,
@@ -938,6 +948,39 @@ impl Lifecycle {
             .filter(|(id, _)| state.agent_work(**id).is_some())
             .filter_map(|(_, entry)| entry.routine_prompt.clone())
             .collect()
+    }
+
+    /// Resolve only the original current publication of this actual
+    /// accepting Work/protection generation. Native/row/source validation
+    /// will run after State is released, on the exact execution allocation
+    /// and physical claim retained here (never on an execution rebuilt by ID).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn current_routine_custody(
+        &self,
+        publication: &RoutinePromptProducer,
+    ) -> Option<(
+        Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+        ProjectLease,
+    )> {
+        let state = self.0.state.lock().ok()?;
+        let id = publication.work_id();
+        state.agent_work(id)?;
+        let entry = state.work.get(&id)?;
+        let protection = entry.protection.as_ref()?;
+        if !entry.routine_prompt.as_ref()?.same_publication(publication)
+            || !publication.matches_generation(&RoutineProducerGeneration(Arc::downgrade(
+                &protection.generation,
+            )))
+            || !protection
+                .intent
+                .matches_agent(publication.scope(), publication.scope_id())
+        {
+            return None;
+        }
+        Some((
+            entry.routine_custody.as_ref()?.clone(),
+            protection.claim.clone(),
+        ))
     }
 
     fn exclusive_publication_snapshot(&self) -> Option<Vec<AcceptedExclusiveTurn>> {
@@ -1723,9 +1766,11 @@ impl Drop for ProjectRetirement {
         if self.retired {
             state.retired.insert(self.project.clone());
         }
-        state.work.remove(&self.id);
+        let removed = state.work.remove(&self.id);
         state.work_projects.remove(&self.id);
         state.work_revision += 1;
+        drop(state);
+        drop(removed);
     }
 }
 
@@ -2134,6 +2179,9 @@ impl RoutineWorkProtection {
         work: &AgentWorkWitness,
         claim: &ProjectLease,
         producer: RoutinePromptProducer,
+        #[cfg(any(target_os = "macos", target_os = "linux"))] custody: Option<
+            Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+        >,
     ) -> bool {
         let Some(owner) = self.owner.upgrade() else {
             return false;
@@ -2157,6 +2205,13 @@ impl RoutineWorkProtection {
         let entry = state.work.get_mut(&self.work_id).expect("validated Work");
         if entry.routine_prompt.is_some() {
             return false;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if entry.routine_custody.is_some() {
+                return false;
+            }
+            entry.routine_custody = custody;
         }
         entry.routine_prompt = Some(producer);
         true
@@ -2260,6 +2315,27 @@ impl Drop for RoutineWorkProtection {
 pub struct WorkLease {
     owner: Lifecycle,
     id: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl WorkLease {
+    /// Receipt-only custody for the actual original task owner, not a
+    /// producer lookup: terminal or unknown fences no longer authorize live
+    /// agent operations, but retain the same unsettled execution state.
+    pub(crate) fn retains_routine_custody(
+        &self,
+        custody: &Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+    ) -> bool {
+        self.owner.0.state.lock().ok().is_some_and(|state| {
+            state.work.get(&self.id).is_some_and(|entry| {
+                entry.protection.is_some()
+                    && entry
+                        .routine_custody
+                        .as_ref()
+                        .is_some_and(|held| Arc::ptr_eq(held, custody))
+            })
+        })
+    }
 }
 
 impl Drop for WorkLease {

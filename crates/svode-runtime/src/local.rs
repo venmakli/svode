@@ -303,7 +303,7 @@ impl AcceptedAgent {
     /// and actual admitted execution. The terminal execution fence never
     /// supplies producer proof, and no native sample is refreshed here.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn matches_current_routine_peer(
+    pub(crate) async fn matches_current_routine_peer(
         &self,
         publication: &RoutinePromptProducer,
         lifecycle: &Lifecycle,
@@ -312,17 +312,7 @@ impl AcceptedAgent {
         execution: &StartedLocalRoutineExecution,
         project_runtime: &ProjectRuntime,
     ) -> bool {
-        let Some(evidence) = self.evidence.as_ref() else {
-            return false;
-        };
-        if !evidence.accepting.lifecycle.same_owner(lifecycle)
-            || !evidence.accepting.owner.same_owner(owner)
-            || !evidence
-                .publications
-                .routine
-                .iter()
-                .any(|original| original.same_publication(publication))
-        {
+        if !self.accepts_routine_publication(publication, lifecycle, owner) {
             return false;
         }
         let instance = self.host.identity().instance_id;
@@ -344,6 +334,55 @@ impl AcceptedAgent {
         self.native_peer(instance) == Some(peer)
             && root.has_current_peer_ancestry(peer)
             && self.native_peer(instance) == Some(peer)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn accepts_routine_publication(
+        &self,
+        publication: &RoutinePromptProducer,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+    ) -> bool {
+        self.evidence.as_ref().is_some_and(|evidence| {
+            evidence.accepting.lifecycle.same_owner(lifecycle)
+                && evidence.accepting.owner.same_owner(owner)
+                && evidence
+                    .publications
+                    .routine
+                    .iter()
+                    .any(|original| original.same_publication(publication))
+        })
+    }
+
+    /// Individual current Routine observation from this actual accepting
+    /// Lifecycle and its original retained execution. A frozen publication
+    /// stays weak; only a matching live entry can supply the exact custody.
+    /// The synchronous Lifecycle lock has been released before waiting for
+    /// completion of acceptance, or checking native/row/source evidence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn matches_current_owned_routine_peer(
+        &self,
+        publication: &RoutinePromptProducer,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        project_runtime: &ProjectRuntime,
+    ) -> bool {
+        if !self.accepts_routine_publication(publication, lifecycle, owner) {
+            return false;
+        }
+        let Some((custody, claim)) = lifecycle.current_routine_custody(publication) else {
+            return false;
+        };
+        let custody = custody.lock().await;
+        self.matches_current_routine_peer(
+            publication,
+            lifecycle,
+            owner,
+            &claim,
+            &custody.execution,
+            project_runtime,
+        )
+        .await
     }
 
     /// The PTY candidates come from the same immutable accepting

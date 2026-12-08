@@ -47,7 +47,7 @@ pub use startup::{
     StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use startup::{CurrentPropertySelection, StartupGate};
+pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};
 
 const REINDEX_PARALLELISM: usize = 4;
 
