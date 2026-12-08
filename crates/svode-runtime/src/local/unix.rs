@@ -310,12 +310,15 @@ impl LocalListener {
     /// account has been verified. The client hello confers no privileges.
     pub async fn accept(&self) -> Result<(LocalChannel, Connection), LocalError> {
         let stream = accept_owner(&self.listener, self.owner.uid()).await?;
+        let acceptance = Arc::new(());
+        let connection = Connection::accepted_local_interface(&self.host, &acceptance);
         let channel = LeasedStream {
             stream,
             _lease: self.owner.clone(),
             native_peer: None,
+            _local_interface_acceptance: Some(acceptance),
         };
-        Ok((channel, self.host.embedded_connection()))
+        Ok((channel, connection))
     }
 }
 
@@ -328,6 +331,8 @@ pub struct LeasedStream<L> {
     // Immutable accept-time observation; never refresh it from a saved PID
     // after the actual connecting process has left or changed generation.
     native_peer: Option<(u32, NativeProcessObservation)>,
+    // The accepted Connection only observes this exact stream lifetime.
+    _local_interface_acceptance: Option<Arc<()>>,
 }
 
 impl<L> LeasedStream<L> {
@@ -424,6 +429,7 @@ impl AgentListener {
             stream,
             _lease: self.lease.clone(),
             native_peer,
+            _local_interface_acceptance: None,
         })
     }
 }

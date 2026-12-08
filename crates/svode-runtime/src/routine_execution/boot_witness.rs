@@ -767,6 +767,11 @@ impl StartedLocalRoutineExecution {
         &self.session
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn original_work_id(&self) -> u64 {
+        self.accepted.work_id()
+    }
+
     pub fn connection(&self) -> &ConnectionLease {
         &self.connection
     }

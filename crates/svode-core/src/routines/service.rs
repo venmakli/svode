@@ -790,6 +790,25 @@ pub async fn discover_owner(
         .map_err(blocking_task_error)
 }
 
+/// Re-observe the same definition catalog used by dispatch selection. This
+/// synchronous form is for admission owners that must recheck the source
+/// inside their existing checked transaction, not another selection rule.
+pub fn matches_dispatch_catalog(
+    owner: &ResolvedRoutineOwner,
+    expected: &RoutineCatalogSnapshot,
+) -> bool {
+    same_dispatch_catalog(&snapshot_with_executor_diagnostics(owner), expected)
+}
+
+pub fn same_dispatch_catalog(
+    observed: &RoutineCatalogSnapshot,
+    expected: &RoutineCatalogSnapshot,
+) -> bool {
+    observed.catalog_fingerprint == expected.catalog_fingerprint
+        && observed.routines == expected.routines
+        && observed.diagnostics == expected.diagnostics
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_managed<H: RoutineMutationHost>(
     owner: ResolvedRoutineOwner,

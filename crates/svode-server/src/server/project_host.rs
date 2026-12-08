@@ -147,6 +147,43 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Prepared manual dispatch with this elected placement's actual
+    /// accepting caller, current source owner and agent runtime. The
+    /// returned scope is not a completed prompt or public dispatch result.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared scoped prompt/settlement follows later")
+    )]
+    pub(super) async fn prepare_current_manual_dispatch(
+        &self,
+        caller: &svode_runtime::Connection,
+        operation: svode_runtime::channel::OperationKey,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        routine_id: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<
+        svode_runtime::project_runtime::PreparedCurrentManualDispatch,
+        svode_runtime::project_runtime::CurrentManualDispatchError,
+    > {
+        self.projects()
+            .prepare_current_manual_dispatch(
+                &self.0.lifecycle,
+                self.git_runtime(),
+                self.actor_access(),
+                self.setup(),
+                self.agents(),
+                caller,
+                operation,
+                address,
+                descriptor,
+                routine_id,
+                expected_fingerprint,
+            )
+            .await
+    }
+
     /// Prepared short-owner composition only, with this placement's actual
     /// existing operational handles; no Agent route or Work admission.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

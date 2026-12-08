@@ -32,8 +32,10 @@ use super::{Claims, ProjectClaim, ProjectRuntime};
 
 mod current_dispatch;
 pub use current_dispatch::{
-    CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
-    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutineReady,
+    CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
+    CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
+    CurrentRoutinePreflightError, CurrentRoutineReady, PreparedCurrentManualDispatch,
+    PreparedCurrentManualExecution,
 };
 mod driver;
 mod ephemeral;

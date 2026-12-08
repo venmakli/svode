@@ -16,7 +16,7 @@ use svode_core::routines::{
     },
     model::{RoutineExecutionTrigger, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission},
-    store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult},
+    store_state::{DatabaseIncarnation, MarkedRoutineAdmission, MarkedRoutineAdmitResult},
 };
 
 use svode_core::git::{
@@ -83,6 +83,14 @@ pub enum PreparedRemoteAdmissionResult<'a> {
         result: PreparedRemoteRefusal,
         never_started_cleared: bool,
     },
+}
+
+/// Additional exact selection evidence for the guarded current dispatcher.
+/// The existing marked owner checks it without acquiring another source or
+/// holding the neutral store read lock.
+struct CurrentManualSelection<'a> {
+    database: DatabaseIncarnation,
+    still_current: &'a (dyn Fn() -> bool + Sync),
 }
 
 enum PreparedAdmissionKind<'a> {
@@ -421,6 +429,52 @@ impl PreparedLocalRoutineExecution {
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
     ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
+        self.admit_manual_with_selection(host, owner, lease, runtime, lifecycle, work, run, None)
+            .await
+    }
+
+    /// Bind the same marked manual writer to the exact DB and definition
+    /// selected by the accepting current dispatcher. The check remains
+    /// active across the actual store and namespace waits.
+    pub(crate) async fn admit_current_manual(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        database: DatabaseIncarnation,
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
+        self.admit_manual_with_selection(
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work,
+            run,
+            Some(CurrentManualSelection {
+                database,
+                still_current,
+            }),
+        )
+        .await
+    }
+
+    async fn admit_manual_with_selection(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        selection: Option<CurrentManualSelection<'_>>,
+    ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
         match self
             .admit_marked(
                 host,
@@ -431,6 +485,7 @@ impl PreparedLocalRoutineExecution {
                 work,
                 run,
                 PreparedAdmissionKind::Manual,
+                selection,
             )
             .await?
         {
@@ -493,6 +548,7 @@ impl PreparedLocalRoutineExecution {
                     coordination,
                     expires_at,
                 },
+                None,
             )
             .await?
         {
@@ -557,6 +613,7 @@ impl PreparedLocalRoutineExecution {
                     snapshot: Box::new(snapshot.clone()),
                     coordination,
                 },
+                None,
             )
             .await?
         {
@@ -584,8 +641,14 @@ impl PreparedLocalRoutineExecution {
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
         kind: PreparedAdmissionKind<'a>,
+        selection: Option<CurrentManualSelection<'_>>,
     ) -> Result<PreparedMarkedResult<'a>, PreparedRoutineAdmissionError> {
         let wrong = || RoutineBootRecoveryError::WrongScope;
+        let selected = || {
+            selection
+                .as_ref()
+                .is_none_or(|selected| (selected.still_current)())
+        };
         let valid_trigger = match &kind {
             PreparedAdmissionKind::Manual => {
                 matches!(run.admission.trigger, RoutineExecutionTrigger::Manual)
@@ -640,6 +703,9 @@ impl PreparedLocalRoutineExecution {
             )
         };
         let source = observe()?;
+        if !selected() {
+            return Err(wrong().into());
+        }
         let plan = match kind {
             PreparedAdmissionKind::Manual => AdmissionPlan::Manual,
             PreparedAdmissionKind::LocalAutomatic {
@@ -706,6 +772,10 @@ impl PreparedLocalRoutineExecution {
         let current = observe()?;
         if current.index_key != source.index_key
             || current.space_path != source.space_path
+            || selection
+                .as_ref()
+                .is_some_and(|selected| selected.database != database)
+            || !selected()
             || host
                 .validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
                 .is_err()
@@ -729,7 +799,8 @@ impl PreparedLocalRoutineExecution {
         // From here any interrupted/unknown result leaves the existing
         // protection in Lifecycle, including an incomplete marker write.
         let is_current = || {
-            protection.matches(lease, &self.scope, self.plan.id())
+            selected()
+                && protection.matches(lease, &self.scope, self.plan.id())
                 && host
                     .validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
                     .is_ok()

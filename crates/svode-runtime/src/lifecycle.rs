@@ -176,6 +176,25 @@ struct WorkEntry {
     // particular an unregistered target is never serialized as an address.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     local_mcp: Option<Arc<PreparedLocalMcpRequest>>,
+    // A pre-row marked attempt may be retained with no durable operation
+    // row yet. Keep its exact accepted key on this original Work, not in
+    // a second replay map. An own no-effect clearance removes the entry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    manual_operation: Option<CurrentManualOperation>,
+}
+
+/// The exact local Interface operation accepted by the prepared current
+/// dispatcher. The wire replay owner remains OperationOutcomes; this
+/// binds only a still-retained actual Work before the durable row exists.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(PartialEq, Eq)]
+pub(crate) struct CurrentManualOperation {
+    pub key: crate::channel::OperationKey,
+    pub participant: Uuid,
+    pub project: ProjectAddress,
+    pub owner: RoutineOwnerDescriptor,
+    pub routine_id: String,
+    pub definition_fingerprint: String,
 }
 
 impl WorkEntry {
@@ -185,6 +204,8 @@ impl WorkEntry {
             protection: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_mcp: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            manual_operation: None,
         }
     }
 
@@ -516,13 +537,56 @@ impl Lifecycle {
         work: Work,
         project: Option<ProjectAddress>,
     ) -> Result<WorkLease, RuntimeError> {
+        self.admit_work_entry(WorkEntry::ordinary(work), project)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn admit_current_manual_work(
+        &self,
+        work: Work,
+        operation: CurrentManualOperation,
+    ) -> Result<WorkLease, RuntimeError> {
+        if operation.key.instance_id != self.0.instance_id
+            || operation.key.key.is_nil()
+            || operation.participant.is_nil()
+            || !matches!(&work, Work::AgentTurn { session: None, .. })
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let project = operation.project.clone();
+        let mut entry = WorkEntry::ordinary(work);
+        entry.manual_operation = Some(operation);
+        self.admit_work_entry(entry, Some(project))
+    }
+
+    fn admit_work_entry(
+        &self,
+        entry: WorkEntry,
+        project: Option<ProjectAddress>,
+    ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(operation) = &entry.manual_operation
+            && let Some(previous) = state
+                .work
+                .values()
+                .filter_map(|entry| entry.manual_operation.as_ref())
+                .find(|previous| {
+                    previous.key == operation.key && previous.participant == operation.participant
+                })
+        {
+            return Err(if previous == operation {
+                RuntimeError::OperationOutcomeUnknown
+            } else {
+                RuntimeError::OperationKeyMismatch
+            });
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self
             .0
             .startup
             .as_ref()
-            .is_some_and(|gate| !gate.allows_work(&work, project.as_ref()))
+            .is_some_and(|gate| !gate.allows_work(&entry.work, project.as_ref()))
         {
             return Err(RuntimeError::operation(
                 "routine_startup_recovery_fenced",
@@ -530,7 +594,7 @@ impl Lifecycle {
             ));
         }
         let id = state.admit(project.as_ref())?;
-        state.record_work(id, project, WorkEntry::ordinary(work));
+        state.record_work(id, project, entry);
         Ok(WorkLease {
             owner: self.clone(),
             id,
@@ -591,6 +655,7 @@ impl Lifecycle {
                 work,
                 protection: None,
                 local_mcp: Some(request.clone()),
+                manual_operation: None,
             },
         );
         Ok(WorkLease {

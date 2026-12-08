@@ -72,13 +72,13 @@ async fn seed_current_fixture(f: &RecoveryClaimFixture) -> (RoutineDefinition, P
     // A local never-executed custom plan; no real provider/check/install.
     let program = f.config.join("routine-fixture-agent");
     svode_testkit::write_executable(&program, r#"#!/bin/sh
-: > "$0.started"
+printf 'entered\n' >> "$0.started"
 while IFS= read -r line; do
     id=${line#'{"id":'}; id=${id%%,*}
     case "$line" in
         *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
         *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
-        *'"method":"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+        *'"method":"session/prompt"'*) : > "$0.prompted"; printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
     esac
 done
 "#).unwrap();
@@ -676,6 +676,14 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
             current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
             CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(record)) if *record == terminal
         ));
+        let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
+        assert!(matches!(
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await.unwrap(),
+            svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
+                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(row))
+            ) if *row == terminal
+        ));
         assert_eq!(terminal_work, f.lifecycle.status());
         assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
         assert_eq!(
@@ -834,6 +842,15 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
             CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
         ));
     }
+    let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap(),
+        svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
+            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
+        )
+    ));
     assert_eq!(f.lifecycle.status(), work_before);
     assert!(
         f.listener
@@ -1265,6 +1282,14 @@ async fn actual_prepared_server_current_routine_clearance_pending_exact_marker_a
             current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
             CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(row)) if *row == old
         ));
+        let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
+        assert!(matches!(
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await.unwrap(),
+            svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
+                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(row))
+            ) if *row == old
+        ));
         assert_eq!(f.lifecycle.status(), work_before);
         assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
         assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
@@ -1412,4 +1437,650 @@ async fn actual_prepared_server_current_routine_clearance_pending_wait_rechecks_
     assert!(!f.placement.projects().owns_project(&f.replacement));
     assert!(!database_path(&f.replacement).exists());
     assert!(!program.with_extension("started").exists());
+}
+
+/// Bind this prepared test call to the actual elected native local socket
+/// acceptance. No bridge/wire operation grants the manual dispatch yet.
+async fn accepted_manual_fixture_caller(
+    f: &RecoveryClaimFixture,
+) -> (
+    tokio::net::UnixStream,
+    local::LocalChannel,
+    svode_runtime::Connection,
+) {
+    let client = local::connect(&f.config).await.unwrap();
+    let (server, caller) = f.listener.accept().await.unwrap();
+    (client, server, caller)
+}
+
+fn manual_operation(f: &RecoveryClaimFixture) -> svode_runtime::channel::OperationKey {
+    svode_runtime::channel::OperationKey {
+        instance_id: f.host.identity().instance_id,
+        key: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b510".parse().unwrap(),
+    }
+}
+
+async fn actual_manual_dispatch(
+    f: &RecoveryClaimFixture,
+    caller: &svode_runtime::Connection,
+    operation: svode_runtime::channel::OperationKey,
+    routine_id: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<
+    svode_runtime::project_runtime::PreparedCurrentManualDispatch,
+    svode_runtime::project_runtime::CurrentManualDispatchError,
+> {
+    f.placement
+        .prepare_current_manual_dispatch(
+            caller,
+            operation,
+            &f.host.local_project_address("unopened".into()),
+            &current_descriptor(),
+            routine_id,
+            expected_fingerprint,
+        )
+        .await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_without_prompt() {
+    use svode_core::routines::{
+        model::{
+            MissedRuns, RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator,
+            RoutineTimeBasis,
+        },
+        operational::{latest_run_record, read_run_by_id, read_run_by_key},
+    };
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+    for explicit_schedule in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+        if explicit_schedule {
+            definition.enabled = Some(false);
+            definition.trigger = RoutineTrigger::Schedule {
+                cron: "0 8 * * *".into(),
+                time_basis: RoutineTimeBasis::Local,
+                missed_runs: MissedRuns::Skip,
+            };
+            fs::write(
+                f.project.join(".routines/review.md"),
+                parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+            )
+            .unwrap();
+        }
+        open_clean_current_fixture(&f).await;
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let operation = manual_operation(&f);
+        let CurrentRoutineDispatch::Ready(neutral) =
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap()
+        else {
+            panic!("fixture ready");
+        };
+        let result = actual_manual_dispatch(
+            &f,
+            &caller,
+            operation,
+            &routine_id,
+            Some(&neutral.fingerprint),
+        )
+        .await
+        .unwrap();
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) = result else {
+            panic!("actual scoped start, not a launched result");
+        };
+        assert_eq!(handoff.definition(), &definition);
+        assert!(handoff.prompt().contains(definition.body.as_str()));
+        assert_eq!(handoff.owner().owner_root, f.project);
+        assert_eq!(handoff.repository(), f.project);
+        let admitted = handoff.record();
+        assert_eq!(admitted.routine_id, routine_id);
+        assert_eq!(admitted.operation_key, Some(operation.key));
+        assert_eq!(admitted.trigger_type, "manual");
+        assert_eq!(
+            admitted.definition_fingerprint,
+            neutral.candidate.execution_fingerprint
+        );
+        let metadata = admitted.admission.as_ref().unwrap();
+        assert_eq!(
+            metadata.initiator,
+            RoutineRunInitiator::Explicit {
+                caller: caller.identity()
+            }
+        );
+        assert_eq!(metadata.trigger, RoutineExecutionTrigger::Manual);
+        assert!(matches!(
+            &metadata.executor, RoutineExecutionAgent::Agent { actor_id, agent: Some(agent) }
+                if actor_id == &format!("agent:{CURRENT_ACTOR_ID}")
+                    && agent == &handoff.session().agent
+        ));
+        assert_eq!(metadata.runtime.instance_id, f.host.identity().instance_id);
+        assert!(metadata.boot_witness.is_some());
+        assert!(metadata.execution_scope_id.is_some());
+        assert_eq!(handoff.session().session_id, "current-fixture-session");
+        // The original row preceded real scoped exec, and remains the only
+        // admitted attempt. Start did not send or settle a prompt.
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let row = read_run_by_id(&pool, &admitted.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.admission, admitted.admission);
+        assert_eq!(row.operation_key, Some(operation.key));
+        assert!(row.execution_scope.is_some());
+        assert!(row.first_prompt_at.is_none());
+        assert!(row.terminal_status.is_none());
+        assert!(row.scope_cessation_at.is_none());
+        assert_eq!(
+            read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
+                .await
+                .unwrap(),
+            Some(row.clone())
+        );
+        assert_eq!(
+            latest_run_record(&pool, ".", &routine_id).await.unwrap(),
+            Some(row.clone())
+        );
+        let work = f.lifecycle.status();
+        assert_eq!(work.work.len(), 1);
+        assert_eq!(work.work[0].id, handoff.work_id());
+        assert!(
+            matches!(&work.work[0].work, Work::AgentTurn { agent, session: None, cwd }
+            if agent == &handoff.session().agent && cwd == &f.project)
+        );
+        let markers = f
+            .listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].routine_run_id(), row.routine_run_id);
+        assert!(markers[0].database_incarnation() == neutral.database_incarnation());
+        assert_eq!(
+            fs::read_to_string(program.with_extension("started")).unwrap(),
+            "entered\n"
+        );
+        assert!(!program.with_extension("prompted").exists());
+
+        // Neither replay nor loss of this handoff creates another Work,
+        // start, terminal outcome or clearance.
+        assert!(matches!(
+            actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::AlreadyRunning(old))
+                if old.routine_run_id == row.routine_run_id
+        ));
+        assert_eq!(f.lifecycle.status(), work);
+        drop(handoff);
+        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert!(matches!(
+            actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+                .await
+                .unwrap(),
+            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(
+                CurrentRoutineFence::Unknown
+            ))
+        ));
+        assert_eq!(
+            read_run_by_id(&pool, &row.routine_run_id).await.unwrap(),
+            Some(row)
+        );
+        assert!(
+            f.listener
+                .owner()
+                .routine_discovery_inventory(&f.host)
+                .unwrap()
+                == markers
+        );
+        assert_eq!(
+            fs::read_to_string(program.with_extension("started")).unwrap(),
+            "entered\n"
+        );
+        assert!(!program.with_extension("prompted").exists());
+    }
+}
+
+#[tokio::test]
+async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_without_effects() {
+    use svode_runtime::{
+        Connection, Projection,
+        project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
+    let operation = manual_operation(&f);
+    let owner = f.host.identity().owner();
+    for forged in [
+        Connection::authenticated(Projection::Interface, owner),
+        Connection::authenticated(Projection::Agent, owner),
+        f.host.embedded_connection(),
+    ] {
+        assert!(matches!(
+            actual_manual_dispatch(&f, &forged, operation, &routine_id, None).await,
+            Err(CurrentManualDispatchError::CallerUnavailable)
+        ));
+    }
+    let foreign = RecoveryClaimFixture::new().await;
+    let (_other_client, _other_server, other_caller) =
+        accepted_manual_fixture_caller(&foreign).await;
+    assert!(matches!(
+        actual_manual_dispatch(&f, &other_caller, operation, &routine_id, None).await,
+        Err(CurrentManualDispatchError::CallerUnavailable)
+    ));
+    for key in [
+        svode_runtime::channel::OperationKey {
+            instance_id: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b511".parse().unwrap(),
+            ..operation
+        },
+        svode_runtime::channel::OperationKey {
+            key: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            ..operation
+        },
+    ] {
+        assert!(matches!(
+            actual_manual_dispatch(&f, &caller, key, &routine_id, None).await,
+            Err(CurrentManualDispatchError::InvalidOperationKey)
+        ));
+    }
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, Some("stale"))
+            .await
+            .unwrap(),
+        PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Blocked {
+            code: RoutineDispatchBlockedCode::FingerprintConflict,
+            ..
+        })
+    ));
+    // The selected Actor is a current source fact, not caller arguments.
+    definition.action = RoutineAction::RunAgent {
+        executor: "agent:01arz3ndektsv4rrffq69g5faz".into(),
+    };
+    let path = f.project.join(".routines/review.md");
+    fs::write(
+        &path,
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+            .await
+            .unwrap(),
+        PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Blocked { .. })
+    ));
+    definition.action = RoutineAction::RunAgent {
+        executor: format!("agent:{CURRENT_ACTOR_ID}"),
+    };
+    fs::write(
+        &path,
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        f.placement
+            .prepare_current_manual_dispatch(
+                &caller,
+                operation,
+                &svode_runtime::identity::ProjectAddress {
+                    machine_id: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b512".parse().unwrap(),
+                    project_id: "unopened".into()
+                },
+                &current_descriptor(),
+                &routine_id,
+                None
+            )
+            .await,
+        Err(CurrentManualDispatchError::Preflight(_))
+    ));
+    drop(server);
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await,
+        Err(CurrentManualDispatchError::CallerUnavailable)
+    ));
+    let (_client2, _server2, caller2) = accepted_manual_fixture_caller(&f).await;
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller2, operation, &routine_id, None).await,
+        Err(CurrentManualDispatchError::Preflight(_))
+    ));
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!program.with_extension("started").exists());
+    assert!(!program.with_extension("prompted").exists());
+}
+
+#[tokio::test]
+async fn actual_prepared_server_manual_dispatch_replays_only_typed_original_key_refusal() {
+    use svode_core::routines::{
+        model::{RoutineRunReasonCode, RoutineRunTerminalStatus},
+        operational::{
+            NewAdmittedRoutineRun, RoutineRunAdmitResult, RoutineRunChange, RoutineRunChangeResult,
+            admit_run, change_admitted_run, latest_run_record, read_run_by_id, read_run_by_key,
+        },
+    };
+    use svode_runtime::project_runtime::{
+        CurrentManualAdmissionRefusal, PreparedCurrentManualDispatch,
+    };
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let operation = manual_operation(&f);
+    let CurrentRoutineDispatch::Ready(ready) =
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap()
+    else {
+        panic!("fixture ready");
+    };
+    // Historical ordinary admitted row predates the new marked process
+    // contract, with no execution scope. Settling that existing legacy row
+    // is valid and needs no manufactured positive process proof.
+    let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "old-key");
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let run = NewAdmittedRoutineRun {
+        operation_key: Some(operation.key),
+        ..candidate.run()
+    };
+    let RoutineRunAdmitResult::Admitted(_) = admit_run(&pool, run).await.unwrap() else {
+        panic!("historical ordinary row");
+    };
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "old-key",
+            candidate.scope.runtime,
+            "2026-12-08T00:00:02Z".parse().unwrap(),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Failed,
+                reason: Some(RoutineRunReasonCode::DispatchFailed),
+                detail: None,
+                refusal: None,
+            },
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied,
+    );
+    drop(candidate.work);
+    let original = read_run_by_id(&pool, "old-key").await.unwrap().unwrap();
+    assert!(original.terminal_status.is_some());
+    let result = actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        PreparedCurrentManualDispatch::Refused {
+            refusal: CurrentManualAdmissionRefusal::Ordinary(row),
+            never_started_cleared: true,
+        } if matches!(*row, RoutineRunAdmitResult::Existing(ref previous) if previous == &original)
+    ));
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    definition.body = "Changed execution identity".into();
+    fs::write(
+        f.project.join(".routines/review.md"),
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Refused {
+            refusal: CurrentManualAdmissionRefusal::Ordinary(row),
+            never_started_cleared: true,
+        } if matches!(*row, RoutineRunAdmitResult::KeyMismatch)
+    ));
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read_run_by_id(&pool, "old-key").await.unwrap(),
+        Some(original.clone())
+    );
+    assert_eq!(
+        read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    assert_eq!(
+        latest_run_record(&pool, ".", &routine_id).await.unwrap(),
+        Some(original)
+    );
+    assert!(!program.with_extension("started").exists());
+}
+
+#[tokio::test]
+async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_store_wait() {
+    use svode_core::routines::operational::{read_run_by_id, read_run_by_key};
+    use svode_runtime::project_runtime::CurrentManualDispatchError;
+    for change_definition in [true, false] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+        open_clean_current_fixture(&f).await;
+        let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
+        let mut server = Some(server);
+        let operation = manual_operation(&f);
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        // Same existing store, real SQLite writer. The neutral reader can
+        // complete, then the real marked owner retains the original intent
+        // before waiting on its writer transaction.
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let dispatch = actual_manual_dispatch(&f, &caller, operation, &routine_id, None);
+        let interruption = async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    if fs::read_dir(f.config.join(".rt")).unwrap().any(|entry| {
+                        entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("routine-discovery-v1-")
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(f.lifecycle.status().work.len(), 1);
+            assert!(!program.with_extension("started").exists());
+            if change_definition {
+                definition.body = "Changed while the accepting writer waited".into();
+                fs::write(
+                    f.project.join(".routines/review.md"),
+                    parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+                )
+                .unwrap();
+            } else {
+                drop(server.take());
+            }
+            writer.rollback().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(dispatch, interruption);
+        assert!(matches!(
+            result,
+            Err(CurrentManualDispatchError::Admission(_))
+        ));
+        // Retain the original own marker/Work, never infer no effect or
+        // clear on an unconfirmed marked admission.
+        let markers = f
+            .listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert!(
+            read_run_by_id(&pool, markers[0].routine_run_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_replacement_client, _replacement_server, replacement_caller) =
+            accepted_manual_fixture_caller(&f).await;
+        // A genuine exact pre-row marker is not a blanket latch for
+        // independent contenders. The original retained Work, however,
+        // keeps this accepted operation key even when no row was written.
+        let retry =
+            actual_manual_dispatch(&f, &replacement_caller, operation, &routine_id, None).await;
+        assert!(if change_definition {
+            matches!(
+                retry,
+                Err(CurrentManualDispatchError::Work(
+                    RuntimeError::OperationKeyMismatch
+                ))
+            )
+        } else {
+            matches!(
+                retry,
+                Err(CurrentManualDispatchError::Work(
+                    RuntimeError::OperationOutcomeUnknown
+                ))
+            )
+        });
+        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert!(
+            f.listener
+                .owner()
+                .routine_discovery_inventory(&f.host)
+                .unwrap()
+                == markers
+        );
+        assert!(!program.with_extension("started").exists());
+        assert!(!program.with_extension("prompted").exists());
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_manual_dispatch_start_refusal_retains_original_fence() {
+    use svode_core::routines::operational::read_run_by_id;
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    svode_testkit::write_executable(
+        &program,
+        r#"#!/bin/sh
+printf 'entered\n' >> "$0.started"
+exit 61
+"#,
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let operation = manual_operation(&f);
+    let result = actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+        .await
+        .unwrap();
+    let PreparedCurrentManualDispatch::StartUnconfirmed { record, .. } = result else {
+        panic!("scoped process refusal must not fabricate a terminal or launched result");
+    };
+    assert_eq!(record.operation_key, Some(operation.key));
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let admitted = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.admission, record.admission);
+    assert!(admitted.execution_scope.is_some());
+    assert!(admitted.terminal_status.is_none());
+    assert!(admitted.first_prompt_at.is_none());
+    assert!(admitted.scope_cessation_at.is_none());
+    let markers = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].routine_run_id(), admitted.routine_run_id);
+    let retained = f.lifecycle.status();
+    assert_eq!(retained.work.len(), 1);
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+            .await
+            .unwrap(),
+        PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(
+            CurrentRoutineFence::Unknown
+        ))
+    ));
+    assert_eq!(f.lifecycle.status(), retained);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == markers
+    );
+    assert_eq!(
+        read_run_by_id(&pool, &admitted.routine_run_id)
+            .await
+            .unwrap(),
+        Some(admitted)
+    );
+    assert_eq!(
+        fs::read_to_string(program.with_extension("started")).unwrap(),
+        "entered\n"
+    );
+    assert!(!program.with_extension("prompted").exists());
 }

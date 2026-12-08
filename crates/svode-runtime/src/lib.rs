@@ -84,6 +84,14 @@ pub struct Connection {
     identity: CallerIdentity,
     author_source: AuthorSource,
     device_name: Option<String>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    local_interface: Option<LocalInterfaceAcceptance>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct LocalInterfaceAcceptance {
+    host: std::sync::Weak<identity::RuntimeHost>,
+    stream: std::sync::Weak<()>,
 }
 
 impl Connection {
@@ -94,6 +102,8 @@ impl Connection {
             identity,
             author_source: AuthorSource::GitConfig,
             device_name: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_interface: None,
         }
     }
 
@@ -106,7 +116,41 @@ impl Connection {
             identity,
             author_source: AuthorSource::ParticipantProfile,
             device_name: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_interface: None,
         }
+    }
+
+    /// Only the accepting native listener can bind the local Interface
+    /// caller to its actual stream and host. Ordinary in-process callers
+    /// and OwnerHello registrations carry no such acceptance.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn accepted_local_interface(
+        host: &std::sync::Arc<identity::RuntimeHost>,
+        stream: &std::sync::Arc<()>,
+    ) -> Self {
+        let mut connection = host.embedded_connection();
+        connection.local_interface = Some(LocalInterfaceAcceptance {
+            host: std::sync::Arc::downgrade(host),
+            stream: std::sync::Arc::downgrade(stream),
+        });
+        connection
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn is_current_local_interface(
+        &self,
+        host: &std::sync::Arc<identity::RuntimeHost>,
+    ) -> bool {
+        self.projection == Projection::Interface
+            && self.identity == host.identity().owner()
+            && self.local_interface.as_ref().is_some_and(|accepted| {
+                accepted
+                    .host
+                    .upgrade()
+                    .is_some_and(|actual| std::sync::Arc::ptr_eq(host, &actual))
+                    && accepted.stream.upgrade().is_some()
+            })
     }
 
     pub(crate) fn with_device_name(mut self, name: Option<String>) -> Self {
