@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod publication;
 mod reservation;
 #[cfg(test)]
-pub(in crate::update) use publication::PublicationCheckpoint;
+pub(in crate::update) use publication::{PublicationCheckpoint, RestartTransferCheckpoint};
 #[cfg(test)]
 pub(in crate::update) use reservation::ReservationCheckpoint;
 

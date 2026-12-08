@@ -8,6 +8,8 @@ use crate::legacy_transition::LegacyCompletion;
 use crate::update::legacy_completion::{COMPLETED_RECEIPT, JournalClassification};
 use crate::{resolve_launch, take_desktop_ownership, uninstall_standalone};
 
+mod restart_transfer;
+
 fn isolated(name: &str) -> bool {
     child_at(module_path!(), name)
 }

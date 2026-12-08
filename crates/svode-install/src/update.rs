@@ -389,12 +389,7 @@ impl Layout {
         let mut pending = self.named_update(id, Phase::Retiring)?;
         self.require_previous(&pending)?;
         lease.release(self.root())?;
-        let lease = self.try_idle_installation()?.ok_or_else(|| {
-            InstallError::new(
-                "INSTALL_RUNTIME_BUSY",
-                "Another runtime is serving the installation",
-            )
-        })?;
+        let lease = self.require_restart_idle_installation()?;
         let executable = self.pending_runtime(id)?.server_binary();
         pending.phase = Phase::Booting;
         self.write_pending(&pending)?;
@@ -406,6 +401,15 @@ impl Layout {
             .lock_shared()
             .map_err(|error| InstallError::io(self.root(), error))?;
         Ok((transaction, lease, executable))
+    }
+
+    fn require_restart_idle_installation(&self) -> Result<File, InstallError> {
+        self.try_idle_installation()?.ok_or_else(|| {
+            InstallError::new(
+                "INSTALL_RUNTIME_BUSY",
+                "Another runtime is serving the installation",
+            )
+        })
     }
 
     /// Finish only the candidate that has successfully opened its projects.

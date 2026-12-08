@@ -1,5 +1,6 @@
 //! Prepared ordinary idle publication and prior rollback through the same
-//! native stable/journal writer. No restart, GC or serving is enabled here.
+//! native stable/journal writer. Live restart retains Booting; neither
+//! prepared path enables GC or serving.
 
 use super::*;
 use crate::layout::{StableLeafContents, StableLeafObserver, StableWriteFailure, StagedStableLeaf};
@@ -98,6 +99,170 @@ impl PreparedHistoricalOrdinary<'_> {
                 Ok(false)
             }
         }
+    }
+}
+
+/// The accepted .3a reservation is carried by its original native
+/// parent transaction and prior RuntimeLease. No new lock or caller
+/// receipt/ID can reconstruct this one-shot handoff.
+#[allow(dead_code, reason = "prepared live restart; serving remains disabled")]
+pub(in crate::update) struct PreparedHistoricalRestart {
+    transaction: Option<File>,
+    prior: Option<RuntimeLease>,
+    verified: Box<VerifiedHistorical>,
+    used: bool,
+}
+
+impl Layout {
+    /// The same ordinary try-lock and .3a decision own reservation. On
+    /// refusal, the caller still owns its live RuntimeLease. Only the
+    /// exact positive Retiring read can move those actual descriptors
+    /// into the prepared restart owner without unlocking either.
+    #[allow(dead_code, reason = "prepared live restart; serving remains disabled")]
+    pub(in crate::update) fn reserve_historical_restart(
+        &self,
+        prior: &mut Option<RuntimeLease>,
+        decide: impl FnOnce(Option<&str>) -> bool,
+        has_work: impl FnOnce() -> bool,
+    ) -> Result<Option<PreparedHistoricalRestart>, InstallError> {
+        let Some(transaction) = self.try_installation_lock()? else {
+            return Ok(None);
+        };
+        let lease = prior.as_ref().ok_or_else(unverified)?;
+        let read = self.prepare_historical_ordinary(&transaction, &lease.0)?;
+        let Some(retiring) = read.reserve_waiting(self, decide, has_work)? else {
+            return Ok(None);
+        };
+        let verified = retiring.reobserve(self)?.verified;
+        drop(retiring);
+        // End the borrows without releasing a native lock. The parent
+        // transaction is not dropped/reacquired between this acceptance
+        // and the later explicit publication.
+        Ok(Some(PreparedHistoricalRestart {
+            transaction: Some(transaction),
+            prior: Some(prior.take().ok_or_else(unverified)?),
+            verified,
+            used: false,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::update) enum RestartTransferCheckpoint {
+    BeforeRelease,
+    AfterRelease,
+    Exclusive,
+    BeforeShared,
+    Shared,
+}
+
+#[allow(dead_code, reason = "prepared live restart; serving remains disabled")]
+impl PreparedHistoricalRestart {
+    /// Called only after the ordinary lifecycle owner closes admission and
+    /// releases its projects; a successful reservation by itself was not
+    /// proof of cessation. Return the existing actual restart tuple, not
+    /// serving permission. The .3c inherited owner must validate again.
+    pub(in crate::update) fn publish(
+        &mut self,
+        layout: &Layout,
+    ) -> Result<(File, File, PathBuf), InstallError> {
+        self.publish_with(layout, |_, _| Ok(()), |_, _| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) fn publish_with_interruption(
+        &mut self,
+        layout: &Layout,
+        transfer: impl FnMut(RestartTransferCheckpoint, Option<&File>) -> Result<(), InstallError>,
+        publication: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
+    ) -> Result<(File, File, PathBuf), InstallError> {
+        self.publish_with(layout, transfer, publication)
+    }
+
+    fn publish_with(
+        &mut self,
+        layout: &Layout,
+        mut transfer: impl FnMut(RestartTransferCheckpoint, Option<&File>) -> Result<(), InstallError>,
+        publication: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
+    ) -> Result<(File, File, PathBuf), InstallError> {
+        // Refusal is sticky. Until the exact pre-release cut is verified,
+        // keep both actual descriptors in the owner (no implicit close of
+        // a live prior lease on a failed observation).
+        if std::mem::replace(&mut self.used, true) {
+            return Err(update_changed());
+        }
+        let transaction = self.transaction.as_ref().ok_or_else(unverified)?;
+        let prior = self.prior.as_ref().ok_or_else(unverified)?;
+        transfer(RestartTransferCheckpoint::BeforeRelease, Some(&prior.0))?;
+        // Native same-open checks in the historical observation bind both
+        // the prior serving descriptor and the parent transaction before
+        // explicitly unlocking this (and only this) prior lease.
+        let read = layout.prepare_historical_ordinary(transaction, &prior.0)?;
+        if read.verified.cut != self.verified.cut {
+            return Err(unverified());
+        }
+        let pending = read
+            .pending()
+            .filter(|pending| pending.phase == Phase::Retiring)
+            .cloned()
+            .ok_or_else(update_changed)?;
+        // The exact accepted cut already binds the clean Waiting→
+        // Retiring prior/current/standby/launcher proof from .3a. Reuse
+        // the actual ordinary previous-selection validation as well.
+        layout.require_previous(&pending)?;
+        read.reobserve(layout)?;
+        drop(read);
+        // Explicit release consumes only the verified original lease.
+        // After this boundary the prior owner cannot be returned or reused.
+        let transaction = self.transaction.take().ok_or_else(unverified)?;
+        let prior = self.prior.take().ok_or_else(unverified)?;
+        prior.release(layout.root())?;
+        transfer(RestartTransferCheckpoint::AfterRelease, None)?;
+        let idle = layout.require_restart_idle_installation()?;
+        transfer(RestartTransferCheckpoint::Exclusive, Some(&idle))?;
+        // A replacement root, parent, receipt, runtime, selector, pending
+        // or launcher cut between SH release and EX acquisition is not
+        // this historical operation, even if the logical IDs are equal.
+        let read = layout.prepare_historical_ordinary(&transaction, &idle)?;
+        if read.verified.cut != self.verified.cut {
+            return Err(unverified());
+        }
+        let candidate = read
+            .runtime(&pending.candidate)
+            .cloned()
+            .ok_or_else(unverified)?;
+        let previous = read
+            .runtime(pending.previous.as_deref().ok_or_else(unverified)?)
+            .cloned()
+            .ok_or_else(unverified)?;
+        let executable = candidate.server_binary();
+        let mut publisher = IdlePublication {
+            layout,
+            read,
+            pending,
+            candidate,
+            previous,
+            intent: Intent::Forward,
+            known_failure: false,
+            interrupt: publication,
+        };
+        let mut booting = publisher.pending.clone();
+        booting.phase = Phase::Booting;
+        publisher.write_phase_exact(booting)?;
+        // The same prior validation, stable leaf writer, and exact
+        // known-failure rollback as idle publication, WITHOUT pending
+        // removal. Booting must survive until the inherited owner decides.
+        publisher.publish_forward()?;
+        transfer(RestartTransferCheckpoint::BeforeShared, Some(&idle))?;
+        publisher.require_complete_selection()?;
+        // Use the exact same open native root descriptor as ordinary
+        // restart handoff; never close/reopen it for the shared lease.
+        idle.lock_shared()
+            .map_err(|error| InstallError::io(layout.root(), error))?;
+        transfer(RestartTransferCheckpoint::Shared, Some(&idle))?;
+        publisher.require_complete_selection()?;
+        drop(publisher);
+        Ok((transaction, idle, executable))
     }
 }
 
@@ -251,6 +416,14 @@ where
     }
 
     fn finish_forward(&mut self) -> Result<bool, InstallError> {
+        self.publish_forward()?;
+        self.remove_completed_pending()?;
+        Ok(true)
+    }
+
+    // The same descriptor-bound forward publisher serves idle completion
+    // and prepared native restart. Only idle completion may remove Pending.
+    fn publish_forward(&mut self) -> Result<(), InstallError> {
         if self.current_is_candidate() {
             // Retiring with mixed launchers or an already-restored standby
             // is not a completed forward operation. Never rewrite from it.
@@ -284,8 +457,7 @@ where
             }
             self.require_complete_selection()?;
         }
-        self.remove_completed_pending()?;
-        Ok(true)
+        Ok(())
     }
 
     fn restore_previous(&mut self) -> Result<(), InstallError> {
@@ -330,14 +502,17 @@ where
         self.restore_previous()
     }
 
-    fn fail_forward(&mut self, error: InstallError) -> Result<bool, InstallError> {
+    fn fail_forward(&mut self, error: InstallError) -> Result<(), InstallError> {
         if let Err(restore_error) = self.restore_forward_failure() {
-            if self.known_failure {
-                // Just as the ordinary publisher, a known restoration
+            if self.known_failure && self.pending.phase != Phase::Booting {
+                // Just as the ordinary idle publisher, a known restoration
                 // write failure records the actual failure. A separate
                 // later Failed recovery can resume this exact prior cut.
                 self.record_failed(&restore_error, false)?;
             }
+            // A live Booting rollback is not established if restoration
+            // itself failed. Retain that exact Booting cut and the actual
+            // error for its existing interrupted-restart recovery owner.
             return Err(restore_error);
         }
         self.record_failed(&error, true)?;
@@ -355,20 +530,24 @@ where
         }
         let mut failed = self.pending.clone();
         failed.fail(error);
+        self.write_phase_exact(failed)
+    }
+
+    fn write_phase_exact(&mut self, pending: Pending) -> Result<(), InstallError> {
         let pending_path = self.layout.root().join(PENDING);
         (self.interrupt)(PublicationCheckpoint::BeforePhaseWrite, &pending_path)?;
         self.read.reobserve(self.layout)?;
         let interrupt = std::cell::RefCell::new(&mut self.interrupt);
         let after = self.read.write_pending_exact(
             self.layout,
-            &failed,
+            &pending,
             |temporary| {
                 (*interrupt.borrow_mut())(PublicationCheckpoint::BeforePhaseRename, temporary)
             },
             || (*interrupt.borrow_mut())(PublicationCheckpoint::AfterPhaseRename, &pending_path),
         )?;
         self.read = after;
-        self.pending = failed;
+        self.pending = pending;
         Ok(())
     }
 

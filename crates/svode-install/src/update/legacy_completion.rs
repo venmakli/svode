@@ -13,7 +13,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod historical_ordinary;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(in crate::update) use historical_ordinary::{PublicationCheckpoint, ReservationCheckpoint};
+pub(in crate::update) use historical_ordinary::{
+    PublicationCheckpoint, ReservationCheckpoint, RestartTransferCheckpoint,
+};
 
 /// The only transient allowance is a borrowed actual writer-created leaf.
 /// Ordinary callers never supply one.
