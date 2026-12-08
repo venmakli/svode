@@ -67,6 +67,13 @@ fn prehost_ingress_actual_native_account_checks_alternate_home() {
         assert_eq!(home, PathBuf::from(expected));
         let ambient = Layout::user().unwrap();
         assert_ne!(ambient.root(), home.join(".svode"));
+        assert_eq!(
+            fs::symlink_metadata(ambient.root().parent().unwrap())
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o700
+        );
         let native = guard_ingress_layouts(&home, None);
         eprintln!(
             "actual effective-account baseline: {:?}",
@@ -101,6 +108,9 @@ fn prehost_ingress_actual_native_account_checks_alternate_home() {
 
     let home = crate::effective_home().unwrap();
     let temp = tempfile::tempdir().unwrap();
+    // A legacy pending fixture requires a non-shared containing directory,
+    // regardless of the current user's umask. Only the alternate HOME is set.
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
