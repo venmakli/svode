@@ -16,6 +16,8 @@ use crate::channel::{RequestAddress, ResolvedAddress};
 use crate::error::AppError;
 use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, ProtectedSessionError};
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
@@ -28,6 +30,8 @@ pub mod local_automation;
 
 pub const STATUS_OPERATION: &str = "runtime_lifecycle_status";
 pub const STOP_OPERATION: &str = "runtime_lifecycle_stop";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const LOCAL_MCP_WORK_OPERATION: &str = "local_mcp_request";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +164,10 @@ struct State {
 struct WorkEntry {
     work: Work,
     protection: Option<RetainedRoutineWork>,
+    // One actual ordinary Operation, with a private source hold. In
+    // particular an unregistered target is never serialized as an address.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    local_mcp: Option<Arc<PreparedLocalMcpRequest>>,
 }
 
 impl WorkEntry {
@@ -167,7 +175,28 @@ impl WorkEntry {
         Self {
             work,
             protection: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_mcp: None,
         }
+    }
+
+    fn protects_retirement(&self, path: &Path) -> bool {
+        if self
+            .protection
+            .as_ref()
+            .is_some_and(|protection| protection.protects_retirement(path))
+        {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .local_mcp
+            .as_ref()
+            .is_some_and(|request| request.protects_retirement(path))
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -231,6 +260,14 @@ impl State {
         self.check_admission(project)?;
         self.next_work_id += 1;
         Ok(self.next_work_id)
+    }
+
+    fn record_work(&mut self, id: u64, project: Option<ProjectAddress>, entry: WorkEntry) {
+        self.work_revision += 1;
+        if let Some(project) = project {
+            self.work_projects.insert(id, project);
+        }
+        self.work.insert(id, entry);
     }
 
     fn has_pending_work(&self) -> bool {
@@ -441,15 +478,103 @@ impl Lifecycle {
             ));
         }
         let id = state.admit(project.as_ref())?;
-        state.work_revision += 1;
-        if let Some(project) = project {
-            state.work_projects.insert(id, project);
-        }
-        state.work.insert(id, WorkEntry::ordinary(work));
+        state.record_work(id, project, WorkEntry::ordinary(work));
         Ok(WorkLease {
             owner: self.clone(),
             id,
         })
+    }
+
+    /// Private typed admission from the exact current protected short
+    /// entry. The map and owner-root lifecycle gate are already held; the
+    /// live startup/physical/source check is repeated under this same
+    /// Lifecycle lock, where Stop and retirement compete with admission.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn admit_local_mcp_work(
+        &self,
+        admission: &LocalMcpAdmission<'_>,
+    ) -> Result<WorkLease, ProtectedSessionError> {
+        let fenced = || {
+            ProtectedSessionError::Work(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            ))
+        };
+        let mut state = self.0.state.lock().unwrap();
+        let startup = self
+            .0
+            .startup
+            .as_ref()
+            .filter(|gate| admission.matches_gate(gate))
+            .ok_or_else(fenced)?;
+        let project = admission.recheck()?;
+        let request = admission.request();
+        let work = Work::Operation {
+            operation: LOCAL_MCP_WORK_OPERATION.into(),
+            // The unregistered case is solely a redacted status projection,
+            // not an address accepted by generic Host admission.
+            address: project.as_ref().map_or(RequestAddress::Host, |project| {
+                RequestAddress::Project {
+                    project: project.clone(),
+                }
+            }),
+        };
+        if project.is_some() && !startup.allows_work(&work, project.as_ref()) {
+            return Err(fenced());
+        }
+        if state
+            .retiring
+            .values()
+            .any(|path| request.protects_retirement(path))
+        {
+            return Err(ProtectedSessionError::Work(RuntimeError::AddressDenied));
+        }
+        let id = state
+            .admit(project.as_ref())
+            .map_err(ProtectedSessionError::Work)?;
+        state.record_work(
+            id,
+            project,
+            WorkEntry {
+                work,
+                protection: None,
+                local_mcp: Some(request.clone()),
+            },
+        );
+        Ok(WorkLease {
+            owner: self.clone(),
+            id,
+        })
+    }
+
+    /// Observe this exact held ordinary Work, not a new admission and not
+    /// an outcome. Confirmation of Stop leaves its actual task responsible
+    /// for releasing it; a matching public operation/ID is insufficient.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_local_mcp_work(
+        &self,
+        lease: &WorkLease,
+        request: &Arc<PreparedLocalMcpRequest>,
+    ) -> bool {
+        if !Arc::ptr_eq(&self.0, &lease.owner.0) {
+            return false;
+        }
+        let Ok(project) = request.claim().registered_address() else {
+            return false;
+        };
+        let state = self.0.state.lock().unwrap();
+        state.work_projects.get(&lease.id) == project.as_ref()
+            && state.work.get(&lease.id).is_some_and(|entry| {
+                entry.protection.is_none()
+                    && entry.local_mcp.as_ref().is_some_and(|actual| Arc::ptr_eq(actual, request))
+                    && matches!(&entry.work,
+                        Work::Operation { operation, address } if operation == LOCAL_MCP_WORK_OPERATION &&
+                            match (address, &project) {
+                                (RequestAddress::Host, None) => true,
+                                (RequestAddress::Project { project: actual }, Some(expected)) => actual == expected,
+                                _ => false,
+                            })
+            })
     }
 
     /// Observe an existing accepted work lease; do not derive a claim
@@ -812,7 +937,7 @@ impl Lifecycle {
             .work
             .iter()
             .filter(|(id, entry)| {
-                entry.protection.as_ref().is_some_and(|protection| protection.protects_retirement(&physical_path))
+                entry.protects_retirement(&physical_path)
                     || state
                     .work_projects
                     .get(id)
@@ -1254,28 +1379,35 @@ pub struct WorkLease {
 
 impl Drop for WorkLease {
     fn drop(&mut self) {
-        let mut state = self.owner.0.state.lock().unwrap();
-        if state.maintenance.remove(&self.id).is_some() {
-            return;
-        }
-        if state.observations.remove(&self.id).is_some() {
-            if state.observations.is_empty() {
-                self.owner.0.observations_drained.send_replace(true);
+        let removed = {
+            let mut state = self.owner.0.state.lock().unwrap();
+            if state.maintenance.remove(&self.id).is_some() {
+                return;
             }
-            return;
-        }
-        if let Some(protection) = state
-            .work
-            .get_mut(&self.id)
-            .and_then(|entry| entry.protection.as_mut())
-        {
-            protection.actionable = false;
-            return;
-        }
-        if state.work.remove(&self.id).is_some() {
-            state.work_projects.remove(&self.id);
-            state.work_revision += 1;
-        }
+            if state.observations.remove(&self.id).is_some() {
+                if state.observations.is_empty() {
+                    self.owner.0.observations_drained.send_replace(true);
+                }
+                return;
+            }
+            if let Some(protection) = state
+                .work
+                .get_mut(&self.id)
+                .and_then(|entry| entry.protection.as_mut())
+            {
+                protection.actionable = false;
+                return;
+            }
+            let removed = state.work.remove(&self.id);
+            if removed.is_some() {
+                state.work_projects.remove(&self.id);
+                state.work_revision += 1;
+            }
+            removed
+        };
+        // In particular the protected local request's session/physical
+        // hold may release a closing entry; never drop it under State.
+        drop(removed);
     }
 }
 

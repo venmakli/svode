@@ -655,3 +655,63 @@ async fn protected_short_native_actual_server_placement_uses_same_host_services_
     assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
     f.assert_unopened(outside).await;
 }
+
+#[tokio::test]
+async fn local_mcp_work_native_actual_server_placement_admits_one_private_operation_without_effect()
+{
+    use svode_runtime::mcp::context::{CallerPaths, resolve_context};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().prior,
+        Some(vec![])
+    );
+    let outside = &f.replacement;
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    let target = resolve_context(
+        Some(&f.config),
+        CallerPaths {
+            project_path: Some(outside),
+            caller_cwd: None,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let claim = f
+        .placement
+        .projects()
+        .prepare_local_mcp_claim(&target)
+        .await
+        .unwrap();
+    let prepared = f.placement.prepare_local_mcp_request(claim).await.unwrap();
+    let admitted = f.placement.admit_local_mcp_request(prepared).await.unwrap();
+    assert_eq!(f.lifecycle.status(), f.placement.0.lifecycle.status());
+    let work = f.lifecycle.status().work;
+    assert_eq!(work.len(), 1);
+    assert!(
+        matches!(&work[0].work, Work::Operation { operation, address: RequestAddress::Host } if operation == "local_mcp_request")
+    );
+    assert!(
+        !serde_json::to_string(&work)
+            .unwrap()
+            .contains(outside.to_str().unwrap())
+    );
+    assert!(f.lifecycle.admit(work[0].work.clone()).is_err());
+    assert!(f.lifecycle.has_pending_work());
+    assert!(!f.lifecycle.stop_if_idle());
+    f.placement
+        .projects()
+        .recheck_admitted_local_mcp_request(&f.lifecycle, &admitted)
+        .await
+        .unwrap();
+    assert!(!f.placement.serves(outside));
+    assert!(!outside.join(".svode/index.db").exists());
+    assert!(!database_path(outside).exists());
+    drop(admitted);
+    assert!(f.lifecycle.status().work.is_empty());
+    f.placement.projects().sessions().close(outside).await;
+    assert!(f.listener.owner().project_owner(outside).unwrap().is_none());
+    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    f.assert_unopened(outside).await;
+}

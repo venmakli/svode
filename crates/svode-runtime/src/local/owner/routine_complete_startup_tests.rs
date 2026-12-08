@@ -1083,3 +1083,145 @@ async fn protected_short_native_registered_open_and_retire_drain_exact_short_or_
     assert!(!startup.runtime.index().is_project_open(&root).await);
     assert!(startup.lifecycle.status().work.is_empty());
 }
+
+#[tokio::test]
+async fn local_mcp_work_native_registered_alias_and_distinct_nested_source_share_existing_retirement_fence()
+ {
+    use crate::channel::RequestAddress;
+    use crate::error::AppError;
+    use crate::mcp::context::{CallerPaths, resolve_context};
+    use svode_core::{
+        actors::resolver::ActorCatalogState, git::state::GitRuntime,
+        page::nonce::WriteNonceRegistry, runtime::session::SharedProjectSessionServices,
+    };
+
+    let f = Fixture::new().await;
+    let root = f.project.clone();
+    let child = root.join("child");
+    let nested = root.join("distinct");
+    fs::create_dir_all(nested.join(".svode")).unwrap();
+    fs::write(nested.join(".svode/config.json"), r#"{"name":"Distinct"}"#).unwrap();
+    let id = f.project_id.clone();
+    let startup = GlobalFixture::restart(f).await;
+    assert_eq!(
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no markers"))
+            .await
+            .unwrap()
+            .state,
+        StartupRecoveryState::Clean
+    );
+    let services = SharedProjectSessionServices {
+        git: Arc::new(GitRuntime::without_cli()),
+        access: Arc::new(RepositoryAccessState::new()),
+        nonces: Arc::new(WriteNonceRegistry::new()),
+        actors: Arc::new(ActorCatalogState::new()),
+        access_store: startup.host.config_dir().join("repository-access.json"),
+    };
+    let address = startup.host.local_project_address(id.clone());
+    for (target_root, registered) in [(&child, true), (&nested, false)] {
+        let target = resolve_context(
+            Some(startup.host.config_dir()),
+            CallerPaths {
+                project_path: Some(target_root),
+                caller_cwd: None,
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap();
+        let prepare = || async {
+            let claim = startup
+                .runtime
+                .prepare_local_mcp_claim(&target)
+                .await
+                .unwrap();
+            startup
+                .runtime
+                .prepare_local_mcp_request(claim, services.clone())
+                .await
+                .unwrap()
+        };
+        let prepared = prepare().await;
+        let retiring = startup
+            .lifecycle
+            .begin_project_retirement(address.clone(), &root)
+            .unwrap();
+        assert!(
+            startup
+                .runtime
+                .admit_local_mcp_request(&startup.lifecycle, prepared, services.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(startup.lifecycle.status().work.len(), 1); // only existing retirement
+        drop(retiring);
+        let admitted = startup
+            .runtime
+            .admit_local_mcp_request(&startup.lifecycle, prepare().await, services.clone())
+            .await
+            .unwrap();
+        let visible = startup.lifecycle.status().work;
+        assert_eq!(visible.len(), 1);
+        let Work::Operation {
+            operation,
+            address: actual,
+        } = &visible[0].work
+        else {
+            panic!("ordinary Operation")
+        };
+        assert_eq!(operation, "local_mcp_request");
+        if registered {
+            assert_eq!(
+                actual,
+                &RequestAddress::Project {
+                    project: address.clone()
+                }
+            );
+            assert_eq!(admitted.owner_project(), root);
+            assert!(startup.owner.project_owner(&child).unwrap().is_none());
+        } else {
+            assert_eq!(actual, &RequestAddress::Host);
+            assert_eq!(admitted.owner_project(), target_root);
+            assert!(
+                !serde_json::to_string(&visible)
+                    .unwrap()
+                    .contains(target_root.to_str().unwrap())
+            );
+        }
+        assert_eq!(
+            admitted.target().project_path,
+            svode_core::system_path::user_facing_path(target_root)
+        );
+        startup
+            .runtime
+            .recheck_admitted_local_mcp_request(&startup.lifecycle, &admitted)
+            .await
+            .unwrap();
+        let Err(AppError::ProjectLiveWork { work }) = startup
+            .lifecycle
+            .begin_project_retirement(address.clone(), &root)
+        else {
+            panic!("the same accepted physical Work must fence retirement")
+        };
+        assert_eq!(work, visible);
+        drop(admitted);
+        assert!(startup.lifecycle.status().work.is_empty());
+        let owner_root = if registered { &root } else { &nested };
+        startup.runtime.sessions().close(owner_root).await;
+        if !registered {
+            assert!(startup.owner.project_owner(&nested).unwrap().is_none());
+        }
+        drop(
+            startup
+                .lifecycle
+                .begin_project_retirement(address.clone(), &root)
+                .unwrap(),
+        );
+    }
+    assert!(startup.runtime.owns_project(&root));
+    assert!(!database_path(&nested).exists());
+    assert!(!nested.join(".svode/index.db").exists());
+    startup.assert_no_ordinary_open().await;
+}

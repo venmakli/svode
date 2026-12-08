@@ -166,6 +166,28 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Prepared in-process admission to this same placement's ordinary
+    /// Lifecycle Work. No actual Agent route or tool dispatch exists yet.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "prepared current source/Agent dispatch follows later"
+        )
+    )]
+    pub(super) async fn admit_local_mcp_request(
+        &self,
+        request: svode_runtime::project_sessions::PreparedLocalMcpRequest,
+    ) -> Result<
+        svode_runtime::project_sessions::AdmittedLocalMcpRequest,
+        svode_runtime::project_sessions::ProtectedSessionError,
+    > {
+        self.projects()
+            .admit_local_mcp_request(&self.0.lifecycle, request, self.short_session_services())
+            .await
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn short_session_services(&self) -> svode_core::runtime::session::SharedProjectSessionServices {
         svode_core::runtime::session::SharedProjectSessionServices {

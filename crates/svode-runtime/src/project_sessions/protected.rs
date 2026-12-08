@@ -7,9 +7,12 @@ use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::session::SharedProjectSessionServices;
 use tokio::sync::watch;
 
+use crate::RuntimeError;
+use crate::identity::ProjectAddress;
+use crate::lifecycle::{Lifecycle, WorkLease};
 use crate::local::RoutineDiscoveryError;
 use crate::mcp::context::ActiveProjectContext;
-use crate::project_runtime::{PreparedLocalMcpClaim, ProjectRuntime};
+use crate::project_runtime::{PreparedLocalMcpClaim, ProjectRuntime, StartupGate};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectedSessionError {
@@ -17,6 +20,8 @@ pub enum ProtectedSessionError {
     Source(#[from] RoutineDiscoveryError),
     #[error("The exact protected short-session owner is unavailable")]
     Unavailable,
+    #[error("The local MCP operation was not admitted: {0:?}")]
+    Work(RuntimeError),
 }
 
 pub(super) struct ProtectedEntry {
@@ -55,6 +60,18 @@ impl PreparedLocalMcpRequest {
         self.claim.owner_project()
     }
 
+    pub(crate) fn claim(&self) -> &PreparedLocalMcpClaim {
+        &self.claim
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        self.lease().entry.protected_closing()
+    }
+
+    pub(crate) fn protects_retirement(&self, path: &Path) -> bool {
+        self.claim.protects_retirement(path)
+    }
+
     pub fn uses_served_index(&self) -> bool {
         self.lease().entry.session.is_none()
     }
@@ -82,6 +99,99 @@ impl PreparedLocalMcpRequest {
             .as_ref()
             .is_none_or(|session| session.shares_services(runtime.routines(), services))
     }
+}
+
+/// Opaque custody of one admitted ordinary operation. Move this exact
+/// value into the actual accepted task, never retain only its reply waiter.
+/// The WorkEntry also retains the same request; neither is a second lease.
+pub struct AdmittedLocalMcpRequest {
+    request: Arc<PreparedLocalMcpRequest>,
+    work: WorkLease,
+}
+
+impl AdmittedLocalMcpRequest {
+    pub fn target(&self) -> &ActiveProjectContext {
+        self.request.target()
+    }
+
+    pub fn owner_project(&self) -> &Path {
+        self.request.owner_project()
+    }
+
+    pub(crate) fn prepared(&self) -> &PreparedLocalMcpRequest {
+        &self.request
+    }
+
+    pub(crate) fn matches_work(&self, lifecycle: &Lifecycle) -> bool {
+        lifecycle.matches_local_mcp_work(&self.work, &self.request)
+    }
+}
+
+/// Lifetime-bound evidence of the actual protected map entry. Only this
+/// owner constructs it under the map lock; Lifecycle cannot admit a bare
+/// path/flag/Host address as local MCP Work.
+pub(crate) struct LocalMcpAdmission<'a> {
+    runtime: &'a ProjectRuntime,
+    sessions: &'a HashMap<PathBuf, Arc<Entry>>,
+    request: &'a Arc<PreparedLocalMcpRequest>,
+    services: &'a SharedProjectSessionServices,
+    served: bool,
+}
+
+impl LocalMcpAdmission<'_> {
+    pub(crate) fn matches_gate(&self, gate: &Arc<StartupGate>) -> bool {
+        self.runtime.is_exact_startup_gate(gate)
+    }
+
+    pub(crate) fn request(&self) -> &Arc<PreparedLocalMcpRequest> {
+        self.request
+    }
+
+    pub(crate) fn recheck(&self) -> Result<Option<ProjectAddress>, ProtectedSessionError> {
+        // Admission uniquely requires a non-closing generation. A live
+        // already admitted task may still finish while close drains it.
+        if self.request.closing() {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        recheck_selected_entry(
+            self.runtime,
+            self.sessions,
+            self.request,
+            self.served,
+            self.services,
+        )?;
+        let project = self.request.claim.registered_address()?;
+        if project.is_none() != self.request.claim.is_ephemeral() {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        Ok(project)
+    }
+}
+
+fn recheck_selected_entry(
+    runtime: &ProjectRuntime,
+    sessions: &HashMap<PathBuf, Arc<Entry>>,
+    request: &PreparedLocalMcpRequest,
+    served: bool,
+    services: &SharedProjectSessionServices,
+) -> Result<(), ProtectedSessionError> {
+    let entry = &request.lease().entry;
+    let protected = entry
+        .protected
+        .as_ref()
+        .ok_or(ProtectedSessionError::Unavailable)?;
+    if !sessions
+        .get(request.owner_project())
+        .is_some_and(|current| Arc::ptr_eq(current, entry))
+        || served != request.uses_served_index()
+        || !protected.claim.same_owner_generation(&request.claim)
+        || !request.shares_services(runtime, services)
+    {
+        return Err(ProtectedSessionError::Unavailable);
+    }
+    runtime.recheck_local_mcp_claim(&request.claim)?;
+    runtime.recheck_local_mcp_claim(&protected.claim)?;
+    Ok(())
 }
 
 impl ProjectSessions {
@@ -162,6 +272,34 @@ impl ProjectSessions {
         Ok(request)
     }
 
+    /// The lifecycle gate is already held by the owner root. Keep the
+    /// same entry non-closing through the synchronous Lifecycle admission,
+    /// with no state lock held across an await.
+    pub(crate) async fn admit_protected(
+        &self,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        request: PreparedLocalMcpRequest,
+        services: SharedProjectSessionServices,
+        served: bool,
+    ) -> Result<AdmittedLocalMcpRequest, ProtectedSessionError> {
+        if !self.is_protected() || !Arc::ptr_eq(&self.inner, &runtime.sessions().inner) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        let request = Arc::new(request);
+        let sessions = self.inner.sessions.lock().await;
+        let admission = LocalMcpAdmission {
+            runtime,
+            sessions: &sessions,
+            request: &request,
+            services: &services,
+            served,
+        };
+        let work = lifecycle.admit_local_mcp_work(&admission)?;
+        drop(sessions);
+        Ok(AdmittedLocalMcpRequest { request, work })
+    }
+
     pub(crate) async fn recheck_protected(
         &self,
         runtime: &ProjectRuntime,
@@ -172,25 +310,15 @@ impl ProjectSessions {
             return Err(ProtectedSessionError::Unavailable);
         }
         let sessions = self.inner.sessions.lock().await;
-        let entry = &request.lease().entry;
-        let protected = entry
+        let protected = request
+            .lease()
+            .entry
             .protected
             .as_ref()
             .ok_or(ProtectedSessionError::Unavailable)?;
-        if !sessions
-            .get(request.owner_project())
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
-            || served != request.uses_served_index()
-            || !protected.claim.same_owner_generation(&request.claim)
-            || !request.shares_services(runtime, &protected.services)
-        {
-            return Err(ProtectedSessionError::Unavailable);
-        }
         // A retained request can finish even after close was requested;
         // the exact map generation stays held until its actual end.
-        runtime.recheck_local_mcp_claim(&request.claim)?;
-        runtime.recheck_local_mcp_claim(&protected.claim)?;
-        Ok(())
+        recheck_selected_entry(runtime, &sessions, request, served, &protected.services)
     }
 }
 

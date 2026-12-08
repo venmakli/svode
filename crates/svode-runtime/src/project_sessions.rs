@@ -34,7 +34,9 @@ use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod protected;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use protected::{PreparedLocalMcpRequest, ProtectedSessionError};
+pub(crate) use protected::LocalMcpAdmission;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use protected::{AdmittedLocalMcpRequest, PreparedLocalMcpRequest, ProtectedSessionError};
 
 /// Period without requests after which a session is closed. Not a public
 /// contract.

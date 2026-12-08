@@ -332,3 +332,283 @@ async fn protected_short_native_foreign_and_retarget_never_rebind_cached_entry()
     assert!(f.owner.project_owner(&f.root).unwrap().is_none());
     f.assert_no_effects().await;
 }
+
+#[tokio::test]
+async fn local_mcp_work_native_unregistered_exact_task_outlives_waiter_and_confirmed_stop() {
+    use crate::channel::RequestAddress;
+    use crate::lifecycle::Work;
+
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let prepared = f.request(&f.root, None).await;
+    let entry = Arc::downgrade(&prepared.lease().entry);
+    let before = f.lifecycle.status().confirmation;
+    let admitted = f
+        .runtime
+        .admit_local_mcp_request(&f.lifecycle, prepared, f.services.clone())
+        .await
+        .unwrap();
+    assert!(entry.ptr_eq(&Arc::downgrade(&admitted.prepared().lease().entry)));
+    assert_eq!(admitted.owner_project(), f.root);
+    assert!(admitted.matches_work(&f.lifecycle));
+    f.runtime
+        .recheck_admitted_local_mcp_request(&f.lifecycle, &admitted)
+        .await
+        .unwrap();
+    let visible = f.lifecycle.status();
+    assert_eq!(visible.work.len(), 1);
+    assert!(
+        matches!(&visible.work[0].work, Work::Operation { operation, address: RequestAddress::Host } if operation == "local_mcp_request")
+    );
+    let encoded = serde_json::to_string(&visible).unwrap();
+    assert!(!encoded.contains(f.root.to_str().unwrap()));
+    assert!(!encoded.contains("projectId"));
+    // The redacted public operation is not a generic Host bypass.
+    assert!(f.lifecycle.admit(visible.work[0].work.clone()).is_err());
+    assert!(!f.lifecycle.stop_if_idle());
+    assert!(!f.lifecycle.stop_for_update(None));
+    assert!(!f.lifecycle.stop_for_update(Some(&before)));
+
+    // The actual task consumes the opaque admission. Losing the waiter
+    // cannot drop its original request or manufacture a completed outcome.
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, outcome) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _held = admitted;
+        started.send(()).unwrap();
+        outcome.await.unwrap();
+    });
+    ready.await.unwrap();
+    drop(task); // detach the waiter; the accepted task is still alive
+    assert_eq!(f.lifecycle.status().work, visible.work);
+    assert_eq!(
+        f.owner.project_owner(&f.root).unwrap(),
+        Some(f.owner.identity())
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            f.runtime.sessions().close_at(&f.root)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(f.lifecycle.status().work, visible.work);
+    assert!(
+        entry
+            .upgrade()
+            .is_some_and(|entry| entry.protected_closing())
+    );
+    // Ordinary confirmed Stop/Update semantics are unchanged. Confirmation
+    // closes new admission, but does not remove the actual task's Work.
+    assert!(f.lifecycle.stop_for_update(Some(&visible.confirmation)));
+    assert!(f.lifecycle.status().stopping);
+    assert_eq!(f.lifecycle.status().work, visible.work);
+    assert_eq!(
+        f.owner.project_owner(&f.root).unwrap(),
+        Some(f.owner.identity())
+    );
+
+    finish.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.lifecycle.status().work.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    assert!(!f.lifecycle.has_pending_work());
+    f.assert_no_effects().await;
+}
+
+#[tokio::test]
+async fn local_mcp_work_native_wrong_owner_services_registered_fence_and_stop_refuse() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let (_, foreign_lifecycle) =
+        ProjectRuntime::prepared_startup_recovery(f.host.clone(), f.owner.clone(), guarantees())
+            .unwrap();
+    let prepared = f.request(&f.root, None).await;
+    assert!(
+        f.runtime
+            .admit_local_mcp_request(&foreign_lifecycle, prepared, f.services.clone())
+            .await
+            .is_err()
+    );
+    assert!(foreign_lifecycle.status().work.is_empty());
+    assert!(f.lifecycle.status().work.is_empty());
+
+    let prepared = f.request(&f.root, None).await;
+    let mut foreign_services = f.services.clone();
+    foreign_services.nonces = Arc::new(WriteNonceRegistry::new());
+    assert!(
+        f.runtime
+            .admit_local_mcp_request(&f.lifecycle, prepared, foreign_services)
+            .await
+            .is_err()
+    );
+    let prepared = f.request(&f.root, None).await;
+    // A prepared cache/claim without admitted work is not ordinary Work.
+    assert!(f.lifecycle.stop_if_idle());
+    assert!(
+        f.runtime
+            .admit_local_mcp_request(&f.lifecycle, prepared, f.services.clone())
+            .await
+            .is_err()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    f.assert_no_effects().await;
+
+    // Registered request preparation is possible on a known inventory
+    // with no store, but actual Work uses the existing registered clean gate.
+    let registered = Fixture::new(IDLE_CLOSE, true).await;
+    let prepared = registered.request(&registered.root, None).await;
+    assert!(matches!(registered.runtime.admit_local_mcp_request(
+        &registered.lifecycle, prepared, registered.services.clone()
+    ).await, Err(ProtectedSessionError::Work(RuntimeError::Operation { code, .. })) if code == "routine_startup_recovery_fenced"));
+    assert!(registered.lifecycle.status().work.is_empty());
+    assert!(
+        registered
+            .runtime
+            .sessions()
+            .close_at(&registered.root)
+            .await
+    );
+    assert_eq!(
+        registered.owner.project_owner(&registered.root).unwrap(),
+        Some(registered.owner.identity())
+    );
+    registered.assert_no_effects().await;
+}
+
+#[tokio::test]
+async fn local_mcp_work_native_closing_request_cannot_become_admitted_work() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let prepared = f.request(&f.root, None).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            f.runtime.sessions().close_at(&f.root)
+        )
+        .await
+        .is_err()
+    );
+    assert!(prepared.closing());
+    assert!(
+        f.runtime
+            .admit_local_mcp_request(&f.lifecycle, prepared, f.services.clone())
+            .await
+            .is_err()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    f.assert_no_effects().await;
+}
+
+#[tokio::test]
+async fn local_mcp_work_native_map_wait_rechecks_original_source_and_anchor() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    for mode in ["retarget", "anchor"] {
+        let f = Fixture::new(IDLE_CLOSE, false).await;
+        let prepared = f.request(&f.root, None).await;
+        let map = f.runtime.sessions().inner.sessions.lock().await;
+        let mut admission = Box::pin(f.runtime.admit_local_mcp_request(
+            &f.lifecycle,
+            prepared,
+            f.services.clone(),
+        ));
+        poll_fn(|cx| {
+            assert!(admission.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let parked = f.root.with_file_name("parked");
+        if mode == "retarget" {
+            std::fs::rename(&f.root, &parked).unwrap();
+            std::fs::create_dir_all(f.root.join(".svode")).unwrap();
+            std::fs::write(
+                f.root.join(".svode/config.json"),
+                r#"{"name":"Replacement"}"#,
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_file(f.host.config_dir().join("routine-discovery-integrity-v1"))
+                .unwrap();
+        }
+        drop(map);
+        assert!(admission.await.is_err());
+        assert!(f.lifecycle.status().work.is_empty());
+        assert!(f.runtime.sessions().close_at(&f.root).await);
+        if mode == "retarget" {
+            assert!(f.owner.project_owner(&parked).unwrap().is_none());
+        }
+        assert!(f.owner.project_owner(&f.root).unwrap().is_none());
+        f.assert_no_effects().await;
+    }
+}
+
+#[tokio::test]
+async fn local_mcp_work_native_retired_source_revokes_recheck_but_retains_actual_task_work() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let admitted = f
+        .runtime
+        .admit_local_mcp_request(
+            &f.lifecycle,
+            f.request(&f.root, None).await,
+            f.services.clone(),
+        )
+        .await
+        .unwrap();
+    let (_, foreign_lifecycle) =
+        ProjectRuntime::prepared_startup_recovery(f.host.clone(), f.owner.clone(), guarantees())
+            .unwrap();
+    assert!(
+        f.runtime
+            .recheck_admitted_local_mcp_request(&foreign_lifecycle, &admitted)
+            .await
+            .is_err()
+    );
+    let visible = f.lifecycle.status().work;
+    let parked = f.root.with_file_name("parked");
+    std::fs::rename(&f.root, &parked).unwrap();
+    std::fs::create_dir_all(f.root.join(".svode")).unwrap();
+    std::fs::write(
+        f.root.join(".svode/config.json"),
+        r#"{"name":"Replacement"}"#,
+    )
+    .unwrap();
+    assert!(
+        f.runtime
+            .recheck_admitted_local_mcp_request(&f.lifecycle, &admitted)
+            .await
+            .is_err()
+    );
+    // Revocation neither releases the original physical claim nor claims
+    // that the actual ordinary task has returned a successful outcome.
+    assert_eq!(f.lifecycle.status().work, visible);
+    assert!(f.lifecycle.has_pending_work());
+    assert_eq!(
+        f.owner.project_owner(&parked).unwrap(),
+        Some(f.owner.identity())
+    );
+    assert!(f.owner.project_owner(&f.root).unwrap().is_none());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            f.runtime.sessions().close_at(&f.root)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(f.lifecycle.status().work, visible);
+    drop(admitted); // actual task end, not a readback or revoked proof
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    assert!(f.owner.project_owner(&parked).unwrap().is_none());
+    assert!(f.owner.project_owner(&f.root).unwrap().is_none());
+    f.assert_no_effects().await;
+}

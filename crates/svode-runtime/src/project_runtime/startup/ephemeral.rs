@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::mcp::context::ActiveProjectContext;
-use crate::project_sessions::{PreparedLocalMcpRequest, ProtectedSessionError};
+use crate::project_sessions::{
+    AdmittedLocalMcpRequest, PreparedLocalMcpRequest, ProtectedSessionError,
+};
 use svode_core::runtime::session::SharedProjectSessionServices;
 use svode_core::{page::resolve_space_target, system_path};
 
@@ -174,6 +176,36 @@ impl PreparedLocalMcpClaim {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
+    }
+
+    /// Derive a real saved address only from the original verified owner.
+    /// A lost host is not an unregistered source.
+    pub(crate) fn registered_address(
+        &self,
+    ) -> Result<Option<ProjectAddress>, RoutineDiscoveryError> {
+        let gate = self
+            .gate
+            .upgrade()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        Ok(self.snapshot.registered_owner().map(|owner| {
+            gate.host
+                .local_project_address(owner.registration.id.clone())
+        }))
+    }
+
+    /// Retirement observes the original physical source, including its
+    /// relevant ready Spaces, rather than the redacted public Work target.
+    pub(crate) fn protects_retirement(&self, path: &Path) -> bool {
+        let physical = LocalOwner::physical_directory_key(path).ok();
+        let mut sources = self.snapshot.candidate.sources.iter().chain(
+            self.snapshot
+                .registered_owner()
+                .into_iter()
+                .flat_map(|owner| &owner.tree.sources),
+        );
+        sources.any(|source| {
+            source.path.starts_with(path) || physical.as_ref() == Some(&source.physical)
+        })
     }
 
     /// Distinct addressed targets may share one exact physical owner and
@@ -506,6 +538,51 @@ impl ProjectRuntime {
 }
 
 impl ProjectRuntime {
+    pub(crate) fn is_exact_startup_gate(&self, gate: &Arc<StartupGate>) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(|actual| Arc::ptr_eq(actual, gate))
+    }
+
+    /// Consume the exact original prepared request in the actual accepting
+    /// placement. No project, index, store or tool operation is performed.
+    pub async fn admit_local_mcp_request(
+        &self,
+        lifecycle: &Lifecycle,
+        request: PreparedLocalMcpRequest,
+        services: SharedProjectSessionServices,
+    ) -> Result<AdmittedLocalMcpRequest, ProtectedSessionError> {
+        if request.closing() || !request.shares_services(self, &services) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        self.recheck_local_mcp_request(&request).await?;
+        let _lifecycle = self
+            .lifecycle_gate(request.owner_project())
+            .lock_owned()
+            .await;
+        let served = self.prepared_mcp_served_owner(request.claim()).await?;
+        self.sessions
+            .admit_protected(self, lifecycle, request, services, served)
+            .await
+    }
+
+    /// Exact retained Work/request observation, not a new operation permit.
+    /// A confirmed ordinary Stop does not fabricate a completed task.
+    pub async fn recheck_admitted_local_mcp_request(
+        &self,
+        lifecycle: &Lifecycle,
+        request: &AdmittedLocalMcpRequest,
+    ) -> Result<(), ProtectedSessionError> {
+        if !request.matches_work(lifecycle) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        self.recheck_local_mcp_request(request.prepared()).await?;
+        if !request.matches_work(lifecycle) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Prepared selection of the same short owner or existing served index,
     /// from an already verified local physical claim. No project/cache/pool
     /// is opened and the result is not an operation permit.
