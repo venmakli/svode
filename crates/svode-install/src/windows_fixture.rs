@@ -216,6 +216,7 @@ impl FixtureInstall {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         });
         self.write(&state)
     }
@@ -490,6 +491,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         install
             .write(&State {

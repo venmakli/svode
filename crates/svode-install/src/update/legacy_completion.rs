@@ -169,7 +169,13 @@ impl Layout {
                 }) {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
-                        let pending = ordinary.map(PendingJournal::ordinary).transpose()?;
+                        // Only an authorized historical receipt may classify
+                        // its reserved Booting origin; ordinary readers refuse it.
+                        let pending = match ordinary {
+                            Some(PendingJournal::Ordinary(pending)) => Some(pending),
+                            None => None,
+                            Some(PendingJournal::Legacy(_)) => return Err(unverified()),
+                        };
                         JournalClassification::PreparedHistorical(Box::new(
                             self.require_historical_completed_local(
                                 directory,
@@ -203,6 +209,11 @@ impl Layout {
                 // Include unselected/orphan staged runtime records, not
                 // merely the currently selected pointer.
                 self.require_no_legacy_evidence(directory)?;
+                if matches!(&ordinary, Some(PendingJournal::Ordinary(pending))
+                    if pending.historical_restart_origin.is_some())
+                {
+                    return Err(unverified());
+                }
                 JournalClassification::PendingOrOrdinary(ordinary)
             }
         };

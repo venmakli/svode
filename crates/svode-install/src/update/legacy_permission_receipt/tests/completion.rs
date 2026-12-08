@@ -1779,6 +1779,7 @@ fn historical_ordinary_read_desktop_pending_exact_native_phases() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     assert_prepared_ordinary(&fixture, &previous, Some(&standby), None);
     for phase in [
@@ -1863,6 +1864,7 @@ fn historical_ordinary_read_standalone_pending_selector_transition() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert_prepared_ordinary(&fixture, &previous, Some(&previous), Some(&pending));
@@ -1995,6 +1997,7 @@ fn historical_ordinary_read_exact_pre_record_and_complete_stage() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert!(classify_completed(&fixture).is_err()); // a named staging directory is not a published candidate
@@ -2017,6 +2020,7 @@ fn historical_ordinary_read_refuses_unknown_pending_lineage_and_receipt() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     assert_prepared_ordinary(&fixture, &previous, None, Some(&pending));
@@ -2198,6 +2202,7 @@ fn historical_desktop_author_creates_only_owned_immutable_candidate_with_live_ro
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     write_ordinary_fixture_pending(&fixture, &pending);
     let receipt = snapshot(&completed(&fixture));
@@ -2335,6 +2340,7 @@ fn historical_desktop_author_ordinary_pending_version_and_phase_rules() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     let lower = DesktopRuntime {
         version: "0.0.11",
@@ -2463,6 +2469,7 @@ fn historical_desktop_author_refuses_stale_actual_topology_even_if_fresh_read_va
                         phase: Phase::Waiting,
                         confirmation: None,
                         error: None,
+                        historical_restart_origin: None,
                     }),
                 )
                 .unwrap(),
@@ -2615,16 +2622,17 @@ fn pending_fixture(
         phase,
         confirmation: None,
         error: (phase == Phase::Failed).then(|| "previous restart failed".into()),
+        historical_restart_origin: None,
     };
     write_ordinary_fixture_pending(fixture, &pending);
     (previous, candidate, pending)
 }
 
 fn actual_ordinary_pending(fixture: &Bootstrap) -> Pending {
-    PendingJournal::decode(&fs::read(fixture.journal()).unwrap())
-        .unwrap()
-        .ordinary()
-        .unwrap()
+    match PendingJournal::decode(&fs::read(fixture.journal()).unwrap()).unwrap() {
+        PendingJournal::Ordinary(pending) => pending,
+        PendingJournal::Legacy(_) => panic!("expected ordinary journal shape"),
+    }
 }
 
 fn stage_historical_waiting(fixture: &Bootstrap, desktop: &DesktopRuntime<'_>) -> Pending {

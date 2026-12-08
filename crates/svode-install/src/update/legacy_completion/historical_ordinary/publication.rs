@@ -2,6 +2,7 @@
 //! native stable/journal writer. Live restart retains Booting; neither
 //! prepared path enables GC or serving.
 
+use super::inherited_origin::RestartOriginWriter;
 use super::*;
 use crate::layout::{StableLeafContents, StableLeafObserver, StableWriteFailure, StagedStableLeaf};
 
@@ -165,7 +166,7 @@ impl PreparedHistoricalRestart {
     pub(in crate::update) fn publish(
         &mut self,
         layout: &Layout,
-    ) -> Result<(File, File, PathBuf), InstallError> {
+    ) -> Result<(File, File, PathBuf, File), InstallError> {
         self.publish_with(layout, |_, _| Ok(()), |_, _| Ok(()))
     }
 
@@ -175,7 +176,7 @@ impl PreparedHistoricalRestart {
         layout: &Layout,
         transfer: impl FnMut(RestartTransferCheckpoint, Option<&File>) -> Result<(), InstallError>,
         publication: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
-    ) -> Result<(File, File, PathBuf), InstallError> {
+    ) -> Result<(File, File, PathBuf, File), InstallError> {
         self.publish_with(layout, transfer, publication)
     }
 
@@ -184,7 +185,7 @@ impl PreparedHistoricalRestart {
         layout: &Layout,
         mut transfer: impl FnMut(RestartTransferCheckpoint, Option<&File>) -> Result<(), InstallError>,
         publication: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
-    ) -> Result<(File, File, PathBuf), InstallError> {
+    ) -> Result<(File, File, PathBuf, File), InstallError> {
         // Refusal is sticky. Until the exact pre-release cut is verified,
         // keep both actual descriptors in the owner (no implicit close of
         // a live prior lease on a failed observation).
@@ -248,6 +249,8 @@ impl PreparedHistoricalRestart {
         };
         let mut booting = publisher.pending.clone();
         booting.phase = Phase::Booting;
+        let (origin_writer, origin) = RestartOriginWriter::prepare(&publisher.read, &booting)?;
+        booting.historical_restart_origin = Some(origin);
         publisher.write_phase_exact(booting)?;
         // The same prior validation, stable leaf writer, and exact
         // known-failure rollback as idle publication, WITHOUT pending
@@ -261,8 +264,10 @@ impl PreparedHistoricalRestart {
             .map_err(|error| InstallError::io(layout.root(), error))?;
         transfer(RestartTransferCheckpoint::Shared, Some(&idle))?;
         publisher.require_complete_selection()?;
+        let inherited = origin_writer.seal(&publisher.read)?;
+        publisher.read.reobserve(layout)?;
         drop(publisher);
-        Ok((transaction, idle, executable))
+        Ok((transaction, idle, executable, inherited))
     }
 }
 

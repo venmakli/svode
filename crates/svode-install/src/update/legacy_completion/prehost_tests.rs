@@ -187,6 +187,7 @@ fn prehost_ingress_absent_clean_ordinary_and_home_project_read_only() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     };
     ordinary_record(&ambient, &pending.candidate, None);
     let journal = ambient.root().join(PENDING);

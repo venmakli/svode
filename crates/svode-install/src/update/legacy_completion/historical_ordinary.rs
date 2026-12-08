@@ -9,6 +9,7 @@ use crate::ownership::{create_desktop_runtime, desktop_matches, desktop_record};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod inherited_origin;
 mod publication;
 mod reservation;
 #[cfg(test)]
@@ -656,6 +657,14 @@ impl Layout {
         };
         require_layout()?;
         let receipt = self.verify_legacy_historical_record(directory, transition)?;
+        if let Some(origin) = pending.and_then(|pending| pending.historical_restart_origin.as_ref())
+        {
+            // The reserved witness is historical Booting-only. Even its
+            // read-only recovery classification must belong to this root.
+            if origin.root != physical_directory(&directory.metadata().map_err(|_| unverified())?) {
+                return Err(unverified());
+            }
+        }
         let pending_cut = observe_ordinary_pending(root, directory, pending)?;
         let staged_cut = staged
             .map(|staged| observe_historical_stage(root, directory, staged))

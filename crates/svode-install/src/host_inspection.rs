@@ -254,6 +254,38 @@ pub(crate) struct Pending {
     pub confirmation: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_restart_origin: Option<HistoricalRestartOrigin>,
+}
+
+/// Exact nonsecret witness in a historical Booting journal. Merely reading
+/// this record cannot reconstruct its anonymous inherited capability.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoricalRestartOrigin {
+    pub pid: u32,
+    pub root_fd: i32,
+    pub root: crate::legacy_transition::PhysicalDirectory,
+    pub channel_fd: i32,
+    pub channel_device: u64,
+    pub channel_inode: u64,
+    pub digest: String,
+}
+
+impl HistoricalRestartOrigin {
+    fn validate(&self) -> Result<(), InstallError> {
+        if self.pid == 0
+            || self.root_fd < 3
+            || self.channel_fd < 3
+            || self.root_fd == self.channel_fd
+            || self.root.inode == 0
+            || self.channel_inode == 0
+        {
+            return Err(legacy_completion_unverified());
+        }
+        crate::legacy_transition::validate_digest(&self.digest)
+            .map_err(|_| legacy_completion_unverified())
+    }
 }
 
 /// The one pending installation record has two mutually exclusive forms.
@@ -295,17 +327,27 @@ impl PendingJournal {
             record.legacy_transition.validate()?;
             Ok(Self::Legacy(Box::new(record)))
         } else {
-            // Preserve ordinary readers' existing tolerance for extra
-            // metadata. Only the explicit legacy discriminator reserves
-            // that shape for the separate transition.
-            let pending = serde_json::from_slice(bytes).map_err(invalid)?;
+            // Preserve ordinary readers' tolerance for unrelated extra
+            // metadata, except the explicitly reserved historical origin.
+            let pending: Pending = serde_json::from_slice(bytes).map_err(invalid)?;
+            // A reserved historical field may never downgrade to absence
+            // (including an explicit null or a non-Booting record).
+            if value.get("historical_restart_origin").is_some() {
+                let origin = pending
+                    .historical_restart_origin
+                    .as_ref()
+                    .filter(|_| pending.phase == Phase::Booting)
+                    .ok_or_else(legacy_completion_unverified)?;
+                origin.validate()?;
+            }
             Ok(Self::Ordinary(pending))
         }
     }
 
     pub(crate) fn ordinary(self) -> Result<Pending, InstallError> {
         match self {
-            Self::Ordinary(pending) => Ok(pending),
+            Self::Ordinary(pending) if pending.historical_restart_origin.is_none() => Ok(pending),
+            Self::Ordinary(_) => Err(legacy_completion_unverified()),
             Self::Legacy(_) => Err(legacy_transition_pending()),
         }
     }
@@ -335,6 +377,7 @@ impl Pending {
     pub(crate) fn fail(&mut self, error: &InstallError) {
         self.phase = Phase::Failed;
         self.confirmation = None;
+        self.historical_restart_origin = None;
         self.error = Some(error.to_string());
     }
 

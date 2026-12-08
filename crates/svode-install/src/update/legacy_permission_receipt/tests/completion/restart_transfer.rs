@@ -9,6 +9,22 @@ fn isolated(name: &str) -> bool {
     child_at(module_path!(), name)
 }
 
+fn assert_booting_origin(fixture: &Bootstrap, expected: &Pending) -> Pending {
+    let actual = actual_ordinary_pending(fixture);
+    let mut plain = actual.clone();
+    let origin = plain
+        .historical_restart_origin
+        .take()
+        .expect("actual historical Booting origin");
+    assert!(plain == *expected);
+    assert_eq!(origin.pid, std::process::id());
+    assert_eq!(origin.root.inode, identity(fixture.layout.root()).inode);
+    assert_eq!(origin.root.device, identity(fixture.layout.root()).device);
+    assert!(origin.root_fd >= 3 && origin.channel_fd >= 3);
+    crate::legacy_transition::validate_digest(&origin.digest).unwrap();
+    actual
+}
+
 fn assert_exclusive(fixture: &Bootstrap) {
     let reader = File::open(fixture.layout.root()).unwrap();
     assert!(matches!(
@@ -96,7 +112,7 @@ fn historical_restart_transfer_native_parent_prior_and_same_ex_to_sh() {
         let expected_binary = candidate.server_binary();
         let mut acquired_fd = None;
         let mut stages = Vec::new();
-        let (transaction, lease, binary) = prepared
+        let (transaction, lease, binary, inherited) = prepared
             .publish_with_interruption(
                 &fixture.layout,
                 |at, descriptor| {
@@ -127,13 +143,13 @@ fn historical_restart_transfer_native_parent_prior_and_same_ex_to_sh() {
                         Transfer::BeforeShared => {
                             assert_eq!(descriptor.unwrap().as_raw_fd(), acquired_fd.unwrap());
                             assert_exclusive(&fixture);
-                            assert!(actual_ordinary_pending(&fixture) == pending);
+                            assert_booting_origin(&fixture, &pending);
                             assert_eq!(fixture.layout.active().unwrap().dir, candidate.dir);
                         }
                         Transfer::Shared => {
                             assert_eq!(descriptor.unwrap().as_raw_fd(), acquired_fd.unwrap());
                             assert_shared(&fixture);
-                            assert!(actual_ordinary_pending(&fixture) == pending);
+                            assert_booting_origin(&fixture, &pending);
                         }
                     }
                     Ok(())
@@ -148,11 +164,11 @@ fn historical_restart_transfer_native_parent_prior_and_same_ex_to_sh() {
                         Publish::AfterPhaseRename => {
                             // Booting is durable before any probe or
                             // launcher/selector publication.
-                            assert!(actual_ordinary_pending(&fixture) == pending);
+                            assert_booting_origin(&fixture, &pending);
                             assert!(!probe.exists());
                         }
                         Publish::BeforeStage | Publish::BeforeRename | Publish::AfterRename => {
-                            assert!(actual_ordinary_pending(&fixture) == pending);
+                            assert_booting_origin(&fixture, &pending);
                             assert_eq!(fs::read(&probe).unwrap(), b"x");
                         }
                         Publish::BeforeRemovePending | Publish::AfterRemovePending => {
@@ -201,7 +217,10 @@ fn historical_restart_transfer_native_parent_prior_and_same_ex_to_sh() {
             );
         }
         assert_eq!(fs::read(probe).unwrap(), b"x");
-        assert!(actual_ordinary_pending(&fixture) == pending);
+        pending = assert_booting_origin(&fixture, &pending);
+        let origin = pending.historical_restart_origin.as_ref().unwrap();
+        assert_eq!(origin.root_fd, lease.as_raw_fd());
+        assert_eq!(origin.channel_fd, inherited.as_raw_fd());
         assert_eq!(snapshot(&completed(&fixture)), stable_before.0);
         assert_eq!(runtime_fingerprints(&fixture), stable_before.5);
         assert_eq!(
@@ -223,6 +242,8 @@ fn historical_restart_transfer_native_parent_prior_and_same_ex_to_sh() {
         // the old one, continues to prevent any idle publisher.
         assert_shared(&fixture);
         drop(lease);
+        assert_shared(&fixture);
+        drop(inherited);
         assert!(fixture.layout.try_idle_installation().unwrap().is_some());
         drop(inherited_prior);
         assert_prepared_ordinary(
@@ -485,7 +506,7 @@ fn historical_restart_transfer_known_probe_and_native_write_failure_restore_fail
                 |at, _| {
                     assert_exclusive(&fixture);
                     if at == Publish::AfterPhaseRename && !booting {
-                        assert!(actual_ordinary_pending(&fixture) == pending);
+                        assert_booting_origin(&fixture, &pending);
                         assert!(!probe.exists());
                         booting = true;
                     }
@@ -566,7 +587,7 @@ fn historical_restart_transfer_unknown_phase_leaf_or_shared_ack_retains_exact_bo
                 .is_err()
         );
         assert!(faulted.get());
-        assert!(actual_ordinary_pending(&fixture) == pending);
+        pending = assert_booting_origin(&fixture, &pending);
         assert_eq!(snapshot(&completed(&fixture)), receipt);
         assert_eq!(runtime_fingerprints(&fixture), runtimes);
         let current = fixture.layout.active().unwrap();
@@ -590,4 +611,369 @@ fn historical_restart_transfer_unknown_phase_leaf_or_shared_ack_retains_exact_bo
         assert_eq!(runtime_fingerprints(&fixture), runtimes);
         assert_eq!(probe.exists(), boundary != "phase"); // no replay
     }
+}
+
+fn actual_origin_handoff(fixture: &Bootstrap) -> (Pending, File, File, PathBuf, File) {
+    let (mut pending, _) = publication_pending(fixture);
+    let mut prior = Some(native_prior_lease(fixture));
+    let mut prepared = fixture
+        .layout
+        .reserve_historical_restart(&mut prior, |_| true, || false)
+        .unwrap()
+        .unwrap();
+    assert!(prior.is_none());
+    let (transaction, root, binary, channel) = prepared.publish(&fixture.layout).unwrap();
+    pending.phase = Phase::Booting;
+    pending = assert_booting_origin(fixture, &pending);
+    let origin = pending.historical_restart_origin.as_ref().unwrap();
+    assert_eq!(origin.root_fd, root.as_raw_fd());
+    assert_eq!(origin.channel_fd, channel.as_raw_fd());
+    (pending, transaction, root, binary, channel)
+}
+
+fn assert_cloexec(file: &File) {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+}
+
+fn inherit_only(file: &File) {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+        0
+    );
+}
+
+#[test]
+fn historical_restart_origin_actual_same_pid_exec_retains_original_native_root() {
+    use std::os::unix::process::CommandExt;
+    const STAGE: &str = "SVODE_TEST_HISTORICAL_ORIGIN_EXEC_STAGE";
+    const ROOT: &str = "SVODE_TEST_HISTORICAL_ORIGIN_ROOT";
+    const CANDIDATE: &str = "SVODE_TEST_HISTORICAL_ORIGIN_CANDIDATE";
+    const DESCRIPTOR: &str = "SVODE_TEST_HISTORICAL_ORIGIN_DESCRIPTOR";
+    const PID: &str = "SVODE_TEST_HISTORICAL_ORIGIN_PID";
+    let name = format!(
+        "{}::historical_restart_origin_actual_same_pid_exec_retains_original_native_root",
+        module_path!().split_once("::").unwrap().1
+    );
+    match std::env::var(STAGE).as_deref() {
+        Ok("inherited") => {
+            let layout = Layout::at(PathBuf::from(std::env::var_os(ROOT).unwrap()));
+            let candidate = std::env::var(CANDIDATE).unwrap();
+            let fd: i32 = std::env::var(DESCRIPTOR).unwrap().parse().unwrap();
+            let pid: u32 = std::env::var(PID).unwrap().parse().unwrap();
+            assert_eq!(pid, std::process::id()); // real exec, not spawn
+            assert!(fd >= 3 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+            // The original root was CLOEXEC. Only the native right still
+            // queued in the inherited socket prevents idle acquisition.
+            assert!(layout.try_idle_installation().unwrap().is_none());
+            assert!(layout.try_installation_lock().unwrap().is_some());
+            // SAFETY: this exact disposable test exec inherited one owned
+            // descriptor, with no other File owner in the new process.
+            let channel = unsafe { File::from_raw_fd(fd) };
+            let origin = layout
+                .take_historical_restart_origin(&candidate, channel)
+                .unwrap();
+            assert_cloexec(origin.root());
+            assert_eq!(
+                origin.root().metadata().unwrap().ino(),
+                fs::metadata(layout.root()).unwrap().ino()
+            );
+            assert_eq!(
+                origin.candidate_binary(),
+                layout
+                    .runtime_dir(&candidate)
+                    .join("bin")
+                    .join(crate::SERVER_BINARY)
+            );
+            assert!(layout.try_idle_installation().unwrap().is_none());
+            assert!(layout.try_installation_lock().unwrap().is_none());
+            assert!(layout.guard_ordinary_pending().is_err()); // no activation
+            drop(origin);
+            assert!(layout.try_idle_installation().unwrap().is_some());
+            assert!(layout.try_installation_lock().unwrap().is_some());
+        }
+        Ok("publish") => {
+            // SAFETY: isolated subprocess, same convention as child_at.
+            unsafe { libc::umask(0o002) };
+            let fixture = historical_ordinary_fixture();
+            let (pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+            assert_cloexec(&transaction);
+            assert_cloexec(&root);
+            assert_cloexec(&channel);
+            inherit_only(&channel);
+            let error = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--include-ignored"])
+                .env(STAGE, "inherited")
+                .env(ROOT, fixture.layout.root())
+                .env(CANDIDATE, pending.candidate)
+                .env(DESCRIPTOR, channel.as_raw_fd().to_string())
+                .env(PID, std::process::id().to_string())
+                .exec();
+            panic!("disposable test exec failed: {error}");
+        }
+        _ => {
+            // The fixture's nested tempdirs survive the real same-PID exec
+            // without destructors; this outer owner always cleans them.
+            let scratch = tempfile::tempdir().unwrap();
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--include-ignored"])
+                    .env(STAGE, "publish")
+                    .env("TMPDIR", scratch.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+}
+
+#[test]
+fn historical_restart_origin_refuses_same_root_foreign_descriptor_and_replay() {
+    if !isolated("historical_restart_origin_refuses_same_root_foreign_descriptor_and_replay") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let (pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+    let duplicate = channel.try_clone().unwrap();
+    assert_ne!(duplicate.as_raw_fd(), channel.as_raw_fd());
+    drop(transaction);
+    drop(root);
+    assert_shared(&fixture);
+    let before = snapshot(&fixture.journal());
+    // An independently opened *same physical root* is not the capability.
+    assert!(
+        fixture
+            .layout
+            .take_historical_restart_origin(
+                &pending.candidate,
+                File::open(fixture.layout.root()).unwrap(),
+            )
+            .is_err()
+    );
+    assert_shared(&fixture);
+    // An unrelated anonymous socket cannot forge the actual inherited
+    // channel identity or its one-use secret. Keep the real queue live.
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(a);
+    assert!(
+        fixture
+            .layout
+            .take_historical_restart_origin(
+                &pending.candidate,
+                File::from(std::os::fd::OwnedFd::from(b)),
+            )
+            .is_err()
+    );
+    assert_shared(&fixture);
+    // A wrong numeric inherited channel is consumed/refused, even if it
+    // aliases that endpoint. No retry can reconstruct its exhausted right.
+    assert!(
+        fixture
+            .layout
+            .take_historical_restart_origin(&pending.candidate, duplicate)
+            .is_err()
+    );
+    assert!(fixture.layout.try_idle_installation().unwrap().is_some());
+    assert!(
+        fixture
+            .layout
+            .take_historical_restart_origin(&pending.candidate, channel)
+            .is_err()
+    );
+    assert_eq!(snapshot(&fixture.journal()), before);
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_restart_origin_refuses_same_bytes_replacement_and_wrong_candidate() {
+    if !isolated("historical_restart_origin_refuses_same_bytes_replacement_and_wrong_candidate") {
+        return;
+    }
+    for replace in [false, true] {
+        let fixture = historical_ordinary_fixture();
+        let previous = fixture.layout.active().unwrap();
+        let (mut pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        let runtimes = runtime_fingerprints(&fixture);
+        drop(transaction);
+        drop(root);
+        if replace {
+            // The bytes and logical runtime IDs still match, but the
+            // accepted post-publication native cut no longer does.
+            replace_exact_pending(&fixture);
+        }
+        let before = snapshot(&fixture.journal());
+        assert!(
+            fixture
+                .layout
+                .take_historical_restart_origin(
+                    if replace {
+                        &pending.candidate
+                    } else {
+                        pending.previous.as_ref().unwrap()
+                    },
+                    channel,
+                )
+                .is_err()
+        );
+        assert_eq!(snapshot(&fixture.journal()), before);
+        assert_shared_after_abandonment_and_rollback(&fixture, &previous, &mut pending);
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), runtimes);
+    }
+}
+
+fn assert_shared_after_abandonment_and_rollback(
+    fixture: &Bootstrap,
+    previous: &Runtime,
+    pending: &mut Pending,
+) {
+    // Only the existing actual idle recovery owner may restore this cut;
+    // a rejected inherited channel made no journal/selector mutation.
+    assert!(fixture.layout.try_idle_installation().unwrap().is_some());
+    assert!(!publish_historical_waiting(fixture).unwrap());
+    pending.fail(&interrupted_restart());
+    assert_restored_pending(fixture, previous, pending);
+    assert!(
+        actual_ordinary_pending(fixture)
+            .historical_restart_origin
+            .is_none()
+    );
+    assert_denied(fixture);
+}
+
+#[test]
+fn historical_restart_origin_wrong_pid_and_abandoned_channel_recover_existing_booting() {
+    const WRONG_PID: &str = "SVODE_TEST_HISTORICAL_ORIGIN_WRONG_PID";
+    const ROOT: &str = "SVODE_TEST_HISTORICAL_ORIGIN_WRONG_ROOT";
+    const CANDIDATE: &str = "SVODE_TEST_HISTORICAL_ORIGIN_WRONG_CANDIDATE";
+    const FD: &str = "SVODE_TEST_HISTORICAL_ORIGIN_WRONG_FD";
+    if let Ok(parent) = std::env::var(WRONG_PID) {
+        assert_ne!(parent.parse::<u32>().unwrap(), std::process::id());
+        let layout = Layout::at(PathBuf::from(std::env::var_os(ROOT).unwrap()));
+        let id = std::env::var(CANDIDATE).unwrap();
+        let fd = std::env::var(FD).unwrap().parse::<i32>().unwrap();
+        assert!(fd >= 3 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+        assert!(layout.try_idle_installation().unwrap().is_none());
+        // SAFETY: disposable spawned test child owns this inherited fd.
+        let channel = unsafe { File::from_raw_fd(fd) };
+        assert!(layout.take_historical_restart_origin(&id, channel).is_err());
+        return;
+    }
+    let name = "historical_restart_origin_wrong_pid_and_abandoned_channel_recover_existing_booting";
+    if !isolated(name) {
+        return;
+    }
+    for spawn in [false, true] {
+        let fixture = historical_ordinary_fixture();
+        let previous = fixture.layout.active().unwrap();
+        let (mut pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+        let before = snapshot(&fixture.journal());
+        drop(transaction);
+        drop(root);
+        assert_shared(&fixture);
+        if spawn {
+            let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+            inherit_only(&channel);
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--include-ignored"])
+                    .env(WRONG_PID, std::process::id().to_string())
+                    .env(ROOT, fixture.layout.root())
+                    .env(CANDIDATE, &pending.candidate)
+                    .env(FD, channel.as_raw_fd().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        drop(channel); // either unclaimed or consumed by the wrong PID
+        assert_eq!(snapshot(&fixture.journal()), before);
+        assert_shared_after_abandonment_and_rollback(&fixture, &previous, &mut pending);
+    }
+}
+
+#[test]
+fn historical_restart_origin_reserved_schema_never_downgrades_to_ordinary() {
+    if !isolated("historical_restart_origin_reserved_schema_never_downgrades_to_ordinary") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let (pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+    let json = serde_json::to_value(&pending).unwrap();
+    let bytes = serde_json::to_vec(&pending).unwrap();
+    assert!(PendingJournal::decode(&bytes).unwrap().ordinary().is_err());
+    for change in [
+        "waiting",
+        "retiring",
+        "failed",
+        "null",
+        "unknown",
+        "wrong digest",
+    ] {
+        let mut malformed = json.clone();
+        match change {
+            "null" => malformed["historical_restart_origin"] = serde_json::Value::Null,
+            "unknown" => {
+                malformed["historical_restart_origin"]["unknown"] = serde_json::Value::Bool(true)
+            }
+            "wrong digest" => {
+                malformed["historical_restart_origin"]["digest"] =
+                    serde_json::Value::String("".into())
+            }
+            phase => malformed["phase"] = serde_json::Value::String(phase.into()),
+        }
+        assert!(PendingJournal::decode(&serde_json::to_vec(&malformed).unwrap()).is_err());
+    }
+    let mut plain = pending.clone();
+    plain.historical_restart_origin = None;
+    let ordinary = serde_json::to_vec(&plain).unwrap();
+    assert!(!String::from_utf8_lossy(&ordinary).contains("historical_restart_origin"));
+    assert!(
+        PendingJournal::decode(&ordinary)
+            .unwrap()
+            .ordinary()
+            .unwrap()
+            == plain
+    );
+    let unlineaged = Bootstrap::synthetic();
+    assert!(unlineaged.layout.guard_ordinary_pending().is_ok());
+    write_ordinary_fixture_pending(&unlineaged, &pending);
+    assert!(unlineaged.layout.guard_ordinary_pending().is_err());
+    drop((transaction, root, channel));
+}
+
+#[test]
+fn historical_restart_origin_valid_claim_consumes_native_right_exactly_once() {
+    if !isolated("historical_restart_origin_valid_claim_consumes_native_right_exactly_once") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let (pending, transaction, root, _, channel) = actual_origin_handoff(&fixture);
+    let duplicate = channel.try_clone().unwrap();
+    drop(transaction);
+    drop(root);
+    let independent = File::open(fixture.layout.root()).unwrap();
+    assert_shared(&fixture);
+    let acquired = fixture
+        .layout
+        .take_historical_restart_origin(&pending.candidate, channel)
+        .unwrap();
+    assert_ne!(acquired.root().as_raw_fd(), independent.as_raw_fd());
+    assert_cloexec(acquired.root());
+    assert_shared(&fixture);
+    assert!(
+        fixture
+            .layout
+            .take_historical_restart_origin(&pending.candidate, duplicate)
+            .is_err()
+    );
+    drop(independent);
+    assert_shared(&fixture);
+    drop(acquired);
+    assert!(fixture.layout.try_idle_installation().unwrap().is_some());
+    assert!(actual_ordinary_pending(&fixture) == pending); // no activation/finish
 }

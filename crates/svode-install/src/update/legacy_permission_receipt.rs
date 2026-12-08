@@ -1160,6 +1160,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         fixture.layout.write_pending(&ordinary).unwrap();
         let bytes = fs::read(fixture.journal()).unwrap();
@@ -1435,6 +1436,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
         assert!(provider.prepare().is_err());
@@ -2002,6 +2004,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
         assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());

@@ -2257,6 +2257,7 @@ fn waiting_pending(
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
+        historical_restart_origin: None,
     })
 }
 
@@ -2565,6 +2566,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         let binding = legacy_binding();
         let inventory = LegacyRetiredInventory {
@@ -2673,6 +2675,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         };
         layout.write_pending(&pending).unwrap();
         let first = fs::read(&path).unwrap();
@@ -2705,6 +2708,7 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
+            historical_restart_origin: None,
         });
         assert_eq!(
             layout
