@@ -83,6 +83,10 @@ impl Fixture {
 
     pub fn pending(&self) {
         let layout = Layout::at(self.home.join(".svode"));
+        // Ordinary installation inherits the runner's umask. This synthetic
+        // pending fixture must already have the private root required by
+        // the strict transition journal owner (including under umask 0002).
+        fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
         let binding = LegacyTransitionBinding {
             legacy_source_sha256: "a".repeat(64),
             candidate_content_sha256: "b".repeat(64),
