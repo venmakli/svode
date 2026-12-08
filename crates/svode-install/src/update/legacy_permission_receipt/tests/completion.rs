@@ -3236,7 +3236,7 @@ fn publish_historical_waiting(fixture: &Bootstrap) -> Result<bool, InstallError>
     fixture
         .layout
         .prepare_historical_ordinary(&transaction, &root)?
-        .publish_waiting_desktop(&fixture.layout)
+        .recover_idle(&fixture.layout)
 }
 
 fn publish_historical_interrupted(
@@ -3251,7 +3251,7 @@ fn publish_historical_interrupted(
     fixture
         .layout
         .prepare_historical_ordinary(&transaction, &root)?
-        .publish_waiting_desktop_with_interruption(&fixture.layout, interrupt)
+        .recover_idle_with_interruption(&fixture.layout, interrupt)
 }
 
 fn publication_pending(fixture: &Bootstrap) -> (Pending, PathBuf) {
@@ -3346,10 +3346,7 @@ fn historical_waiting_publish_busy_then_actual_native_complete() {
             pending = waiting.pending().unwrap().clone();
             all_runtimes = runtime_fingerprints(&fixture);
             let before = installation_fingerprint(&fixture);
-            assert_eq!(
-                waiting.publish_waiting_desktop(&fixture.layout).unwrap(),
-                !busy
-            );
+            assert_eq!(waiting.recover_idle(&fixture.layout).unwrap(), !busy);
             if busy {
                 assert_eq!(installation_fingerprint(&fixture), before);
                 assert!(!probe.exists());
@@ -3447,19 +3444,11 @@ fn historical_waiting_publish_recovers_each_actual_durable_partial_without_rewri
 }
 
 #[test]
-fn historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe() {
-    if !isolated("historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe") {
+fn historical_waiting_publish_refuses_stale_read_and_records_known_probe_failure() {
+    if !isolated("historical_waiting_publish_refuses_stale_read_and_records_known_probe_failure") {
         return;
     }
-    for change in [
-        "pending",
-        "candidate",
-        "current",
-        "retiring",
-        "booting",
-        "failed",
-        "probe",
-    ] {
+    for change in ["pending", "candidate", "current", "probe"] {
         let fixture = historical_ordinary_fixture();
         let active = fixture.layout.active().unwrap();
         let probe = desktop_publication_source(&fixture, change != "probe");
@@ -3470,16 +3459,11 @@ fn historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe() {
                 ..fixture.desktop()
             },
         );
-        if matches!(change, "retiring" | "booting" | "failed") {
-            let mut altered = pending.clone();
-            altered.phase = match change {
-                "retiring" => Phase::Retiring,
-                "booting" => Phase::Booting,
-                _ => Phase::Failed,
-            };
-            altered.error = (altered.phase == Phase::Failed).then(|| "failed".into());
-            write_ordinary_fixture_pending(&fixture, &altered);
-        }
+        let receipt = snapshot(&completed(&fixture));
+        let launchers = crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join("bin"),
+        )
+        .unwrap();
         {
             let transaction = fixture.layout.installation_lock().unwrap();
             let root = File::open(fixture.layout.root()).unwrap();
@@ -3505,44 +3489,38 @@ fn historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe() {
                 _ => {}
             }
             let before = installation_fingerprint(&fixture);
-            assert!(
-                read.publish_waiting_desktop(&fixture.layout).is_err(),
-                "{change}"
-            );
-            assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+            let current = identity(&fixture.layout.root().join(layout::CURRENT));
+            let result = read.recover_idle(&fixture.layout);
+            assert!(result.is_err(), "{change}");
+            if change == "probe" {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "INSTALL_RUNTIME_START_FAILED");
+                let mut expected = pending.clone();
+                expected.fail(&error);
+                assert!(actual_ordinary_pending(&fixture) == expected);
+                assert_eq!(
+                    identity(&fixture.layout.root().join(layout::CURRENT)),
+                    current
+                );
+                assert_eq!(
+                    crate::legacy_retirement::historical_tree_fingerprint(
+                        &fixture.layout.root().join("bin")
+                    )
+                    .unwrap(),
+                    launchers
+                );
+            } else {
+                assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+            }
         }
         if change == "probe" {
             assert_eq!(fs::read(probe).unwrap(), b"x");
         } else {
             assert!(!probe.exists());
         }
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
         assert_denied(&fixture);
     }
-    // Ordinary Standalone history is readable, but its publication belongs
-    // to the next existing-owner recovery leaf.
-    let fixture = historical_ordinary_fixture();
-    let previous = ordinary_image(
-        &fixture,
-        RuntimeKind::Standalone,
-        "0.0.13",
-        b"standalone prior",
-    );
-    fixture.layout.activate(&previous).unwrap();
-    fixture.layout.set_standalone(&previous).unwrap();
-    install_fixture_launchers(&fixture, &previous);
-    let candidate = ordinary_image(
-        &fixture,
-        RuntimeKind::Standalone,
-        "0.0.14",
-        b"standalone next",
-    );
-    write_ordinary_fixture_pending(
-        &fixture,
-        &waiting_pending(&candidate, Some(&previous), Some(&previous)).unwrap(),
-    );
-    let before = installation_fingerprint(&fixture);
-    assert!(publish_historical_waiting(&fixture).is_err());
-    assert_eq!(installation_fingerprint(&fixture), before);
 }
 
 #[test]
@@ -3764,4 +3742,563 @@ fn historical_waiting_publish_exact_pending_removal_and_unknown_readback() {
         assert_eq!(runtime_fingerprints(&fixture), all_runtimes);
         assert_denied(&fixture);
     }
+}
+
+fn historical_standalone_pending(
+    fixture: &Bootstrap,
+    phase: Phase,
+    probe_succeeds: bool,
+) -> (Runtime, Runtime, Pending, PathBuf) {
+    let previous = ordinary_image(
+        fixture,
+        RuntimeKind::Standalone,
+        "0.0.13",
+        b"prior standalone launcher",
+    );
+    fixture.layout.activate(&previous).unwrap();
+    fixture.layout.set_standalone(&previous).unwrap();
+    install_fixture_launchers(fixture, &previous);
+    let probe = desktop_publication_source(fixture, probe_succeeds);
+    let candidate = ordinary_image(
+        fixture,
+        RuntimeKind::Standalone,
+        "0.0.14",
+        b"next standalone launcher",
+    );
+    let mut pending = waiting_pending(&candidate, Some(&previous), Some(&previous)).unwrap();
+    pending.phase = phase;
+    if phase == Phase::Failed {
+        pending.fail(&InstallError::new(
+            "EXISTING_FAILURE",
+            "original retained failure",
+        ));
+    }
+    write_ordinary_fixture_pending(fixture, &pending);
+    (previous, candidate, pending, probe)
+}
+
+fn historical_desktop_pending_phase(
+    fixture: &Bootstrap,
+    phase: Phase,
+) -> (Runtime, Runtime, Pending, PathBuf) {
+    let previous = fixture.layout.active().unwrap();
+    let (mut pending, probe) = publication_pending(fixture);
+    let candidate = fixture
+        .layout
+        .read_runtime(fixture.layout.runtime_dir(&pending.candidate))
+        .unwrap();
+    pending.phase = phase;
+    if phase == Phase::Failed {
+        pending.fail(&InstallError::new(
+            "EXISTING_FAILURE",
+            "original retained failure",
+        ));
+    } else if phase == Phase::Retiring || phase == Phase::Booting {
+        pending.confirmation = Some("original confirmation".into());
+    }
+    write_ordinary_fixture_pending(fixture, &pending);
+    (previous, candidate, pending, probe)
+}
+
+fn select_pending_candidate(fixture: &Bootstrap, candidate: &Runtime) {
+    install_fixture_launchers(fixture, candidate);
+    if candidate.record.kind == RuntimeKind::Standalone {
+        fixture.layout.set_standalone(candidate).unwrap();
+    }
+    fixture.layout.activate(candidate).unwrap();
+}
+
+fn assert_restored_pending(fixture: &Bootstrap, previous: &Runtime, pending: &Pending) {
+    assert_eq!(fixture.layout.active().unwrap().dir, previous.dir);
+    assert_eq!(
+        fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|runtime| runtime_id(runtime).unwrap().to_owned()),
+        pending.standalone,
+    );
+    for name in crate::LAUNCHERS {
+        assert_eq!(
+            fs::read(fixture.layout.launcher(name)).unwrap(),
+            fs::read(previous.binary(LAUNCHER_BINARY)).unwrap()
+        );
+    }
+    assert!(actual_ordinary_pending(fixture) == *pending);
+    assert_prepared_ordinary(
+        fixture,
+        previous,
+        fixture.layout.standalone().as_ref(),
+        Some(pending),
+    );
+    assert_denied(fixture);
+}
+
+#[test]
+fn historical_idle_recovers_waiting_standalone_and_retiring_forward_or_complete() {
+    if !isolated("historical_idle_recovers_waiting_standalone_and_retiring_forward_or_complete") {
+        return;
+    }
+    for case in [
+        "waiting-mixed",
+        "waiting-standby",
+        "retiring-desktop",
+        "retiring-complete",
+        "retiring-ambiguous",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (previous, candidate, pending, probe) = if case == "retiring-desktop" {
+            historical_desktop_pending_phase(&fixture, Phase::Retiring)
+        } else {
+            historical_standalone_pending(
+                &fixture,
+                if case.starts_with("waiting") {
+                    Phase::Waiting
+                } else {
+                    Phase::Retiring
+                },
+                true,
+            )
+        };
+        match case {
+            "waiting-mixed" | "retiring-desktop" => {
+                fs::copy(
+                    candidate.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            }
+            "waiting-standby" => {
+                install_fixture_launchers(&fixture, &candidate);
+                fixture.layout.set_standalone(&candidate).unwrap();
+            }
+            "retiring-complete" => select_pending_candidate(&fixture, &candidate),
+            "retiring-ambiguous" => {
+                select_pending_candidate(&fixture, &candidate);
+                fs::copy(
+                    previous.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let receipt = snapshot(&completed(&fixture));
+        let runtimes = runtime_fingerprints(&fixture);
+        let old_current = identity(&fixture.layout.root().join(layout::CURRENT));
+        let old_standby = fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|_| identity(&fixture.layout.root().join(layout::STANDALONE)));
+        let first = snapshot(&fixture.layout.launcher("svode"));
+        let before = installation_fingerprint(&fixture);
+        if case == "retiring-desktop" {
+            let live = File::open(fixture.layout.root()).unwrap();
+            live.lock_shared().unwrap();
+            assert!(!publish_historical_waiting(&fixture).unwrap());
+            assert_eq!(installation_fingerprint(&fixture), before);
+            drop(live);
+        }
+        let result = publish_historical_waiting(&fixture);
+        if case == "retiring-ambiguous" {
+            assert!(result.is_err());
+            assert_eq!(installation_fingerprint(&fixture), before);
+            assert!(!probe.exists());
+            continue;
+        }
+        assert!(result.unwrap(), "{case}");
+        assert_eq!(fixture.layout.active().unwrap().dir, candidate.dir);
+        for name in crate::LAUNCHERS {
+            assert_eq!(
+                fs::read(fixture.layout.launcher(name)).unwrap(),
+                fs::read(candidate.binary(LAUNCHER_BINARY)).unwrap()
+            );
+        }
+        if candidate.record.kind == RuntimeKind::Standalone {
+            assert_eq!(fixture.layout.standalone().unwrap().dir, candidate.dir);
+        }
+        assert!(!fixture.journal().exists());
+        assert_eq!(snapshot(&fixture.layout.launcher("svode")), first); // known matching leaf not rewritten
+        if case == "waiting-standby" || case == "retiring-complete" {
+            assert_eq!(
+                Some(identity(&fixture.layout.root().join(layout::STANDALONE))),
+                old_standby
+            );
+        }
+        if case == "retiring-complete" {
+            assert_eq!(
+                identity(&fixture.layout.root().join(layout::CURRENT)),
+                old_current
+            );
+            assert!(!probe.exists());
+        } else {
+            assert_eq!(fs::read(probe).unwrap(), b"x");
+        }
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), runtimes);
+        assert_prepared_ordinary(
+            &fixture,
+            &candidate,
+            fixture.layout.standalone().as_ref(),
+            None,
+        );
+        assert_denied(&fixture);
+        assert_eq!(
+            pending.phase == Phase::Retiring,
+            case.starts_with("retiring")
+        );
+    }
+}
+
+#[test]
+fn historical_idle_booting_restores_actual_previous_and_prior_standby_or_absence() {
+    if !isolated("historical_idle_booting_restores_actual_previous_and_prior_standby_or_absence") {
+        return;
+    }
+    for case in [
+        "desktop-absent",
+        "desktop-standby",
+        "standalone-selected",
+        "standalone-partial",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        if case == "desktop-standby" {
+            let standby = ordinary_image(
+                &fixture,
+                RuntimeKind::Standalone,
+                "0.0.20",
+                b"retained standby",
+            );
+            fixture.layout.set_standalone(&standby).unwrap();
+        }
+        let (previous, candidate, pending, probe) = if case.starts_with("desktop") {
+            historical_desktop_pending_phase(&fixture, Phase::Booting)
+        } else {
+            historical_standalone_pending(&fixture, Phase::Booting, true)
+        };
+        if case == "standalone-partial" {
+            // Candidate standby was switched, current not yet; previous
+            // launchers may already have begun exact rollback.
+            install_fixture_launchers(&fixture, &candidate);
+            fixture.layout.set_standalone(&candidate).unwrap();
+            fs::copy(
+                previous.binary(LAUNCHER_BINARY),
+                fixture.layout.launcher("svode"),
+            )
+            .unwrap();
+        } else {
+            select_pending_candidate(&fixture, &candidate);
+        }
+        let receipt = snapshot(&completed(&fixture));
+        let runtimes = runtime_fingerprints(&fixture);
+        let standby = fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|_| identity(&fixture.layout.root().join(layout::STANDALONE)));
+        let before = installation_fingerprint(&fixture);
+        if case == "desktop-absent" {
+            let live = File::open(fixture.layout.root()).unwrap();
+            live.lock_shared().unwrap();
+            assert!(!publish_historical_waiting(&fixture).unwrap());
+            assert_eq!(installation_fingerprint(&fixture), before);
+            drop(live);
+        }
+        assert!(!publish_historical_waiting(&fixture).unwrap(), "{case}");
+        let mut failed = pending.clone();
+        failed.fail(&interrupted_restart());
+        assert_restored_pending(&fixture, &previous, &failed);
+        assert!(!probe.exists()); // rollback never executes the replacement
+        if case.starts_with("desktop") {
+            assert_eq!(
+                fixture
+                    .layout
+                    .standalone()
+                    .as_ref()
+                    .map(|_| identity(&fixture.layout.root().join(layout::STANDALONE))),
+                standby
+            );
+        }
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), runtimes);
+        let exact_failure = installation_fingerprint(&fixture);
+        assert!(!publish_historical_waiting(&fixture).unwrap()); // Failed exact restored is a no-op
+        assert_eq!(installation_fingerprint(&fixture), exact_failure);
+    }
+}
+
+#[test]
+fn historical_idle_known_failed_partial_restores_only_prior_and_retains_failure_inode() {
+    if !isolated(
+        "historical_idle_known_failed_partial_restores_only_prior_and_retains_failure_inode",
+    ) {
+        return;
+    }
+    for case in [
+        "desktop-restored",
+        "desktop-partial",
+        "standalone-previous-standby-new",
+        "standalone-current-new-standby-old",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (previous, candidate, pending, probe) = if case.starts_with("desktop") {
+            historical_desktop_pending_phase(&fixture, Phase::Failed)
+        } else {
+            historical_standalone_pending(&fixture, Phase::Failed, true)
+        };
+        match case {
+            "desktop-restored" => {}
+            "desktop-partial" => {
+                select_pending_candidate(&fixture, &candidate);
+                fs::copy(
+                    previous.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            }
+            "standalone-previous-standby-new" => {
+                install_fixture_launchers(&fixture, &candidate);
+                fixture.layout.set_standalone(&candidate).unwrap();
+                fs::copy(
+                    previous.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            }
+            "standalone-current-new-standby-old" => {
+                select_pending_candidate(&fixture, &candidate);
+                install_fixture_launchers(&fixture, &previous);
+                fixture.layout.set_standalone(&previous).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let slot = snapshot(&fixture.journal());
+        let receipt = snapshot(&completed(&fixture));
+        let runtimes = runtime_fingerprints(&fixture);
+        let before = installation_fingerprint(&fixture);
+        assert!(!publish_historical_waiting(&fixture).unwrap(), "{case}");
+        if case == "desktop-restored" {
+            assert_eq!(installation_fingerprint(&fixture), before);
+        }
+        assert_restored_pending(&fixture, &previous, &pending);
+        assert_eq!(snapshot(&fixture.journal()), slot);
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), runtimes);
+        assert!(!probe.exists());
+    }
+}
+
+#[test]
+fn historical_idle_booting_rollback_recovers_each_durable_interrupted_effect() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated("historical_idle_booting_rollback_recovers_each_durable_interrupted_effect") {
+        return;
+    }
+    for stop in ["svode", "svode-mcp", "standalone", "current", "phase"] {
+        let fixture = historical_ordinary_fixture();
+        let (previous, candidate, pending, probe) =
+            historical_standalone_pending(&fixture, Phase::Booting, true);
+        select_pending_candidate(&fixture, &candidate);
+        let receipt = snapshot(&completed(&fixture));
+        let slot = snapshot(&fixture.journal());
+        let all_runtimes = runtime_fingerprints(&fixture);
+        let path = match stop {
+            "standalone" => fixture.layout.root().join(layout::STANDALONE),
+            "current" => fixture.layout.root().join(layout::CURRENT),
+            "phase" => fixture.journal(),
+            _ => fixture.layout.launcher(stop),
+        };
+        let mut interrupted_effect = false;
+        assert!(
+            publish_historical_interrupted(&fixture, |at, actual| {
+                if actual == path
+                    && ((stop == "phase" && at == At::AfterPhaseRename)
+                        || (stop != "phase" && at == At::AfterRename))
+                {
+                    interrupted_effect = true;
+                    return Err(interrupted());
+                }
+                Ok(())
+            })
+            .is_err(),
+            "{stop}"
+        );
+        assert!(interrupted_effect);
+        let mut failed = pending.clone();
+        failed.fail(&interrupted_restart());
+        if stop == "phase" {
+            assert!(actual_ordinary_pending(&fixture) == failed);
+        } else {
+            assert_eq!(snapshot(&fixture.journal()), slot);
+        }
+        let known_effect = identity(&path);
+        assert!(!publish_historical_waiting(&fixture).unwrap(), "{stop}");
+        assert_restored_pending(&fixture, &previous, &failed);
+        assert_eq!(identity(&path), known_effect, "{stop}"); // no duplicate durable occurrence
+        assert!(!probe.exists());
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), all_runtimes);
+    }
+}
+
+#[test]
+fn historical_idle_rollback_unknown_standby_or_phase_write_remains_protected() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated("historical_idle_rollback_unknown_standby_or_phase_write_remains_protected") {
+        return;
+    }
+    for change in [
+        "standby-temp",
+        "standby-post",
+        "phase-slot",
+        "phase-temp",
+        "phase-post",
+        "prior-image",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (previous, candidate, pending, _) =
+            historical_standalone_pending(&fixture, Phase::Booting, true);
+        select_pending_candidate(&fixture, &candidate);
+        let slot = snapshot(&fixture.journal());
+        let receipt = snapshot(&completed(&fixture));
+        let mut changed = false;
+        let mut unknown_temp = None;
+        let mut altered_slot = None;
+        assert!(
+            publish_historical_interrupted(&fixture, |at, path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let hit = match change {
+                    "standby-temp" => at == At::BeforeRename && name.starts_with(".standalone."),
+                    "standby-post" => at == At::AfterRename && name == layout::STANDALONE,
+                    "phase-slot" => at == At::BeforePhaseWrite,
+                    "phase-temp" => at == At::BeforePhaseRename,
+                    "phase-post" => at == At::AfterPhaseRename,
+                    "prior-image" => at == At::AfterRename && name == "svode",
+                    _ => unreachable!(),
+                };
+                if !hit {
+                    return Ok(());
+                }
+                changed = true;
+                match change {
+                    "standby-temp" => {
+                        let target = fs::read_link(path).unwrap();
+                        fs::remove_file(path).unwrap();
+                        symlink(target, path).unwrap();
+                        unknown_temp = Some((path.to_owned(), identity(path)));
+                    }
+                    "standby-post" => fixture.layout.set_standalone(&previous).unwrap(),
+                    "phase-slot" => {
+                        let directory = File::open(fixture.layout.root()).unwrap();
+                        fixture
+                            .layout
+                            .write_pending_journal_at(
+                                &directory,
+                                &PendingJournal::Ordinary(pending.clone()),
+                            )
+                            .unwrap();
+                        altered_slot = Some(snapshot(&fixture.journal()));
+                    }
+                    "phase-temp" => {
+                        fs::write(path, b"torn phase write").unwrap();
+                        unknown_temp = Some((path.to_owned(), identity(path)));
+                    }
+                    "phase-post" => fixture.layout.activate(&previous).unwrap(),
+                    "prior-image" => fs::write(
+                        previous.binary(crate::SERVER_BINARY),
+                        b"prior image changed after effect",
+                    )
+                    .unwrap(),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .is_err(),
+            "{change}"
+        );
+        assert!(changed);
+        if change == "phase-post" {
+            let mut failed = pending.clone();
+            failed.fail(&interrupted_restart());
+            assert!(actual_ordinary_pending(&fixture) == failed);
+        } else {
+            assert_eq!(snapshot(&fixture.journal()), altered_slot.unwrap_or(slot));
+        }
+        if let Some((path, exact)) = unknown_temp {
+            assert_eq!(identity(&path), exact);
+        }
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_denied(&fixture);
+    }
+}
+
+#[test]
+fn historical_idle_known_native_write_and_partial_probe_failure_restore_before_failed() {
+    if !isolated(
+        "historical_idle_known_native_write_and_partial_probe_failure_restore_before_failed",
+    ) {
+        return;
+    }
+    // Exact native write failure before any rename. Non-root fixture
+    // account cannot create a leaf in its verified read-only bin.
+    if unsafe { libc::geteuid() } != 0 {
+        for mixed in [false, true] {
+            let fixture = historical_ordinary_fixture();
+            let (previous, candidate, pending, probe) =
+                historical_desktop_pending_phase(&fixture, Phase::Retiring);
+            if mixed {
+                fs::copy(
+                    candidate.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            }
+            let receipt = snapshot(&completed(&fixture));
+            let bin = fixture.layout.root().join("bin");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+            let current = identity(&fixture.layout.root().join(layout::CURRENT));
+            let error = publish_historical_waiting(&fixture).unwrap_err();
+            assert_eq!(error.code, "INSTALL_IO_ERROR");
+            let mut failed = pending.clone();
+            failed.fail(&error);
+            assert!(actual_ordinary_pending(&fixture) == failed);
+            let slot = snapshot(&fixture.journal());
+            if mixed {
+                // The exact prior restoration also failed before its
+                // rename. Keep truthful Failed, not a fake restored cut.
+                assert_eq!(
+                    fs::read(fixture.layout.launcher("svode")).unwrap(),
+                    fs::read(candidate.binary(LAUNCHER_BINARY)).unwrap()
+                );
+            } else {
+                assert_restored_pending(&fixture, &previous, &failed);
+            }
+            assert_eq!(
+                identity(&fixture.layout.root().join(layout::CURRENT)),
+                current
+            );
+            assert_eq!(fs::read(&probe).unwrap(), b"x");
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!publish_historical_waiting(&fixture).unwrap());
+            assert_restored_pending(&fixture, &previous, &failed);
+            assert_eq!(snapshot(&fixture.journal()), slot);
+            assert_eq!(snapshot(&completed(&fixture)), receipt);
+            assert_eq!(fs::read(probe).unwrap(), b"x");
+        }
+    }
+    // A known probe failure on a prior partial standalone forward cut
+    // must use the actual standby-first failure restoration before prior
+    // launcher restoration, never write a mismatched Waiting topology.
+    let fixture = historical_ordinary_fixture();
+    let (previous, candidate, pending, probe) =
+        historical_standalone_pending(&fixture, Phase::Waiting, false);
+    install_fixture_launchers(&fixture, &candidate);
+    fixture.layout.set_standalone(&candidate).unwrap();
+    let error = publish_historical_waiting(&fixture).unwrap_err();
+    assert_eq!(error.code, "INSTALL_RUNTIME_START_FAILED");
+    let mut failed = pending.clone();
+    failed.fail(&error);
+    assert_restored_pending(&fixture, &previous, &failed);
+    assert_eq!(fs::read(probe).unwrap(), b"x");
 }

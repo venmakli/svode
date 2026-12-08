@@ -6,7 +6,7 @@ use super::*;
 use crate::ObservedIdentity;
 use crate::update::open_at;
 use std::ffi::{CStr, CString, OsStr};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 
@@ -113,7 +113,6 @@ impl StagedStableLeaf<'_> {
     }
 
     fn observe(&self, name: &CStr, renamed: bool) -> Result<ObservedIdentity, InstallError> {
-        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         let directory =
             crate::legacy_permissions::require_same_open(self.directory_path, self.directory)?;
@@ -215,7 +214,32 @@ fn unverified() -> InstallError {
 /// Hooks are invoked by the one actual writer immediately before staging,
 /// before the rename with the real private leaf, and after that rename.
 /// They are not a second publisher and cannot choose a leaf or target.
+/// Evidence from an actual failed native write before any destination
+/// rename. A failed observer or a post-rename error never emits this.
+#[derive(Clone, Copy)]
+pub(crate) enum StableWriteFailure {
+    NoPrivateLeaf,
+    RemovedOwnPrivateLeaf,
+}
+
 pub(crate) trait StableLeafObserver {
+    fn selector_already_correct(
+        &mut self,
+        _root: &File,
+        _link: &str,
+        _runtime: Option<&Runtime>,
+    ) -> Result<bool, InstallError> {
+        Ok(false)
+    }
+
+    fn write_failed(
+        &mut self,
+        _directory: &File,
+        _destination: &Path,
+        _evidence: StableWriteFailure,
+    ) {
+    }
+
     fn before_stage(&mut self, _directory: &File, _destination: &Path) -> Result<(), InstallError> {
         Ok(())
     }
@@ -256,13 +280,18 @@ impl Layout {
             let destination = CString::new(name).expect("constant");
             let temporary = private_leaf(name)?;
             let temporary_path = bin.join(OsStr::from_bytes(temporary.to_bytes()));
-            let mut file = open_at(
+            let mut file = match open_at(
                 &directory,
                 &temporary,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
                 0o600,
-            )
-            .map_err(|error| InstallError::io(&temporary_path, error))?;
+            ) {
+                Ok(file) => file,
+                Err(error) => {
+                    observer.write_failed(&directory, &path, StableWriteFailure::NoPrivateLeaf);
+                    return Err(InstallError::io(&temporary_path, error));
+                }
+            };
             let written = file
                 .write_all(&content)
                 .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o755)))
@@ -270,9 +299,14 @@ impl Layout {
             let metadata = match written {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    if crate::legacy_permissions::require_same_open(&temporary_path, &file).is_ok()
+                    if owns_partial_file(&bin, &directory, &temporary, &file, &content)
+                        && unlink_owned(&directory, &temporary)
                     {
-                        unlink_owned(&directory, &temporary);
+                        observer.write_failed(
+                            &directory,
+                            &path,
+                            StableWriteFailure::RemovedOwnPrivateLeaf,
+                        );
                     }
                     return Err(InstallError::io(&temporary_path, error));
                 }
@@ -300,6 +334,9 @@ impl Layout {
         runtime: &Runtime,
         observer: &mut impl StableLeafObserver,
     ) -> Result<(), InstallError> {
+        if observer.selector_already_correct(root, link, Some(runtime))? {
+            return Ok(());
+        }
         let target = runtime.dir.strip_prefix(&self.root).unwrap_or(&runtime.dir);
         let path = self.root.join(link);
         observer.before_stage(root, &path)?;
@@ -313,10 +350,9 @@ impl Layout {
         if unsafe { libc::symlinkat(target_name.as_ptr(), root.as_raw_fd(), temporary.as_ptr()) }
             != 0
         {
-            return Err(InstallError::io(
-                &temporary_path,
-                std::io::Error::last_os_error(),
-            ));
+            let error = std::io::Error::last_os_error();
+            observer.write_failed(root, &path, StableWriteFailure::NoPrivateLeaf);
+            return Err(InstallError::io(&temporary_path, error));
         }
         // Keep the actual native symlink descriptor open across publication.
         // The ordinary writer retains prior behavior on other filesystems;
@@ -337,6 +373,105 @@ impl Layout {
             observer,
         )
     }
+
+    pub(crate) fn restore_selector_observed(
+        &self,
+        root: &File,
+        link: &str,
+        runtime: Option<&Runtime>,
+        observer: &mut impl StableLeafObserver,
+    ) -> Result<(), InstallError> {
+        if let Some(runtime) = runtime {
+            return self.switch_observed(root, link, runtime, observer);
+        }
+        // Prepared history proves exact prior absence, rather than
+        // deleting an unexpected selector. Ordinary removal stays as before.
+        if observer.selector_already_correct(root, link, None)? {
+            return Ok(());
+        }
+        let path = self.root.join(link);
+        observer.before_stage(root, &path)?;
+        let name = CString::new(link).expect("constant");
+        // SAFETY: held root descriptor and the existing constant selector.
+        if unsafe { libc::unlinkat(root.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(InstallError::io(&path, error));
+            }
+        }
+        Ok(())
+    }
+}
+
+// A failed write may leave its own incomplete prefix, but never clean an
+// arbitrary/torn same-inode leaf based only on its temporary name.
+fn owns_partial_file(
+    path: &Path,
+    directory: &File,
+    name: &CStr,
+    written: &File,
+    expected: &[u8],
+) -> bool {
+    let observe = || -> Result<(), InstallError> {
+        let directory_identity = ObservedIdentity::from(
+            &crate::legacy_permissions::require_same_open(path, directory)?,
+        );
+        let file_path = path.join(OsStr::from_bytes(name.to_bytes()));
+        let metadata = crate::legacy_permissions::require_same_open(&file_path, written)?;
+        let identity = ObservedIdentity::from(&metadata);
+        if !metadata.is_file()
+            || !crate::legacy_permissions::observable_mode(&metadata)
+            || !matches!(identity.mode & 0o7777, 0o600 | 0o755)
+            || identity.links != 1
+            || identity.device != directory_identity.device
+            || identity.size > expected.len() as u64
+        {
+            return Err(InstallError::new(
+                "INSTALL_UPDATE_CHANGED",
+                "Unknown partial stable leaf",
+            ));
+        }
+        let mut reader = open_at(
+            directory,
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        )
+        .map_err(|error| InstallError::io(&file_path, error))?;
+        let same = |file: &File| -> Result<bool, InstallError> {
+            Ok(
+                ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+                    &file_path, file,
+                )?) == identity,
+            )
+        };
+        if !same(&reader)? {
+            return Err(InstallError::new(
+                "INSTALL_UPDATE_CHANGED",
+                "Unknown partial stable leaf",
+            ));
+        }
+        let mut bytes = Vec::new();
+        (&mut reader)
+            .take(identity.size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| InstallError::io(&file_path, error))?;
+        if bytes.len() as u64 != identity.size
+            || !expected.starts_with(&bytes)
+            || !same(&reader)?
+            || !same(written)?
+            || ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+                path, directory,
+            )?) != directory_identity
+        {
+            return Err(InstallError::new(
+                "INSTALL_UPDATE_CHANGED",
+                "Unknown partial stable leaf",
+            ));
+        }
+        Ok(())
+    };
+    observe().is_ok()
 }
 
 fn private_leaf(name: &str) -> Result<CString, InstallError> {
@@ -360,32 +495,84 @@ fn rename_leaf(
     leaf: &StagedStableLeaf<'_>,
     observer: &mut impl StableLeafObserver,
 ) -> Result<(), InstallError> {
-    let result = (|| {
-        observer.before_rename(leaf)?;
-        // SAFETY: same held directory and NUL-terminated private/target leaves.
-        if unsafe {
-            libc::renameat(
-                leaf.directory.as_raw_fd(),
-                leaf.temporary.as_ptr(),
-                leaf.directory.as_raw_fd(),
-                leaf.destination.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(InstallError::io(
-                &leaf.path(leaf.destination),
-                std::io::Error::last_os_error(),
-            ));
+    if let Err(error) = observer.before_rename(leaf) {
+        if leaf.owns_temporary() {
+            let _ = unlink_owned(leaf.directory, leaf.temporary);
         }
-        observer.after_rename(leaf)
-    })();
-    if result.is_err() && leaf.owns_temporary() {
-        unlink_owned(leaf.directory, leaf.temporary);
+        return Err(error);
     }
-    result
+    // SAFETY: same held directory and NUL-terminated private/target leaves.
+    if unsafe {
+        libc::renameat(
+            leaf.directory.as_raw_fd(),
+            leaf.temporary.as_ptr(),
+            leaf.directory.as_raw_fd(),
+            leaf.destination.as_ptr(),
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        let destination = leaf.path(leaf.destination);
+        // A native rename error leaves no destination effect; only an
+        // exact still-owned temporary may be cleaned and reported as such.
+        if leaf.owns_temporary() && unlink_owned(leaf.directory, leaf.temporary) {
+            observer.write_failed(
+                leaf.directory,
+                &destination,
+                StableWriteFailure::RemovedOwnPrivateLeaf,
+            );
+        }
+        return Err(InstallError::io(&destination, error));
+    }
+    // Unknown post-rename results are never known failures, even if the
+    // next read happens to recognize a partial/complete publication.
+    observer.after_rename(leaf)
 }
 
-fn unlink_owned(directory: &File, name: &CStr) {
+fn unlink_owned(directory: &File, name: &CStr) -> bool {
     // SAFETY: caller has checked the exact own leaf in the same directory.
-    unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+    (unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) }) == 0
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_partial_leaf_requires_exact_owned_writer_prefix() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = File::open(fixture.path()).unwrap();
+        let path = fixture.path().join(".launcher-private");
+        let mut writer = open_at(
+            &directory,
+            c".launcher-private",
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o600,
+        )
+        .unwrap();
+        writer
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        writer.write_all(b"launcher").unwrap();
+        let exact = |writer: &File| {
+            owns_partial_file(
+                fixture.path(),
+                &directory,
+                c".launcher-private",
+                writer,
+                b"launcher bytes",
+            )
+        };
+        assert!(exact(&writer));
+        fs::write(&path, b"unknown torn").unwrap();
+        assert!(!exact(&writer));
+        fs::write(&path, b"launcher").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(!exact(&writer));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"launcher").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!exact(&writer)); // neither substituted inode nor unknown metadata is owned cleanup
+    }
 }

@@ -523,15 +523,58 @@ impl Layout {
     }
 
     fn restore_previous(&self, pending: &Pending) -> Result<(), InstallError> {
-        self.restore_image_launchers(pending)?;
-        self.restore_standalone(pending)?;
-        match &pending.previous {
-            Some(previous) => self.activate(&self.pending_runtime(previous)?),
-            None => self.remove_active_link(),
-        }
+        let source = self.previous_launcher_source(pending)?;
+        let root = if source.is_some() {
+            self.open_launcher_root()?
+        } else {
+            match File::open(self.root()) {
+                Ok(root) => root,
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && pending.previous.is_none()
+                        && pending.standalone.is_none() =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(InstallError::io(self.root(), error)),
+            }
+        };
+        self.restore_previous_observed(
+            &root,
+            pending,
+            source.as_ref(),
+            &mut layout::OrdinaryStableObserver,
+        )
     }
 
-    fn restore_image_launchers(&self, pending: &Pending) -> Result<(), InstallError> {
+    // One actual prior restoration ordering, shared by ordinary restart
+    // rollback and the exact prepared owner. The observer can prove an
+    // already-correct selector without manufacturing another selection.
+    fn restore_previous_observed(
+        &self,
+        root: &File,
+        pending: &Pending,
+        source: Option<&Runtime>,
+        observer: &mut impl layout::StableLeafObserver,
+    ) -> Result<(), InstallError> {
+        if let Some(previous) = source {
+            self.install_launchers_observed(
+                root,
+                &previous.binary(LAUNCHER_BINARY),
+                Launchers::Owner,
+                observer,
+            )?;
+        }
+        self.restore_standalone_observed(root, pending, observer)?;
+        let prior = pending
+            .previous
+            .as_deref()
+            .map(|id| self.pending_runtime(id))
+            .transpose()?;
+        self.restore_selector_observed(root, layout::CURRENT, prior.as_ref(), observer)
+    }
+
+    fn previous_launcher_source(&self, pending: &Pending) -> Result<Option<Runtime>, InstallError> {
         if let Some(previous) = &pending.previous {
             let previous = self.pending_runtime(previous)?;
             // A linked generation cannot prove its former launcher bytes.
@@ -543,17 +586,42 @@ impl Layout {
                 || (previous.record.kind == RuntimeKind::Standalone && replacing_with_image)
             {
                 validate_runtime(&previous)?;
-                self.install_launchers(&previous.binary(LAUNCHER_BINARY), Launchers::Owner)?;
+                return Ok(Some(previous));
             }
+        }
+        Ok(None)
+    }
+
+    fn restore_image_launchers(&self, pending: &Pending) -> Result<(), InstallError> {
+        if let Some(previous) = self.previous_launcher_source(pending)? {
+            self.install_launchers(&previous.binary(LAUNCHER_BINARY), Launchers::Owner)?;
         }
         Ok(())
     }
 
     fn restore_standalone(&self, pending: &Pending) -> Result<(), InstallError> {
-        match &pending.standalone {
-            Some(previous) => self.set_standalone(&self.pending_runtime(previous)?),
-            None => self.remove_standalone_link(),
-        }
+        let root = match File::open(self.root()) {
+            Ok(root) => root,
+            Err(error) if error.kind() == ErrorKind::NotFound && pending.standalone.is_none() => {
+                return Ok(());
+            }
+            Err(error) => return Err(InstallError::io(self.root(), error)),
+        };
+        self.restore_standalone_observed(&root, pending, &mut layout::OrdinaryStableObserver)
+    }
+
+    fn restore_standalone_observed(
+        &self,
+        root: &File,
+        pending: &Pending,
+        observer: &mut impl layout::StableLeafObserver,
+    ) -> Result<(), InstallError> {
+        let standby = pending
+            .standalone
+            .as_deref()
+            .map(|id| self.pending_runtime(id))
+            .transpose()?;
+        self.restore_selector_observed(root, layout::STANDALONE, standby.as_ref(), observer)
     }
 
     fn require_previous(&self, pending: &Pending) -> Result<(), InstallError> {

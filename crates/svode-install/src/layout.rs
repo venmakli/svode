@@ -19,8 +19,8 @@ const STAGING: &str = ".staging-";
 
 mod stable_leaf;
 pub(crate) use stable_leaf::{
-    OrdinaryStableObserver, StableLeafContents, StableLeafObserver, StagedStableLeaf,
-    same_renamed_leaf,
+    OrdinaryStableObserver, StableLeafContents, StableLeafObserver, StableWriteFailure,
+    StagedStableLeaf, same_renamed_leaf,
 };
 
 /// One runtime directory under `runtimes/`.
@@ -298,11 +298,16 @@ impl Layout {
     }
 
     pub(crate) fn remove_standalone_link(&self) -> Result<(), InstallError> {
-        remove_file(&self.root.join(STANDALONE))
+        self.remove_selector(STANDALONE)
     }
 
-    pub(crate) fn remove_active_link(&self) -> Result<(), InstallError> {
-        remove_file(&self.root.join(CURRENT))
+    fn remove_selector(&self, link: &str) -> Result<(), InstallError> {
+        let root = match File::open(&self.root) {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(InstallError::io(&self.root, error)),
+        };
+        self.restore_selector_observed(&root, link, None, &mut OrdinaryStableObserver)
     }
 
     /// Writes the launchers as copies of `source`, each replaced by rename

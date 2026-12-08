@@ -301,55 +301,20 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
         }
         before.reobserve(layout)?;
         let pending = waiting_pending(candidate, Some(before.current()), before.standalone())?;
-        let journal = PendingJournal::Ordinary(pending.clone());
-        let (written, staged_identity) = layout.write_pending_journal_checked(
-            before.root,
-            &journal,
-            before.pending().is_none(),
-            |staged| {
-                before_rename(
-                    &layout
-                        .root()
-                        .join(std::ffi::OsStr::from_bytes(staged.name.to_bytes())),
-                );
-                self.source.verify()?;
-                let JournalClassification::PreparedHistorical(verified) = layout
-                    .classify_journal_with_parent(
-                        before.root,
-                        Some(before.transaction),
-                        Some(HistoricalStaged::Journal(staged)),
-                    )?
-                else {
-                    return Err(unverified());
-                };
-                if !before
-                    .verified
-                    .cut
-                    .only_staged_journal(&verified.cut, staged.identity)
-                {
-                    return Err(unverified());
-                }
-                Ok(())
-            },
-        )?;
-        after_rename();
-        self.source.verify()?;
-        let observation = layout.prepare_historical_ordinary(before.transaction, before.root)?;
-        let cut = &observation.verified.cut;
-        let identity = crate::ObservedIdentity::from(
-            &crate::legacy_permissions::require_same_open(&layout.root().join(PENDING), &written)?,
-        );
-        if !before
-            .verified
-            .cut
-            .only_replaced_pending(cut, &identity, &staged_identity)
-            || observation.pending() != Some(&pending)
-        {
-            return Err(unverified());
-        }
-        // The exact durable Waiting may remain after a lost acknowledgement,
-        // but only this readback provides the prepared publication handoff.
-        Ok(Some(observation))
+        before
+            .write_pending_exact(
+                layout,
+                &pending,
+                |temporary| {
+                    before_rename(temporary);
+                    self.source.verify()
+                },
+                || {
+                    after_rename();
+                    self.source.verify()
+                },
+            )
+            .map(Some)
     }
 }
 
@@ -465,7 +430,7 @@ impl HistoricalCut {
         after: &Self,
         leaf: &layout::StagedStableLeaf<'_>,
         installed: &ObservedIdentity,
-        candidate: &str,
+        target: &str,
     ) -> bool {
         if self.staged.is_some()
             || after.staged.is_some()
@@ -491,19 +456,36 @@ impl HistoricalCut {
                     })
             }
             layout::StableLeafContents::Selector(_) => {
-                leaf.destination() == c"current"
-                    && same_physical_owner_mode(&self.root, &after.root)
+                let exact =
+                    |selector: &Selector| selector.id == target && &selector.identity == installed;
+                same_physical_owner_mode(&self.root, &after.root)
                     && self.parent == after.parent
                     && self.runtimes == after.runtimes
                     && self.receipt == after.receipt
                     && self.pending == after.pending
-                    && self.standalone == after.standalone
                     && self.entries == after.entries
                     && self.namespace == after.namespace
-                    && after.current.id == candidate
-                    && &after.current.identity == installed
+                    && match leaf.destination().to_bytes() {
+                        b"current" => self.standalone == after.standalone && exact(&after.current),
+                        b"standalone" => {
+                            self.current == after.current
+                                && after.standalone.as_ref().is_some_and(exact)
+                        }
+                        _ => false,
+                    }
             }
         }
+    }
+
+    fn only_cleaned_private_stable(&self, after: &Self, launcher: bool) -> bool {
+        self.staged.is_none()
+            && after.staged.is_none()
+            && if launcher {
+                self.same_except_bin_leaf(after)
+                    && self.namespace.1.leaves == after.namespace.1.leaves
+            } else {
+                self.same_except_root_journal(after) && self.pending == after.pending
+            }
     }
 
     fn only_removed_pending(&self, after: &Self) -> bool {
@@ -512,6 +494,69 @@ impl HistoricalCut {
             && self.pending.is_some()
             && after.pending.is_none()
             && self.same_except_root_journal(after)
+    }
+}
+
+impl<'a> PreparedHistoricalOrdinary<'a> {
+    // The same precise descriptor-bound ordinary journal writer is used
+    // by candidate handoff and later same-owner phase changes. Callers
+    // derive the exact proposed Pending from their verified phase/refs.
+    fn write_pending_exact(
+        &self,
+        layout: &Layout,
+        pending: &Pending,
+        before_rename: impl FnOnce(&Path) -> Result<(), InstallError>,
+        after_rename: impl FnOnce() -> Result<(), InstallError>,
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        self.reobserve(layout)?;
+        let journal = PendingJournal::Ordinary(pending.clone());
+        let (written, staged_identity) = layout.write_pending_journal_checked(
+            self.root,
+            &journal,
+            self.pending().is_none(),
+            |staged| {
+                before_rename(
+                    &layout
+                        .root()
+                        .join(std::ffi::OsStr::from_bytes(staged.name.to_bytes())),
+                )?;
+                let JournalClassification::PreparedHistorical(verified) = layout
+                    .classify_journal_with_parent(
+                        self.root,
+                        Some(self.transaction),
+                        Some(HistoricalStaged::Journal(staged)),
+                    )?
+                else {
+                    return Err(unverified());
+                };
+                if !self
+                    .verified
+                    .cut
+                    .only_staged_journal(&verified.cut, staged.identity)
+                {
+                    return Err(unverified());
+                }
+                Ok(())
+            },
+        )?;
+        after_rename()?;
+        let observation = layout.prepare_historical_ordinary(self.transaction, self.root)?;
+        let cut = &observation.verified.cut;
+        let identity = ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+            &layout.root().join(PENDING),
+            &written,
+        )?);
+        if !self
+            .verified
+            .cut
+            .only_replaced_pending(cut, &identity, &staged_identity)
+            || observation.pending() != Some(pending)
+        {
+            return Err(unverified());
+        }
+        // An exact durable record may survive a lost acknowledgement.
+        // No successful prepared handoff without this exact readback.
+        Ok(observation)
     }
 }
 
@@ -1071,10 +1116,13 @@ fn verify_pending_topology<'a>(
             // restoring standby, then restores current last.
             return Ok(vec![previous]);
         }
-        if active.dir == previous.dir && !prior_selector && pending.phase != Phase::Booting {
-            // Publication copies both candidate leaves before changing
-            // standby. Only Booting recovery can start restoring leaves
-            // while current is still previous and standby is candidate.
+        if active.dir == previous.dir
+            && !prior_selector
+            && matches!(pending.phase, Phase::Waiting | Phase::Retiring)
+        {
+            // Forward publication copies both candidate leaves before
+            // changing standby. A protected Booting/Failed rollback may
+            // restore the previous launcher leaves before that standby.
             return Ok(vec![candidate]);
         }
     }

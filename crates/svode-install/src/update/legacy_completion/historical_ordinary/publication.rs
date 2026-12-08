@@ -1,9 +1,8 @@
-//! Prepared Desktop Waiting publication through the existing ordinary
-//! stable writer under the ordinary idle lease. No serving or recovery
-//! of other phases is enabled here.
+//! Prepared ordinary idle publication and prior rollback through the same
+//! native stable/journal writer. No restart, GC or serving is enabled here.
 
 use super::*;
-use crate::layout::{StableLeafContents, StableLeafObserver, StagedStableLeaf};
+use crate::layout::{StableLeafContents, StableLeafObserver, StableWriteFailure, StagedStableLeaf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::update) enum PublicationCheckpoint {
@@ -12,57 +11,62 @@ pub(in crate::update) enum PublicationCheckpoint {
     AfterRename,
     BeforeRemovePending,
     AfterRemovePending,
+    BeforePhaseWrite,
+    BeforePhaseRename,
+    AfterPhaseRename,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Forward,
+    Restore,
+    // Ordinary forward current-switch failure restores standby first,
+    // before restoring immutable previous launcher bytes. This boundary
+    // is used only after an exact known write/validation failure.
+    RestoreForwardStandby,
 }
 
 impl PreparedHistoricalOrdinary<'_> {
-    #[allow(
-        dead_code,
-        reason = "prepared idle publication; serving remains disabled"
-    )]
-    pub(in crate::update) fn publish_waiting_desktop(
-        self,
-        layout: &Layout,
-    ) -> Result<bool, InstallError> {
-        self.publish_waiting_desktop_with(layout, |_, _| Ok(()))
+    #[allow(dead_code, reason = "prepared idle recovery; serving remains disabled")]
+    pub(in crate::update) fn recover_idle(self, layout: &Layout) -> Result<bool, InstallError> {
+        self.recover_idle_with(layout, |_, _| Ok(()))
     }
 
     #[cfg(test)]
-    pub(in crate::update) fn publish_waiting_desktop_with_interruption(
+    pub(in crate::update) fn recover_idle_with_interruption(
         self,
         layout: &Layout,
         interrupt: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
     ) -> Result<bool, InstallError> {
-        self.publish_waiting_desktop_with(layout, interrupt)
+        self.recover_idle_with(layout, interrupt)
     }
 
-    fn publish_waiting_desktop_with(
+    fn recover_idle_with(
         self,
         layout: &Layout,
         interrupt: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
     ) -> Result<bool, InstallError> {
         self.reobserve(layout)?;
         let Some(pending) = self.pending().cloned() else {
-            // No remaining operation (including a retry after a completed
-            // removal) has no new publication effect.
             return Ok(false);
         };
-        if pending.phase != Phase::Waiting {
+        if !self.incomplete_stages().is_empty() {
             return Err(update_in_progress());
         }
         let candidate = self
             .runtime(&pending.candidate)
-            .filter(|candidate| candidate.record.kind == RuntimeKind::Desktop)
             .cloned()
-            .ok_or_else(update_in_progress)?;
-        if !self.incomplete_stages().is_empty() {
-            return Err(update_in_progress());
-        }
+            .ok_or_else(unverified)?;
+        let previous = self
+            .runtime(pending.previous.as_deref().ok_or_else(unverified)?)
+            .cloned()
+            .ok_or_else(unverified)?;
         let Some(idle) = layout.try_idle_installation()? else {
             self.reobserve(layout)?;
             return Ok(false);
         };
-        // The ordinary idle owner must hold the very same physical root
-        // generation as the original transaction-borrowed observation.
+        // The native ordinary idle owner must hold the same generation
+        // as the original transaction-borrowed historical observation.
         let read = layout.prepare_historical_ordinary(self.transaction, &idle)?;
         if read.verified.cut != self.verified.cut {
             return Err(unverified());
@@ -72,28 +76,28 @@ impl PreparedHistoricalOrdinary<'_> {
             read,
             pending,
             candidate,
+            previous,
+            intent: Intent::Forward,
+            known_failure: false,
             interrupt,
         };
-        if !publisher.current_is_candidate() {
-            // Preserve the ordinary publisher's validation and bounded
-            // version-only probe; never start a serving runtime here.
-            layout.require_previous(&publisher.pending)?;
-            validate_publication_candidate(&publisher.candidate)?;
-            publisher.read.reobserve(layout)?;
-            let candidate = publisher.candidate.clone();
-            layout
-                .publish_stable_candidate(&idle, &candidate, &mut publisher)
-                .map_err(|error| match error {
-                    StablePublishError::Launchers(error)
-                    | StablePublishError::Standby(error)
-                    | StablePublishError::Current(error) => error,
-                })?;
+        match publisher.pending.phase {
+            Phase::Waiting | Phase::Retiring => publisher.finish_forward(),
+            Phase::Booting => {
+                publisher.restore_previous()?;
+                publisher.record_failed(&interrupted_restart(), true)?;
+                Ok(false)
+            }
+            Phase::Failed => {
+                publisher.intent = Intent::Restore;
+                if !publisher.selection_complete()? {
+                    publisher.restore_previous()?;
+                }
+                // Preserve the actual durable Failure and error, including
+                // its identity. Never replay its candidate or erase it.
+                Ok(false)
+            }
         }
-        // If the current pointer already names this candidate and both
-        // stable launchers match it, an interrupted ordinary publication
-        // has completed the selection. Do not publish or probe twice.
-        publisher.finish_waiting()?;
-        Ok(true)
     }
 }
 
@@ -102,6 +106,9 @@ struct IdlePublication<'layout, 'cut, F> {
     read: PreparedHistoricalOrdinary<'cut>,
     pending: Pending,
     candidate: Runtime,
+    previous: Runtime,
+    intent: Intent,
+    known_failure: bool,
     interrupt: F,
 }
 
@@ -120,11 +127,53 @@ where
         Ok(())
     }
 
-    fn require_candidate_launchers(&self) -> Result<(), InstallError> {
+    fn target_runtime(&self) -> &Runtime {
+        match self.intent {
+            Intent::Forward => &self.candidate,
+            Intent::Restore | Intent::RestoreForwardStandby => &self.previous,
+        }
+    }
+
+    fn target_current(&self) -> &str {
+        match self.intent {
+            Intent::Forward => &self.pending.candidate,
+            Intent::Restore | Intent::RestoreForwardStandby => {
+                self.pending.previous.as_deref().expect("verified previous")
+            }
+        }
+    }
+
+    fn target_standby(&self) -> Option<&str> {
+        if self.intent == Intent::Forward && self.candidate.record.kind == RuntimeKind::Standalone {
+            Some(&self.pending.candidate)
+        } else {
+            self.pending.standalone.as_deref()
+        }
+    }
+
+    fn expected_selector(&self, link: &str) -> Result<Option<&str>, InstallError> {
+        match link {
+            layout::CURRENT if self.intent != Intent::RestoreForwardStandby => {
+                Ok(Some(self.target_current()))
+            }
+            layout::STANDALONE => Ok(self.target_standby()),
+            _ => Err(unverified()),
+        }
+    }
+
+    fn actual_selector(&self, link: &str) -> Result<Option<&str>, InstallError> {
+        match link {
+            layout::CURRENT => Ok(Some(self.read.verified.current.as_str())),
+            layout::STANDALONE => Ok(self.read.verified.standalone.as_deref()),
+            _ => Err(unverified()),
+        }
+    }
+
+    fn require_launchers(&self, runtime: &Runtime) -> Result<(), InstallError> {
         let observed = crate::legacy_retirement::verify_historical_launcher_pair(
             self.layout,
             self.read.root,
-            &[&self.candidate],
+            &[runtime],
             None,
         )?;
         if observed != self.read.verified.cut.namespace.1 {
@@ -133,11 +182,28 @@ where
         Ok(())
     }
 
-    // Previously completed leaves may have survived interruption before a
-    // directory barrier. Synchronize the exact already-installed files,
-    // never rewrite them just to manufacture a new publication occurrence.
-    fn sync_candidate_launchers(&self) -> Result<(), InstallError> {
-        self.require_candidate_launchers()?;
+    fn selection_complete(&self) -> Result<bool, InstallError> {
+        self.read.reobserve(self.layout)?;
+        if self.read.pending() != Some(&self.pending) {
+            return Err(unverified());
+        }
+        if self.read.verified.current != self.target_current()
+            || self.read.verified.standalone.as_deref() != self.target_standby()
+        {
+            return Ok(false);
+        }
+        let complete = self.require_launchers(self.target_runtime()).is_ok();
+        // A recognized mixed cut is not completion. Do not absorb a
+        // changed/unknown proof as merely incomplete.
+        self.read.reobserve(self.layout)?;
+        Ok(complete)
+    }
+
+    // Previously written leaves may have survived an interruption before a
+    // directory barrier. Synchronize exact already-installed files, never
+    // rewrite another occurrence solely to obtain durability.
+    fn sync_launchers(&self, runtime: &Runtime) -> Result<(), InstallError> {
+        self.require_launchers(runtime)?;
         let path = self.layout.root().join("bin");
         let directory = open_optional_directory(self.read.root, c"bin")?.ok_or_else(unverified)?;
         let cut = &self.read.verified.cut.namespace.1;
@@ -171,20 +237,147 @@ where
         Ok(())
     }
 
-    fn finish_waiting(&mut self) -> Result<(), InstallError> {
-        if !self.current_is_candidate() || self.read.pending() != Some(&self.pending) {
+    fn require_complete_selection(&self) -> Result<(), InstallError> {
+        if !self.selection_complete()? {
             return Err(unverified());
         }
-        self.read.reobserve(self.layout)?;
-        self.sync_candidate_launchers()?;
+        self.sync_launchers(self.target_runtime())?;
         self.read
             .root
             .sync_all()
             .map_err(|error| InstallError::io(self.layout.root(), error))?;
+        self.read.reobserve(self.layout)?;
+        Ok(())
+    }
+
+    fn finish_forward(&mut self) -> Result<bool, InstallError> {
+        if self.current_is_candidate() {
+            // Retiring with mixed launchers or an already-restored standby
+            // is not a completed forward operation. Never rewrite from it.
+            self.require_complete_selection()?;
+        } else {
+            self.require_current_previous()?;
+            // The real ordinary validation/version-only probe. A known
+            // error before any effect may record failure, but stale proof
+            // cannot be converted into a definite failed publication.
+            self.layout.require_previous(&self.pending)?;
+            if let Err(error) = validate_publication_candidate(&self.candidate) {
+                self.read.reobserve(self.layout)?;
+                return self.fail_forward(error);
+            }
+            self.read.reobserve(self.layout)?;
+            let candidate = self.candidate.clone();
+            self.known_failure = false;
+            if let Err(error) =
+                self.layout
+                    .publish_stable_candidate(self.read.root, &candidate, self)
+            {
+                let error = match error {
+                    StablePublishError::Launchers(error)
+                    | StablePublishError::Standby(error)
+                    | StablePublishError::Current(error) => error,
+                };
+                if self.known_failure {
+                    return self.fail_forward(error);
+                }
+                return Err(error);
+            }
+            self.require_complete_selection()?;
+        }
+        self.remove_completed_pending()?;
+        Ok(true)
+    }
+
+    fn restore_previous(&mut self) -> Result<(), InstallError> {
+        self.intent = Intent::Restore;
+        self.known_failure = false;
+        if !self.selection_complete()? {
+            let source = self
+                .layout
+                .previous_launcher_source(&self.pending)?
+                .ok_or_else(unverified)?;
+            if source.dir != self.previous.dir
+                || source.record != self.previous.record
+                || source.image_sha256 != self.previous.image_sha256
+            {
+                return Err(unverified());
+            }
+            let pending = self.pending.clone();
+            self.layout
+                .restore_previous_observed(self.read.root, &pending, Some(&source), self)?;
+        }
+        self.require_complete_selection()
+    }
+
+    fn restore_forward_failure(&mut self) -> Result<(), InstallError> {
+        self.require_current_previous()?;
+        self.read.reobserve(self.layout)?;
+        self.known_failure = false;
+        if self.read.verified.standalone != self.pending.standalone {
+            // The existing ordinary current-switch failure restores standby
+            // before restoring image launchers. Do not invent a mixed
+            // Waiting/Retiring topology while the new standby is selected.
+            if self.candidate.record.kind != RuntimeKind::Standalone
+                || self.read.verified.standalone.as_deref() != Some(self.pending.candidate.as_str())
+            {
+                return Err(unverified());
+            }
+            self.intent = Intent::RestoreForwardStandby;
+            let pending = self.pending.clone();
+            self.layout
+                .restore_standalone_observed(self.read.root, &pending, self)?;
+        }
+        self.restore_previous()
+    }
+
+    fn fail_forward(&mut self, error: InstallError) -> Result<bool, InstallError> {
+        if let Err(restore_error) = self.restore_forward_failure() {
+            if self.known_failure {
+                // Just as the ordinary publisher, a known restoration
+                // write failure records the actual failure. A separate
+                // later Failed recovery can resume this exact prior cut.
+                self.record_failed(&restore_error, false)?;
+            }
+            return Err(restore_error);
+        }
+        self.record_failed(&error, true)?;
+        Err(error)
+    }
+
+    fn record_failed(&mut self, error: &InstallError, restored: bool) -> Result<(), InstallError> {
+        self.read.reobserve(self.layout)?;
+        if restored {
+            self.require_complete_selection()?;
+        } else if !self.known_failure
+            || matches!(self.pending.phase, Phase::Booting | Phase::Failed)
+        {
+            return Err(unverified());
+        }
+        let mut failed = self.pending.clone();
+        failed.fail(error);
+        let pending_path = self.layout.root().join(PENDING);
+        (self.interrupt)(PublicationCheckpoint::BeforePhaseWrite, &pending_path)?;
+        self.read.reobserve(self.layout)?;
+        let interrupt = std::cell::RefCell::new(&mut self.interrupt);
+        let after = self.read.write_pending_exact(
+            self.layout,
+            &failed,
+            |temporary| {
+                (*interrupt.borrow_mut())(PublicationCheckpoint::BeforePhaseRename, temporary)
+            },
+            || (*interrupt.borrow_mut())(PublicationCheckpoint::AfterPhaseRename, &pending_path),
+        )?;
+        self.read = after;
+        self.pending = failed;
+        Ok(())
+    }
+
+    fn remove_completed_pending(&mut self) -> Result<(), InstallError> {
+        self.require_complete_selection()?;
         let pending_path = self.layout.root().join(PENDING);
         (self.interrupt)(PublicationCheckpoint::BeforeRemovePending, &pending_path)?;
         self.read.reobserve(self.layout)?;
-        self.require_candidate_launchers()?;
+        self.require_launchers(self.target_runtime())?;
         let file = open_at(
             self.read.root,
             c"pending-install.json",
@@ -233,25 +426,64 @@ impl<F> StableLeafObserver for IdlePublication<'_, '_, F>
 where
     F: FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
 {
+    fn selector_already_correct(
+        &mut self,
+        root: &File,
+        link: &str,
+        runtime: Option<&Runtime>,
+    ) -> Result<bool, InstallError> {
+        self.read.reobserve(self.layout)?;
+        let expected = self.expected_selector(link)?;
+        let actual_id = runtime.map(runtime_id).transpose()?;
+        if actual_id != expected
+            || owned_directory(self.layout.root(), root)? != self.read.verified.cut.root
+        {
+            return Err(unverified());
+        }
+        // Exact absence can be restored without rewriting/removing
+        // anything. An unexpected present standby is not a removal target.
+        let actual = self.actual_selector(link)?;
+        if expected.is_none() && actual.is_some() {
+            return Err(unverified());
+        }
+        Ok(actual == expected)
+    }
+
     fn before_stage(&mut self, directory: &File, destination: &Path) -> Result<(), InstallError> {
+        self.known_failure = false;
         (self.interrupt)(PublicationCheckpoint::BeforeStage, destination)?;
         self.read.reobserve(self.layout)?;
-        self.require_current_previous()?;
+        if matches!(self.intent, Intent::Forward | Intent::RestoreForwardStandby) {
+            self.require_current_previous()?;
+        }
         let expected_directory = if destination == self.layout.root().join(layout::CURRENT) {
-            self.sync_candidate_launchers()?;
+            if self.intent == Intent::RestoreForwardStandby
+                || self.read.verified.standalone.as_deref() != self.target_standby()
+            {
+                return Err(unverified());
+            }
+            self.sync_launchers(self.target_runtime())?;
             &self.read.verified.cut.root
-        } else if crate::LAUNCHERS
-            .iter()
-            .any(|name| destination == self.layout.launcher(name))
+        } else if destination == self.layout.root().join(layout::STANDALONE) {
+            let launcher = if self.intent == Intent::RestoreForwardStandby {
+                &self.candidate
+            } else {
+                self.target_runtime()
+            };
+            self.sync_launchers(launcher)?;
+            &self.read.verified.cut.root
+        } else if self.intent != Intent::RestoreForwardStandby
+            && crate::LAUNCHERS
+                .iter()
+                .any(|name| destination == self.layout.launcher(name))
         {
             &self.read.verified.cut.namespace.1.directory
         } else {
             return Err(unverified());
         };
-        // The actual writer's directory must be that exact observed
-        // generation even before it creates its private temporary leaf.
-        let path = destination.parent().ok_or_else(unverified)?;
-        if &owned_directory(path, directory)? != expected_directory {
+        if &owned_directory(destination.parent().ok_or_else(unverified)?, directory)?
+            != expected_directory
+        {
             return Err(unverified());
         }
         Ok(())
@@ -263,23 +495,23 @@ where
             .directory_path()
             .join(std::ffi::OsStr::from_bytes(leaf.temporary().to_bytes()));
         (self.interrupt)(PublicationCheckpoint::BeforeRename, &temporary)?;
-        // Neither the caller nor the writer's logical-name string can
-        // select publication contents. Compare with the exact candidate.
         match leaf.contents() {
             StableLeafContents::Launcher(bytes) => {
-                if !crate::LAUNCHERS
-                    .iter()
-                    .any(|name| leaf.destination().to_bytes() == name.as_bytes())
-                    || fs::read(self.candidate.binary(LAUNCHER_BINARY)).map_err(|_| unverified())?
+                if self.intent == Intent::RestoreForwardStandby
+                    || !crate::LAUNCHERS
+                        .iter()
+                        .any(|name| leaf.destination().to_bytes() == name.as_bytes())
+                    || fs::read(self.target_runtime().binary(LAUNCHER_BINARY))
+                        .map_err(|_| unverified())?
                         != bytes
                 {
                     return Err(unverified());
                 }
             }
             StableLeafContents::Selector(target) => {
-                if leaf.destination() != c"current"
-                    || target != Path::new(layout::RUNTIMES).join(&self.pending.candidate)
-                {
+                let link = leaf.destination().to_str().map_err(|_| unverified())?;
+                let expected = self.expected_selector(link)?.ok_or_else(unverified)?;
+                if target != Path::new(layout::RUNTIMES).join(expected) {
                     return Err(unverified());
                 }
             }
@@ -314,16 +546,62 @@ where
         let after = self
             .layout
             .prepare_historical_ordinary(self.read.transaction, self.read.root)?;
+        let expected = match leaf.contents() {
+            StableLeafContents::Launcher(_) => self.target_current(),
+            StableLeafContents::Selector(_) => self
+                .expected_selector(leaf.destination().to_str().map_err(|_| unverified())?)?
+                .ok_or_else(unverified)?,
+        };
         if !self.read.verified.cut.only_published_stable(
             &after.verified.cut,
             leaf,
             &installed,
-            &self.pending.candidate,
+            expected,
         ) || after.pending() != Some(&self.pending)
         {
             return Err(unverified());
         }
         self.read = after;
         Ok(())
+    }
+
+    fn write_failed(&mut self, directory: &File, destination: &Path, evidence: StableWriteFailure) {
+        self.known_failure = false;
+        let observe = || -> Result<PreparedHistoricalOrdinary<'_>, InstallError> {
+            if matches!(evidence, StableWriteFailure::RemovedOwnPrivateLeaf) {
+                directory.sync_all().map_err(|_| unverified())?;
+            }
+            let after = self
+                .layout
+                .prepare_historical_ordinary(self.read.transaction, self.read.root)?;
+            let launcher = crate::LAUNCHERS
+                .iter()
+                .any(|name| destination == self.layout.launcher(name));
+            let parent = destination.parent().ok_or_else(unverified)?;
+            let expected = if launcher {
+                &after.verified.cut.namespace.1.directory
+            } else {
+                &after.verified.cut.root
+            };
+            let exact = match evidence {
+                StableWriteFailure::NoPrivateLeaf => self.read.verified.cut == after.verified.cut,
+                StableWriteFailure::RemovedOwnPrivateLeaf => self
+                    .read
+                    .verified
+                    .cut
+                    .only_cleaned_private_stable(&after.verified.cut, launcher),
+            };
+            if !exact
+                || &owned_directory(parent, directory)? != expected
+                || after.pending() != Some(&self.pending)
+            {
+                return Err(unverified());
+            }
+            Ok(after)
+        };
+        if let Ok(after) = observe() {
+            self.read = after;
+            self.known_failure = true;
+        }
     }
 }
