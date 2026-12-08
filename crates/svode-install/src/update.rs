@@ -287,7 +287,8 @@ impl Layout {
 
     pub(crate) fn has_desktop_update(&self) -> Result<bool, InstallError> {
         self.read_pending()?
-            .filter(|pending| pending.phase != Phase::Failed)
+            .as_ref()
+            .and_then(applicable_pending)
             .map(|pending| self.pending_runtime(&pending.candidate))
             .transpose()
             .map(|pending| {
@@ -1865,28 +1866,20 @@ impl Layout {
         let selected = parse_version(version)?;
         let pending = self
             .read_pending()?
-            .filter(|pending| pending.phase != Phase::Failed)
+            .as_ref()
+            .and_then(applicable_pending)
             .map(|pending| self.pending_runtime(&pending.candidate))
             .transpose()?;
-        for previous in [self.active(), self.standalone(), pending]
-            .into_iter()
-            .flatten()
-        {
-            if previous.record.kind == kind
-                && selected
-                    .cmp_precedence(&parse_version(&previous.record.version)?)
-                    .is_lt()
-            {
-                return Err(InstallError::new(
-                    "INSTALL_DOWNGRADE",
-                    format!(
-                        "Replacing Svode {} with {version} would downgrade the installation",
-                        previous.record.version
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        require_newer_than(
+            version,
+            &selected,
+            kind,
+            [
+                self.active().as_ref(),
+                self.standalone().as_ref(),
+                pending.as_ref(),
+            ],
+        )
     }
 
     fn record_failure(
@@ -2086,6 +2079,34 @@ fn check_executable(binary: &Path) -> Result<(), InstallError> {
         "INSTALL_RUNTIME_START_FAILED",
         format!("{} failed its version check", binary.display()),
     ))
+}
+
+fn applicable_pending(pending: &Pending) -> Option<&Pending> {
+    (pending.phase != Phase::Failed).then_some(pending)
+}
+
+fn require_newer_than(
+    version: &str,
+    selected: &Version,
+    kind: RuntimeKind,
+    previous: [Option<&Runtime>; 3],
+) -> Result<(), InstallError> {
+    for previous in previous.into_iter().flatten() {
+        if previous.record.kind == kind
+            && selected
+                .cmp_precedence(&parse_version(&previous.record.version)?)
+                .is_lt()
+        {
+            return Err(InstallError::new(
+                "INSTALL_DOWNGRADE",
+                format!(
+                    "Replacing Svode {} with {version} would downgrade the installation",
+                    previous.record.version
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_version(version: &str) -> Result<Version, InstallError> {

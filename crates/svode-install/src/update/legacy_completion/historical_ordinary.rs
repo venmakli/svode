@@ -1,9 +1,11 @@
-//! Read-only ordinary topology of an explicitly authorized historical receipt.
-//! The existing journal classifier is the only entry to this observation.
+//! Ordinary topology of an explicitly authorized historical receipt.
+//! The existing journal classifier is the only entry to this observation;
+//! only its transaction-borrowed reader can prepare an unselected image.
 
 use super::*;
 use crate::ObservedEntry;
 use crate::legacy_permissions::observe_journal;
+use crate::ownership::{create_desktop_runtime, desktop_matches, desktop_record};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +18,7 @@ pub(in crate::update) struct VerifiedHistorical {
     standalone: Option<String>,
     runtimes: BTreeMap<String, Runtime>,
     incomplete: BTreeSet<String>,
+    cut: HistoricalCut,
 }
 
 impl VerifiedHistorical {
@@ -29,19 +32,19 @@ impl VerifiedHistorical {
 /// under the same locks before each later lifecycle boundary.
 #[allow(
     dead_code,
-    reason = "prepared reader; ordinary writers are enabled only in later slices"
+    reason = "prepared history; ordinary publication and serving remain disabled"
 )]
 pub(in crate::update) struct PreparedHistoricalOrdinary<'a> {
-    _transaction: &'a File,
-    _root: &'a File,
+    transaction: &'a File,
+    root: &'a File,
     verified: Box<VerifiedHistorical>,
 }
 
 #[allow(
     dead_code,
-    reason = "prepared reader; ordinary writers are enabled only in later slices"
+    reason = "prepared history; ordinary publication and serving remain disabled"
 )]
-impl PreparedHistoricalOrdinary<'_> {
+impl<'a> PreparedHistoricalOrdinary<'a> {
     pub(in crate::update) fn lineage(&self) -> &str {
         &self.verified.lineage
     }
@@ -68,6 +71,159 @@ impl PreparedHistoricalOrdinary<'_> {
     pub(in crate::update) fn incomplete_stages(&self) -> &BTreeSet<String> {
         &self.verified.incomplete
     }
+
+    // The existing Desktop author may copy an immutable generation while
+    // Work holds a shared root lease. Borrow the same parent transaction
+    // and root descriptor; neither upgrade nor acquire any root lease.
+    pub(in crate::update) fn author_desktop_candidate(
+        self,
+        layout: &Layout,
+        desktop: &DesktopRuntime<'_>,
+    ) -> Result<PreparedHistoricalDesktopCandidate<'a>, InstallError> {
+        self.author_desktop_candidate_with(layout, desktop, |_| ())
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) fn author_desktop_candidate_with_interruption(
+        self,
+        layout: &Layout,
+        desktop: &DesktopRuntime<'_>,
+        after_copy: impl FnOnce(&Runtime),
+    ) -> Result<PreparedHistoricalDesktopCandidate<'a>, InstallError> {
+        self.author_desktop_candidate_with(layout, desktop, after_copy)
+    }
+
+    fn author_desktop_candidate_with(
+        self,
+        layout: &Layout,
+        desktop: &DesktopRuntime<'_>,
+        after_copy: impl FnOnce(&Runtime),
+    ) -> Result<PreparedHistoricalDesktopCandidate<'a>, InstallError> {
+        self.reobserve(layout)?;
+        if self
+            .pending()
+            .is_some_and(|pending| matches!(pending.phase, Phase::Retiring | Phase::Booting))
+        {
+            // Recovery, including any selector/launcher rollback, belongs
+            // to the existing ordinary writer in the next slice.
+            return Err(update_in_progress());
+        }
+        if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
+            return Err(unverified());
+        }
+        layout::check_source(desktop.binaries, desktop.payload)?;
+        let image = desktop.immutable_image_sha256()?;
+        let record = desktop_record(desktop, Some(self.lineage().to_owned()));
+        let pending = self
+            .pending()
+            .and_then(applicable_pending)
+            .map(|pending| self.runtime(&pending.candidate).ok_or_else(unverified))
+            .transpose()?;
+        self.reobserve(layout)?;
+        if desktop_matches(self.current(), &record, Some(&image))
+            && pending.is_none_or(|runtime| runtime.record.kind != RuntimeKind::Desktop)
+        {
+            require_desktop_image(desktop, &image)?;
+            return Ok(PreparedHistoricalDesktopCandidate {
+                observation: self.reobserve(layout)?,
+                authored: None,
+            });
+        }
+        require_newer_than(
+            desktop.version,
+            &parse_version(desktop.version)?,
+            RuntimeKind::Desktop,
+            [Some(self.current()), self.standalone(), pending],
+        )?;
+        let runtime_parent_path = layout.root().join(layout::RUNTIMES);
+        let runtime_parent =
+            open_optional_directory(self.root, c"runtimes")?.ok_or_else(unverified)?;
+        if owned_directory(&runtime_parent_path, &runtime_parent)? != self.verified.cut.runtimes {
+            return Err(unverified());
+        }
+        let candidate = create_desktop_runtime(
+            layout,
+            desktop,
+            &record,
+            Some(&image),
+            layout::RuntimeDirectoryMode::Owned,
+        )?;
+        // The image and its exact record are never selected here. An
+        // unknown post-copy result leaves any generation unselected, not
+        // adopted, removed, or assumed to be safe to serve.
+        crate::image::sync_unpublished_candidate(&candidate.dir)?;
+        runtime_parent
+            .sync_all()
+            .map_err(|error| InstallError::io(&runtime_parent_path, error))?;
+        layout::verify_unpublished_image(&candidate, &record, &image)?;
+        let physical = crate::legacy_retirement::historical_tree_fingerprint(&candidate.dir)?;
+        after_copy(&candidate);
+        require_desktop_image(desktop, &image)?;
+        let observation = layout.prepare_historical_ordinary(self.transaction, self.root)?;
+        let id = runtime_id(&candidate)?;
+        if owned_directory(&runtime_parent_path, &runtime_parent)?
+            != observation.verified.cut.runtimes
+            || !self
+                .verified
+                .cut
+                .only_added_candidate(&observation.verified.cut, id, &physical)
+            || observation.runtime(id).is_none_or(|runtime| {
+                runtime.dir != candidate.dir
+                    || runtime.record != candidate.record
+                    || runtime.image_sha256 != candidate.image_sha256
+            })
+        {
+            return Err(unverified());
+        }
+        Ok(PreparedHistoricalDesktopCandidate {
+            observation,
+            authored: Some(candidate),
+        })
+    }
+
+    fn reobserve(&self, layout: &Layout) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        let observation = layout.prepare_historical_ordinary(self.transaction, self.root)?;
+        if observation.verified.cut != self.verified.cut {
+            return Err(unverified());
+        }
+        Ok(observation)
+    }
+}
+
+fn require_desktop_image(desktop: &DesktopRuntime<'_>, image: &str) -> Result<(), InstallError> {
+    layout::check_source(desktop.binaries, desktop.payload)?;
+    if desktop.immutable_image_sha256()? != image {
+        return Err(InstallError::new(
+            "INSTALL_IMAGE_CHANGED",
+            "The prepared Desktop source image changed",
+        ));
+    }
+    Ok(())
+}
+
+/// The exact post-authoring read stays borrowed from the existing
+/// transaction. A subsequent writer must re-observe before any mutation.
+#[allow(
+    dead_code,
+    reason = "prepared candidate; ordinary Pending writing follows separately"
+)]
+pub(in crate::update) struct PreparedHistoricalDesktopCandidate<'a> {
+    observation: PreparedHistoricalOrdinary<'a>,
+    authored: Option<Runtime>,
+}
+
+#[allow(
+    dead_code,
+    reason = "prepared candidate; ordinary Pending writing follows separately"
+)]
+impl<'a> PreparedHistoricalDesktopCandidate<'a> {
+    pub(in crate::update) fn observation(&self) -> &PreparedHistoricalOrdinary<'a> {
+        &self.observation
+    }
+
+    pub(in crate::update) fn authored(&self) -> Option<&Runtime> {
+        self.authored.as_ref()
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -89,6 +245,38 @@ struct HistoricalCut {
     namespace: (String, String),
 }
 
+impl HistoricalCut {
+    fn only_added_candidate(&self, after: &Self, id: &str, physical: &str) -> bool {
+        // Only the contents of runtimes/ may change. Its own timestamps,
+        // size and link count may follow the new direct child, but its
+        // physical directory, owner and mode must still be the same.
+        let parent_identity = |identity: &ObservedIdentity| {
+            (
+                identity.device,
+                identity.inode,
+                identity.uid,
+                identity.gid,
+                identity.mode,
+            )
+        };
+        self.root == after.root
+            && self.parent == after.parent
+            && parent_identity(&self.runtimes) == parent_identity(&after.runtimes)
+            && self.receipt == after.receipt
+            && self.pending == after.pending
+            && self.current == after.current
+            && self.standalone == after.standalone
+            && self.namespace == after.namespace
+            && !self.entries.contains_key(id)
+            && after.entries.len() == self.entries.len() + 1
+            && after.entries.get(id).is_some_and(|entry| entry == physical)
+            && self
+                .entries
+                .iter()
+                .all(|(name, entry)| after.entries.get(name) == Some(entry))
+    }
+}
+
 impl Layout {
     /// The caller already owns the ordinary installation transaction and
     /// holds the actual root descriptor (idle lease for lifecycle mutations).
@@ -101,8 +289,8 @@ impl Layout {
     ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
         match self.classify_journal_with_parent(root, Some(transaction))? {
             JournalClassification::PreparedHistorical(verified) => Ok(PreparedHistoricalOrdinary {
-                _transaction: transaction,
-                _root: root,
+                transaction,
+                root,
                 verified,
             }),
             _ => Err(unverified()),
@@ -127,11 +315,11 @@ impl Layout {
                 &opened
             }
         };
-        let (verified, before) =
+        let verified =
             self.observe_historical_ordinary(directory, parent, transition, pending.as_ref())?;
-        let (_, after) =
+        let after =
             self.observe_historical_ordinary(directory, parent, transition, pending.as_ref())?;
-        if before != after {
+        if verified.cut != after.cut {
             return Err(unverified());
         }
         Ok(verified)
@@ -143,7 +331,7 @@ impl Layout {
         parent: &File,
         transition: &LegacyTransition,
         pending: Option<&Pending>,
-    ) -> Result<(VerifiedHistorical, HistoricalCut), InstallError> {
+    ) -> Result<VerifiedHistorical, InstallError> {
         let root = self.root();
         let parent_path = root.parent().ok_or_else(unverified)?;
         let root_identity = owned_directory(root, directory)?;
@@ -319,14 +507,6 @@ impl Layout {
         {
             return Err(unverified());
         }
-        let verified = VerifiedHistorical {
-            lineage: lineage.clone(),
-            pending: pending.cloned(),
-            current: current.id.clone(),
-            standalone: standalone.as_ref().map(|selector| selector.id.clone()),
-            runtimes: complete,
-            incomplete,
-        };
         let cut = HistoricalCut {
             root: root_identity,
             parent: parent_identity,
@@ -338,7 +518,15 @@ impl Layout {
             entries,
             namespace,
         };
-        Ok((verified, cut))
+        Ok(VerifiedHistorical {
+            lineage: lineage.clone(),
+            pending: pending.cloned(),
+            current: cut.current.id.clone(),
+            standalone: cut.standalone.as_ref().map(|selector| selector.id.clone()),
+            runtimes: complete,
+            incomplete,
+            cut,
+        })
     }
 }
 

@@ -84,18 +84,10 @@ fn desktop_ownership(
     } else {
         layout.active()
     };
-    let record = RuntimeRecord {
-        kind: RuntimeKind::Desktop,
-        version: desktop.version.to_string(),
-        binaries: Some(desktop.binaries.to_path_buf()),
-        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
-        legacy_lineage_sha256: None,
-    };
+    let record = desktop_record(desktop, None);
     if let Some(active) = &previous
-        && active.record == record
-        && active.has_payload()
-        && active.has_canonical_server()
-        && (!immutable || (active.image_sha256 == image && !layout.has_desktop_update()?))
+        && desktop_matches(active, &record, image.as_deref())
+        && (!immutable || !layout.has_desktop_update()?)
     {
         let launcher = if immutable {
             active.binary(LAUNCHER_BINARY)
@@ -106,29 +98,12 @@ fn desktop_ownership(
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    let runtime = layout.create_runtime(
+    let runtime = create_desktop_runtime(
+        layout,
+        desktop,
         &record,
         image.as_deref(),
         RuntimeDirectoryMode::Ordinary,
-        |dir| {
-            if let Some(expected) = &image {
-                crate::image::fill(
-                    dir,
-                    desktop.binaries,
-                    desktop.payload,
-                    expected,
-                    RuntimeDirectoryMode::Ordinary,
-                )
-            } else {
-                layout::fill_runtime(
-                    dir,
-                    desktop.binaries,
-                    desktop.payload,
-                    true,
-                    RuntimeDirectoryMode::Ordinary,
-                )
-            }
-        },
     )?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
@@ -139,6 +114,54 @@ fn desktop_ownership(
             active: previous.ok_or_else(missing_active)?.record,
         })
     }
+}
+
+// Shared by the existing ordinary Desktop owner and its prepared historical
+// author. Only the verified receipt reader may supply historical lineage.
+pub(crate) fn desktop_record(
+    desktop: &DesktopRuntime<'_>,
+    lineage: Option<String>,
+) -> RuntimeRecord {
+    RuntimeRecord {
+        kind: RuntimeKind::Desktop,
+        version: desktop.version.to_string(),
+        binaries: Some(desktop.binaries.to_path_buf()),
+        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+        legacy_lineage_sha256: lineage,
+    }
+}
+
+pub(crate) fn desktop_matches(
+    active: &Runtime,
+    record: &RuntimeRecord,
+    image: Option<&str>,
+) -> bool {
+    active.record == *record
+        && active.has_payload()
+        && active.has_canonical_server()
+        && image.is_none_or(|expected| active.image_sha256.as_deref() == Some(expected))
+}
+
+pub(crate) fn create_desktop_runtime(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+    record: &RuntimeRecord,
+    image: Option<&str>,
+    directories: RuntimeDirectoryMode,
+) -> Result<Runtime, InstallError> {
+    layout.create_runtime(record, image, directories, |dir| {
+        if let Some(expected) = image {
+            crate::image::fill(
+                dir,
+                desktop.binaries,
+                desktop.payload,
+                expected,
+                directories,
+            )
+        } else {
+            layout::fill_runtime(dir, desktop.binaries, desktop.payload, true, directories)
+        }
+    })
 }
 
 fn prepared_previous(layout: &Layout) -> Result<Option<Runtime>, InstallError> {

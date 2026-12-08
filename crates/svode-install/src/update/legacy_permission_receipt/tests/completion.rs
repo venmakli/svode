@@ -2127,3 +2127,465 @@ fn historical_ordinary_read_refuses_unknown_pending_lineage_and_receipt() {
     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(classify_completed(&fixture).is_err()); // copied receipt cannot replace bound inode
 }
+
+fn author_historical_desktop(
+    fixture: &Bootstrap,
+    desktop: &DesktopRuntime<'_>,
+) -> Result<Option<Runtime>, InstallError> {
+    let transaction = fixture.layout.installation_lock()?;
+    let root = File::open(fixture.layout.root()).unwrap();
+    let read = fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)?;
+    let prepared = read.author_desktop_candidate(&fixture.layout, desktop)?;
+    assert_eq!(
+        prepared.observation().lineage(),
+        completed_record(fixture)
+            .migration_lineage_sha256
+            .as_deref()
+            .unwrap()
+    );
+    if let Some(candidate) = prepared.authored() {
+        assert_eq!(
+            prepared
+                .observation()
+                .runtime(runtime_id(candidate).unwrap())
+                .unwrap()
+                .dir,
+            candidate.dir
+        );
+        assert_ne!(prepared.observation().current().dir, candidate.dir);
+        assert_eq!(
+            candidate.record.legacy_lineage_sha256.as_deref(),
+            Some(prepared.observation().lineage())
+        );
+    }
+    Ok(prepared.authored().cloned())
+}
+
+fn installation_fingerprint(fixture: &Bootstrap) -> String {
+    crate::legacy_retirement::historical_tree_fingerprint(fixture.layout.root()).unwrap()
+}
+
+fn runtime_fingerprints(fixture: &Bootstrap) -> std::collections::BTreeMap<PathBuf, String> {
+    fs::read_dir(fixture.layout.root().join(layout::RUNTIMES))
+        .unwrap()
+        .map(|entry| {
+            let dir = entry.unwrap().path();
+            let fingerprint = crate::legacy_retirement::historical_tree_fingerprint(&dir).unwrap();
+            (dir, fingerprint)
+        })
+        .collect()
+}
+
+#[test]
+fn historical_desktop_author_creates_only_owned_immutable_candidate_with_live_root() {
+    if !isolated("historical_desktop_author_creates_only_owned_immutable_candidate_with_live_root")
+    {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let active = fixture.layout.active().unwrap();
+    let standby = ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.20", b"standby");
+    fixture.layout.set_standalone(&standby).unwrap();
+    let pending_candidate = ordinary_image(&fixture, RuntimeKind::Desktop, "0.0.13", b"pending");
+    let pending = Pending {
+        previous: Some(runtime_id(&active).unwrap().to_owned()),
+        candidate: runtime_id(&pending_candidate).unwrap().to_owned(),
+        standalone: Some(runtime_id(&standby).unwrap().to_owned()),
+        phase: Phase::Waiting,
+        confirmation: None,
+        error: None,
+    };
+    write_ordinary_fixture_pending(&fixture, &pending);
+    let receipt = snapshot(&completed(&fixture));
+    let pending_file = snapshot(&fixture.journal());
+    let root = identity(fixture.layout.root());
+    let current = identity(&fixture.layout.root().join(layout::CURRENT));
+    let standalone = identity(&fixture.layout.root().join(layout::STANDALONE));
+    let retirement = crate::legacy_retirement::historical_tree_fingerprint(
+        &fixture.layout.root().join(".legacy-retired"),
+    )
+    .unwrap();
+    let launchers =
+        crate::legacy_retirement::historical_tree_fingerprint(&fixture.layout.root().join("bin"))
+            .unwrap();
+    let prior_runtimes = runtime_fingerprints(&fixture);
+    fs::write(
+        fixture.bin.join(crate::SERVER_BINARY),
+        b"new desktop server",
+    )
+    .unwrap();
+    let desktop = DesktopRuntime {
+        version: "0.0.14",
+        ..fixture.desktop()
+    };
+    let image = desktop.immutable_image_sha256().unwrap();
+    // Real shared root descriptor held independently of the installation
+    // transaction, just as live Work retains its serving lease.
+    let live = File::open(fixture.layout.root()).unwrap();
+    live.lock_shared().unwrap();
+    assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    let candidate = author_historical_desktop(&fixture, &desktop)
+        .unwrap()
+        .unwrap();
+    assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    let mut after = runtime_fingerprints(&fixture);
+    assert!(after.remove(&candidate.dir).is_some());
+    assert_eq!(after, prior_runtimes);
+    assert_eq!(candidate.record.version, desktop.version);
+    assert_eq!(candidate.record.kind, RuntimeKind::Desktop);
+    assert_eq!(candidate.record.binaries.as_deref(), Some(desktop.binaries));
+    assert_eq!(candidate.image_sha256.as_deref(), Some(image.as_str()));
+    assert_eq!(
+        fs::read(candidate.binary(crate::SERVER_BINARY)).unwrap(),
+        b"new desktop server"
+    );
+    assert_eq!(mode(&candidate.dir.join(layout::RECORD)), 0o600);
+    assert_eq!(mode(&candidate.dir) & 0o022, 0);
+    assert_eq!(mode(&candidate.dir.join("bin")) & 0o022, 0);
+    crate::image::verify_unpublished_candidate(&candidate.dir).unwrap();
+    candidate.verify_image().unwrap();
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert_eq!(
+        identity(&fixture.layout.root().join(layout::CURRENT)),
+        current
+    );
+    assert_eq!(
+        identity(&fixture.layout.root().join(layout::STANDALONE)),
+        standalone
+    );
+    assert_eq!(snapshot(&completed(&fixture)), receipt);
+    assert_eq!(snapshot(&fixture.journal()), pending_file);
+    assert_eq!(
+        crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join(".legacy-retired")
+        )
+        .unwrap(),
+        retirement
+    );
+    assert_eq!(
+        crate::legacy_retirement::historical_tree_fingerprint(&fixture.layout.root().join("bin"))
+            .unwrap(),
+        launchers
+    );
+    drop(live);
+    assert_prepared_ordinary(&fixture, &active, Some(&standby), Some(&pending));
+    let untouched = installation_fingerprint(&fixture);
+    assert_denied(&fixture);
+    assert!(crate::prepare_immutable_desktop_ownership(&fixture.layout, &desktop).is_err());
+    assert_eq!(installation_fingerprint(&fixture), untouched);
+}
+
+#[test]
+fn historical_desktop_author_unchanged_and_same_version_new_image() {
+    if !isolated("historical_desktop_author_unchanged_and_same_version_new_image") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let active = fixture.layout.active().unwrap();
+    let before = installation_fingerprint(&fixture);
+    assert!(
+        author_historical_desktop(&fixture, &fixture.desktop())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(installation_fingerprint(&fixture), before);
+
+    fs::write(
+        fixture.bin.join(crate::SERVER_BINARY),
+        b"same release replacement",
+    )
+    .unwrap();
+    let next = author_historical_desktop(&fixture, &fixture.desktop())
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.record.version, active.record.version);
+    assert_ne!(next.image_sha256, active.image_sha256);
+    assert_ne!(next.dir, active.dir);
+    assert_eq!(fixture.layout.active().unwrap().dir, active.dir);
+    assert!(!fixture.journal().exists());
+
+    // An identical unselected generation is not automatically adopted.
+    let another = author_historical_desktop(&fixture, &fixture.desktop())
+        .unwrap()
+        .unwrap();
+    assert_ne!(another.dir, next.dir);
+    assert_eq!(another.image_sha256, next.image_sha256);
+    assert_prepared_ordinary(&fixture, &active, None, None);
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_desktop_author_ordinary_pending_version_and_phase_rules() {
+    if !isolated("historical_desktop_author_ordinary_pending_version_and_phase_rules") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let active = fixture.layout.active().unwrap();
+    let original_launcher = fs::read(fixture.bin.join(LAUNCHER_BINARY)).unwrap();
+    let newer = ordinary_image(&fixture, RuntimeKind::Desktop, "0.0.15", b"pending newer");
+    fs::write(fixture.bin.join(LAUNCHER_BINARY), original_launcher).unwrap();
+    let pending = Pending {
+        previous: Some(runtime_id(&active).unwrap().to_owned()),
+        candidate: runtime_id(&newer).unwrap().to_owned(),
+        standalone: None,
+        phase: Phase::Waiting,
+        confirmation: None,
+        error: None,
+    };
+    let lower = DesktopRuntime {
+        version: "0.0.11",
+        ..fixture.desktop()
+    };
+    let before = installation_fingerprint(&fixture);
+    assert_eq!(
+        author_historical_desktop(&fixture, &lower)
+            .unwrap_err()
+            .code,
+        "INSTALL_DOWNGRADE"
+    );
+    assert_eq!(installation_fingerprint(&fixture), before);
+
+    write_ordinary_fixture_pending(&fixture, &pending);
+    let before = installation_fingerprint(&fixture);
+    // The active same-image request cannot hide an applicable newer Desktop pending.
+    assert_eq!(
+        author_historical_desktop(&fixture, &fixture.desktop())
+            .unwrap_err()
+            .code,
+        "INSTALL_DOWNGRADE"
+    );
+    assert_eq!(installation_fingerprint(&fixture), before);
+    for phase in [Phase::Retiring, Phase::Booting] {
+        write_ordinary_fixture_pending(
+            &fixture,
+            &Pending {
+                phase,
+                ..pending.clone()
+            },
+        );
+        let before = installation_fingerprint(&fixture);
+        let desktop = DesktopRuntime {
+            version: "0.0.16",
+            ..fixture.desktop()
+        };
+        assert_eq!(
+            author_historical_desktop(&fixture, &desktop)
+                .unwrap_err()
+                .code,
+            "INSTALL_UPDATE_IN_PROGRESS"
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+    }
+
+    let failed = Pending {
+        phase: Phase::Failed,
+        error: Some("restart failed".into()),
+        ..pending
+    };
+    write_ordinary_fixture_pending(&fixture, &failed);
+    let before = installation_fingerprint(&fixture);
+    assert!(
+        author_historical_desktop(&fixture, &fixture.desktop())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(installation_fingerprint(&fixture), before);
+    let desktop = DesktopRuntime {
+        version: "0.0.13",
+        ..fixture.desktop()
+    };
+    let next = author_historical_desktop(&fixture, &desktop)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.record.version, "0.0.13");
+    assert_prepared_ordinary(&fixture, &active, None, Some(&failed));
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_desktop_author_rejects_unknown_or_linked_source_before_copy() {
+    if !isolated("historical_desktop_author_rejects_unknown_or_linked_source_before_copy") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let before = installation_fingerprint(&fixture);
+    let server = fixture.bin.join(crate::SERVER_BINARY);
+    let moved = fixture.bin.join("moved-server");
+    fs::rename(&server, &moved).unwrap();
+    assert!(author_historical_desktop(&fixture, &fixture.desktop()).is_err());
+    assert_eq!(installation_fingerprint(&fixture), before);
+    symlink(&moved, &server).unwrap();
+    assert!(author_historical_desktop(&fixture, &fixture.desktop()).is_err());
+    assert_eq!(installation_fingerprint(&fixture), before);
+    fs::remove_file(&server).unwrap();
+    fs::rename(&moved, &server).unwrap();
+    let relative = DesktopRuntime {
+        binaries: Path::new("bin"),
+        ..fixture.desktop()
+    };
+    assert!(author_historical_desktop(&fixture, &relative).is_err());
+    assert_eq!(installation_fingerprint(&fixture), before);
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_desktop_author_refuses_stale_actual_topology_even_if_fresh_read_valid() {
+    if !isolated("historical_desktop_author_refuses_stale_actual_topology_even_if_fresh_read_valid")
+    {
+        return;
+    }
+    for change in ["current", "standalone", "pending", "unselected"] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let candidate = ordinary_image(&fixture, RuntimeKind::Desktop, "0.0.13", b"pending");
+        let standby = ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.12", b"standby");
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        match change {
+            "current" => fixture.layout.activate(&active).unwrap(), // same target, different exact selector
+            "standalone" => fixture.layout.set_standalone(&standby).unwrap(),
+            "pending" => fixture
+                .layout
+                .write_pending_journal_at(
+                    &root,
+                    &PendingJournal::Ordinary(Pending {
+                        previous: Some(runtime_id(&active).unwrap().to_owned()),
+                        candidate: runtime_id(&candidate).unwrap().to_owned(),
+                        standalone: None,
+                        phase: Phase::Waiting,
+                        confirmation: None,
+                        error: None,
+                    }),
+                )
+                .unwrap(),
+            "unselected" => {
+                ordinary_image(&fixture, RuntimeKind::Desktop, "0.0.14", b"other");
+            }
+            _ => unreachable!(),
+        }
+        fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        let desktop = DesktopRuntime {
+            version: "0.0.16",
+            ..fixture.desktop()
+        };
+        assert!(
+            read.author_desktop_candidate(&fixture.layout, &desktop)
+                .is_err(),
+            "{change}"
+        );
+        assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+    }
+}
+
+#[test]
+fn historical_desktop_author_refuses_changed_source_or_topology_after_real_copy() {
+    if !isolated("historical_desktop_author_refuses_changed_source_or_topology_after_real_copy") {
+        return;
+    }
+    for change in ["source", "selector", "extra-generation", "candidate-image"] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let receipt = snapshot(&completed(&fixture));
+        let launchers = crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join("bin"),
+        )
+        .unwrap();
+        let retired = crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join(".legacy-retired"),
+        )
+        .unwrap();
+        let prior = runtime_fingerprints(&fixture);
+        let desktop = DesktopRuntime {
+            version: "0.0.13",
+            ..fixture.desktop()
+        };
+        let image = desktop.immutable_image_sha256().unwrap();
+        let mut copied = None;
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let root = File::open(fixture.layout.root()).unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            let result = read.author_desktop_candidate_with_interruption(
+                &fixture.layout,
+                &desktop,
+                |candidate| {
+                    candidate.verify_image().unwrap();
+                    copied = Some(candidate.dir.clone());
+                    match change {
+                        "source" => fs::write(
+                            fixture.bin.join(crate::SERVER_BINARY),
+                            b"source changed after copy",
+                        )
+                        .unwrap(),
+                        "selector" => fixture.layout.activate(&active).unwrap(),
+                        "extra-generation" => {
+                            // A second complete, same-lineage generation is
+                            // a valid read shape but not this writer's delta.
+                            let launcher = fs::read(fixture.bin.join(LAUNCHER_BINARY)).unwrap();
+                            ordinary_image(&fixture, RuntimeKind::Desktop, "0.0.14", &launcher);
+                        }
+                        "candidate-image" => {
+                            fs::write(candidate.binary(crate::SERVER_BINARY), b"copy changed")
+                                .unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                },
+            );
+            assert!(result.is_err(), "{change}");
+        }
+        let copied = copied.expect("real candidate created before interruption");
+        let runtime = fixture.layout.read_runtime_record(copied.clone()).unwrap();
+        assert_eq!(runtime.image_sha256.as_deref(), Some(image.as_str()));
+        assert_eq!(fixture.layout.active().unwrap().dir, active.dir);
+        assert!(!fixture.journal().exists());
+        assert!(!fixture.layout.root().join(layout::STANDALONE).exists());
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(
+            crate::legacy_retirement::historical_tree_fingerprint(
+                &fixture.layout.root().join("bin")
+            )
+            .unwrap(),
+            launchers
+        );
+        assert_eq!(
+            crate::legacy_retirement::historical_tree_fingerprint(
+                &fixture.layout.root().join(".legacy-retired")
+            )
+            .unwrap(),
+            retired
+        );
+        let after = runtime_fingerprints(&fixture);
+        assert!(after.contains_key(&copied)); // unknown failed copy is not GC'd or adopted
+        assert_eq!(
+            after.len(),
+            prior.len() + if change == "extra-generation" { 2 } else { 1 }
+        );
+        assert!(
+            prior
+                .iter()
+                .all(|(path, fingerprint)| after.get(path) == Some(fingerprint))
+        );
+        if change == "candidate-image" {
+            assert!(runtime.verify_image().is_err());
+            assert!(classify_completed(&fixture).is_err());
+        } else {
+            runtime.verify_image().unwrap();
+            assert_prepared_ordinary(&fixture, &active, None, None);
+        }
+        assert_denied(&fixture);
+    }
+}
