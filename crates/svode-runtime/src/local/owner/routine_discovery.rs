@@ -1143,6 +1143,7 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
         request: &MarkedRoutineAdmission<'_>,
         protection: &RoutineWorkProtection,
+        current_local_repository: Option<&PreparedRoutineRepository<'_>>,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<(MarkedRoutineAdmitResult, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
@@ -1158,7 +1159,13 @@ impl LocalOwner {
             current_work,
             async |verified, evidence, check| {
                 let (result, no_effect) = verified
-                    .admit_marked_routine(binding.intent_id, request, evidence, check)
+                    .admit_marked_routine(
+                        binding.intent_id,
+                        request,
+                        evidence,
+                        current_local_repository,
+                        check,
+                    )
                     .await?;
                 let clear = if let Some(proof) = no_effect {
                     if !proof.matches(binding.database, binding.intent_id, request) {

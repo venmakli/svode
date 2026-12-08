@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use tauri::{AppHandle, Manager};
 
 use super::dispatch;
@@ -17,6 +17,7 @@ use crate::git::{GitState, require_cli};
 use crate::routines::RoutineStoreState;
 use svode_agents::host::AgentSetupHost;
 use svode_core::git::cli::GitCli;
+use svode_core::routines::automatic_admission::local_automatic_lease_expiry;
 use svode_core::routines::dispatch::{event_run_key, schedule_candidates, scheduled_run_key};
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineDefinition, RoutineDispatchBlockedCode, RoutineDispatchResult,
@@ -662,7 +663,7 @@ async fn tick_owner<H: SchedulerHost>(
             RoutineClaimResult::Local => {
                 let leased_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
                 let expires_at =
-                    (now + TimeDelta::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
+                    local_automatic_lease_expiry(now).to_rfc3339_opts(SecondsFormat::Secs, true);
                 claim_local_run(&pool, &run_key, routine_id, &leased_at, &expires_at).await?
             }
             RoutineClaimResult::Claimed {
@@ -797,7 +798,7 @@ async fn dispatch_next_event<H: SchedulerHost>(
                 &run_key,
                 &event.routine_id,
                 &now.to_rfc3339_opts(SecondsFormat::Secs, true),
-                &(now + TimeDelta::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true),
+                &local_automatic_lease_expiry(now).to_rfc3339_opts(SecondsFormat::Secs, true),
             )
             .await?
         }

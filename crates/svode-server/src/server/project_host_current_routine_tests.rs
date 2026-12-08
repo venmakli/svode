@@ -1594,6 +1594,24 @@ async fn actual_prepared_server_automatic_event_intent_uses_the_real_pending_hea
     let Result::Intent(intent) = automatic_intent(&f, &descriptor, request()).await.unwrap() else {
         panic!("actual pending property event");
     };
+    assert!(matches!(
+        f.placement
+            .prepare_current_automatic_acp_dispatch(
+                &f.host.local_project_address("unopened".into()),
+                &descriptor,
+                request(),
+            )
+            .await
+            .unwrap(),
+        svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch::NotReady(
+            CurrentRoutineDispatch::Blocked {
+                code: RoutineDispatchBlockedCode::UnsupportedAction,
+                ..
+            }
+        )
+    ));
+    assert_eq!(f.lifecycle.status(), work);
+    assert!(!program.with_extension("started").exists());
     assert_eq!(intent.event(), Some(&event));
     assert_eq!(
         intent.admission_intent().coordination(),
@@ -2722,3 +2740,6 @@ exit 61
     );
     assert!(!program.with_extension("prompted").exists());
 }
+
+#[path = "project_host_current_automatic_acp_tests.rs"]
+mod automatic_acp;

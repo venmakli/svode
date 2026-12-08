@@ -18,8 +18,8 @@ use super::model::{
     RoutineRunTerminalStatus, RoutineTrigger,
 };
 use super::operational::{
-    self, NewAdmittedRoutineRun, RoutineRunAdmitResult, RoutineRunChange, RoutineRunChangeResult,
-    RoutineScheduleState,
+    self, NewAdmittedRoutineRun, QueuedRoutineEvent, RoutineRunAdmitResult, RoutineRunChange,
+    RoutineRunChangeResult, RoutineScheduleState,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -62,6 +62,16 @@ pub struct AutomaticAdmission {
     admission: RoutineRunAdmission,
     launch_id: Option<String>,
     accepted_at: String,
+    // Additive operational evidence: older claim intents retain their
+    // exact serialization and comparison semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_event: Option<QueuedRoutineEvent>,
+}
+
+/// The local scheduler lease policy used by both ordinary and marked
+/// automatic admission. Expiry is arbitration metadata, never cessation.
+pub fn local_automatic_lease_expiry(leased_at: DateTime<Utc>) -> DateTime<Utc> {
+    leased_at + chrono::TimeDelta::minutes(5)
 }
 
 fn invalid(message: &str) -> RoutineStoreError {
@@ -152,7 +162,41 @@ impl AutomaticAdmission {
             admission: run.admission.clone(),
             launch_id: run.launch_id.map(str::to_owned),
             accepted_at: operational::timestamp(run.accepted_at),
+            selected_event: None,
         })
+    }
+
+    /// Retain the selected pending head and its immutable original
+    /// payload for the same coordination transaction (including remote
+    /// prepare/recovery/resolve). This is evidence to compare, not an
+    /// action permit or a way to activate a supplied event.
+    pub fn with_selected_event(
+        mut self,
+        selected: Option<&QueuedRoutineEvent>,
+    ) -> Result<Self, RoutineStoreError> {
+        if let Some(event) = selected {
+            let AutomaticCoordination::Event {
+                queue_key,
+                event_key,
+            } = &self.coordination
+            else {
+                return Err(invalid("selected event has no event coordination"));
+            };
+            if &event.queue_key != queue_key
+                || &event.event_key != event_key
+                || event.owner_path != self.owner_path()
+                || event.routine_id != self.routine_id
+                || event.definition_fingerprint != self.definition_fingerprint
+            {
+                return Err(invalid("selected event does not match automatic admission"));
+            }
+        }
+        self.selected_event = selected.cloned();
+        Ok(self)
+    }
+
+    pub fn selected_event(&self) -> Option<&QueuedRoutineEvent> {
+        self.selected_event.as_ref()
     }
 
     fn coordination_key(
@@ -213,7 +257,10 @@ impl AutomaticAdmission {
     }
 
     fn validate(&self) -> Result<(), RoutineStoreError> {
-        if Self::new(&self.repository_id, self.coordination.clone(), self.run()?)? != *self {
+        if Self::new(&self.repository_id, self.coordination.clone(), self.run()?)?
+            .with_selected_event(self.selected_event())?
+            != *self
+        {
             return Err(invalid("inconsistent automatic claim intent"));
         }
         Ok(())
@@ -460,6 +507,14 @@ pub(super) async fn coordination_is_current(
             queue_key,
             event_key,
         } => {
+            if let Some(selected) = request.selected_event()
+                && operational::next_pending_event_on(connection, request.owner_path())
+                    .await?
+                    .as_ref()
+                    != Some(selected)
+            {
+                return Ok(false);
+            }
             let RoutineExecutionTrigger::Event { event, entry_path } = &request.admission.trigger
             else {
                 return Err(invalid("missing event trigger"));
@@ -500,6 +555,33 @@ pub(super) async fn coordination_is_current(
             }
         }
     }
+}
+
+/// Activation adds only the exact admitted run id to the original
+/// payload. Compare JSON values because SQLite's json_set need not
+/// preserve the producer's whitespace or object serialization.
+fn selected_event_payload_matches(
+    request: &AutomaticAdmission,
+    payload_json: &str,
+    run_id: Option<&str>,
+) -> Result<bool, RoutineStoreError> {
+    let Some(selected) = request.selected_event() else {
+        return Ok(true);
+    };
+    // Do not let an ambiguous/malformed typed event (for example,
+    // duplicate recognized fields) pass a JSON value comparison.
+    let _: super::observation::CollectionEventPayload = decode(payload_json)?;
+    let mut expected: serde_json::Value = decode(&selected.payload_json)?;
+    let object = expected
+        .as_object_mut()
+        .ok_or_else(|| invalid("invalid selected event payload"))?;
+    if let Some(run_id) = run_id {
+        object.insert(
+            "executionRunId".into(),
+            serde_json::Value::String(run_id.into()),
+        );
+    }
+    Ok(decode::<serde_json::Value>(payload_json)? == expected)
 }
 
 /// Only the known claim winner may activate a queue entry. A known consumed
@@ -738,7 +820,7 @@ pub(super) async fn admit_marked_local_automatic(
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
     clearance: operational::clearance_pending::TransactionClearance<'_>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<
     (
         operational::clearance_pending::MarkedWriteResult<AutomaticAdmitResult>,
@@ -750,7 +832,7 @@ pub(super) async fn admit_marked_local_automatic(
     use operational::clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
     validate_marked_local_request(request, expires_at)?;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
+    recheck().await?;
     let refusal = read_automatic_refusal(&mut transaction, request).await?;
     let barrier = clearance.read(&mut transaction).await?;
     let known = !matches!(barrier, ClearanceCheck::Unknown);
@@ -1452,6 +1534,24 @@ impl ExpectedLocalAutomatic<'_> {
         {
             return Ok(false);
         }
+        if let Some(event) = self.request.selected_event() {
+            let payload = sqlx::query_scalar::<_, String>(
+                "SELECT payload_json FROM routine_event_queue WHERE queue_key=? AND event_key=? AND owner_path=? AND routine_id=? AND definition_fingerprint=? AND state='active'",
+            )
+            .bind(&event.queue_key).bind(&event.event_key).bind(&event.owner_path)
+            .bind(&event.routine_id).bind(&event.definition_fingerprint)
+            .fetch_optional(&mut *connection).await?;
+            let Some(payload) = payload else {
+                return Ok(false);
+            };
+            if !selected_event_payload_matches(
+                self.request,
+                &payload,
+                Some(&record.routine_run_id),
+            )? {
+                return Ok(false);
+            }
+        }
         let run = self.request.run()?;
         let expires_at = operational::timestamp(self.expires_at);
         Ok(sqlx::query_scalar::<_, bool>(
@@ -1491,7 +1591,7 @@ impl ExpectedMarkedAutomatic<'_> {
 pub(super) async fn permit_marked_local_automatic_action(
     pool: &SqlitePool,
     expected: ExpectedLocalAutomatic<'_>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<bool, RoutineStoreError> {
     validate_marked_local_request(expected.request, expected.expires_at)?;
     if !matches!(
@@ -1506,7 +1606,7 @@ pub(super) async fn permit_marked_local_automatic_action(
         expected.request.admission.runtime,
         None,
         Some(ExpectedMarkedAutomatic::Local(expected)),
-        async || recheck(),
+        recheck,
     )
     .await
 }

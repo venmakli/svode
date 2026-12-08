@@ -505,7 +505,15 @@ impl PreparedLocalRoutineExecution {
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let result = match marked_automatic {
-                Some(marked_admission::MarkedAutomaticStart::Local(local)) => {
+                Some(marked_admission::MarkedAutomaticStart::Local {
+                    automatic: local,
+                    repository,
+                }) => {
+                    if let Some(repository) = repository
+                        && !repository.verify_current(None).await.unwrap_or(false)
+                    {
+                        return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
+                    }
                     svode_core::routines::operational::bind_marked_local_automatic_execution_scope(
                         bind_pool, bind_scope, bind_boot, &witness, &local.0, local.1, admitted,
                     )

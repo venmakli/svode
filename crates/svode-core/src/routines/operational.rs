@@ -116,7 +116,7 @@ pub struct RemoteRoutineClaim {
     pub claimed_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueuedRoutineEvent {
     pub queue_key: String,
     pub event_key: String,

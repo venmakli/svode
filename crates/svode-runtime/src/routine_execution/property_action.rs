@@ -521,6 +521,43 @@ async fn admit_prepared_property_action<'a>(
     {
         return Err(PropertyActionError::Unavailable);
     }
+    let collection = resolve_owner(
+        &space.project,
+        &space.space,
+        &space.space_id,
+        &admission.owner.owner_path,
+        RoutineOwnerInputKind::CollectionDirectory,
+    )
+    .map_err(|_| PropertyActionError::Unavailable)?;
+    if collection.descriptor != admission.owner || collection.index_key != space.key {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let collection_key = LocalOwner::physical_directory_key(&collection.owner_root)
+        .map_err(|_| PropertyActionError::Unavailable)?;
+    let expected_work = Work::Operation {
+        operation: PROPERTY_ACTION_WORK_OPERATION.into(),
+        address: RequestAddress::Space {
+            project: project.clone(),
+            space_id: space_id.map(str::to_owned),
+        },
+    };
+    let original_source_is_current = || {
+        lifecycle.matches_provisional_property_work(work, project, &expected_work)
+            && source.observe_space().is_ok_and(|current| current == space)
+            && resolve_owner(
+                &space.project,
+                &space.space,
+                &space.space_id,
+                &admission.owner.owner_path,
+                RoutineOwnerInputKind::CollectionDirectory,
+            )
+            .is_ok_and(|current| {
+                current.descriptor == admission.owner
+                    && current.index_key == space.key
+                    && LocalOwner::physical_directory_key(&current.owner_root)
+                        .is_ok_and(|key| key == collection_key)
+            })
+    };
     let (repository_id, expires_at, repository) = match kind {
         PreparedPropertyKind::Local {
             repository_id,
@@ -536,12 +573,15 @@ async fn admit_prepared_property_action<'a>(
             cli,
             snapshot,
         } => {
-            let repository = PreparedRoutineRepository::observe(
+            let repository = PreparedRoutineRepository::prepare_fresh_remote_claim(
                 access,
                 cli,
+                &space.project,
                 &space.space,
                 &host.config_dir().join(ACCESS_STORE_FILE),
                 &snapshot,
+                None,
+                &original_source_is_current,
             )
             .await?
             .ok_or(PropertyActionError::Unavailable)?;
@@ -557,19 +597,6 @@ async fn admit_prepared_property_action<'a>(
             )
         }
     };
-    let collection = resolve_owner(
-        &space.project,
-        &space.space,
-        &space.space_id,
-        &admission.owner.owner_path,
-        RoutineOwnerInputKind::CollectionDirectory,
-    )
-    .map_err(|_| PropertyActionError::Unavailable)?;
-    if collection.descriptor != admission.owner || collection.index_key != space.key {
-        return Err(PropertyActionError::Unavailable);
-    }
-    let collection_key = LocalOwner::physical_directory_key(&collection.owner_root)
-        .map_err(|_| PropertyActionError::Unavailable)?;
     let discovery = RoutineDiscoveryIntent::generate();
     let physical = space
         .physical_binding()
@@ -622,13 +649,6 @@ async fn admit_prepared_property_action<'a>(
         routine_id: run.routine_id.into(),
         run_id: run.routine_run_id.into(),
         admission: admission.clone(),
-    };
-    let expected_work = Work::Operation {
-        operation: PROPERTY_ACTION_WORK_OPERATION.into(),
-        address: RequestAddress::Space {
-            project: project.clone(),
-            space_id: space_id.map(str::to_owned),
-        },
     };
     let protection = lifecycle
         .protect_property_routine_work(
@@ -700,6 +720,7 @@ async fn admit_prepared_property_action<'a>(
                     expires_at: expires_at.ok_or(PropertyActionError::Unavailable)?,
                 },
                 &protection,
+                None,
                 is_current,
             )
             .await?;

@@ -55,12 +55,12 @@ pub enum PreparedManualAdmissionResult {
 }
 
 /// Automatic outcomes keep the existing local claim/coordination result.
-pub enum PreparedAutomaticAdmissionResult {
+pub enum PreparedAutomaticAdmissionResult<'a> {
     ClearancePending {
         record: Box<RoutineRunRecord>,
         never_started_cleared: bool,
     },
-    Admitted(Box<AdmittedPreparedRoutineExecution<'static>>),
+    Admitted(Box<AdmittedPreparedRoutineExecution<'a>>),
     Refused {
         result: AutomaticAdmitResult,
         never_started_cleared: bool,
@@ -88,9 +88,16 @@ pub enum PreparedRemoteAdmissionResult<'a> {
 /// Additional exact selection evidence for the guarded current dispatcher.
 /// The existing marked owner checks it without acquiring another source or
 /// holding the neutral store read lock.
-struct CurrentManualSelection<'a> {
+struct CurrentRoutineSelection<'a> {
     database: DatabaseIncarnation,
     still_current: &'a (dyn Fn() -> bool + Sync),
+    automatic: Option<(&'a AutomaticAdmission, &'a std::path::Path)>,
+}
+
+struct SelectedLocalRepository<'a> {
+    access: &'a RepositoryAccessState,
+    cli: &'a GitCli,
+    snapshot: Box<RepositoryAccessSnapshot>,
 }
 
 enum PreparedAdmissionKind<'a> {
@@ -99,6 +106,7 @@ enum PreparedAdmissionKind<'a> {
         repository_id: String,
         coordination: AutomaticCoordination,
         expires_at: DateTime<Utc>,
+        current_repository: Option<SelectedLocalRepository<'a>>,
     },
     RemoteAutomatic {
         access: &'a RepositoryAccessState,
@@ -123,7 +131,10 @@ enum PreparedRefusal {
 
 enum AdmissionPlan<'a> {
     Manual,
-    Local(Box<(AutomaticAdmission, DateTime<Utc>)>),
+    Local {
+        automatic: Box<(AutomaticAdmission, DateTime<Utc>)>,
+        repository: Option<Box<PreparedRoutineRepository<'a>>>,
+    },
     Remote {
         request: Box<AutomaticAdmission>,
         repository: Box<PreparedRoutineRepository<'a>>,
@@ -131,7 +142,10 @@ enum AdmissionPlan<'a> {
 }
 
 pub(super) enum MarkedAutomaticStart<'a> {
-    Local(Box<(AutomaticAdmission, DateTime<Utc>)>),
+    Local {
+        automatic: Box<(AutomaticAdmission, DateTime<Utc>)>,
+        repository: Option<Box<PreparedRoutineRepository<'a>>>,
+    },
     Remote {
         action: Box<MarkedRemoteAction>,
         repository: Box<PreparedRoutineRepository<'a>>,
@@ -141,7 +155,10 @@ pub(super) enum MarkedAutomaticStart<'a> {
 impl MarkedAutomaticStart<'_> {
     pub(super) async fn verify_repository(&self) -> bool {
         match self {
-            Self::Local(_) => true,
+            Self::Local { repository, .. } => match repository {
+                None => true,
+                Some(repository) => repository.verify_current(None).await.unwrap_or(false),
+            },
             Self::Remote { action, repository } => {
                 action.verify_repository(repository).await.unwrap_or(false)
             }
@@ -456,9 +473,10 @@ impl PreparedLocalRoutineExecution {
             lifecycle,
             work,
             run,
-            Some(CurrentManualSelection {
+            Some(CurrentRoutineSelection {
                 database,
                 still_current,
+                automatic: None,
             }),
         )
         .await
@@ -473,7 +491,7 @@ impl PreparedLocalRoutineExecution {
         lifecycle: &Lifecycle,
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
-        selection: Option<CurrentManualSelection<'_>>,
+        selection: Option<CurrentRoutineSelection<'_>>,
     ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
         match self
             .admit_marked(
@@ -533,7 +551,86 @@ impl PreparedLocalRoutineExecution {
         repository_id: &str,
         coordination: AutomaticCoordination,
         expires_at: DateTime<Utc>,
-    ) -> Result<PreparedAutomaticAdmissionResult, PreparedRoutineAdmissionError> {
+    ) -> Result<PreparedAutomaticAdmissionResult<'static>, PreparedRoutineAdmissionError> {
+        self.admit_local_automatic_with_selection(
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work,
+            run,
+            repository_id,
+            coordination,
+            expires_at,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// The elected dispatcher's original exact locked automatic selection
+    /// enters the same marked local admission and one-use action permit.
+    pub(crate) async fn admit_current_local_automatic<'a>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        intent: &AutomaticAdmission,
+        repository: &std::path::Path,
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: &RepositoryAccessSnapshot,
+        database: DatabaseIncarnation,
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PreparedAutomaticAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        let run = intent.run()?;
+        let expires_at = svode_core::routines::automatic_admission::local_automatic_lease_expiry(
+            run.accepted_at,
+        );
+        self.admit_local_automatic_with_selection(
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work,
+            run,
+            intent.repository_id(),
+            intent.coordination().clone(),
+            expires_at,
+            Some(SelectedLocalRepository {
+                access,
+                cli,
+                snapshot: Box::new(snapshot.clone()),
+            }),
+            Some(CurrentRoutineSelection {
+                database,
+                still_current,
+                automatic: Some((intent, repository)),
+            }),
+        )
+        .await
+    }
+
+    async fn admit_local_automatic_with_selection<'a>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        repository_id: &str,
+        coordination: AutomaticCoordination,
+        expires_at: DateTime<Utc>,
+        current_repository: Option<SelectedLocalRepository<'a>>,
+        selection: Option<CurrentRoutineSelection<'_>>,
+    ) -> Result<PreparedAutomaticAdmissionResult<'a>, PreparedRoutineAdmissionError> {
         match self
             .admit_marked(
                 host,
@@ -547,8 +644,9 @@ impl PreparedLocalRoutineExecution {
                     repository_id: repository_id.to_owned(),
                     coordination,
                     expires_at,
+                    current_repository,
                 },
-                None,
+                selection,
             )
             .await?
         {
@@ -598,6 +696,78 @@ impl PreparedLocalRoutineExecution {
         snapshot: &RepositoryAccessSnapshot,
         coordination: AutomaticCoordination,
     ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        self.admit_remote_automatic_with_selection(
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work,
+            run,
+            access,
+            cli,
+            snapshot,
+            coordination,
+            None,
+        )
+        .await
+    }
+
+    /// Use the existing actual remote owner, but do not let its fresh
+    /// observation substitute a different repository or coordination
+    /// intent for the original current selection.
+    pub(crate) async fn admit_current_remote_automatic<'a>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        intent: &AutomaticAdmission,
+        repository: &std::path::Path,
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: &RepositoryAccessSnapshot,
+        database: DatabaseIncarnation,
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        self.admit_remote_automatic_with_selection(
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work,
+            intent.run()?,
+            access,
+            cli,
+            snapshot,
+            intent.coordination().clone(),
+            Some(CurrentRoutineSelection {
+                database,
+                still_current,
+                automatic: Some((intent, repository)),
+            }),
+        )
+        .await
+    }
+
+    async fn admit_remote_automatic_with_selection<'a>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: &RepositoryAccessSnapshot,
+        coordination: AutomaticCoordination,
+        selection: Option<CurrentRoutineSelection<'_>>,
+    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
         match self
             .admit_marked(
                 host,
@@ -613,7 +783,7 @@ impl PreparedLocalRoutineExecution {
                     snapshot: Box::new(snapshot.clone()),
                     coordination,
                 },
-                None,
+                selection,
             )
             .await?
         {
@@ -641,7 +811,7 @@ impl PreparedLocalRoutineExecution {
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
         kind: PreparedAdmissionKind<'a>,
-        selection: Option<CurrentManualSelection<'_>>,
+        selection: Option<CurrentRoutineSelection<'_>>,
     ) -> Result<PreparedMarkedResult<'a>, PreparedRoutineAdmissionError> {
         let wrong = || RoutineBootRecoveryError::WrongScope;
         let selected = || {
@@ -676,6 +846,7 @@ impl PreparedLocalRoutineExecution {
         {
             return Err(wrong().into());
         }
+        let original = run.clone();
         let mut admission = run.admission.clone();
         self.bind_initial_admission(&mut admission)?;
         let run = NewAdmittedRoutineRun {
@@ -706,51 +877,6 @@ impl PreparedLocalRoutineExecution {
         if !selected() {
             return Err(wrong().into());
         }
-        let plan = match kind {
-            PreparedAdmissionKind::Manual => AdmissionPlan::Manual,
-            PreparedAdmissionKind::LocalAutomatic {
-                repository_id,
-                coordination,
-                expires_at,
-            } => {
-                if expires_at < run.accepted_at {
-                    return Err(wrong().into());
-                }
-                AdmissionPlan::Local(Box::new((
-                    AutomaticAdmission::new(&repository_id, coordination, run.clone())?,
-                    expires_at,
-                )))
-            }
-            PreparedAdmissionKind::RemoteAutomatic {
-                access,
-                cli,
-                snapshot,
-                coordination,
-            } => {
-                let repository = PreparedRoutineRepository::observe(
-                    access,
-                    cli,
-                    &source.space_path,
-                    &host.config_dir().join(ACCESS_STORE_FILE),
-                    &snapshot,
-                )
-                .await?
-                .ok_or_else(wrong)?;
-                if !repository
-                    .repository_path()
-                    .starts_with(&source.project_path)
-                    || !source.space_path.starts_with(repository.repository_path())
-                {
-                    return Err(wrong().into());
-                }
-                let request =
-                    AutomaticAdmission::new(repository.repository_id(), coordination, run.clone())?;
-                AdmissionPlan::Remote {
-                    request: Box::new(request),
-                    repository: Box::new(repository),
-                }
-            }
-        };
         let accepted = host
             .observe_accepted_agent_work(lifecycle, owner, work, lease)
             .map_err(|_| wrong())?;
@@ -763,6 +889,114 @@ impl PreparedLocalRoutineExecution {
         {
             return Err(wrong().into());
         }
+        let original_source_is_current = || {
+            host.validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
+                .is_ok()
+                && observe().is_ok_and(|current| {
+                    current.index_key == source.index_key && current.space_path == source.space_path
+                })
+        };
+        let selected_automatic = selection.as_ref().and_then(|selected| selected.automatic);
+        let automatic_request =
+            |repository_id: &str,
+             coordination: AutomaticCoordination|
+             -> Result<AutomaticAdmission, PreparedRoutineAdmissionError> {
+                let actual = AutomaticAdmission::new(repository_id, coordination, run.clone())?;
+                if let Some((expected, _)) = selected_automatic {
+                    // Compare the original admission before binding its
+                    // boot/scope witness, not only a matching nominal key.
+                    if AutomaticAdmission::new(
+                        repository_id,
+                        actual.coordination().clone(),
+                        original.clone(),
+                    )?
+                    .with_selected_event(expected.selected_event())?
+                        != *expected
+                    {
+                        return Err(RoutineBootRecoveryError::WrongScope.into());
+                    }
+                    Ok(actual.with_selected_event(expected.selected_event())?)
+                } else {
+                    Ok(actual)
+                }
+            };
+        let plan = match kind {
+            PreparedAdmissionKind::Manual => AdmissionPlan::Manual,
+            PreparedAdmissionKind::LocalAutomatic {
+                repository_id,
+                coordination,
+                expires_at,
+                current_repository,
+            } => {
+                if expires_at < run.accepted_at {
+                    return Err(wrong().into());
+                }
+                let repository = if let Some(selected) = current_repository {
+                    let repository = PreparedRoutineRepository::observe_local(
+                        selected.access,
+                        selected.cli,
+                        &source.space_path,
+                        &host.config_dir().join(ACCESS_STORE_FILE),
+                        &selected.snapshot,
+                    )
+                    .await?
+                    .ok_or_else(wrong)?;
+                    if repository.repository_id() != repository_id
+                        || !repository
+                            .repository_path()
+                            .starts_with(&source.project_path)
+                        || !source.space_path.starts_with(repository.repository_path())
+                        || selected_automatic
+                            .is_none_or(|(_, expected)| repository.repository_path() != expected)
+                    {
+                        return Err(wrong().into());
+                    }
+                    Some(Box::new(repository))
+                } else {
+                    None
+                };
+                AdmissionPlan::Local {
+                    automatic: Box::new((
+                        automatic_request(&repository_id, coordination)?,
+                        expires_at,
+                    )),
+                    repository,
+                }
+            }
+            PreparedAdmissionKind::RemoteAutomatic {
+                access,
+                cli,
+                snapshot,
+                coordination,
+            } => {
+                let repository = PreparedRoutineRepository::prepare_fresh_remote_claim(
+                    access,
+                    cli,
+                    &source.project_path,
+                    &source.space_path,
+                    &host.config_dir().join(ACCESS_STORE_FILE),
+                    &snapshot,
+                    selected_automatic.map(|(intent, path)| (path, intent.repository_id())),
+                    &original_source_is_current,
+                )
+                .await?
+                .ok_or_else(wrong)?;
+                if !repository
+                    .repository_path()
+                    .starts_with(&source.project_path)
+                    || !source.space_path.starts_with(repository.repository_path())
+                    || selected_automatic
+                        .is_some_and(|(_, expected)| repository.repository_path() != expected)
+                {
+                    return Err(wrong().into());
+                }
+                let request = automatic_request(repository.repository_id(), coordination)?;
+                AdmissionPlan::Remote {
+                    request: Box::new(request),
+                    repository: Box::new(repository),
+                }
+            }
+        };
         // Verify the actual protected store before retaining a fence. This
         // opens nothing: a new/replaced cache must not supply admission.
         let database = runtime
@@ -839,6 +1073,7 @@ impl PreparedLocalRoutineExecution {
                         &marker,
                         &MarkedRoutineAdmission::Manual(run.clone()),
                         &protection,
+                        None,
                         is_current,
                     )
                     .await?;
@@ -856,7 +1091,10 @@ impl PreparedLocalRoutineExecution {
                 };
                 (admitted, cleared, None)
             }
-            AdmissionPlan::Local(automatic) => {
+            AdmissionPlan::Local {
+                automatic,
+                repository,
+            } => {
                 let (result, cleared) = owner
                     .admit_marked_routine(
                         host,
@@ -868,6 +1106,7 @@ impl PreparedLocalRoutineExecution {
                             expires_at: automatic.1,
                         },
                         &protection,
+                        repository.as_deref(),
                         is_current,
                     )
                     .await?;
@@ -880,7 +1119,10 @@ impl PreparedLocalRoutineExecution {
                 (
                     admitted,
                     cleared,
-                    Some(MarkedAutomaticStart::Local(automatic)),
+                    Some(MarkedAutomaticStart::Local {
+                        automatic,
+                        repository,
+                    }),
                 )
             }
             AdmissionPlan::Remote {

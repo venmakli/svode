@@ -1,7 +1,7 @@
 //! Current Routine selection from the same elected server, live startup
 //! gate, physical claim, repository lock and verified cache. A neutral
-//! observation grants no admission; the manual owner uses the same locked
-//! selection and existing marked writer.
+//! observation grants no admission; actual manual and automatic ACP
+//! dispatch consume the same locked selection and existing marked writer.
 
 use super::*;
 use crate::{
@@ -11,8 +11,10 @@ use crate::{
     lifecycle::{CurrentManualOperation, Work, WorkLease},
     routine_execution::{
         boot_witness::{
+            AdmittedPreparedRoutineExecution, PreparedAutomaticAdmissionResult,
             PreparedLocalRoutineExecution, PreparedManualAdmissionResult,
-            PreparedRoutineAdmissionError, StartedLocalRoutineExecution,
+            PreparedRemoteAdmissionResult, PreparedRemoteRefusal, PreparedRoutineAdmissionError,
+            StartedLocalRoutineExecution,
         },
         dispatch_preflight::{
             Readiness, ReadyExecutor, executor_readiness, property_dispatch_paths,
@@ -30,15 +32,16 @@ use svode_core::{
     agent_actors::executor::ExecutorResolution,
     git::{
         access::{
-            ACCESS_STORE_FILE, RepositoryAccessSnapshot, ensure_mutation_paths_were_authorized,
-            resolve_repository,
+            ACCESS_STORE_FILE, RepositoryAccessSnapshot, RepositoryAccessStatus,
+            ensure_mutation_paths_were_authorized, resolve_repository,
         },
+        cli::GitCli,
         state::GitRuntime,
         version_context::VersionWork,
     },
     routines::{
         authority,
-        automatic_admission::{AutomaticAdmission, AutomaticCoordination},
+        automatic_admission::{AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination},
         boot_witness::RoutineBootScope,
         dispatch::{
             RoutineDispatchCandidate, RoutineDispatchRequest, RoutineDispatchSelection,
@@ -127,7 +130,7 @@ impl PreparedCurrentAutomaticIntent {
     }
 
     pub fn event(&self) -> Option<&QueuedRoutineEvent> {
-        self.automatic.event.as_ref()
+        self.automatic.admission.selected_event()
     }
 }
 
@@ -135,7 +138,6 @@ impl PreparedCurrentAutomaticIntent {
 /// The verified neutral read hold is released before a later marked owner.
 struct CurrentAutomaticIntent {
     admission: AutomaticAdmission,
-    event: Option<QueuedRoutineEvent>,
 }
 
 pub enum CurrentRoutineDispatch {
@@ -224,10 +226,12 @@ pub enum CurrentManualAdmissionRefusal {
     ClearancePending(Box<RoutineRunRecord>),
 }
 
+pub type PreparedCurrentManualExecution = PreparedCurrentRoutineExecution;
+
 /// Original one-shot scoped execution, with the original accepted Work and
 /// claim (not a second admission). The next slice must consume this actual
 /// handoff for the Git Work, prompt and settlement task.
-pub struct PreparedCurrentManualExecution {
+pub struct PreparedCurrentRoutineExecution {
     execution: StartedLocalRoutineExecution,
     record: RoutineRunRecord,
     prompt: String,
@@ -247,7 +251,7 @@ pub struct PreparedCurrentManualExecution {
     work: WorkLease,
 }
 
-impl PreparedCurrentManualExecution {
+impl PreparedCurrentRoutineExecution {
     pub fn record(&self) -> &RoutineRunRecord {
         &self.record
     }
@@ -279,6 +283,44 @@ impl PreparedCurrentManualExecution {
     pub fn access_snapshot(&self) -> &RepositoryAccessSnapshot {
         &self.access
     }
+}
+
+/// Actual automatic ACP admission differs from the neutral intent:
+/// only the positive one-use action permit and scoped start yield a
+/// prepared execution. Keep the existing local and remote arbitration
+/// outcomes distinct, especially unresolved CAS and definitive loss.
+pub enum PreparedCurrentAutomaticAcpDispatch {
+    NotReady(CurrentRoutineDispatch),
+    LocalRefused {
+        refusal: CurrentLocalAutomaticRefusal,
+        never_started_cleared: bool,
+    },
+    RemoteRefused {
+        refusal: PreparedRemoteRefusal,
+        never_started_cleared: bool,
+    },
+    StartUnconfirmed {
+        record: Box<RoutineRunRecord>,
+        refusal: LaunchRefused,
+    },
+    ScopePrepared(Box<PreparedCurrentRoutineExecution>),
+}
+
+pub enum CurrentLocalAutomaticRefusal {
+    Ordinary(AutomaticAdmitResult),
+    ClearancePending(Box<RoutineRunRecord>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CurrentAutomaticDispatchError {
+    #[error(transparent)]
+    Preflight(#[from] CurrentRoutinePreflightError),
+    #[error("Automatic Routine Work refused: {0:?}")]
+    Work(RuntimeError),
+    #[error(transparent)]
+    Preparation(#[from] RoutineBootRecoveryError),
+    #[error(transparent)]
+    Admission(#[from] PreparedRoutineAdmissionError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -353,6 +395,211 @@ impl CurrentSource {
             && self
                 .lease
                 .matches_generation(&other.lease.observe_generation())
+    }
+}
+
+/// Share the same marked-selection and actual ACP start boundary for
+/// manual and automatic RunAgent without reselecting a candidate.
+struct CurrentAcpSelection {
+    address: ProjectAddress,
+    source: CurrentSource,
+    database: DatabaseIncarnation,
+    candidate: RoutineDispatchCandidate,
+    repository: PathBuf,
+    access: RepositoryAccessSnapshot,
+    plan: Box<ReadyExecutor>,
+    catalog: RoutineCatalogSnapshot,
+}
+
+struct CurrentScopeStartRefusal {
+    record: Box<RoutineRunRecord>,
+    refusal: LaunchRefused,
+}
+
+impl CurrentAcpSelection {
+    fn from_ready(
+        ready: CurrentRoutineReady,
+        catalog: RoutineCatalogSnapshot,
+    ) -> Result<Self, CurrentRoutinePreflightError> {
+        let CurrentRoutineReady {
+            address,
+            source,
+            database,
+            candidate,
+            repository,
+            access,
+            action,
+            ..
+        } = ready;
+        let CurrentRoutineAction::RunAgent(selected) = action else {
+            return Err(CurrentRoutinePreflightError::SourceUnavailable);
+        };
+        Ok(Self {
+            address,
+            source,
+            database,
+            candidate,
+            repository,
+            access,
+            plan: selected,
+            catalog,
+        })
+    }
+
+    // The marked owner itself rechecks its real physical registered source,
+    // claim, Work and DB while holding its native namespace/store. Do not
+    // recursively acquire the startup namespace or neutral read hold here.
+    fn matches_current_definition(&self, setup: &AgentSetupHost) -> bool {
+        LocalOwner::physical_directory_key(&self.source.owner.owner_root)
+            .is_ok_and(|physical| physical == self.source.owner_physical)
+            && service::matches_dispatch_catalog(&self.source.owner, &self.catalog)
+            && resolve_current_executor(
+                setup,
+                &self.source.owner,
+                self.candidate.executor.as_deref(),
+            ) == ExecutorResolution::Resolved(self.plan.executor.clone())
+            && self.source.owner.space_path.canonicalize().as_ref().ok()
+                == Some(&self.plan.launch.cwd)
+            && svode_core::git::access::local_repository_root(&self.source.owner.space_path)
+                .is_ok_and(|root| root == self.repository)
+    }
+
+    async fn revalidate(
+        &self,
+        gate: &Arc<StartupGate>,
+        lifecycle: &Lifecycle,
+        git: &GitRuntime,
+        access: &RepositoryAccessState,
+        setup: &AgentSetupHost,
+        descriptor: &RoutineOwnerDescriptor,
+    ) -> Result<GitCli, CurrentRoutinePreflightError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        if !self
+            .source
+            .matches(&gate.current_source(lifecycle, &self.address, descriptor, None)?)
+        {
+            return Err(denied());
+        }
+        let Readiness::Ready(mut current_ready) = executor_readiness(
+            setup,
+            &self.source.owner,
+            self.candidate.executor.as_deref(),
+            Default::default(),
+        )
+        .await
+        else {
+            return Err(denied());
+        };
+        let cwd = PathBuf::from(&current_ready.executor.launch_space_path)
+            .canonicalize()
+            .map_err(|_| denied())?;
+        current_ready.launch.cwd.clone_from(&cwd);
+        if cwd != self.source.owner.space_path
+            || current_ready.executor != self.plan.executor
+            || current_ready.launch != self.plan.launch
+        {
+            return Err(denied());
+        }
+        let cli = git.require_cli().map_err(AppError::from)?;
+        let access_path = gate.host.config_dir().join(ACCESS_STORE_FILE);
+        let target = RoutineMutationRuntime::new(git, access, &access_path, false);
+        service::revalidate_owner(&target, &self.source.owner, &self.repository).await?;
+        if resolve_repository(&cli, &self.repository)
+            .await
+            .map_err(AppError::from)?
+            != self.repository
+        {
+            return Err(denied());
+        }
+        let current_access = VersionWork::unscoped(authorize_mutation_snapshot(
+            git,
+            access,
+            &access_path,
+            &self.repository,
+        ))
+        .await?;
+        if current_access != self.access
+            || !self.source.matches(&gate.current_source(
+                lifecycle,
+                &self.address,
+                descriptor,
+                None,
+            )?)
+        {
+            return Err(denied());
+        }
+        Ok(cli)
+    }
+
+    fn provisional_work(&self) -> Work {
+        Work::AgentTurn {
+            agent: self.plan.launch.agent.clone(),
+            session: None,
+            cwd: self.plan.launch.cwd.clone(),
+        }
+    }
+
+    fn frozen_prompt(&self, launch_id: &str, event_context: Option<String>) -> String {
+        AdapterRuntimeRegistry.acp_routine_prompt(&ManualRoutineLaunchInput {
+            instruction: self.candidate.definition.body.clone(),
+            launch_id: launch_id.into(),
+            owner_kind: match self.source.owner.descriptor.kind {
+                RoutineOwnerKind::Project => "project",
+                RoutineOwnerKind::Space => "space",
+                RoutineOwnerKind::Collection => "collection",
+            }
+            .into(),
+            owner_path: self.source.owner.descriptor.owner_path.clone(),
+            event_context,
+        })
+    }
+
+    async fn start(
+        self,
+        gate: &StartupGate,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        agents: &AgentSessionHost,
+        admitted: Box<AdmittedPreparedRoutineExecution<'_>>,
+        work: WorkLease,
+        prompt: String,
+    ) -> Result<Box<PreparedCurrentRoutineExecution>, CurrentScopeStartRefusal> {
+        let record = admitted.record().clone();
+        let values = LaunchValues {
+            portable: setting_values(&self.plan.executor.portable_settings),
+            device: setting_values(&self.plan.executor.device_settings),
+        };
+        match Box::pin(admitted.start(
+            &gate.host,
+            &gate.owner,
+            &self.source.lease,
+            runtime,
+            lifecycle,
+            &work,
+            agents,
+            self.plan.launch,
+            &values,
+        ))
+        .await
+        {
+            Ok(execution) => Ok(Box::new(PreparedCurrentRoutineExecution {
+                execution,
+                record,
+                prompt,
+                definition: self.candidate.definition,
+                owner: self.source.owner,
+                repository: self.repository,
+                access: self.access,
+                claim: self.source.lease,
+                work,
+            })),
+            // Existing marked protection survives Work drop. A start
+            // refusal is not an outcome or cessation observation.
+            Err(refusal) => Err(CurrentScopeStartRefusal {
+                record: Box::new(record),
+                refusal,
+            }),
+        }
     }
 }
 
@@ -542,92 +789,11 @@ impl ProjectRuntime {
             project: project_guard,
             repository: repo_guard,
         } = *locked;
-        let CurrentRoutineReady {
-            address,
-            source,
-            database,
-            candidate,
-            repository,
-            access: selected_access,
-            action,
-            ..
-        } = *ready;
-        let CurrentRoutineAction::RunAgent(selected) = action else {
-            return Err(denied().into());
-        };
-
-        // The neutral read lock has been released, but the original project
-        // and repository guards still serialize this selection/admission.
-        // Re-observe the exact readiness/launch plan, not a replacement
-        // winner from a second resolver or a plan accepted by a caller.
-        if !source.matches(&gate.current_source(lifecycle, &address, descriptor, None)?) {
-            return Err(denied().into());
-        }
-        let Readiness::Ready(mut current_ready) = executor_readiness(
-            setup,
-            &source.owner,
-            candidate.executor.as_deref(),
-            Default::default(),
-        )
-        .await
-        else {
-            return Err(denied().into());
-        };
-        let cwd = PathBuf::from(&current_ready.executor.launch_space_path)
-            .canonicalize()
-            .map_err(|_| denied())?;
-        current_ready.launch.cwd.clone_from(&cwd);
-        if cwd != source.owner.space_path
-            || current_ready.executor != selected.executor
-            || current_ready.launch != selected.launch
-        {
-            return Err(denied().into());
-        }
-        let cli = git
-            .require_cli()
-            .map_err(AppError::from)
-            .map_err(CurrentRoutinePreflightError::from)?;
-        let access_path = gate.host.config_dir().join(ACCESS_STORE_FILE);
-        let target = RoutineMutationRuntime::new(git, access, &access_path, false);
-        service::revalidate_owner(&target, &source.owner, &repository)
-            .await
-            .map_err(CurrentRoutinePreflightError::from)?;
-        if resolve_repository(&cli, &repository)
-            .await
-            .map_err(AppError::from)
-            .map_err(CurrentRoutinePreflightError::from)?
-            != repository
-        {
-            return Err(denied().into());
-        }
-        let current_access = VersionWork::unscoped(authorize_mutation_snapshot(
-            git,
-            access,
-            &access_path,
-            &repository,
-        ))
-        .await
-        .map_err(CurrentRoutinePreflightError::from)?;
-        if current_access != selected_access
-            || !source.matches(&gate.current_source(lifecycle, &address, descriptor, None)?)
-        {
-            return Err(denied().into());
-        }
-        // The marked owner already rechecks the physical registered source,
-        // claim, Work and DB while holding its native namespace/store. Only
-        // re-observe the definition/Actor and caller here: do not recursively
-        // acquire the startup namespace or neutral read lock in that check.
-        let still_current = || {
-            current_caller()
-                && LocalOwner::physical_directory_key(&source.owner.owner_root)
-                    .is_ok_and(|physical| physical == source.owner_physical)
-                && service::matches_dispatch_catalog(&source.owner, &catalog)
-                && resolve_current_executor(setup, &source.owner, candidate.executor.as_deref())
-                    == ExecutorResolution::Resolved(selected.executor.clone())
-                && source.owner.space_path.canonicalize().as_ref().ok() == Some(&cwd)
-                && svode_core::git::access::local_repository_root(&source.owner.space_path)
-                    .is_ok_and(|root| root == repository)
-        };
+        let selected = CurrentAcpSelection::from_ready(*ready, catalog)?;
+        // Keep the original project and repository guards through the
+        // existing marked admission, not a new neutral read hold.
+        Box::pin(selected.revalidate(gate, lifecycle, git, access, setup, descriptor)).await?;
+        let still_current = || current_caller() && selected.matches_current_definition(setup);
         if !current_caller() {
             return Err(CurrentManualDispatchError::CallerUnavailable);
         }
@@ -635,14 +801,14 @@ impl ProjectRuntime {
             return Err(denied().into());
         }
         let runtime = RoutineExecutionOwner {
-            machine_id: address.machine_id,
+            machine_id: selected.address.machine_id,
             instance_id: gate.host.identity().instance_id,
         };
         let scope = RoutineBootScope {
-            project_id: address.project_id.clone(),
-            owner: source.owner.descriptor.clone(),
+            project_id: selected.address.project_id.clone(),
+            owner: selected.source.owner.descriptor.clone(),
             runtime,
-            routine_id: candidate.routine_id.clone(),
+            routine_id: selected.candidate.routine_id.clone(),
             routine_run_id: ulid::Ulid::new().to_string().to_ascii_lowercase(),
             launch_id: ulid::Ulid::new().to_string().to_ascii_lowercase(),
         };
@@ -651,8 +817,8 @@ impl ProjectRuntime {
             owner: scope.owner.clone(),
             runtime,
             executor: RoutineExecutionAgent::Agent {
-                actor_id: selected.executor.actor_reference.clone(),
-                agent: Some(selected.launch.agent.clone()),
+                actor_id: selected.plan.executor.actor_reference.clone(),
+                agent: Some(selected.plan.launch.agent.clone()),
             },
             trigger: RoutineExecutionTrigger::Manual,
             initiator: RoutineRunInitiator::Explicit {
@@ -669,44 +835,40 @@ impl ProjectRuntime {
         let prepared = PreparedLocalRoutineExecution::prepare(
             &gate.host,
             &gate.owner,
-            &source.lease,
+            &selected.source.lease,
             scope.clone(),
         )?;
         let work = lifecycle
             .admit_current_manual_work(
-                Work::AgentTurn {
-                    agent: selected.launch.agent.clone(),
-                    session: None,
-                    cwd: cwd.clone(),
-                },
+                selected.provisional_work(),
                 CurrentManualOperation {
                     key: operation,
                     participant: caller.identity().participant_id,
-                    project: address.clone(),
+                    project: selected.address.clone(),
                     owner: scope.owner.clone(),
                     routine_id: scope.routine_id.clone(),
-                    definition_fingerprint: candidate.execution_fingerprint.clone(),
+                    definition_fingerprint: selected.candidate.execution_fingerprint.clone(),
                 },
             )
             .map_err(CurrentManualDispatchError::Work)?;
         let result = Box::pin(prepared.admit_current_manual(
             &gate.host,
             &gate.owner,
-            &source.lease,
+            &selected.source.lease,
             self,
             lifecycle,
             &work,
             NewAdmittedRoutineRun {
                 routine_run_id: &scope.routine_run_id,
                 routine_id: &scope.routine_id,
-                definition_fingerprint: &candidate.execution_fingerprint,
-                definition: &candidate.definition,
+                definition_fingerprint: &selected.candidate.execution_fingerprint,
+                definition: &selected.candidate.definition,
                 admission: &admission,
                 operation_key: Some(operation.key),
                 launch_id: Some(&scope.launch_id),
                 accepted_at: chrono::Utc::now(),
             },
-            database,
+            selected.database,
             &still_current,
         ))
         .await?;
@@ -732,61 +894,262 @@ impl ProjectRuntime {
             }
         };
 
-        // A committed record alone is not a launched session. Transfer the
-        // actual original admitted attempt directly to its existing one-
-        // use scoped owner, with neither selection guard held during ACP.
-        let record = admitted.record().clone();
+        // Transfer the actual one-use admitted attempt without the
+        // selection guards held during ACP initialization.
         drop(repo_guard);
         drop(project_guard);
-        let values = LaunchValues {
-            portable: setting_values(&selected.executor.portable_settings),
-            device: setting_values(&selected.executor.device_settings),
-        };
-        let prompt = AdapterRuntimeRegistry.acp_routine_prompt(&ManualRoutineLaunchInput {
-            instruction: candidate.definition.body.clone(),
-            launch_id: scope.launch_id,
-            owner_kind: match source.owner.descriptor.kind {
-                RoutineOwnerKind::Project => "project",
-                RoutineOwnerKind::Space => "space",
-                RoutineOwnerKind::Collection => "collection",
+        let prompt = selected.frozen_prompt(&scope.launch_id, None);
+        match Box::pin(selected.start(gate, self, lifecycle, agents, admitted, work, prompt)).await
+        {
+            Ok(execution) => Ok(PreparedCurrentManualDispatch::ScopePrepared(execution)),
+            Err(CurrentScopeStartRefusal { record, refusal }) => {
+                Ok(PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal })
             }
-            .into(),
-            owner_path: source.owner.descriptor.owner_path.clone(),
-            event_context: None,
-        });
-        match Box::pin(admitted.start(
+        }
+    }
+
+    /// Actual elected automatic ACP dispatch. The only input is a current
+    /// schedule/event identifier. Consume the same private locked selector
+    /// rather than accepting a previously observed neutral intent.
+    pub async fn prepare_current_automatic_acp_dispatch(
+        &self,
+        lifecycle: &Lifecycle,
+        git: &GitRuntime,
+        access: &RepositoryAccessState,
+        setup: &AgentSetupHost,
+        agents: &AgentSessionHost,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        request: CurrentAutomaticRoutineRequest<'_>,
+    ) -> Result<PreparedCurrentAutomaticAcpDispatch, CurrentAutomaticDispatchError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self.startup.as_ref().ok_or_else(denied)?;
+        let locked = Box::pin(self.select_current_routine(
+            lifecycle,
+            git,
+            access,
+            setup,
+            address,
+            descriptor,
+            CurrentSelectionRequest::Automatic(request),
+        ))
+        .await?;
+        let locked = match locked {
+            LockedCurrentRoutineDispatch::Ready(locked) => locked,
+            LockedCurrentRoutineDispatch::NotReady(result) => {
+                return Ok(PreparedCurrentAutomaticAcpDispatch::NotReady(result));
+            }
+        };
+        let LockedCurrentRoutineReady {
+            ready,
+            catalog,
+            automatic,
+            project: project_guard,
+            repository: repo_guard,
+        } = *locked;
+        if !matches!(&ready.action, CurrentRoutineAction::RunAgent(_)) {
+            return Ok(PreparedCurrentAutomaticAcpDispatch::NotReady(
+                CurrentRoutineDispatch::blocked(
+                    RoutineDispatchBlockedCode::UnsupportedAction,
+                    "Automatic ACP dispatch requires run_agent",
+                ),
+            ));
+        }
+        let automatic = automatic.ok_or_else(denied)?;
+        let intent = &automatic.admission;
+        let selected = CurrentAcpSelection::from_ready(*ready, catalog)?;
+        let cli =
+            Box::pin(selected.revalidate(gate, lifecycle, git, access, setup, descriptor)).await?;
+        let run = intent.run().map_err(CurrentRoutinePreflightError::from)?;
+        let scope = RoutineBootScope {
+            project_id: run.admission.project_id.clone(),
+            owner: run.admission.owner.clone(),
+            runtime: run.admission.runtime,
+            routine_id: run.routine_id.into(),
+            routine_run_id: run.routine_run_id.into(),
+            launch_id: run.launch_id.ok_or_else(denied)?.into(),
+        };
+        let event_context = intent
+            .selected_event()
+            .map(|event| -> Result<String, RoutineStoreError> {
+                let payload: CollectionEventPayload = serde_json::from_str(&event.payload_json)
+                    .map_err(|error| RoutineStoreError::General(error.to_string()))?;
+                // Preserve the existing Routine prompt's original pending
+                // payload; activation binds the run id in the durable queue.
+                serde_json::to_string(&payload)
+                    .map_err(|error| RoutineStoreError::General(error.to_string()))
+            })
+            .transpose()
+            .map_err(CurrentRoutinePreflightError::from)?;
+        let prompt = selected.frozen_prompt(&scope.launch_id, event_context);
+        let still_current = || {
+            selected.matches_current_definition(setup)
+                && access
+                    .routine_access_is_current(&selected.repository, &selected.access)
+                    .unwrap_or(false)
+                && authority::read_key(
+                    &selected.source.owner.space_path,
+                    &selected.source.owner.identity(),
+                )
+                .unwrap_or(false)
+                && match intent.coordination() {
+                    AutomaticCoordination::Schedule { expected, .. } => {
+                        AutomaticCoordination::due_schedule(
+                            run.definition,
+                            run.definition_fingerprint,
+                            expected,
+                            chrono::Utc::now(),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, trigger)| trigger == run.admission.trigger)
+                    }
+                    AutomaticCoordination::Event { .. } => true,
+                }
+        };
+        let selected_repository = access
+            .routine_repository_id(&cli, &selected.repository, &selected.access)
+            .await
+            .map_err(AppError::from)
+            .map_err(CurrentRoutinePreflightError::from)?;
+        if selected_repository.as_deref() != Some(intent.repository_id())
+            || !selected
+                .source
+                .matches(&gate.current_source(lifecycle, address, descriptor, None)?)
+            || !still_current()
+        {
+            return Err(denied().into());
+        }
+        // Re-read the selected coordination before accepting Work. The
+        // actual marked transaction compares this exact intent again
+        // (including the original full event/head); it alone advances it.
+        let store = self
+            .routines()
+            .hold_verified_discovery_store(
+                &selected.source.owner.index_key,
+                &selected.source.owner.space_path,
+            )
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+        if store.incarnation() != selected.database
+            || !store
+                .automatic_coordination_is_current(intent)
+                .await
+                .map_err(CurrentRoutinePreflightError::from)?
+        {
+            return Ok(PreparedCurrentAutomaticAcpDispatch::NotReady(
+                CurrentRoutineDispatch::blocked(
+                    RoutineDispatchBlockedCode::InvalidRoutine,
+                    "Automatic coordination or source changed",
+                ),
+            ));
+        }
+        drop(store);
+        if !still_current()
+            || !selected
+                .source
+                .matches(&gate.current_source(lifecycle, address, descriptor, None)?)
+        {
+            return Err(denied().into());
+        }
+        let prepared = PreparedLocalRoutineExecution::prepare(
             &gate.host,
             &gate.owner,
-            &source.lease,
-            self,
-            lifecycle,
-            &work,
-            agents,
-            selected.launch,
-            &values,
-        ))
-        .await
+            &selected.source.lease,
+            scope,
+        )?;
+        // This is the single provisional AgentTurn Work and original
+        // retained claim. No manual operation key or second executor.
+        let work = lifecycle
+            .admit_current_automatic_work(selected.provisional_work(), &selected.address, intent)
+            .map_err(CurrentAutomaticDispatchError::Work)?;
+        let admitted = match selected.access.status {
+            RepositoryAccessStatus::Local => {
+                match Box::pin(prepared.admit_current_local_automatic(
+                    &gate.host,
+                    &gate.owner,
+                    &selected.source.lease,
+                    self,
+                    lifecycle,
+                    &work,
+                    intent,
+                    &selected.repository,
+                    access,
+                    &cli,
+                    &selected.access,
+                    selected.database,
+                    &still_current,
+                ))
+                .await?
+                {
+                    PreparedAutomaticAdmissionResult::Admitted(admitted) => admitted,
+                    PreparedAutomaticAdmissionResult::Refused {
+                        result,
+                        never_started_cleared,
+                    } => {
+                        return Ok(PreparedCurrentAutomaticAcpDispatch::LocalRefused {
+                            refusal: CurrentLocalAutomaticRefusal::Ordinary(result),
+                            never_started_cleared,
+                        });
+                    }
+                    PreparedAutomaticAdmissionResult::ClearancePending {
+                        record,
+                        never_started_cleared,
+                    } => {
+                        return Ok(PreparedCurrentAutomaticAcpDispatch::LocalRefused {
+                            refusal: CurrentLocalAutomaticRefusal::ClearancePending(record),
+                            never_started_cleared,
+                        });
+                    }
+                }
+            }
+            RepositoryAccessStatus::Writable => {
+                // The actual remote owner borrows the existing Git/access
+                // owner, compares the original repository and intent, and
+                // exclusively controls its one-use candidate/CAS. It does
+                // not acquire GitRuntime's repository guard recursively.
+                match Box::pin(prepared.admit_current_remote_automatic(
+                    &gate.host,
+                    &gate.owner,
+                    &selected.source.lease,
+                    self,
+                    lifecycle,
+                    &work,
+                    intent,
+                    &selected.repository,
+                    access,
+                    &cli,
+                    &selected.access,
+                    selected.database,
+                    &still_current,
+                ))
+                .await?
+                {
+                    PreparedRemoteAdmissionResult::Admitted(admitted) => admitted,
+                    PreparedRemoteAdmissionResult::Refused {
+                        result,
+                        never_started_cleared,
+                    } => {
+                        return Ok(PreparedCurrentAutomaticAcpDispatch::RemoteRefused {
+                            refusal: result,
+                            never_started_cleared,
+                        });
+                    }
+                }
+            }
+            _ => return Err(denied().into()),
+        };
+        // Only the positively admitted and permitted attempt starts;
+        // no neutral lock, prompt, Git turn or public Launched here.
+        drop(repo_guard);
+        drop(project_guard);
+        match Box::pin(selected.start(gate, self, lifecycle, agents, admitted, work, prompt)).await
         {
-            Ok(execution) => Ok(PreparedCurrentManualDispatch::ScopePrepared(Box::new(
-                PreparedCurrentManualExecution {
-                    execution,
-                    record,
-                    prompt,
-                    definition: candidate.definition,
-                    owner: source.owner,
-                    repository,
-                    access: selected_access,
-                    claim: source.lease,
-                    work,
-                },
-            ))),
-            Err(refusal) => {
-                // The existing marked protection is retained on Work drop.
-                // The refusal is not a terminal or cessation observation.
-                Ok(PreparedCurrentManualDispatch::StartUnconfirmed {
-                    record: Box::new(record),
-                    refusal,
-                })
+            Ok(execution) => Ok(PreparedCurrentAutomaticAcpDispatch::ScopePrepared(
+                execution,
+            )),
+            Err(CurrentScopeStartRefusal { record, refusal }) => {
+                Ok(PreparedCurrentAutomaticAcpDispatch::StartUnconfirmed { record, refusal })
             }
         }
     }
@@ -1287,7 +1650,8 @@ impl ProjectRuntime {
                     launch_id: launch_id.as_deref(),
                     accepted_at,
                 },
-            )?;
+            )?
+            .with_selected_event(selected_event.as_ref())?;
             if authorize().await? != current_access
                 || access
                     .routine_repository_id(&cli, &repository, &current_access)
@@ -1301,10 +1665,7 @@ impl ProjectRuntime {
             if let Some(blocker) = read_blocker().await? {
                 return Ok(LockedCurrentRoutineDispatch::NotReady(blocker));
             }
-            if !store
-                .automatic_coordination_is_current(&admission, selected_event.as_ref())
-                .await?
-            {
+            if !store.automatic_coordination_is_current(&admission).await? {
                 return Ok(not_eligible("Automatic coordination changed or is invalid"));
             }
             // Reject a different nominal slot or a slot that is no longer
@@ -1352,10 +1713,7 @@ impl ProjectRuntime {
                     }) => {}
                 _ => return Err(denied()),
             }
-            Some(CurrentAutomaticIntent {
-                admission,
-                event: selected_event,
-            })
+            Some(CurrentAutomaticIntent { admission })
         } else {
             None
         };

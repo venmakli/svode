@@ -9,10 +9,14 @@ use svode_agents::identity::SessionKey;
 use svode_core::routines::boot_witness::RoutineBootScope;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use svode_core::routines::{
+    automatic_admission::AutomaticAdmission,
     boot_witness::RoutinePhysicalBootBinding,
-    model::{RoutineOwnerDescriptor, RoutineRunAdmission},
+    model::{
+        RoutineExecutionAgent, RoutineExecutionTrigger, RoutineOwnerDescriptor,
+        RoutineRunAdmission, RoutineRunInitiator,
+    },
     operational::{
-        NewAdmittedRoutineRun,
+        NewAdmittedRoutineRun, QueuedRoutineEvent,
         clearance_pending::{OtherRetainedRoutineWork, OtherRoutineMarker, RoutineClearanceSource},
     },
     store_state::DatabaseIncarnation,
@@ -185,6 +189,8 @@ struct WorkEntry {
     // a second replay map. An own no-effect clearance removes the entry.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     manual_operation: Option<CurrentManualOperation>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    automatic_operation: Option<CurrentAutomaticOperation>,
 }
 
 /// The exact local Interface operation accepted by the prepared current
@@ -201,6 +207,25 @@ pub(crate) struct CurrentManualOperation {
     pub definition_fingerprint: String,
 }
 
+/// The existing automatic claim key protects a still-retained pre-row
+/// Work from replay, just as a manual operation key does. This is not a
+/// second claim store: committed and pending claim outcomes still belong
+/// to the actual automatic journal. Schedule observation timestamps and
+/// freshly generated run/launch ids are not a second operation identity.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(PartialEq, Eq)]
+struct CurrentAutomaticOperation {
+    repository_id: String,
+    run_key: String,
+    project: ProjectAddress,
+    owner: RoutineOwnerDescriptor,
+    routine_id: String,
+    definition_fingerprint: String,
+    trigger: RoutineExecutionTrigger,
+    executor: RoutineExecutionAgent,
+    event: Option<QueuedRoutineEvent>,
+}
+
 impl WorkEntry {
     fn ordinary(work: Work) -> Self {
         Self {
@@ -211,6 +236,8 @@ impl WorkEntry {
             local_mcp: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             manual_operation: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            automatic_operation: None,
         }
     }
 
@@ -346,6 +373,22 @@ impl State {
             return None;
         }
         Some(project)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn property_work_is_current(
+        &self,
+        id: u64,
+        expected_project: &ProjectAddress,
+        expected_work: &Work,
+    ) -> bool {
+        self.check_admission(Some(expected_project)).is_ok()
+            && self.work_projects.get(&id) == Some(expected_project)
+            && self.work.get(&id).is_some_and(|entry| {
+                entry.work == *expected_work
+                    && entry.protection.is_none()
+                    && entry.exclusive_turn.is_none()
+            })
     }
 
     // Only a current accepted agent-turn record is a candidate: readback,
@@ -564,6 +607,68 @@ impl Lifecycle {
         self.admit_work_entry(entry, Some(project))
     }
 
+    /// Accept one exact current automatic intent into the same Work map.
+    /// The accepting dispatcher has already selected the real source;
+    /// this is an in-process replay guard, not the admission permit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn admit_current_automatic_work(
+        &self,
+        work: Work,
+        project: &ProjectAddress,
+        intent: &AutomaticAdmission,
+    ) -> Result<WorkLease, RuntimeError> {
+        let run = intent.run().map_err(|_| RuntimeError::AddressDenied)?;
+        let admission = run.admission;
+        let action_matches = match (&work, &admission.executor) {
+            (
+                Work::AgentTurn {
+                    agent,
+                    session: None,
+                    ..
+                },
+                RoutineExecutionAgent::Agent {
+                    agent: Some(selected),
+                    ..
+                },
+            ) => agent == selected,
+            (
+                Work::Operation {
+                    address:
+                        RequestAddress::Project { project: actual }
+                        | RequestAddress::Space {
+                            project: actual, ..
+                        },
+                    ..
+                },
+                RoutineExecutionAgent::Runtime,
+            ) => actual == project,
+            _ => false,
+        };
+        if !action_matches
+            || admission.project_id != project.project_id
+            || admission.runtime.machine_id != project.machine_id
+            || admission.runtime.instance_id != self.0.instance_id
+            || !matches!(admission.initiator, RoutineRunInitiator::Automatic { participant_id } if !participant_id.is_nil())
+            || matches!(admission.trigger, RoutineExecutionTrigger::Manual)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let operation = CurrentAutomaticOperation {
+            repository_id: intent.repository_id().into(),
+            run_key: intent.run_key().into(),
+            project: project.clone(),
+            owner: admission.owner.clone(),
+            routine_id: run.routine_id.into(),
+            definition_fingerprint: run.definition_fingerprint.into(),
+            trigger: admission.trigger.clone(),
+            executor: admission.executor.clone(),
+            event: intent.selected_event().cloned(),
+        };
+        let mut entry = WorkEntry::ordinary(work);
+        entry.automatic_operation = Some(operation);
+        self.admit_work_entry(entry, Some(project.clone()))
+    }
+
     fn admit_work_entry(
         &self,
         entry: WorkEntry,
@@ -578,6 +683,23 @@ impl Lifecycle {
                 .filter_map(|entry| entry.manual_operation.as_ref())
                 .find(|previous| {
                     previous.key == operation.key && previous.participant == operation.participant
+                })
+        {
+            return Err(if previous == operation {
+                RuntimeError::OperationOutcomeUnknown
+            } else {
+                RuntimeError::OperationKeyMismatch
+            });
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(operation) = &entry.automatic_operation
+            && let Some(previous) = state
+                .work
+                .values()
+                .filter_map(|entry| entry.automatic_operation.as_ref())
+                .find(|previous| {
+                    previous.repository_id == operation.repository_id
+                        && previous.run_key == operation.run_key
                 })
         {
             return Err(if previous == operation {
@@ -662,6 +784,7 @@ impl Lifecycle {
                 exclusive_turn: None,
                 local_mcp: Some(request.clone()),
                 manual_operation: None,
+                automatic_operation: None,
             },
         );
         Ok(WorkLease {
@@ -1005,6 +1128,25 @@ impl Lifecycle {
         )
     }
 
+    /// Before any fresh remote claim identity preparation, the property
+    /// owner must already possess its exact ordinary addressed Work. The
+    /// same predicate is then rechecked atomically when protection binds.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_provisional_property_work(
+        &self,
+        work: &WorkLease,
+        project: &ProjectAddress,
+        expected: &Work,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, &work.owner.0)
+            && self
+                .0
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|state| state.property_work_is_current(work.id, project, expected))
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn protect_property_routine_work(
         &self,
@@ -1062,14 +1204,7 @@ impl Lifecycle {
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             RetainedRoutineIntent::Property(_) => {
-                !state.stopping
-                    && !state.retiring.contains_key(expected_project)
-                    && !state.retired.contains(expected_project)
-                    && state.work_projects.get(&work.id) == Some(expected_project)
-                    && state
-                        .work
-                        .get(&work.id)
-                        .is_some_and(|entry| entry.work == *expected_work)
+                state.property_work_is_current(work.id, expected_project, expected_work)
             }
         };
         if !current {

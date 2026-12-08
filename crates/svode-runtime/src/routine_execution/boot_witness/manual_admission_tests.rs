@@ -885,7 +885,7 @@ impl AdmissionFixture {
         work: &WorkLease,
         repository: &str,
         event: bool,
-    ) -> Result<PreparedAutomaticAdmissionResult, PreparedRoutineAdmissionError> {
+    ) -> Result<PreparedAutomaticAdmissionResult<'static>, PreparedRoutineAdmissionError> {
         let definition = self.automatic_definition(event);
         let admission = self.automatic_metadata(scope, event);
         self.prepared(scope.clone())

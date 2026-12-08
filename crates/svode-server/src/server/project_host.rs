@@ -176,6 +176,39 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Actual automatic ACP dispatch at this elected accepting placement.
+    /// This prepared path is not a scheduler tick or published route.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "actual scoped prompt/settlement and scheduler follow later"
+        )
+    )]
+    pub(super) async fn prepare_current_automatic_acp_dispatch(
+        &self,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
+    ) -> Result<
+        svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch,
+        svode_runtime::project_runtime::CurrentAutomaticDispatchError,
+    > {
+        self.projects()
+            .prepare_current_automatic_acp_dispatch(
+                &self.0.lifecycle,
+                self.git_runtime(),
+                self.actor_access(),
+                self.setup(),
+                self.agents(),
+                address,
+                descriptor,
+                request,
+            )
+            .await
+    }
+
     /// Prepared manual dispatch with this elected placement's actual
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.

@@ -42,7 +42,7 @@ async fn admit_marked_local_fixture(
         request,
         expires_at,
         TransactionClearance::HostFreeFixture,
-        recheck,
+        async || recheck(),
     )
     .await?;
     Ok((result.fixture_ordinary(), no_effect, property))
@@ -2122,7 +2122,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
         record: &record,
     };
     assert!(
-        permit_marked_local_automatic_action(&db, expect(), || Err(invalid(
+        permit_marked_local_automatic_action(&db, expect(), async || Err(invalid(
             "host changed at action barrier"
         )))
         .await
@@ -2135,7 +2135,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
         .await
         .unwrap();
     assert!(
-        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+        !permit_marked_local_automatic_action(&db, expect(), async || Ok(()))
             .await
             .unwrap()
     );
@@ -2147,7 +2147,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
     sqlx::query("CREATE TRIGGER ignore_action_permission BEFORE UPDATE ON routine_automatic_admissions BEGIN SELECT RAISE(IGNORE); END")
         .execute(&db).await.unwrap();
     assert!(
-        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+        !permit_marked_local_automatic_action(&db, expect(), async || Ok(()))
             .await
             .unwrap()
     );
@@ -2156,12 +2156,12 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
         .await
         .unwrap();
     assert!(
-        permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+        permit_marked_local_automatic_action(&db, expect(), async || Ok(()))
             .await
             .unwrap()
     );
     assert!(
-        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+        !permit_marked_local_automatic_action(&db, expect(), async || Ok(()))
             .await
             .unwrap()
     );
@@ -2362,7 +2362,7 @@ async fn marked_local_property_captures_actual_event_before_separate_permission(
     };
     // The ACP permit wrapper may not consume the property's permission.
     assert!(
-        !permit_marked_local_automatic_action(&db, expected, || Ok(()))
+        !permit_marked_local_automatic_action(&db, expected, async || Ok(()))
             .await
             .unwrap()
     );
@@ -3156,4 +3156,156 @@ async fn property_owner_boot_core_exact_immutable_metadata_and_legacy_ordinary()
             .unwrap()
     );
     assert_eq!(local_claim_count(&db).await, 1);
+}
+
+#[tokio::test]
+async fn exact_selected_event_head_and_payload_are_compared_by_existing_automatic_writer() {
+    for replace_head in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let db = pool(&root.path().join("automatic.db")).await;
+        seed_event(&db).await;
+        let original = operational::next_pending_event(&db, "tasks")
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy = event_request("repo", "selected", runtime());
+        let legacy_bytes = encode(&legacy).unwrap();
+        assert!(!legacy_bytes.contains("selected_event"));
+        assert_eq!(
+            encode(&decode::<AutomaticAdmission>(&legacy_bytes).unwrap()).unwrap(),
+            legacy_bytes
+        );
+
+        let request = legacy.with_selected_event(Some(&original)).unwrap();
+        let decoded: AutomaticAdmission = decode(&encode(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.selected_event(), Some(&original));
+        if replace_head {
+            sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES ('earlier','different','tasks','other-routine','fp','collection.entry_created','tasks/one.md',?,'2000-01-01T00:00:00Z','pending')")
+                .bind(&original.payload_json).execute(&db).await.unwrap();
+        } else {
+            sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.sourceKind','changed') WHERE queue_key='queue'")
+                .execute(&db).await.unwrap();
+        }
+        assert_eq!(
+            admit_local_automatic(&db, &decoded, date(NEXT).unwrap())
+                .await
+                .unwrap(),
+            AutomaticAdmitResult::Stale
+        );
+        let attempt = RoutineClaimAttempt::new(
+            decoded.repository_id().into(),
+            decoded.routine_id().into(),
+            decoded.run_key().into(),
+            decoded.definition_fingerprint().into(),
+            "fixture-installation".into(),
+            decoded.run().unwrap().accepted_at.timestamp(),
+        );
+        assert!(matches!(
+            prepare_remote_automatic(&db, &decoded, &attempt)
+                .await
+                .unwrap(),
+            PrepareRemoteResult::Stale
+        ));
+        assert_eq!(run_count(&db).await, 0);
+        assert_eq!(local_claim_count(&db).await, 0);
+        assert!(pending_remote_claims(&db).await.unwrap().is_empty());
+        assert_eq!(event_state(&db).await, ("pending".into(), None));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn exact_selected_event_payload_survives_activation_and_refuses_changed_active_permit() {
+    for change_after_admission in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let db = pool(&root.path().join("automatic.db")).await;
+        seed_event(&db).await;
+        let event = operational::next_pending_event(&db, "tasks")
+            .await
+            .unwrap()
+            .unwrap();
+        let execution = runtime();
+        let original = event_request("repo", "selected", execution);
+        let run = original.run().unwrap();
+        let mut definition = run.definition.clone();
+        definition.action = RoutineAction::RunAgent {
+            executor: "actor".into(),
+        };
+        let scope = RoutineBootScope {
+            project_id: run.admission.project_id.clone(),
+            owner: run.admission.owner.clone(),
+            runtime: execution,
+            routine_id: run.routine_id.into(),
+            routine_run_id: run.routine_run_id.into(),
+            launch_id: "selected-launch".into(),
+        };
+        let mut admission = run.admission.clone();
+        admission.executor = RoutineExecutionAgent::Agent {
+            actor_id: "actor".into(),
+            agent: Some("codex".into()),
+        };
+        #[cfg(target_os = "macos")]
+        let boot =
+            LocalBootObservation::from_macos_read(execution.machine_id, Uuid::new_v4()).unwrap();
+        #[cfg(target_os = "linux")]
+        let boot =
+            LocalBootObservation::from_linux_read(execution.machine_id, Uuid::new_v4()).unwrap();
+        admission.boot_witness =
+            Some(RoutineBootWitness::new_bound(scope, boot, physical_binding()).unwrap());
+        admission.execution_scope_id = Some(Uuid::new_v4());
+        let request = AutomaticAdmission::new(
+            "repo",
+            original.coordination().clone(),
+            NewAdmittedRoutineRun {
+                definition: &definition,
+                admission: &admission,
+                launch_id: Some("selected-launch"),
+                ..run
+            },
+        )
+        .unwrap()
+        .with_selected_event(Some(&event))
+        .unwrap();
+        let expiry = date(NEXT).unwrap();
+        let (AutomaticAdmitResult::Admitted(record), false) =
+            admit_marked_local_acp_fixture(&db, &request, expiry, || Ok(()))
+                .await
+                .unwrap()
+        else {
+            panic!("expected original selected event admission");
+        };
+        assert_eq!(
+            event_state(&db).await,
+            ("active".into(), Some("selected".into()))
+        );
+        if change_after_admission {
+            sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.sourceKind','changed') WHERE queue_key='queue'")
+                .execute(&db).await.unwrap();
+        }
+        let allowed = permit_marked_local_automatic_action(
+            &db,
+            ExpectedLocalAutomatic {
+                request: &request,
+                expires_at: expiry,
+                record: &record,
+            },
+            async || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed, !change_after_admission);
+        assert_eq!(run_count(&db).await, 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            if change_after_admission {
+                "admitted"
+            } else {
+                "action_permitted"
+            }
+        );
+    }
 }

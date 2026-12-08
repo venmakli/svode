@@ -228,17 +228,13 @@ impl VerifiedDiscoveryStore<'_> {
     pub async fn automatic_coordination_is_current(
         &self,
         request: &super::automatic_admission::AutomaticAdmission,
-        expected_event: Option<&super::operational::QueuedRoutineEvent>,
     ) -> Result<bool, RoutineStoreError> {
-        use super::{
-            automatic_admission::{AutomaticCoordination, coordination_is_current},
-            operational,
-        };
+        use super::automatic_admission::{AutomaticCoordination, coordination_is_current};
         self.require_ordinary()?;
         let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
         self.recheck_incarnation()?;
         let mut transaction = self.entry.pool.begin().await?;
-        let exact = match (request.coordination(), expected_event) {
+        let exact = match (request.coordination(), request.selected_event()) {
             (AutomaticCoordination::Schedule { .. }, None) => true,
             (
                 AutomaticCoordination::Event {
@@ -246,12 +242,7 @@ impl VerifiedDiscoveryStore<'_> {
                     event_key,
                 },
                 Some(event),
-            ) if queue_key == &event.queue_key && event_key == &event.event_key => {
-                operational::next_pending_event_on(&mut transaction, &event.owner_path)
-                    .await?
-                    .as_ref()
-                    == Some(event)
-            }
+            ) if queue_key == &event.queue_key && event_key == &event.event_key => true,
             _ => false,
         };
         let current = exact && coordination_is_current(&mut transaction, request).await?;
@@ -280,6 +271,7 @@ impl VerifiedDiscoveryStore<'_> {
         intent_id: uuid::Uuid,
         request: &MarkedRoutineAdmission<'_>,
         evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
+        current_local_repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
     {
@@ -318,6 +310,9 @@ impl VerifiedDiscoveryStore<'_> {
         };
         let (result, no_effect) = match request {
             MarkedRoutineAdmission::Manual(_) => {
+                if current_local_repository.is_some() {
+                    return Err(unavailable_file());
+                }
                 let (result, no_effect) =
                     operational::admit_marked_manual(&self.entry.pool, run, clearance, &check)
                         .await?;
@@ -337,13 +332,27 @@ impl VerifiedDiscoveryStore<'_> {
                 request,
                 expires_at,
             } => {
+                let check_automatic = async || {
+                    check()?;
+                    if let Some(repository) = current_local_repository
+                        && (!repository.is_local()
+                            || repository.repository_id() != request.repository_id()
+                            || !repository
+                                .verify_current(None)
+                                .await
+                                .map_err(|_| unavailable_file())?)
+                    {
+                        return Err(unavailable_file());
+                    }
+                    check()
+                };
                 let (result, no_effect, property) =
                     automatic_admission::admit_marked_local_automatic(
                         &self.entry.pool,
                         request,
                         *expires_at,
                         clearance,
-                        &check,
+                        &check_automatic,
                     )
                     .await?;
                 if let Some(action) = property {
@@ -370,7 +379,7 @@ impl VerifiedDiscoveryStore<'_> {
                     // The admission transaction has committed. The existing
                     // separate automatic action-permission transaction must
                     // positively commit too, under the same marker/Work.
-                    check()?;
+                    check_automatic().await?;
                     if !automatic_admission::permit_marked_local_automatic_action(
                         &self.entry.pool,
                         automatic_admission::ExpectedLocalAutomatic {
@@ -378,7 +387,7 @@ impl VerifiedDiscoveryStore<'_> {
                             expires_at: *expires_at,
                             record,
                         },
-                        &check,
+                        &check_automatic,
                     )
                     .await?
                     {

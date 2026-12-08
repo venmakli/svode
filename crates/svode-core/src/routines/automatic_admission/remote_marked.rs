@@ -442,6 +442,13 @@ pub(super) async fn resolved_coordination_state(
             let Some(payload) = payload else {
                 return Ok(false);
             };
+            if !selected_event_payload_matches(
+                request,
+                &payload,
+                won.then_some(request.routine_run_id.as_str()),
+            )? {
+                return Ok(false);
+            }
             let payload: super::super::observation::CollectionEventPayload = decode(&payload)?;
             Ok(payload.collection_path == request.owner_path()
                 && payload.item_path == *entry_path

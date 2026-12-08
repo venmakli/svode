@@ -322,6 +322,8 @@ pub trait RepositoryAccessObserver: Send + Sync {
 /// The actual accepted local repository/source and current access
 /// generation for one prepared Routine. It borrows the existing Git/access
 /// owner and never probes the remote or supplies a new mutation authority.
+/// Local and writable observations share the physical repository proof;
+/// only the writable path can prepare or submit a remote candidate.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct PreparedRoutineRepository<'a> {
     access: &'a RepositoryAccessState,
@@ -330,7 +332,7 @@ pub struct PreparedRoutineRepository<'a> {
     store: PathBuf,
     snapshot: RepositoryAccessSnapshot,
     repository_id: String,
-    installation_id: String,
+    installation_id: Option<String>,
     witness_id: uuid::Uuid,
     physical: PhysicalRoutineRepository,
 }
@@ -420,7 +422,7 @@ impl<'a> PreparedRoutineRepository<'a> {
             store: store.to_path_buf(),
             snapshot: snapshot.clone(),
             repository_id,
-            installation_id,
+            installation_id: Some(installation_id),
             witness_id: uuid::Uuid::new_v4(),
             physical,
         };
@@ -429,6 +431,125 @@ impl<'a> PreparedRoutineRepository<'a> {
         } else {
             None
         })
+    }
+
+    /// Fresh, actually accepted remote action preparation. Unlike
+    /// read-only observation/recovery, an installation with an existing
+    /// durable successful-write publication may establish its first
+    /// claim identity. This neither grants access nor submits a claim.
+    /// The supplied current-source check must not acquire access-store
+    /// or snapshot locks; it is repeated at the native store writer.
+    pub async fn prepare_fresh_remote_claim(
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        project: &Path,
+        space: &Path,
+        store: &Path,
+        snapshot: &RepositoryAccessSnapshot,
+        selected: Option<(&Path, &str)>,
+        current_source: impl Fn() -> bool + Sync,
+    ) -> Result<Option<Self>, GitError> {
+        if snapshot.status != RepositoryAccessStatus::Writable || !current_source() {
+            return Ok(None);
+        }
+        let physical = PhysicalRoutineRepository::observe(cli, space).await?;
+        if !physical.root.starts_with(project)
+            || !space.starts_with(&physical.root)
+            || selected.is_some_and(|(root, _)| root != physical.root)
+            || access.snapshot(cli, &physical.root, store).await? != *snapshot
+        {
+            return Ok(None);
+        }
+        let RemoteInspection::Remote(remote) = inspect_remote(cli, &physical.root).await? else {
+            return Ok(None);
+        };
+        let Some(repository_id) = access
+            .routine_repository_id(cli, &physical.root, snapshot)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if repository_id != opaque_id("routine-repo", &remote.fingerprint)
+            || selected.is_some_and(|(_, id)| id != repository_id)
+            || PhysicalRoutineRepository::observe(cli, space).await? != physical
+            || !access.cached(&physical.root)?.is_some_and(|current| {
+                current.snapshot == *snapshot
+                    && current.remote_fingerprint.as_deref() == Some(remote.fingerprint.as_str())
+            })
+            || !current_source()
+        {
+            return Ok(None);
+        }
+        let Some(installation_id) = access.ensure_fresh_claim_installation_id(
+            &physical.root,
+            store,
+            snapshot,
+            &remote.fingerprint,
+            &current_source,
+        )?
+        else {
+            return Ok(None);
+        };
+        let candidate = Self {
+            access,
+            cli,
+            space: space.to_path_buf(),
+            store: store.to_path_buf(),
+            snapshot: snapshot.clone(),
+            repository_id,
+            installation_id: Some(installation_id),
+            witness_id: uuid::Uuid::new_v4(),
+            physical,
+        };
+        Ok(
+            if current_source() && candidate.verify_current(None).await? && current_source() {
+                Some(candidate)
+            } else {
+                None
+            },
+        )
+    }
+
+    /// Observe the actual local-only repository with the same access
+    /// owner and physical Git directory identity. No installation-id
+    /// creation, capability probe or remote claim is needed for Local.
+    pub async fn observe_local(
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        space: &Path,
+        store: &Path,
+        snapshot: &RepositoryAccessSnapshot,
+    ) -> Result<Option<Self>, GitError> {
+        if snapshot.status != RepositoryAccessStatus::Local {
+            return Ok(None);
+        }
+        let physical = PhysicalRoutineRepository::observe(cli, space).await?;
+        let Some(repository_id) = access
+            .routine_repository_id(cli, &physical.root, snapshot)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let candidate = Self {
+            access,
+            cli,
+            space: space.to_path_buf(),
+            store: store.to_path_buf(),
+            snapshot: snapshot.clone(),
+            repository_id,
+            installation_id: None,
+            witness_id: uuid::Uuid::new_v4(),
+            physical,
+        };
+        Ok(if candidate.verify_current(None).await? {
+            Some(candidate)
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.snapshot.status == RepositoryAccessStatus::Local && self.installation_id.is_none()
     }
 
     pub(crate) fn witness_id(&self) -> uuid::Uuid {
@@ -445,9 +566,34 @@ impl<'a> PreparedRoutineRepository<'a> {
         &self,
         candidate: Option<&RoutineClaimAttempt>,
     ) -> Result<bool, GitError> {
-        if PhysicalRoutineRepository::observe(self.cli, &self.space).await? != self.physical
-            || self.access.read_store(&self.store)?.installation_id != self.installation_id
-        {
+        if PhysicalRoutineRepository::observe(self.cli, &self.space).await? != self.physical {
+            return Ok(false);
+        }
+        if self.is_local() {
+            if candidate.is_some() {
+                return Ok(false);
+            }
+            let snapshot = self
+                .access
+                .snapshot(self.cli, &self.physical.root, &self.store)
+                .await?;
+            return Ok(snapshot == self.snapshot
+                && self
+                    .access
+                    .routine_repository_id(self.cli, &self.physical.root, &snapshot)
+                    .await?
+                    .as_ref()
+                    == Some(&self.repository_id)
+                && PhysicalRoutineRepository::observe(self.cli, &self.space).await?
+                    == self.physical
+                && self
+                    .access
+                    .routine_access_is_current(&self.physical.root, &snapshot)?);
+        }
+        let Some(installation_id) = self.installation_id.as_deref() else {
+            return Ok(false);
+        };
+        if self.access.read_store(&self.store)?.installation_id != installation_id {
             return Ok(false);
         }
         let id = self
@@ -462,7 +608,7 @@ impl<'a> PreparedRoutineRepository<'a> {
             .await?;
         Ok(id.as_deref() == Some(&self.repository_id)
             && PhysicalRoutineRepository::observe(self.cli, &self.space).await? == self.physical
-            && self.access.read_store(&self.store)?.installation_id == self.installation_id)
+            && self.access.read_store(&self.store)?.installation_id == installation_id)
     }
 
     pub async fn prepare_candidate(
@@ -1495,11 +1641,64 @@ impl RepositoryAccessState {
     fn ensure_installation_id(&self, store_path: &Path) -> Result<String, GitError> {
         let _lock = self.lock_store(store_path)?;
         let mut store = read_store_file(store_path)?;
+        Self::ensure_installation_id_locked(store_path, &mut store)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ensure_fresh_claim_installation_id(
+        &self,
+        repository: &Path,
+        store_path: &Path,
+        expected: &RepositoryAccessSnapshot,
+        fingerprint: &str,
+        current_source: &(impl Fn() -> bool + Sync),
+    ) -> Result<Option<String>, GitError> {
+        // Same existing publication-then-persistence lock order as
+        // persist_and_publish. Never carry either lock across an await.
+        let snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| GitError::General("repository access snapshot lock poisoned".into()))?;
+        if !snapshots.get(repository).is_some_and(|current| {
+            current.snapshot == *expected
+                && current.remote_fingerprint.as_deref() == Some(fingerprint)
+        }) {
+            return Ok(None);
+        }
+        let _lock = self.lock_store(store_path)?;
+        let mut store = read_store_file(store_path)?;
+        if !current_source() || !automatic_mutation_eligible(expected, self.clock.now_unix()) {
+            return Ok(None);
+        }
+        if store.installation_id.is_empty() {
+            // A cached successful write alone does not establish that the
+            // existing installation store has no prior identity. Require
+            // the exact durable, still-eligible successful publication.
+            let mut durable = snapshot_from_store(
+                &expected.repository_id,
+                &store,
+                fingerprint,
+                self.clock.now_unix(),
+            );
+            durable.generation = expected.generation;
+            if durable != *expected || durable.status != RepositoryAccessStatus::Writable {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self::ensure_installation_id_locked(
+            store_path, &mut store,
+        )?))
+    }
+
+    fn ensure_installation_id_locked(
+        store_path: &Path,
+        store: &mut AccessStore,
+    ) -> Result<String, GitError> {
         if store.installation_id.is_empty() {
             store.installation_id = ulid::Ulid::new().to_string().to_lowercase();
-            write_store_file(store_path, &store)?;
+            write_store_file(store_path, store)?;
         }
-        Ok(store.installation_id)
+        Ok(store.installation_id.clone())
     }
 
     /// Every read-modify-write of the store holds this lock, so processes of
@@ -2810,6 +3009,176 @@ mod tests {
 
     fn test_state(clock: Arc<TestClock>) -> RepositoryAccessState {
         RepositoryAccessState::with_clock(clock)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn fresh_routine_claim_identity_requires_existing_exact_writable_evidence_and_source() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let remote = root.join("remote.git");
+        let store = root.join("access.json");
+        let cli = GitCli::detect().unwrap();
+        init_repository(&cli, &project).await;
+        init_bare(&cli, &remote).await;
+        add_origin(&cli, &project, &remote).await;
+        git_ok(&cli, &project, &["config", "user.name", "Fixture"]).await;
+        git_ok(
+            &cli,
+            &project,
+            &["config", "user.email", "fixture@example.test"],
+        )
+        .await;
+        git_ok(&cli, &project, &["config", "commit.gpgsign", "false"]).await;
+        git_ok(
+            &cli,
+            &project,
+            &["commit", "--allow-empty", "-m", "Fixture"],
+        )
+        .await;
+        git_ok(
+            &cli,
+            &project,
+            &["push", "origin", "HEAD:refs/heads/fixture"],
+        )
+        .await;
+        let state = test_state(Arc::new(TestClock::new(1_700_000_000)));
+        let snapshot = state
+            .record_writable_evidence(&cli, &project, &store)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status, RepositoryAccessStatus::Writable);
+        let original = fs::read(&store).unwrap();
+        assert!(read_store_file(&store).unwrap().installation_id.is_empty());
+        let repository_id = state
+            .routine_repository_id(&cli, &project, &snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        // The same read-only path used by prior-marker recovery must
+        // never bootstrap an installation id.
+        assert!(
+            PreparedRoutineRepository::observe(&state, &cli, &project, &store, &snapshot)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut stale = snapshot.clone();
+        stale.generation += 1;
+        for (physical_project, expected, selected) in [
+            (
+                root.join("foreign"),
+                &snapshot,
+                (&project, repository_id.as_str()),
+            ),
+            (project.clone(), &snapshot, (&project, "foreign-repository")),
+            (project.clone(), &stale, (&project, repository_id.as_str())),
+        ] {
+            assert!(
+                PreparedRoutineRepository::prepare_fresh_remote_claim(
+                    &state,
+                    &cli,
+                    &physical_project,
+                    &project,
+                    &store,
+                    expected,
+                    Some((selected.0, selected.1)),
+                    || true,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(fs::read(&store).unwrap(), original);
+        }
+        let observations = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            PreparedRoutineRepository::prepare_fresh_remote_claim(
+                &state,
+                &cli,
+                &project,
+                &project,
+                &store,
+                &snapshot,
+                Some((&project, &repository_id)),
+                || observations.fetch_add(1, Ordering::SeqCst) < 2,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(fs::read(&store).unwrap(), original);
+
+        // A cached publication without the durable successful-write
+        // store must not manufacture the installation identity.
+        fs::remove_file(&store).unwrap();
+        assert!(
+            PreparedRoutineRepository::prepare_fresh_remote_claim(
+                &state,
+                &cli,
+                &project,
+                &project,
+                &store,
+                &snapshot,
+                Some((&project, &repository_id)),
+                || true,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(!store.exists());
+        fs::write(&store, &original).unwrap();
+        let snapshot = state.snapshot(&cli, &project, &store).await.unwrap();
+        assert_eq!(snapshot.status, RepositoryAccessStatus::Writable);
+
+        let prepared = PreparedRoutineRepository::prepare_fresh_remote_claim(
+            &state,
+            &cli,
+            &project,
+            &project,
+            &store,
+            &snapshot,
+            Some((&project, &repository_id)),
+            || true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(prepared.verify_current(None).await.unwrap());
+        let id = read_store_file(&store).unwrap().installation_id;
+        assert!(!id.is_empty());
+        let first_bytes = fs::read(&store).unwrap();
+        let second = PreparedRoutineRepository::prepare_fresh_remote_claim(
+            &state,
+            &cli,
+            &project,
+            &project,
+            &store,
+            &snapshot,
+            Some((&project, &repository_id)),
+            || true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(second.verify_current(None).await.unwrap());
+        assert_eq!(read_store_file(&store).unwrap().installation_id, id);
+        assert_eq!(fs::read(&store).unwrap(), first_bytes);
+        assert!(
+            PreparedRoutineRepository::observe(&state, &cli, &project, &store, &snapshot)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            git_ok(&cli, &remote, &["for-each-ref", "refs/svode/"])
+                .await
+                .stdout
+                .trim()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

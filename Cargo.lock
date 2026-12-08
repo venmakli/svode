@@ -5397,6 +5397,7 @@ dependencies = [
  "plist",
  "serde",
  "serde_json",
+ "sqlx",
  "svode-agents",
  "svode-core",
  "svode-install",
