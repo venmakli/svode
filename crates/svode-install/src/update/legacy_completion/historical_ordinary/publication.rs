@@ -785,32 +785,13 @@ where
                     return Err(unverified());
                 }
             }
-            StableLeafContents::Selector(target) => {
+            StableLeafContents::Selector(_) => {
                 let link = leaf.destination().to_str().map_err(|_| unverified())?;
                 let expected = self.expected_selector(link)?.ok_or_else(unverified)?;
-                if target != Path::new(layout::RUNTIMES).join(expected) {
-                    return Err(unverified());
-                }
+                require_staged_selector(leaf, expected)?;
             }
         }
-        let JournalClassification::PreparedHistorical(verified) =
-            self.layout.classify_journal_with_parent(
-                self.read.root,
-                Some(self.read.transaction),
-                Some(HistoricalStaged::Stable(leaf)),
-            )?
-        else {
-            return Err(unverified());
-        };
-        if !self
-            .read
-            .verified
-            .cut
-            .only_staged_stable(&verified.cut, leaf)
-        {
-            return Err(unverified());
-        }
-        Ok(())
+        self.read.require_staged_stable(self.layout, leaf)
     }
 
     fn after_rename(&mut self, leaf: &StagedStableLeaf<'_>) -> Result<(), InstallError> {
@@ -819,25 +800,15 @@ where
             .directory_path()
             .join(std::ffi::OsStr::from_bytes(leaf.destination().to_bytes()));
         (self.interrupt)(PublicationCheckpoint::AfterRename, &destination)?;
-        let installed = leaf.observe_installed()?;
-        let after = self
-            .layout
-            .prepare_historical_ordinary(self.read.transaction, self.read.root)?;
         let expected = match leaf.contents() {
             StableLeafContents::Launcher(_) => self.target_current(),
             StableLeafContents::Selector(_) => self
                 .expected_selector(leaf.destination().to_str().map_err(|_| unverified())?)?
                 .ok_or_else(unverified)?,
         };
-        if !self.read.verified.cut.only_published_stable(
-            &after.verified.cut,
-            leaf,
-            &installed,
-            expected,
-        ) || after.pending() != Some(&self.pending)
-        {
-            return Err(unverified());
-        }
+        let after =
+            self.read
+                .observe_published_stable(self.layout, leaf, expected, Some(&self.pending))?;
         self.read = after;
         Ok(())
     }

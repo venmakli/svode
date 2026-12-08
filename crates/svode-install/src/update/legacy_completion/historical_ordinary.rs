@@ -16,6 +16,7 @@ mod inherited_origin;
 pub use inherited_origin::PreparedHistoricalInheritedOrigin;
 mod publication;
 mod reservation;
+mod standby;
 #[cfg(test)]
 pub(in crate::update) use publication::{PublicationCheckpoint, RestartTransferCheckpoint};
 #[cfg(test)]
@@ -741,6 +742,49 @@ impl HistoricalCut {
 }
 
 impl<'a> PreparedHistoricalOrdinary<'a> {
+    // The actual stable-leaf writer supplies its staged descriptor. Both
+    // active publication/rollback and inactive standby publication use
+    // the same exact cut comparison before making its rename visible.
+    fn require_staged_stable(
+        &self,
+        layout: &Layout,
+        leaf: &layout::StagedStableLeaf<'_>,
+    ) -> Result<(), InstallError> {
+        let JournalClassification::PreparedHistorical(verified) = layout
+            .classify_journal_with_parent(
+                self.root,
+                Some(self.transaction),
+                Some(HistoricalStaged::Stable(leaf)),
+            )?
+        else {
+            return Err(unverified());
+        };
+        if !self.verified.cut.only_staged_stable(&verified.cut, leaf) {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
+    fn observe_published_stable(
+        &self,
+        layout: &Layout,
+        leaf: &layout::StagedStableLeaf<'_>,
+        target: &str,
+        pending: Option<&Pending>,
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        let installed = leaf.observe_installed()?;
+        let after = layout.prepare_historical_ordinary(self.transaction, self.root)?;
+        if !self
+            .verified
+            .cut
+            .only_published_stable(&after.verified.cut, leaf, &installed, target)
+            || after.pending() != pending
+        {
+            return Err(unverified());
+        }
+        Ok(after)
+    }
+
     // The same precise descriptor-bound ordinary journal writer is used
     // by candidate handoff and later same-owner phase changes. Callers
     // derive the exact proposed Pending from their verified phase/refs.
@@ -801,6 +845,18 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         // No successful prepared handoff without this exact readback.
         Ok(observation)
     }
+}
+
+fn require_staged_selector(
+    leaf: &layout::StagedStableLeaf<'_>,
+    expected: &str,
+) -> Result<(), InstallError> {
+    if !matches!(leaf.contents(), layout::StableLeafContents::Selector(target)
+        if target == Path::new(layout::RUNTIMES).join(expected))
+    {
+        return Err(unverified());
+    }
+    Ok(())
 }
 
 fn same_physical_owner_mode(before: &ObservedIdentity, after: &ObservedIdentity) -> bool {

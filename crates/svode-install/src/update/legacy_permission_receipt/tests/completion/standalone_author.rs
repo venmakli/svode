@@ -138,6 +138,31 @@ impl UnchangedSelection {
         assert_eq!(observed.launchers, self.launchers);
         assert_eq!(observed.retired, self.retired);
     }
+
+    pub(super) fn assert_same_except_standby(&self, fixture: &Bootstrap) {
+        let observed = Self::observe(fixture);
+        assert_eq!(
+            (
+                observed.root.device,
+                observed.root.inode,
+                observed.root.uid,
+                observed.root.gid,
+                observed.root.mode
+            ),
+            (
+                self.root.device,
+                self.root.inode,
+                self.root.uid,
+                self.root.gid,
+                self.root.mode
+            ),
+        );
+        assert_eq!(observed.current, self.current);
+        assert_eq!(observed.pending, self.pending);
+        assert_eq!(observed.receipt, self.receipt);
+        assert_eq!(observed.launchers, self.launchers);
+        assert_eq!(observed.retired, self.retired);
+    }
 }
 
 #[test]

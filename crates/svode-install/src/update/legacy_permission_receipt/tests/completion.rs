@@ -11,6 +11,7 @@ use crate::{resolve_launch, take_desktop_ownership, uninstall_standalone};
 mod restart_transfer;
 mod standalone_author;
 mod standalone_pending;
+mod standby;
 
 fn isolated(name: &str) -> bool {
     child_at(module_path!(), name)
