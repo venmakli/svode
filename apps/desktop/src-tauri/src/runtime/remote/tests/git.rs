@@ -136,7 +136,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
             if value["name"]=="git-identity:global-changed" { let _=send.send(value); }
             Ok(())
         });
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, signals.home_catalogue_delivery()).await.unwrap();
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), signals.home_catalogue_delivery()).await.unwrap();
         assert_eq!(tokio::time::timeout(Duration::from_secs(5),events.recv()).await.unwrap(),Some(json!({"name":"git-identity:global-changed","payload":null})));
         // The ambient external route cannot determine authority for these
         // unqualified own-installation calls.
@@ -436,7 +436,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert_eq!(proposal.email, "machine@example.invalid");
         assert_eq!(proposal.name, "Machine Fixture");
         assert!(routes.retained_local_home().await.is_none());
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, |_| {}).await.unwrap();
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), |_| {}).await.unwrap();
         assert!(prepared_local_status(&routes).await.connected);
         routes.detach_local_home().await;
         let detached = prepared_local_status(&routes).await;

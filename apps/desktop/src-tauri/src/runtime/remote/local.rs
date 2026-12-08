@@ -5,6 +5,7 @@ mod catalogue;
 mod device_agents;
 mod git;
 pub(super) mod home;
+pub(crate) use home::schedule_active_context_publication;
 mod import;
 mod provisioning;
 pub(crate) mod sign_in;

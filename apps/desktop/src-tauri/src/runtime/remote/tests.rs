@@ -1,3 +1,4 @@
+mod active_context;
 mod admission;
 mod catalogue;
 mod content;
@@ -1182,7 +1183,11 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     assert_ne!(cloned["id"], first.address.project_id);
 
     routes
-        .retain_local_home(routes.local_start_intent().unwrap(), |_| {})
+        .retain_local_home(
+            routes.local_start_intent().unwrap(),
+            &crate::mcp::active::ActiveProjectState::new(),
+            |_| {},
+        )
         .await
         .unwrap();
     let home = routes.retained_local_home().await.unwrap();

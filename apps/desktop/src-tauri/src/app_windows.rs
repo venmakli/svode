@@ -872,6 +872,18 @@ pub fn rebuild_app_menu(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|error| AppError::General(error.to_string()))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_stale_prepared_active_window(app: &AppHandle, label: &str) {
+    if app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .is_client_only()
+    {
+        app.state::<crate::mcp::active::ActiveProjectState>()
+            .remove_window(label);
+        crate::runtime::remote::local::schedule_active_context_publication(app);
+    }
+}
+
 /// How the window stands to the project; a window that closed without its
 /// destroy event no longer holds the project.
 pub fn window_binding(app: &AppHandle, window_label: &str, project_id: &str) -> WindowBinding {
@@ -883,6 +895,8 @@ pub fn window_binding(app: &AppHandle, window_label: &str, project_id: &str) -> 
         if let Some(released) = state.release_stale_window(owner) {
             stop_project_runtime(app, &released);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        remove_stale_prepared_active_window(app, owner);
         emit_project_windows_changed(app);
         return state.binding_for(window_label, project_id);
     }
@@ -912,6 +926,22 @@ pub fn bind_window_project(
     }
     remember_last_view(app);
     binding
+}
+
+/// The display focus is already tracked natively; use it only as evidence
+/// on prepared source loss when the active aggregate had reset to fallback.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_native_focused_window(app: &AppHandle, label: &str) -> bool {
+    app.state::<AppWindowState>()
+        .last_focused_window()
+        .as_deref()
+        == Some(label)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn invalidate_prepared_active_context(app: &AppHandle, label: &str) {
+    app.state::<crate::mcp::active::ActiveProjectState>()
+        .invalidate_window(label, is_native_focused_window(app, label));
 }
 
 /// Retire client-local content consumers before publishing another source.
@@ -989,7 +1019,7 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
     let state = app.state::<AppWindowState>();
     let consumer = state.project_window_label(project_id);
     if state.release_project(project_id) {
-        if let Some(label) = consumer {
+        if let Some(ref label) = consumer {
             app.state::<crate::runtime::remote::RemoteRoutes>()
                 .linked
                 .release_window(app, &label);
@@ -1001,6 +1031,13 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
         }
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if routes.is_client_only()
+                && let Some(label) = consumer.as_deref()
+            {
+                invalidate_prepared_active_context(app, label);
+                crate::runtime::remote::local::schedule_active_context_publication(app);
+            }
         }
         emit_project_windows_changed(app);
         remember_last_view(app);
@@ -1067,6 +1104,8 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
         WindowEvent::Focused(true) => {
             window_state.focus_window(&label);
             active_state.focus_window(label);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::runtime::remote::local::schedule_active_context_publication(app);
             remember_last_view(app);
         }
         WindowEvent::CloseRequested { api, .. }
@@ -1116,6 +1155,8 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
                 emit_project_windows_changed(app);
             }
             active_state.remove_window(&label);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::runtime::remote::local::schedule_active_context_publication(app);
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
             crate::attachments::managed_import::release_consumer(app, &label);
@@ -1216,6 +1257,8 @@ async fn open_prepared_project_window(
         if let Some(released) = state.release_stale_window(&label) {
             stop_project_runtime(app, &released);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        remove_stale_prepared_active_window(app, &label);
     }
     let snapshot =
         crate::runtime::remote::local::windows::local_window_snapshot(app, project_id.to_owned())
@@ -1256,6 +1299,8 @@ fn open_or_focus_project_window(
         if let Some(released) = state.release_stale_window(&label) {
             stop_project_runtime(app, &released);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        remove_stale_prepared_active_window(app, &label);
     }
 
     let label = project_window_label(project_id);

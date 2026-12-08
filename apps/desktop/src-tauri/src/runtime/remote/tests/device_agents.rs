@@ -177,7 +177,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         // not acquire a Home automation hold or start any provider.
         assert!(host_call(&routes,"mcp_get_status",json!({})).await["clients"].is_array());
         let (tx,mut notifications)=tokio::sync::mpsc::unbounded_channel();
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, move |signal| { let _=tx.send(serde_json::to_value(signal).unwrap()); }).await.unwrap();
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), move |signal| { let _=tx.send(serde_json::to_value(signal).unwrap()); }).await.unwrap();
         let first=routes.open_local_project("root",routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(),project.clone()).await.unwrap();
         let channel=first.connect(None).await.unwrap();
         while notifications.try_recv().is_ok() {}
@@ -223,9 +223,9 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert!(!fs::read_to_string(&config_file).unwrap_or_default().contains("svode"));
         let _=host_call(&routes,"mcp_remove_shared_skill",json!({})).await;
         let active=crate::mcp::active::ActiveProjectState::new();
-        let context=routes.set_prepared_mcp_context(&active,"root",project.to_str().unwrap(),Some(child_id.clone()),Some(child.to_string_lossy().into_owned())).unwrap();
+        let context=routes.set_prepared_mcp_context(&active,"root",false, project.to_str().unwrap(),Some(child_id.clone()),Some(child.to_string_lossy().into_owned())).unwrap();
         assert_eq!(context.active_space_path,child.to_string_lossy());
-        assert!(routes.set_prepared_mcp_context(&active,"root",project.to_str().unwrap(),Some(child_id.clone()),Some(home.to_string_lossy().into_owned())).is_err());
+        assert!(routes.set_prepared_mcp_context(&active,"root",false, project.to_str().unwrap(),Some(child_id.clone()),Some(home.to_string_lossy().into_owned())).is_err());
         assert!(first.call("mcp_get_status",json!({"projectPath":project}),None).await.is_ok());
 
         // Exactly the old local registry variants, all from this process's
@@ -261,7 +261,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
                 assert!(status["work"].to_string().contains(local_sign_in::START));
                 assert!(matches!(routes.call_local_sign_in(instance,local_sign_in::WRITE,json!({"ptyId":pty,"grant":grant,"data":"never"})).await,Err(RuntimeError::RuntimeUnavailable)));
                 let (notify,new_notifications)=tokio::sync::mpsc::unbounded_channel();
-                routes.retain_local_home(local::LocalHostIntent::JoinOnly, move |signal|{let _=notify.send(serde_json::to_value(signal).unwrap());}).await.unwrap();
+                routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), move |signal|{let _=notify.send(serde_json::to_value(signal).unwrap());}).await.unwrap();
                 notifications=new_notifications;
                 assert_eq!(routes.start_local_sign_in("home",agent).await.unwrap().session.pty_id,pty);
                 let (tx,new_events)=tokio::sync::mpsc::unbounded_channel();

@@ -205,6 +205,17 @@ impl RemoteProject {
                     let routes = app.state::<RemoteRoutes>();
                     // A response from a window's retired route is never delivered.
                     let _ = routes.with_current(&label, &current, || {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        if routes.is_client_only()
+                            && current.is_prepared_local()
+                            // A fast channel replacement can preserve the connection
+                            // phase; its existing hydration refresh is still evidence.
+                            && matches!(signal["name"].as_str(), Some("runtime:connection" | "runtime:refresh"))
+                            && app.state::<crate::mcp::active::ActiveProjectState>()
+                                .refresh_prepared_route(&label, &current)
+                        {
+                            super::local::schedule_active_context_publication(&app);
+                        }
                         if signal["name"] == "content:web-changed" {
                             use tauri::Emitter;
                             let _ = app.emit_to(&label, crate::apps::WEB_SOURCE_CHANGED_EVENT, signal["payload"].clone());

@@ -7,11 +7,16 @@ use serde_json::{Map, json};
 use svode_runtime::channel::{RequestAddress, SignalNotification};
 use svode_runtime::git::GitSignal;
 use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
+use svode_runtime::project_runtime::{
+    LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+};
 use svode_runtime::signals::{DeviceAgentSignal, ProjectSignal, Signal, VariablesChange};
 use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
+use crate::mcp::active::{ActiveProjectState, PreparedWindowContext};
 use crate::runtime::remote::{RemoteRoutes, channel_error, decode};
+use tauri::{AppHandle, Manager};
 
 /// One retained channel and one signal reader, owned for the Desktop
 /// lifetime. The synchronous delivery fence prevents late notifications
@@ -20,6 +25,9 @@ pub(in crate::runtime::remote) struct LocalHomeConnection {
     host: Arc<LocalHostRoute>,
     relay: tokio::task::JoinHandle<()>,
     deliverable: Arc<Mutex<bool>>,
+    // A delivery cursor on this exact native publisher, not another
+    // selection owner. Its lock serializes only active context writes.
+    active_revision: Arc<tokio::sync::Mutex<Option<u64>>>,
 }
 
 impl Drop for LocalHomeConnection {
@@ -96,6 +104,7 @@ impl RemoteRoutes {
     pub(crate) async fn retain_local_home(
         &self,
         intent: LocalHostIntent<'_>,
+        active: &ActiveProjectState,
         deliver: impl Fn(Signal) + Send + Sync + 'static,
     ) -> Result<(), RuntimeError> {
         let mut home = self.local_home.lock().await;
@@ -234,8 +243,129 @@ impl RemoteRoutes {
             host,
             relay,
             deliverable,
+            active_revision: Arc::default(),
         });
+        drop(home);
+        // A replacement accepted stream has its own server high water.
+        // Send the latest native aggregate, never a cached prior target.
+        if let Err(error) = self.publish_prepared_mcp_context(active).await {
+            tracing::debug!(?error, "local active context publication refused");
+        }
         Ok(())
+    }
+
+    /// Re-observe the selected route without joining or starting anything.
+    /// Only the actual prepared local project channel to this Home instance
+    /// can present a typed address. A disconnected, retired, or remapped
+    /// selection is a clear, not permission to use another local window.
+    async fn current_active_update(
+        &self,
+        host: &LocalHostRoute,
+        revision: u64,
+        selected: Option<PreparedWindowContext>,
+    ) -> LocalMcpActiveContextUpdate {
+        let clear = LocalMcpActiveContextUpdate::Clear { revision };
+        let Some(selected) = selected else {
+            return clear;
+        };
+        let Some(route) = selected.route.upgrade() else {
+            return clear;
+        };
+        if !self.current(&selected.label, &route)
+            || !matches!(&route.placement, super::super::ProjectPlacement::Local { control, compatibility_owner: None, .. } if Arc::ptr_eq(control, &host.control))
+            || route.address != selected.project
+            || selected.project.machine_id != host.channel.hello().machine.id
+        {
+            return clear;
+        }
+        let state = route.state.lock().await;
+        if state.metadata_only
+            || !state.client.as_ref().is_some_and(|channel| {
+                !channel.is_closed()
+                    && channel.hello().instance_id == host.channel.hello().instance_id
+                    && channel.hello().caller == host.channel.hello().caller
+            })
+            || route.live().is_err()
+            || !self.current(&selected.label, &route)
+            || selected.context.active_space_id.as_ref().is_some_and(|id| {
+                route.spaces.lock().unwrap().get(id) != Some(&selected.context.active_space_path)
+            })
+        {
+            return clear;
+        }
+        LocalMcpActiveContextUpdate::Set {
+            revision,
+            project: selected.project,
+            space_id: selected.context.active_space_id,
+        }
+    }
+
+    pub(crate) async fn publish_prepared_mcp_context(
+        &self,
+        active: &ActiveProjectState,
+    ) -> Result<(), RuntimeError> {
+        // Do not use a per-window channel, JoinOnly, or explicit startup.
+        // Detach remains independent of a pending acknowledgement.
+        let (host, cursor) = {
+            let home = self.local_home.lock().await;
+            let Some(home) = home.as_ref().filter(|home| {
+                !home.host.channel.is_closed()
+                    && home
+                        .host
+                        .channel
+                        .hello()
+                        .capabilities
+                        .contains(&Capability::LocalMcpActiveContext)
+            }) else {
+                return Ok(());
+            };
+            (home.host.clone(), home.active_revision.clone())
+        };
+        let mut attempted = cursor.lock().await;
+        loop {
+            if self
+                .client_exiting
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || !self
+                    .retained_local_home()
+                    .await
+                    .is_some_and(|current| Arc::ptr_eq(&current, &host))
+            {
+                return Ok(());
+            }
+            let (revision, selected) = active.prepared_selection();
+            if *attempted == Some(revision) {
+                return Ok(());
+            }
+            let update = self.current_active_update(&host, revision, selected).await;
+            if active.prepared_revision() != revision {
+                continue;
+            }
+            if host.channel.is_closed() {
+                return Ok(());
+            }
+            let params = serde_json::to_value(update).expect("serializable active context");
+            let serde_json::Value::Object(params) = params else {
+                unreachable!()
+            };
+            *attempted = Some(revision);
+            let result = host
+                .channel
+                .call(
+                    RequestAddress::Host,
+                    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+                    params,
+                )
+                .await
+                .map_err(channel_error)
+                .and_then(decode);
+            // A queued focus/clear may have superseded this acknowledgement.
+            // Read only the latest aggregate on the same retained stream.
+            if active.prepared_revision() != revision {
+                continue;
+            }
+            return result;
+        }
     }
 
     /// Full client detach/Quit releases the host connection independently
@@ -244,4 +374,24 @@ impl RemoteRoutes {
     pub(crate) async fn detach_local_home(&self) {
         drop(self.local_home.lock().await.take());
     }
+}
+
+/// Native window/renderer handlers keep their existing synchronous arrival
+/// order and never wait for host IO on the main thread. The asynchronous
+/// publisher resolves the latest aggregate after acquiring its delivery lock.
+pub(crate) fn schedule_active_context_publication(app: &AppHandle) {
+    if !app
+        .try_state::<RemoteRoutes>()
+        .is_some_and(|routes| routes.is_client_only())
+    {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let routes = app.state::<RemoteRoutes>();
+        let active = app.state::<ActiveProjectState>();
+        if let Err(error) = routes.publish_prepared_mcp_context(&active).await {
+            tracing::debug!(?error, "local active context publication refused");
+        }
+    });
 }

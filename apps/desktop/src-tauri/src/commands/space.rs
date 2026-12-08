@@ -197,9 +197,14 @@ async fn enter_project(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(binding, WindowBinding::Bound { .. }) {
         if let Some(remote) = remote {
-            app.state::<crate::mcp::active::ActiveProjectState>()
-                .clear_window(window_label);
+            let active = app.state::<crate::mcp::active::ActiveProjectState>();
+            if routes.is_client_only() {
+                crate::app_windows::invalidate_prepared_active_context(app, window_label);
+            } else {
+                active.clear_window(window_label);
+            }
             routes.bind(window_label, remote.clone());
+            crate::runtime::remote::local::schedule_active_context_publication(app);
             remote.relay(app, window_label);
             crate::app_windows::stop_runtime_unless_served(app, id);
         } else {

@@ -313,9 +313,18 @@ pub(in crate::runtime) async fn open_copy(
                 WindowBinding::Bound { .. } | WindowBinding::Unchanged => {}
             }
             if !routes.current(label, &route) {
-                app.state::<crate::mcp::active::ActiveProjectState>()
-                    .clear_window(label);
+                let active = app.state::<crate::mcp::active::ActiveProjectState>();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if routes.is_client_only() {
+                    app_windows::invalidate_prepared_active_context(app, label);
+                } else {
+                    active.clear_window(label);
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                active.clear_window(label);
                 routes.bind(label, route.clone());
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                super::local::schedule_active_context_publication(app);
                 route.relay(app, label);
             }
 

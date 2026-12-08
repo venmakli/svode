@@ -17,6 +17,19 @@ pub fn mcp_get_active_context(
 
 #[tauri::command]
 pub fn mcp_clear_active_context(state: State<'_, ActiveProjectState>, window: Window) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let routes = window.state::<crate::runtime::remote::RemoteRoutes>();
+        if routes.is_client_only() {
+            routes.clear_prepared_mcp_context(
+                &state,
+                window.label(),
+                crate::app_windows::is_native_focused_window(window.app_handle(), window.label()),
+            );
+            crate::runtime::remote::local::schedule_active_context_publication(window.app_handle());
+            return;
+        }
+    }
     state.clear_window(window.label());
 }
 
@@ -35,13 +48,12 @@ pub fn mcp_set_active_context(
             let result = routes.set_prepared_mcp_context(
                 &state,
                 window.label(),
+                crate::app_windows::is_native_focused_window(window.app_handle(), window.label()),
                 &project_path,
                 active_space_id,
                 active_space_path,
             );
-            if result.is_err() {
-                state.clear_window(window.label());
-            }
+            crate::runtime::remote::local::schedule_active_context_publication(window.app_handle());
             return result;
         }
     }

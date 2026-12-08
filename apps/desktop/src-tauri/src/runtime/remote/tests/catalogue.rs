@@ -162,7 +162,11 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         });
         assert!(matches!(
             routes
-                .retain_local_home(local::LocalHostIntent::JoinOnly, |_| {})
+                .retain_local_home(
+                    local::LocalHostIntent::JoinOnly,
+                    &crate::mcp::active::ActiveProjectState::new(),
+                    |_| {}
+                )
                 .await,
             Err(RuntimeError::RuntimeUnavailable)
         ));
@@ -226,6 +230,7 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         routes
             .retain_local_home(
                 local::LocalHostIntent::JoinOnly,
+                &crate::mcp::active::ActiveProjectState::new(),
                 signals.home_catalogue_delivery(),
             )
             .await
@@ -235,9 +240,11 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         ));
         let retained = routes.retained_local_home().await.unwrap();
         routes
-            .retain_local_home(local::LocalHostIntent::JoinOnly, |_| {
-                panic!("not a second Home owner")
-            })
+            .retain_local_home(
+                local::LocalHostIntent::JoinOnly,
+                &crate::mcp::active::ActiveProjectState::new(),
+                |_| panic!("not a second Home owner"),
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(
@@ -296,6 +303,7 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         routes
             .retain_local_home(
                 local::LocalHostIntent::JoinOnly,
+                &crate::mcp::active::ActiveProjectState::new(),
                 signals.home_catalogue_delivery(),
             )
             .await
@@ -409,7 +417,7 @@ exec '{}' "$@"
         }).await.unwrap();
         assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
         assert!(!forbidden.exists());
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, |_| {}).await.unwrap();
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), |_| {}).await.unwrap();
         let retained = routes.retained_local_home().await.unwrap();
         assert!(matches!(routes.try_local_home_provisioning("project_clone", &clone_params, None, Some(1)).await, Err(RuntimeError::AddressDenied)));
         assert!(matches!(routes.try_local_home_provisioning("project_clone", &json!({"url":url,"targetPath":"svode-remote:fixture"}), None, None).await, Err(RuntimeError::AddressDenied)));

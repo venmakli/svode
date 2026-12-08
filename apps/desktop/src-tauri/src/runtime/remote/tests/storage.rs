@@ -174,7 +174,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
             if value["name"] == "app-settings:variables-changed" { let _ = send.send(value); }
             Ok(())
         });
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, signals.home_catalogue_delivery()).await.unwrap();
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), signals.home_catalogue_delivery()).await.unwrap();
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap(), Some(json!({"name":"app-settings:variables-changed","payload":null})));
 
         let secret_location = host_variables(&routes, "home", "get_secret_store", json!({})).await;

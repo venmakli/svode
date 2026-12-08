@@ -106,19 +106,23 @@ pub(crate) async fn ensure_home(app: &AppHandle) -> Result<(), RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
     let handle = app.clone();
     routes
-        .retain_local_home(routes.local_start_intent()?, move |signal| {
-            handle
-                .state::<crate::runtime::RuntimeSignals>()
-                .publish(&signal);
-            if matches!(
-                signal,
-                svode_runtime::signals::Signal::Project(
-                    svode_runtime::signals::ProjectSignal::RegistryChanged(())
-                )
-            ) {
-                app_windows::refresh_prepared_recent_projects(&handle);
-            }
-        })
+        .retain_local_home(
+            routes.local_start_intent()?,
+            &app.state::<crate::mcp::active::ActiveProjectState>(),
+            move |signal| {
+                handle
+                    .state::<crate::runtime::RuntimeSignals>()
+                    .publish(&signal);
+                if matches!(
+                    signal,
+                    svode_runtime::signals::Signal::Project(
+                        svode_runtime::signals::ProjectSignal::RegistryChanged(())
+                    )
+                ) {
+                    app_windows::refresh_prepared_recent_projects(&handle);
+                }
+            },
+        )
         .await
 }
 
@@ -324,9 +328,11 @@ async fn enter(
             if binding == WindowBinding::Unchanged {
                 app_windows::release_window_content(app, label);
             }
-            app.state::<crate::mcp::active::ActiveProjectState>()
-                .clear_window(label);
+            app_windows::invalidate_prepared_active_context(app, label);
         })?;
+        if !reused {
+            super::schedule_active_context_publication(app);
+        }
         let (project, degraded_route) = match outcome {
             LocalOpening::Opened { route, snapshot } => {
                 if !reused {
