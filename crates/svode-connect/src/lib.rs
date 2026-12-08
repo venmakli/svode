@@ -33,6 +33,14 @@ pub use status::{
     manual_config_text, runtime_info, shared_skill_status,
 };
 
+/// Prehost refusal shared by the direct binaries and the manager. This is
+/// a fresh native/ambient account observation, not a serving credential.
+pub fn guard_runtime_ingress() -> Result<(), ConnectError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    svode_install::guard_effective_account_ingress().map_err(ConnectError::from)?;
+    Ok(())
+}
+
 /// Status of the runtime, every client and the shared skill with the manual
 /// config and a doctor report. `failed` carries what a reconcile just before could not
 /// repair.

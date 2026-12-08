@@ -17,12 +17,17 @@ pub async fn run() -> i32 {
 
 async fn run_args(args: &[String]) -> Result<(), ToolError> {
     match args.first().map(String::as_str) {
-        None => automatic().await,
+        None => {
+            guard_runtime_ingress()?;
+            automatic().await
+        }
         Some("--app") if args.get(1).map(String::as_str) == Some("desktop") => {
+            guard_runtime_ingress()?;
             stdio::run_stdio().await
         }
         Some("--project" | "--space") => {
             let (project, space) = parse_project_args(args)?;
+            guard_runtime_ingress()?;
             headless::run(project, space).await
         }
         // The connection manager shared with the desktop app and `svode
@@ -39,7 +44,8 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
             Ok(())
         }
         Some("doctor") => {
-            let report = svode_connect::doctor(&machine()?, Some(&bridge::probe().await));
+            let machine = machine()?;
+            let report = svode_connect::doctor(&machine, Some(&bridge::probe().await));
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -121,6 +127,10 @@ fn change(
 
 fn machine() -> Result<Machine, ToolError> {
     Machine::user().map_err(connect_error)
+}
+
+fn guard_runtime_ingress() -> Result<(), ToolError> {
+    svode_connect::guard_runtime_ingress().map_err(connect_error)
 }
 
 fn connect_error(error: ConnectError) -> ToolError {

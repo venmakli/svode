@@ -21,7 +21,7 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 use serde_json::json;
-use svode_tools::dispatch::{call_tool, requires_project};
+use svode_tools::dispatch::requires_project;
 use svode_tools::host::ToolHost;
 
 use error::CliError;
@@ -42,6 +42,18 @@ Files-first rules for agents and scripts:
 /// every other parse failure is `INVALID_ARGUMENT` with exit 2.
 pub fn parse(raw: &[OsString]) -> Result<Cli, Rendered> {
     Cli::try_parse_from(raw).map_err(|error| grammar_failure(error, raw))
+}
+
+/// Handle the host-free guide and refuse all remaining direct binary
+/// operations before constructing a host, opening a target or touching
+/// device settings. Help/version/argument errors already returned in parse.
+pub fn prehost(cli: &Cli) -> Option<Rendered> {
+    if matches!(cli.command, Noun::Guide) {
+        return Some(output::success(&guide(), cli.json));
+    }
+    svode_connect::guard_runtime_ingress()
+        .err()
+        .map(|error| output::failure(&integration::failure(error), cli.json))
 }
 
 /// Failure to start the command runtime itself.
@@ -65,7 +77,7 @@ async fn execute(host: &impl ToolHost, cli: Cli, cwd: &Path) -> Result<Outcome, 
         cwd,
     };
     match cli.command {
-        Noun::Guide => guide(host).await,
+        Noun::Guide => Ok(guide()),
         Noun::Doctor => Ok(doctor::run(host, selectors).await),
         Noun::Integration { verb } => integration::run(verb, &selectors),
         Noun::Secret { verb } => secret::run(verb, &selectors).await,
@@ -91,18 +103,16 @@ async fn execute(host: &impl ToolHost, cli: Cli, cwd: &Path) -> Result<Outcome, 
 }
 
 /// `svode guide`: the shared product guide plus the files-first rules.
-async fn guide(host: &impl ToolHost) -> Result<Outcome, CliError> {
-    let result = call_tool(host, None, "get_svode_guide", json!({})).await;
-    let structured = result.structured_content.unwrap_or_default();
-    let guide = structured["guide"].as_str().unwrap_or_default().to_string();
-    Ok(Outcome {
+fn guide() -> Outcome {
+    let guide = svode_tools::catalog::guide_text();
+    Outcome {
         human: format!("{FILES_FIRST}\n{guide}\n"),
         envelope: tools::envelope(
             Default::default(),
             json!({ "guide": guide, "filesFirst": FILES_FIRST }),
         ),
         warnings: Vec::new(),
-    })
+    }
 }
 
 fn grammar_failure(error: clap::Error, raw: &[OsString]) -> Rendered {

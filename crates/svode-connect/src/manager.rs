@@ -95,6 +95,7 @@ fn stable(machine: &Machine) -> Result<&Stable, ConnectError> {
 }
 
 fn installed(machine: &Machine) -> Result<&Stable, ConnectError> {
+    machine.guard_ingress()?;
     let stable = stable(machine)?;
     if !stable.installed() {
         return Err(ConnectError::new(
@@ -119,6 +120,7 @@ fn installed(machine: &Machine) -> Result<&Stable, ConnectError> {
 /// first write, so a refused connection writes nothing. Returns whether
 /// anything changed.
 pub fn connect(machine: &Machine, client: Client) -> Result<bool, ConnectError> {
+    machine.guard_ingress()?;
     if !client.has_own_part() {
         return Err(ConnectError::new(
             "NO_OWN_PART",
@@ -132,7 +134,7 @@ pub fn connect(machine: &Machine, client: Client) -> Result<bool, ConnectError> 
         ));
     }
     let stable = installed(machine)?;
-    if stable.runtime.is_none() {
+    if stable.runtime(&machine.home).is_none() {
         return Err(ConnectError::new(
             "RUNTIME_UNAVAILABLE",
             "the Svode runtime in ~/.svode does not start: reinstall Svode Desktop and start it once, or run the standalone Svode installer",
@@ -174,6 +176,16 @@ pub fn connect(machine: &Machine, client: Client) -> Result<bool, ConnectError> 
 /// their own part are left alone, also when they read the shared skill.
 /// Returns whether anything changed and what could not be repaired.
 pub fn reconcile(machine: &Machine) -> (bool, Vec<(Client, ConnectError)>) {
+    if let Err(error) = machine.guard_ingress() {
+        return (
+            false,
+            Client::all()
+                .into_iter()
+                .filter(|client| client.has_own_part())
+                .map(|client| (client, error.clone()))
+                .collect(),
+        );
+    }
     let mut changed = false;
     let mut errors = Vec::new();
     for client in Client::all() {
@@ -205,6 +217,9 @@ fn apply(
     client: Client,
     inspection: &Inspection,
 ) -> (bool, Result<(), ConnectError>) {
+    if let Err(error) = machine.guard_ingress() {
+        return (false, Err(error));
+    }
     let link = machine.skill_link(client);
     let linked = link::ensure(&link, &Machine::skill_target(stable, client));
     let mut changed = *linked.as_ref().unwrap_or(&false);
@@ -246,6 +261,7 @@ fn apply(
 /// Custom entries, foreign skills and the shared skill stay. Returns
 /// whether anything changed.
 pub fn disconnect(machine: &Machine, client: Client) -> Result<bool, ConnectError> {
+    machine.guard_ingress()?;
     let mut changed = false;
     let entry = entry::read(machine, client);
     if let Entry::Unreadable(message) = &entry {
@@ -278,6 +294,7 @@ pub(crate) fn shared_skill_required_by(machine: &Machine) -> Vec<Client> {
 /// part of a connected client needs it: reconcile would restore it.
 /// Returns whether anything changed.
 pub fn remove_shared_skill(machine: &Machine) -> Result<bool, ConnectError> {
+    machine.guard_ingress()?;
     let Some(stable) = &machine.stable else {
         return Ok(false);
     };

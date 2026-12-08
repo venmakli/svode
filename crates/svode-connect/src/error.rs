@@ -28,3 +28,10 @@ impl fmt::Display for ConnectError {
 }
 
 impl std::error::Error for ConnectError {}
+
+#[cfg(unix)]
+impl From<svode_install::InstallError> for ConnectError {
+    fn from(error: svode_install::InstallError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}

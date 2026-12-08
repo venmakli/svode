@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use svode_cli::{Rendered, parse, run, runtime_failure};
+use svode_cli::{Rendered, parse, prehost, run, runtime_failure};
 use svode_core::git::write_guard;
 use svode_tools::standalone::StandaloneHost;
 
@@ -9,45 +9,48 @@ fn main() {
     let raw = std::env::args_os().collect::<Vec<_>>();
     let rendered = match parse(&raw) {
         Err(rendered) => rendered,
-        Ok(cli) => {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let json = cli.json;
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(async {
-                    // The command owns its runtime: whatever it opened is
-                    // closed before the process exits, also on a signal.
-                    let host = StandaloneHost::new(env!("CARGO_PKG_VERSION"));
-                    let signal = shutdown_signal();
-                    let mut command = Box::pin(run(&host, cli, &cwd));
-                    let outcome = tokio::select! {
-                        rendered = &mut command => Ok(rendered),
-                        signal = signal => Err(signal),
-                    };
-                    // A source phase already started completes or rolls
-                    // back before the command stops.
-                    if outcome.is_err() {
-                        tokio::select! {
-                            _ = &mut command => {}
-                            () = write_guard::idle() => {}
+        Ok(cli) => match prehost(&cli) {
+            Some(rendered) => rendered,
+            None => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let json = cli.json;
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(async {
+                        // The command owns its runtime: whatever it opened is
+                        // closed before the process exits, also on a signal.
+                        let host = StandaloneHost::new(env!("CARGO_PKG_VERSION"));
+                        let signal = shutdown_signal();
+                        let mut command = Box::pin(run(&host, cli, &cwd));
+                        let outcome = tokio::select! {
+                            rendered = &mut command => Ok(rendered),
+                            signal = signal => Err(signal),
+                        };
+                        // A source phase already started completes or rolls
+                        // back before the command stops.
+                        if outcome.is_err() {
+                            tokio::select! {
+                                _ = &mut command => {}
+                                () = write_guard::idle() => {}
+                            }
                         }
-                    }
-                    drop(command);
-                    host.close().await;
-                    match outcome {
-                        Ok(rendered) => rendered,
-                        Err(signal) => Rendered {
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            exit: 128 + signal,
-                        },
-                    }
-                }),
-                Err(error) => runtime_failure(error, json),
+                        drop(command);
+                        host.close().await;
+                        match outcome {
+                            Ok(rendered) => rendered,
+                            Err(signal) => Rendered {
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                exit: 128 + signal,
+                            },
+                        }
+                    }),
+                    Err(error) => runtime_failure(error, json),
+                }
             }
-        }
+        },
     };
     // A closed pipe on the reader side is not a command failure.
     let mut out = std::io::stdout().lock();

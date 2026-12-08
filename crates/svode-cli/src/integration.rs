@@ -238,7 +238,7 @@ fn clients_human(statuses: &[ClientStatus]) -> String {
     out
 }
 
-fn failure(error: ConnectError) -> CliError {
+pub(crate) fn failure(error: ConnectError) -> CliError {
     let mut failure = CliError::operation(error.code, error.message);
     if error.code == "RUNTIME_UNAVAILABLE" {
         failure = failure.with_hint(

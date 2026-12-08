@@ -154,7 +154,6 @@ pub(crate) struct Stable {
     pub launcher_cli: PathBuf,
     /// Stable address of the plugin payload of the active runtime.
     pub payload: PathBuf,
-    pub runtime: Option<ActiveRuntime>,
 }
 
 impl Stable {
@@ -173,10 +172,12 @@ impl Stable {
         manifest["version"].as_str().map(str::to_string)
     }
 
+    /// Resolve only after the manager's fresh refusal check. Machine stores
+    /// addresses, never a cached active RuntimeRecord.
     #[cfg(unix)]
-    fn of(home: &Path) -> Self {
+    pub fn runtime(&self, home: &Path) -> Option<ActiveRuntime> {
         let layout = svode_install::Layout::at(home.join(".svode"));
-        let runtime = [layout.active(), layout.standalone()]
+        [layout.active(), layout.standalone()]
             .into_iter()
             .flatten()
             .find(|runtime| runtime.runs("svode-mcp"))
@@ -188,12 +189,21 @@ impl Stable {
                 .to_string(),
                 version: runtime.record.version.clone(),
                 mcp_binary: runtime.binary("svode-mcp"),
-            });
+            })
+    }
+
+    #[cfg(not(unix))]
+    pub fn runtime(&self, _home: &Path) -> Option<ActiveRuntime> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn of(home: &Path) -> Self {
+        let layout = svode_install::Layout::at(home.join(".svode"));
         Self {
             launcher_mcp: layout.launcher("svode-mcp"),
             launcher_cli: layout.launcher("svode"),
             payload: layout.payload(),
-            runtime,
         }
     }
 }
@@ -224,7 +234,9 @@ impl Machine {
             .ok_or_else(|| {
                 ConnectError::new("HOME_UNAVAILABLE", "HOME is not set to an absolute path")
             })?;
-        Ok(Self::at(home))
+        let machine = Self::at(home);
+        machine.guard_ingress()?;
+        Ok(machine)
     }
 
     /// The user whose home directory is `home`.
@@ -242,6 +254,19 @@ impl Machine {
             qwen_system_settings: system_qwen_settings(),
             search_path: None,
         }
+    }
+
+    /// Always recheck the actual native and current ambient account, even
+    /// for a Machine retained across an update. An explicitly supplied
+    /// home (or an older ambient home) must also pass the existing local
+    /// journal classifier; it is never an override of native refusal.
+    pub(crate) fn guard_ingress(&self) -> Result<(), ConnectError> {
+        crate::guard_runtime_ingress()?;
+        #[cfg(unix)]
+        svode_install::Layout::at(self.home.join(".svode"))
+            .guard_ordinary_pending()
+            .map_err(ConnectError::from)?;
+        Ok(())
     }
 
     /// Searches agent executables in `path` instead of the process PATH.

@@ -163,6 +163,23 @@ pub struct Status {
 }
 
 pub fn runtime_info(machine: &Machine) -> RuntimeInfo {
+    match machine.guard_ingress() {
+        Ok(()) => ordinary_runtime_info(machine),
+        Err(error) => blocked_runtime_info(error),
+    }
+}
+
+fn blocked_runtime_info(error: ConnectError) -> RuntimeInfo {
+    RuntimeInfo {
+        status: "not_found".into(),
+        command: None,
+        version: None,
+        message: Some(error.to_string()),
+        runtime: None,
+    }
+}
+
+fn ordinary_runtime_info(machine: &Machine) -> RuntimeInfo {
     let Some(stable) = &machine.stable else {
         return RuntimeInfo {
             status: "not_found".into(),
@@ -176,13 +193,13 @@ pub fn runtime_info(machine: &Machine) -> RuntimeInfo {
         };
     };
     let command = Some(stable.launcher_mcp.display().to_string());
-    match (&stable.runtime, stable.installed()) {
+    match (stable.runtime(&machine.home), stable.installed()) {
         (Some(runtime), true) => RuntimeInfo {
             status: "installed".into(),
             command,
             version: Some(runtime.version.clone()),
             message: None,
-            runtime: Some(runtime.clone()),
+            runtime: Some(runtime),
         },
         _ => RuntimeInfo {
             status: "not_found".into(),
@@ -251,7 +268,7 @@ fn client_status(
         config_path: config.map(|path| path.display().to_string()),
         message: attention.map(|issue| issue.message.clone()),
         complete,
-        version: connected
+        version: (connected && machine.guard_ingress().is_ok())
             .then(|| machine.stable.as_ref()?.payload_version())
             .flatten(),
         issues,
@@ -519,7 +536,12 @@ pub(crate) fn doctor_with(
     bridge: Option<&BridgeProbe>,
     clients: &[ClientStatus],
 ) -> DoctorReport {
-    let runtime = runtime_info(machine);
+    // Never launch the selected binary or describe a bridge/headless route
+    // as available when the account cannot pass the current refusal check.
+    let (runtime, bridge) = match machine.guard_ingress() {
+        Ok(()) => (ordinary_runtime_info(machine), bridge),
+        Err(error) => (blocked_runtime_info(error), None),
+    };
     let mut messages = Vec::new();
     let mut issues = Vec::new();
     let mut bridge_compatible = None;
