@@ -1250,6 +1250,7 @@ mod tests {
             .unwrap();
         let accepted = listener.accept().await.unwrap();
         assert!(accepted.ordinary_publications().unwrap().is_empty());
+        assert!(accepted.routine_publications().unwrap().is_empty());
         assert!(accepted.terminal_publications().unwrap().is_empty());
         assert!(lifecycle.status().work.is_empty());
         drop(runtime);
@@ -1262,8 +1263,10 @@ mod tests {
             .unwrap();
         let later = listener.accept().await.unwrap();
         assert!(later.ordinary_publications().is_none());
+        assert!(later.routine_publications().is_none());
         assert!(later.terminal_publications().is_none());
         assert!(accepted.ordinary_publications().unwrap().is_empty());
+        assert!(accepted.routine_publications().unwrap().is_empty());
         assert!(accepted.terminal_publications().unwrap().is_empty());
     }
 

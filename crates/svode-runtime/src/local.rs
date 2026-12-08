@@ -22,6 +22,8 @@ use crate::{ChannelRegistry, Connection, Projection};
 use crate::{
     agent_sessions::operations_host::AcceptedExclusiveTurn,
     lifecycle::{AgentAcceptancePublications, AgentLifecycleWitness, Lifecycle},
+    project_runtime::ProjectRuntime,
+    routine_execution::boot_witness::{RoutinePromptProducer, StartedLocalRoutineExecution},
     terminal::{AcceptedTerminalPublication, PreparedTerminalHost, TerminalManager},
 };
 
@@ -284,6 +286,63 @@ impl AcceptedAgent {
         root.has_current_peer_ancestry(peer)
             && self.native_peer(instance) == Some(peer)
             && validate().is_ok()
+            && self.native_peer(instance) == Some(peer)
+    }
+
+    /// The scoped Routine candidates of the same immutable accept-time
+    /// Lifecycle cut. Unknown native root evidence is still a publication,
+    /// and neither an absent nor empty cut proves external origin.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn routine_publications(&self) -> Option<&[RoutinePromptProducer]> {
+        self.evidence
+            .as_ref()
+            .map(|evidence| evidence.publications.routine.as_slice())
+    }
+
+    /// Individual scoped peer evidence from the original accepted stream
+    /// and actual admitted execution. The terminal execution fence never
+    /// supplies producer proof, and no native sample is refreshed here.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn matches_current_routine_peer(
+        &self,
+        publication: &RoutinePromptProducer,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        execution: &StartedLocalRoutineExecution,
+        project_runtime: &ProjectRuntime,
+    ) -> bool {
+        let Some(evidence) = self.evidence.as_ref() else {
+            return false;
+        };
+        if !evidence.accepting.lifecycle.same_owner(lifecycle)
+            || !evidence.accepting.owner.same_owner(owner)
+            || !evidence
+                .publications
+                .routine
+                .iter()
+                .any(|original| original.same_publication(publication))
+        {
+            return false;
+        }
+        let instance = self.host.identity().instance_id;
+        let Some(peer) = self.native_peer(instance) else {
+            return false;
+        };
+        let validate = || {
+            publication.validate_native_root(execution, &self.host, owner, claim, project_runtime)
+        };
+        let Ok(root) = validate().await else {
+            return false;
+        };
+        if !root.has_current_peer_ancestry(peer) || self.native_peer(instance) != Some(peer) {
+            return false;
+        }
+        let Ok(root) = validate().await else {
+            return false;
+        };
+        self.native_peer(instance) == Some(peer)
+            && root.has_current_peer_ancestry(peer)
             && self.native_peer(instance) == Some(peer)
     }
 

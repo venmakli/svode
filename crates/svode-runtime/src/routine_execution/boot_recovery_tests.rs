@@ -1024,6 +1024,18 @@ impl ScopedReceiptFixture {
     }
 
     async fn start_fixture(retire_alias_first: bool) -> Option<Self> {
+        Self::start_fixture_inner(retire_alias_first, None)
+            .await
+            .map(|(fixture, _)| fixture)
+    }
+
+    // Only the native peer tests replace the scripted wire fixture. The
+    // original actual scope, admitted row, store, Work and ACP ownership
+    // all follow the same production path as the receipt tests above.
+    async fn start_fixture_inner(
+        retire_alias_first: bool,
+        native_peers: Option<bool>,
+    ) -> Option<(Self, Option<crate::local::AgentListener>)> {
         use std::collections::BTreeMap;
         use svode_agents::host::AgentSetupHost;
         let (f, host, owner, lease) = Fixture::new(true).await;
@@ -1094,7 +1106,7 @@ impl ScopedReceiptFixture {
         );
         let trace = f.space.join("receipt-prompts");
         let exec_marker = f.space.join("receipt-process-started");
-        let launch = AcpLaunch {
+        let mut launch = AcpLaunch {
             agent: "scripted".into(),
             program: PathBuf::from("/bin/sh"),
             // An independent native SQLite reader in the actual peer
@@ -1143,6 +1155,75 @@ done
             keeps_loaded_sessions: false,
             draft_session: Default::default(),
         };
+        let listener = if let Some(change_root) = native_peers {
+            let temp = f._root.path();
+            let source =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exclusive_first_host.c");
+            let program = temp.join("peer");
+            let replacement = temp.join("replacement");
+            #[cfg(target_os = "macos")]
+            let compiler = "/usr/bin/clang";
+            #[cfg(target_os = "linux")]
+            let compiler = "/usr/bin/cc";
+            for (executable, define) in
+                [(&program, None), (&replacement, Some("-DROOT_REPLACEMENT"))]
+            {
+                let mut command = std::process::Command::new(compiler);
+                command.arg("-O2");
+                if let Some(define) = define {
+                    command.arg(define);
+                }
+                assert!(
+                    command
+                        .arg(&source)
+                        .arg("-o")
+                        .arg(executable)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                #[cfg(target_os = "macos")]
+                assert!(
+                    std::process::Command::new("/usr/bin/codesign")
+                        .args([
+                            "--force",
+                            "--sign",
+                            "-",
+                            "--timestamp=none",
+                            "--identifier",
+                            "app.svode.qa.scoped-peer"
+                        ])
+                        .arg(executable)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            let change = temp.join("change-root");
+            if change_root {
+                fs::write(&change, b"change").unwrap();
+            }
+            let listener =
+                crate::local::AgentListener::bind_prepared(host.clone(), &owner, &lifecycle)
+                    .await
+                    .unwrap();
+            launch.program = program;
+            launch.args = [trace.clone(), temp.join("reply"), change, replacement]
+                .into_iter()
+                .map(|path| path.to_str().unwrap().to_owned())
+                .collect();
+            launch.env.insert(
+                "SVODE_FIXTURE_AGENT_SOCKET".into(),
+                f.config.join(".rt/as").to_str().unwrap().to_owned(),
+            );
+            launch.env.insert(
+                "SVODE_FIXTURE_PEER_END".into(),
+                temp.join("peer-end").to_str().unwrap().to_owned(),
+            );
+            Some(listener)
+        } else {
+            None
+        };
         let former = lifecycle.status();
         let retirement = if retire_alias_first {
             let alias = f._root.path().join("retiring-alias");
@@ -1183,10 +1264,14 @@ done
             return None;
         }
         let execution = started.unwrap();
-        assert!(exec_marker.exists());
+        if native_peers.is_some() {
+            assert!(fs::read_to_string(&trace).unwrap().contains("initialize\n"));
+        } else {
+            assert!(exec_marker.exists());
+            assert_eq!(execution.session().session_id, "actual-receipt-session");
+        }
         assert_eq!(lifecycle.status().work, former.work);
         assert_ne!(lifecycle.status().confirmation, former.confirmation);
-        assert_eq!(execution.session().session_id, "actual-receipt-session");
         #[cfg(target_os = "linux")]
         assert!(matches!(
             &execution
@@ -1197,24 +1282,27 @@ done
                 .kind,
             svode_core::process::execution_scope::ExecutionScopeKind::LinuxSystemd(_)
         ));
-        Some(Self {
-            f,
-            host,
-            owner,
-            lease,
-            runtime,
-            lifecycle,
-            work: Some(work),
-            agents,
-            execution,
-            scope,
-            #[cfg(target_os = "macos")]
-            original_boot,
-            admission,
-            definition,
-            pool,
-            trace,
-        })
+        Some((
+            Self {
+                f,
+                host,
+                owner,
+                lease,
+                runtime,
+                lifecycle,
+                work: Some(work),
+                agents,
+                execution,
+                scope,
+                #[cfg(target_os = "macos")]
+                original_boot,
+                admission,
+                definition,
+                pool,
+                trace,
+            },
+            listener,
+        ))
     }
 
     async fn record(&self) -> RoutineRunRecord {
@@ -1277,6 +1365,22 @@ done
             .close_connection(self.execution.connection().connection())
             .await
             .unwrap();
+    }
+
+    async fn matches_peer(
+        &self,
+        peer: &crate::local::AcceptedAgent,
+        producer: &RoutinePromptProducer,
+    ) -> bool {
+        peer.matches_current_routine_peer(
+            producer,
+            &self.lifecycle,
+            &self.owner,
+            &self.lease,
+            &self.execution,
+            &self.runtime,
+        )
+        .await
     }
 }
 
@@ -1685,6 +1789,215 @@ struct ScopedProducerGate {
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
     callback_seen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn accept_scoped_native_peer(
+    listener: &mut crate::local::AgentListener,
+) -> crate::local::AcceptedAgent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .expect("native scoped fixture connected")
+        .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires native Unix compiler, own-account process observation and native Routine scope"]
+async fn actual_native_routine_peer_frozen_accept_and_original_row_work_fence() {
+    // Known exact root with a retained native peer at terminal, a peer
+    // ending before the root/turn, and a changed root with missing sample.
+    for (change_root, peer_loss) in [(false, false), (false, true), (true, false)] {
+        let (mut x, listener) = ScopedReceiptFixture::start_fixture_inner(false, Some(change_root))
+            .await
+            .unwrap();
+        let mut listener = listener.unwrap();
+        let work = x.lifecycle.status().work;
+        let generation = x.lease.observe_generation();
+        let instance = x.host.identity().instance_id;
+        let early = accept_scoped_native_peer(&mut listener).await;
+        assert!(early.routine_publications().unwrap().is_empty());
+        assert!(early.ordinary_publications().unwrap().is_empty());
+        assert!(early.terminal_publications().unwrap().is_empty());
+        let mut producer = None;
+        let turn = x
+            .execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("hold")],
+                None,
+                None,
+                |observed| {
+                    producer = Some(observed);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let producer = producer.unwrap();
+        assert_eq!(producer.turn_id(), turn);
+        assert_eq!(producer.work_id(), work[0].id);
+        assert_eq!(producer.scope(), &x.scope);
+        assert_eq!(Some(producer.scope_id()), x.admission.execution_scope_id);
+        let late = accept_scoped_native_peer(&mut listener).await;
+        assert!(early.native_peer(instance).is_some());
+        assert!(early.native_peer(instance) == late.native_peer(instance));
+        let cut = late.routine_publications().unwrap();
+        assert_eq!(cut.len(), 1);
+        assert!(cut[0].same_publication(&producer));
+        assert!(late.ordinary_publications().unwrap().is_empty());
+        assert!(late.terminal_publications().unwrap().is_empty());
+        assert!(early.routine_publications().unwrap().is_empty());
+        assert!(!x.matches_peer(&early, &producer).await);
+        assert_eq!(producer.native_root().is_none(), change_root);
+        assert_eq!(x.matches_peer(&late, &cut[0]).await, !change_root);
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap();
+        assert_eq!(x.lifecycle.status().work, work);
+
+        // A real same-account external native stream may observe the
+        // candidate, but it is not descended from this scoped root.
+        let _foreign_stream = tokio::net::UnixStream::connect(x.f.config.join(".rt/as"))
+            .await
+            .unwrap();
+        let foreign = accept_scoped_native_peer(&mut listener).await;
+        assert_eq!(foreign.routine_publications().unwrap().len(), 1);
+        assert!(foreign.native_peer(instance).is_some());
+        assert!(!x.matches_peer(&foreign, &producer).await);
+
+        let other_lifecycle = lifecycle_for(&x.host);
+        assert!(
+            !late
+                .matches_current_routine_peer(
+                    &producer,
+                    &other_lifecycle,
+                    &x.owner,
+                    &x.lease,
+                    &x.execution,
+                    &x.runtime
+                )
+                .await
+        );
+        let other = x.f._root.path().join("foreign-claim");
+        fs::create_dir(&other).unwrap();
+        let other_claim = x.owner.claim_project(&other).unwrap();
+        assert!(
+            !late
+                .matches_current_routine_peer(
+                    &producer,
+                    &x.lifecycle,
+                    &x.owner,
+                    &other_claim,
+                    &x.execution,
+                    &x.runtime
+                )
+                .await
+        );
+        assert!(
+            !late
+                .matches_current_routine_peer(
+                    &producer,
+                    &x.lifecycle,
+                    &x.owner,
+                    &x.lease,
+                    &x.execution,
+                    &ProjectRuntime::default()
+                )
+                .await
+        );
+        let before = x.record().await;
+        assert!(before.first_prompt_at.is_none());
+        assert!(before.terminal_status.is_none());
+        if !change_root {
+            // Neither matching peer ancestry nor frozen Work identity
+            // permits a result for a changed physical source or row.
+            sqlx::query("UPDATE routine_runs SET definition_fingerprint='foreign' WHERE routine_run_id='receipt-run'")
+                .execute(&x.pool).await.unwrap();
+            assert!(!x.matches_peer(&late, &producer).await);
+            sqlx::query("UPDATE routine_runs SET definition_fingerprint=? WHERE routine_run_id='receipt-run'")
+                .bind(&before.definition_fingerprint).execute(&x.pool).await.unwrap();
+            assert!(x.matches_peer(&late, &producer).await);
+            let config = x.f.project.join(".svode/config.json");
+            let original = fs::read(&config).unwrap();
+            write_config(&x.f.project, r#"{"name":"Project","spaces":[]}"#);
+            assert!(!x.matches_peer(&late, &producer).await);
+            fs::write(config, original).unwrap();
+            assert!(x.matches_peer(&late, &producer).await);
+        }
+
+        if peer_loss {
+            fs::write(x.f._root.path().join("peer-end"), b"end child").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while late.native_peer(instance).is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!x.matches_peer(&late, &producer).await);
+            // Peer loss alone does not settle the original ACP turn or
+            // release any of its Work or scope protection.
+            producer
+                .validate_native_root(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+                .await
+                .unwrap();
+        }
+        assert!(x.lease.matches_generation(&generation));
+        assert_eq!(x.record().await, before);
+        assert_eq!(x.lifecycle.status().work, work);
+        fs::write(x.f._root.path().join("reply.1"), b"end turn").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while x.agents.runtime().is_current_session_turn(&producer.turn) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if !peer_loss {
+            assert!(
+                late.native_peer(instance).is_some(),
+                "the peer still exists after terminal"
+            );
+        }
+        assert!(x.record().await.terminal_status.is_none());
+        assert!(!x.matches_peer(&late, &producer).await);
+        assert_eq!(x.lifecycle.status().work, work);
+        assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+        let terminal = x.record().await;
+        assert_eq!(
+            terminal.terminal_status,
+            Some(RoutineRunTerminalStatus::Done)
+        );
+        assert!(terminal.has_unreleased_execution_scope());
+        assert!(x.lifecycle.accepted_routine_prompts().is_empty());
+        assert_eq!(late.routine_publications().unwrap().len(), 1);
+        assert!(!x.matches_peer(&late, &producer).await);
+        let _later_stream = tokio::net::UnixStream::connect(x.f.config.join(".rt/as"))
+            .await
+            .unwrap();
+        let later = accept_scoped_native_peer(&mut listener).await;
+        assert!(later.routine_publications().unwrap().is_empty());
+        assert!(!x.matches_peer(&later, &producer).await);
+        assert_eq!(
+            x.next_admit().await,
+            RoutineRunAdmitResult::Fenced(terminal)
+        );
+        assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+        assert_eq!(
+            fs::read_to_string(&x.trace)
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "session/prompt")
+                .count(),
+            1
+        );
+        x.close_connection().await;
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -458,6 +458,7 @@ impl AgentLifecycleWitness {
         // no native process/source observation or second lock at accept.
         Some(AgentAcceptancePublications {
             ordinary: Lifecycle::exclusive_publications(&state),
+            routine: Lifecycle::routine_publications(&state),
             terminal: state
                 .work
                 .iter()
@@ -471,6 +472,7 @@ impl AgentLifecycleWitness {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) struct AgentAcceptancePublications {
     pub(crate) ordinary: Vec<AcceptedExclusiveTurn>,
+    pub(crate) routine: Vec<RoutinePromptProducer>,
     pub(crate) terminal: Vec<AcceptedTerminalPublication>,
 }
 
@@ -926,6 +928,10 @@ impl Lifecycle {
         let Ok(state) = self.0.state.lock() else {
             return Vec::new();
         };
+        Self::routine_publications(&state)
+    }
+
+    fn routine_publications(state: &State) -> Vec<RoutinePromptProducer> {
         state
             .work
             .iter()
