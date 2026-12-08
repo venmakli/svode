@@ -6,7 +6,7 @@ fn isolated(name: &str) -> bool {
     child_at(module_path!(), name)
 }
 
-fn archive_source(fixture: &Bootstrap) -> tempfile::TempDir {
+pub(super) fn archive_source(fixture: &Bootstrap) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir(dir.path().join("bin")).unwrap();
@@ -21,7 +21,11 @@ fn archive_source(fixture: &Bootstrap) -> tempfile::TempDir {
     dir
 }
 
-fn install_prior_standalone(fixture: &Bootstrap, active: bool, version: &str) -> Runtime {
+pub(super) fn install_prior_standalone(
+    fixture: &Bootstrap,
+    active: bool,
+    version: &str,
+) -> Runtime {
     let standby = ordinary_image(fixture, RuntimeKind::Standalone, version, b"old standby");
     fixture.layout.set_standalone(&standby).unwrap();
     if active {
@@ -75,7 +79,7 @@ fn author(
 }
 
 #[derive(PartialEq, Eq, Debug)]
-struct UnchangedSelection {
+pub(super) struct UnchangedSelection {
     root: crate::ObservedIdentity,
     current: crate::ObservedIdentity,
     standby: Option<crate::ObservedIdentity>,
@@ -86,7 +90,7 @@ struct UnchangedSelection {
 }
 
 impl UnchangedSelection {
-    fn observe(fixture: &Bootstrap) -> Self {
+    pub(super) fn observe(fixture: &Bootstrap) -> Self {
         let standby = fixture.layout.root().join(layout::STANDALONE);
         Self {
             root: identity(fixture.layout.root()),
@@ -106,6 +110,33 @@ impl UnchangedSelection {
             )
             .unwrap(),
         }
+    }
+
+    pub(super) fn assert_same_except_journal(&self, fixture: &Bootstrap) {
+        let observed = Self::observe(fixture);
+        // Pending's exact replace changes root timestamps, not its
+        // physical owner or either selection/retained evidence.
+        assert_eq!(
+            (
+                observed.root.device,
+                observed.root.inode,
+                observed.root.uid,
+                observed.root.gid,
+                observed.root.mode
+            ),
+            (
+                self.root.device,
+                self.root.inode,
+                self.root.uid,
+                self.root.gid,
+                self.root.mode
+            ),
+        );
+        assert_eq!(observed.current, self.current);
+        assert_eq!(observed.standby, self.standby);
+        assert_eq!(observed.receipt, self.receipt);
+        assert_eq!(observed.launchers, self.launchers);
+        assert_eq!(observed.retired, self.retired);
     }
 }
 

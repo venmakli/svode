@@ -413,57 +413,20 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
         before_rename: impl FnOnce(&Path),
         after_rename: impl FnOnce(),
     ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
-        let before = &self.observation;
-        before.reobserve(layout)?;
-        self.source.verify()?;
-        let Some(candidate) = &self.authored else {
-            before.reobserve(layout)?;
-            return Ok(None);
-        };
-
-        if !before.incomplete_stages().is_empty()
-            || before.pending().is_some_and(|pending| {
-                !matches!(pending.phase, Phase::Waiting | Phase::Failed)
-                    || pending.previous.as_deref() != Some(before.verified.current.as_str())
-                    || pending.standalone != before.verified.standalone
-            })
-        {
-            // Leave an interrupted publication or rollback, including a
-            // selected prior candidate, to the existing recovery owner.
-            return Err(update_in_progress());
-        }
-        if crate::legacy_retirement::verify_historical_launcher_pair(
+        self.observation.author_candidate_waiting(
             layout,
-            before.root,
-            &[before.current()],
-            None,
-        )? != before.verified.cut.namespace.1
-        {
-            return Err(unverified());
-        }
-        before.reobserve(layout)?;
-        let pending = waiting_pending(candidate, Some(before.current()), before.standalone())?;
-        before
-            .write_pending_exact(
-                layout,
-                &pending,
-                |temporary| {
-                    before_rename(temporary);
-                    self.source.verify()
-                },
-                || {
-                    after_rename();
-                    self.source.verify()
-                },
-            )
-            .map(Some)
+            self.authored.as_ref(),
+            &self.source,
+            before_rename,
+            after_rename,
+        )
     }
 }
 
 /// Exact unselected Standalone generation, or a Desktop/no-standby no-op.
-/// Unlike the Desktop candidate, this handoff cannot yet write a Pending or
-/// change a standby selector. The subsequent ordinary owner must observe the
-/// same borrowed cut and source before either action.
+/// Only an active Standalone author may consume this handoff to write an
+/// ordinary Pending. Desktop/no-standby or inactive standby has no Pending
+/// authority and cannot change a standby selector here.
 #[allow(
     dead_code,
     reason = "prepared standalone; ordinary publication remains disabled"
@@ -492,6 +455,109 @@ impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
         self.source.verify()?;
         self.observation.reobserve(layout)?;
         Ok(())
+    }
+
+    pub(in crate::update) fn author_waiting_pending(
+        self,
+        layout: &Layout,
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        self.author_waiting_pending_with(layout, |_| (), || ())
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) fn author_waiting_pending_with_interruption(
+        self,
+        layout: &Layout,
+        before_rename: impl FnOnce(&Path),
+        after_rename: impl FnOnce(),
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        self.author_waiting_pending_with(layout, before_rename, after_rename)
+    }
+
+    fn author_waiting_pending_with(
+        self,
+        layout: &Layout,
+        before_rename: impl FnOnce(&Path),
+        after_rename: impl FnOnce(),
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        let before = &self.observation;
+        let current = before.current();
+        // Ordinary Standalone pending publication exists only for the
+        // active Standalone installer. An inactive Desktop standby is
+        // owned by a separate, standby-only ordinary operation.
+        if current.record.kind != RuntimeKind::Standalone
+            || before
+                .standalone()
+                .is_none_or(|standby| standby.dir != current.dir)
+        {
+            return Err(update_changed());
+        }
+        let candidate = self.authored.as_ref().ok_or_else(unverified)?;
+        before
+            .author_candidate_waiting(
+                layout,
+                Some(candidate),
+                &self.source,
+                before_rename,
+                after_rename,
+            )?
+            .ok_or_else(unverified)
+    }
+}
+
+impl<'a> PreparedHistoricalOrdinary<'a> {
+    // Both historical archive and Desktop author results go through the
+    // same ordinary Waiting journal handoff. The typed authors own route
+    // eligibility; this method owns the shared recovered-cut/rename proof.
+    fn author_candidate_waiting(
+        &self,
+        layout: &Layout,
+        candidate: Option<&Runtime>,
+        source: &PreparedImageSource,
+        before_rename: impl FnOnce(&Path),
+        after_rename: impl FnOnce(),
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
+        self.reobserve(layout)?;
+        source.verify()?;
+        let Some(candidate) = candidate else {
+            self.reobserve(layout)?;
+            return Ok(None);
+        };
+        if !self.incomplete_stages().is_empty()
+            || self.pending().is_some_and(|pending| {
+                !matches!(pending.phase, Phase::Waiting | Phase::Failed)
+                    || pending.previous.as_deref() != Some(self.verified.current.as_str())
+                    || pending.standalone != self.verified.standalone
+            })
+        {
+            // Leave an interrupted publication or rollback, including a
+            // selected prior candidate, to the existing recovery owner.
+            return Err(update_in_progress());
+        }
+        if crate::legacy_retirement::verify_historical_launcher_pair(
+            layout,
+            self.root,
+            &[self.current()],
+            None,
+        )? != self.verified.cut.namespace.1
+        {
+            return Err(unverified());
+        }
+        self.reobserve(layout)?;
+        let pending = waiting_pending(candidate, Some(self.current()), self.standalone())?;
+        self.write_pending_exact(
+            layout,
+            &pending,
+            |temporary| {
+                before_rename(temporary);
+                source.verify()
+            },
+            || {
+                after_rename();
+                source.verify()
+            },
+        )
+        .map(Some)
     }
 }
 
