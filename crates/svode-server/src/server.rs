@@ -84,7 +84,6 @@ fn foreground_spec(paths: Vec<PathBuf>) -> LaunchSpec {
 
 #[cfg(unix)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
-    let mut restart = update::Restart::from_environment()?;
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|value| value.to_str());
     match command {
@@ -102,10 +101,17 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
-        Some("stdio-bridge") => {
-            bridge::run(args.skip(1))?;
-        }
         _ => {
+            // All native routes (including passive status and join-only
+            // stdio) must classify the account before socket, host or
+            // installation effects. A refusal is not a failed ordinary
+            // restart: return before entering the rollback-coupled handoff.
+            svode_install::guard_effective_account_ingress()?;
+            let mut restart = update::Restart::from_environment()?;
+            if command == Some("stdio-bridge") {
+                bridge::run(args.skip(1))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;

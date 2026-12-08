@@ -3991,27 +3991,8 @@ async fn exercise_installation_update() {
         .tempdir_in("/tmp")
         .unwrap();
     let home = fixture.path();
-    let config_base = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else {
-        home.join("config")
-    };
-    fs::create_dir_all(&config_base).unwrap();
-    let config = tempfile::Builder::new()
-        .prefix("qa-")
-        .tempdir_in(&config_base)
-        .unwrap();
-    let data = if cfg!(target_os = "macos") {
-        config.path().to_owned()
-    } else {
-        home.join("data").join(config.path().file_name().unwrap())
-    };
-    fs::create_dir_all(&data).unwrap();
-    let installation = Installation {
-        config,
-        data,
-        environment: Vec::new(),
-    };
+    let installation = Installation::isolated_in(home);
+    let config_base = installation.config().parent().unwrap();
     let layout = Layout::at(home.join(".svode"));
     let archive = |marker: &str, valid_binary| {
         let path = home.join(marker);
@@ -4035,7 +4016,7 @@ async fn exercise_installation_update() {
     let command = || {
         let mut cmd = AsyncCommand::new(layout.active_binary(SERVER_BINARY));
         cmd.env("HOME", home)
-            .env("XDG_CONFIG_HOME", &config_base)
+            .env("XDG_CONFIG_HOME", config_base)
             .env("XDG_DATA_HOME", home.join("data"))
             .env(device::PRODUCT_IDENTIFIER_ENV, installation.id())
             .current_dir(home)
@@ -4173,15 +4154,24 @@ async fn exercise_installation_update() {
 async fn wait_for_installation(layout: &Layout, version: &str, failed: bool) {
     timeout(Duration::from_secs(10), async {
         loop {
-            let state = layout.install_status().unwrap();
-            let observed = state.active.is_some_and(|active| active.version == version);
-            let expected = if failed {
-                state.pending.is_some_and(|pending| pending.error.is_some())
-            } else {
-                state.pending.is_none()
-            };
-            if observed && expected {
-                return;
+            // Observe the outcome without racing the replacement's
+            // prehost shared observation for the exclusive parent lock.
+            match layout.inspect_installation() {
+                Ok(svode_install::host_inspection::HostInstallation::Installed {
+                    active,
+                    pending,
+                }) => {
+                    let expected = if failed {
+                        pending.is_some_and(|pending| pending.error.is_some())
+                    } else {
+                        pending.is_none()
+                    };
+                    if active.version == version && expected {
+                        return;
+                    }
+                }
+                Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS" => {}
+                other => panic!("Unexpected installation inspection: {other:?}"),
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

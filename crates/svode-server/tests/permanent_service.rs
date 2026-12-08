@@ -57,7 +57,11 @@ impl Installation {
         let config = home.path().join("config").join(IDENTIFIER);
         let runtime = RuntimeHost::open(&config).unwrap();
         let layout = Layout::at(home.path().join(".svode"));
-        let version = layout.root().join("runtimes/fixture");
+        let name = match kind {
+            RuntimeKind::Desktop => "desktop-0.0.11",
+            RuntimeKind::Standalone => "standalone-0.0.11",
+        };
+        let version = layout.root().join("runtimes").join(name);
         let binaries = version.join("bin");
         fs::create_dir_all(&binaries).unwrap();
         fs::write(
@@ -79,7 +83,7 @@ impl Installation {
         if kind == RuntimeKind::Desktop {
             symlink(SERVER_BINARY, binaries.join("svode")).unwrap();
         }
-        symlink("runtimes/fixture", layout.root().join("current")).unwrap();
+        symlink(format!("runtimes/{name}"), layout.root().join("current")).unwrap();
         Self {
             home,
             config,
@@ -99,9 +103,6 @@ impl Installation {
             "standalone-0.0.11"
         };
         let version = root.join("runtimes").join(name);
-        fs::rename(root.join("runtimes/fixture"), &version).unwrap();
-        fs::remove_file(root.join("current")).unwrap();
-        symlink(format!("runtimes/{name}"), root.join("current")).unwrap();
         if kind == RuntimeKind::Standalone {
             symlink(format!("runtimes/{name}"), root.join("standalone")).unwrap();
         }
