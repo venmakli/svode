@@ -389,8 +389,8 @@ fn verify_new_pair(path: &Path, replacement: &LauncherReplacement) -> Result<(),
 pub(crate) fn verify_historical_namespace(
     layout: &Layout,
     plan: &StableRetirement,
-    active: &crate::layout::Runtime,
-) -> Result<(), InstallError> {
+    launcher_sources: &[&crate::layout::Runtime],
+) -> Result<(String, String), InstallError> {
     plan.validate()?;
     let root = layout.root();
     let backup = root.join(BACKUP);
@@ -400,6 +400,7 @@ pub(crate) fn verify_historical_namespace(
         return Err(changed());
     }
     crate::require_plain_unix_descriptor_permissions(&backup, &directory)?;
+    let retired_cut = historical_tree_fingerprint(&backup)?;
     let names = plan
         .entries
         .iter()
@@ -429,19 +430,23 @@ pub(crate) fn verify_historical_namespace(
     }
     let fingerprint_before = historical_tree_fingerprint(&bin)?;
     exact_children(&bin, &LAUNCHERS)?;
-    let launcher = read_launcher(&active.binary(LAUNCHER_BINARY))?;
+    let launchers = launcher_sources
+        .iter()
+        .map(|runtime| read_launcher(&runtime.binary(LAUNCHER_BINARY)))
+        .collect::<Result<Vec<_>, _>>()?;
     for name in LAUNCHERS {
-        if read_launcher(&bin.join(name))? != launcher {
+        if !launchers.contains(&read_launcher(&bin.join(name))?) {
             return Err(changed());
         }
     }
     require_directory(&bin, &dir)?;
     if !unchanged(&before, &metadata(&bin)?)
         || historical_tree_fingerprint(&bin)? != fingerprint_before
+        || historical_tree_fingerprint(&backup)? != retired_cut
     {
         return Err(changed());
     }
-    Ok(())
+    Ok((retired_cut, fingerprint_before))
 }
 
 /// Current private tree observation, not a comparison with the original

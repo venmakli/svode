@@ -57,6 +57,40 @@ pub(crate) fn verify_unpublished_candidate(dir: &Path) -> Result<(), InstallErro
     inspect_unpublished_candidate(dir, false)
 }
 
+/// Re-observe only an interrupted pre-record owned stage, never an image.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn verify_incomplete_candidate(dir: &Path) -> Result<(), InstallError> {
+    require_entry_subset(dir, &["bin", "plugins"])?;
+    let bin = dir.join("bin");
+    let plugins = dir.join("plugins");
+    let mut binary_names = RUNTIME_BINARIES.to_vec();
+    binary_names.push(LEGACY_SERVER_BINARY);
+    for (path, names) in [(&bin, binary_names.as_slice()), (&plugins, &["svode"][..])] {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => require_entry_subset(path, names)?,
+            Err(error) => return Err(InstallError::io(path, error)),
+        }
+    }
+    inspect_candidate_tree(dir, &bin.join(LEGACY_SERVER_BINARY), false)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn require_entry_subset(dir: &Path, allowed: &[&str]) -> Result<(), InstallError> {
+    directory(dir)?;
+    for entry in fs::read_dir(dir).map_err(|error| InstallError::io(dir, error))? {
+        let entry = entry.map_err(|error| InstallError::io(dir, error))?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| allowed.contains(&name))
+        {
+            return Err(changed(dir));
+        }
+    }
+    Ok(())
+}
+
 fn inspect_unpublished_candidate(dir: &Path, sync: bool) -> Result<(), InstallError> {
     require_entries(dir, &["bin", "plugins", "runtime.json"])?;
     let mut bin_names = RUNTIME_BINARIES.to_vec();

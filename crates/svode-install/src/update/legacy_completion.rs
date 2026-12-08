@@ -10,6 +10,9 @@ use crate::legacy_permissions::{observable_mode, require_same_open};
 use crate::legacy_transition::LegacyTransition;
 use std::os::unix::ffi::OsStrExt;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod historical_ordinary;
+
 pub(crate) const COMPLETED_RECEIPT: &str = ".legacy-completed.json";
 
 // The installation owns a small namespace and small runtime manifests,
@@ -20,17 +23,31 @@ const MAX_RUNTIME_ENTRIES: usize = 128;
 pub(super) enum JournalClassification {
     PendingOrOrdinary(Option<PendingJournal>),
     PreparedCompleted,
-    PreparedHistorical,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    PreparedHistorical(Box<historical_ordinary::VerifiedHistorical>),
 }
 
 impl JournalClassification {
+    /// The original receipt owner may only reopen an exact initial
+    /// completed state, never an ordinary pending historical operation.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn initial_completed_receipt(&self) -> bool {
+        match self {
+            Self::PreparedCompleted => true,
+            Self::PreparedHistorical(verified) => !verified.has_pending(),
+            _ => false,
+        }
+    }
+
     pub(super) fn pending(self) -> Result<Option<PendingJournal>, InstallError> {
         match self {
             Self::PendingOrOrdinary(pending) => Ok(pending),
             // Even a sealed completed receipt remains denied to ordinary
             // callers. Only the locked receipt owner can verify the actual
             // source and initial final proof; no serving authority here.
-            Self::PreparedCompleted | Self::PreparedHistorical => Err(unverified()),
+            Self::PreparedCompleted => Err(unverified()),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::PreparedHistorical(_) => Err(unverified()),
         }
     }
 }
@@ -115,30 +132,48 @@ impl Layout {
         &self,
         directory: &File,
     ) -> Result<JournalClassification, InstallError> {
+        self.classify_journal_with_parent(directory, None)
+    }
+
+    fn classify_journal_with_parent(
+        &self,
+        directory: &File,
+        _transaction: Option<&File>,
+    ) -> Result<JournalClassification, InstallError> {
         let root = self.root();
         let before = owned_directory(root, directory)?;
         let pending = self.read_journal_at(directory, JournalSlot::Pending)?;
         let completed = self.read_journal_at(directory, JournalSlot::Completed)?;
         let result = match (pending, completed) {
-            (Some(_), Some(_)) => return Err(unverified()),
-            (None, Some(PendingJournal::Legacy(record))) => {
+            (Some(PendingJournal::Legacy(_)), Some(_)) => return Err(unverified()),
+            (ordinary, Some(PendingJournal::Legacy(record))) => {
                 let transition = &record.legacy_transition;
                 if transition.completion.as_ref().is_some_and(|completion| {
                     completion.historical_authorization != UNSEALED_CONTINUITY
                 }) {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
-                        self.require_historical_completed_local(directory, transition)?;
-                        JournalClassification::PreparedHistorical
+                        let pending = ordinary.map(PendingJournal::ordinary).transpose()?;
+                        JournalClassification::PreparedHistorical(Box::new(
+                            self.require_historical_completed_local(
+                                directory,
+                                _transaction,
+                                transition,
+                                pending,
+                            )?,
+                        ))
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     return Err(unverified());
                 } else {
+                    if ordinary.is_some() {
+                        return Err(unverified());
+                    }
                     self.require_prepared_completed_local(directory, transition)?;
                     JournalClassification::PreparedCompleted
                 }
             }
-            (None, Some(PendingJournal::Ordinary(_))) => return Err(unverified()),
+            (_, Some(PendingJournal::Ordinary(_))) => return Err(unverified()),
             (pending @ Some(PendingJournal::Legacy(_)), None) => {
                 // The exact pending owner must continue to re-observe its
                 // native source and topology before progressing. Ordinary
@@ -191,155 +226,6 @@ impl Layout {
             }
         })?;
         if owned_directory(&path, &runtimes)? != before {
-            return Err(unverified());
-        }
-        Ok(())
-    }
-
-    /// The original exact final seal is no longer a permanent topology
-    /// lock after explicit history authorization. Re-observe the actual
-    /// local installation, stable selectors, and current immutable record.
-    /// Ordinary pending/recovery, update, GC and fallback writers are not
-    /// enabled here; a legacy or ordinary pending entry still denies.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn require_historical_completed_local(
-        &self,
-        directory: &File,
-        transition: &LegacyTransition,
-    ) -> Result<(), InstallError> {
-        let receipt = self.verify_legacy_historical_record(directory, transition)?;
-        let root = self.root();
-        let parent_path = root.parent().ok_or_else(unverified)?;
-        let parent = open(parent_path)?;
-        let require_layout = || -> Result<(), InstallError> {
-            if self.legacy_layout_identity(&parent, directory)? != transition.layout {
-                return Err(unverified());
-            }
-            crate::require_plain_unix_descriptor_permissions(parent_path, &parent)?;
-            crate::require_plain_unix_descriptor_permissions(root, directory)
-        };
-        require_layout()?;
-
-        let current = required_owned_link(root, directory, c"current")?.ok_or_else(unverified)?;
-        let standalone = required_owned_link(root, directory, c"standalone")?;
-        let mut expected = std::collections::HashSet::from([
-            b"bin".as_slice(),
-            layout::RUNTIMES.as_bytes(),
-            layout::CURRENT.as_bytes(),
-            COMPLETED_RECEIPT.as_bytes(),
-            b".legacy-retired".as_slice(),
-        ]);
-        if standalone.is_some() {
-            expected.insert(layout::STANDALONE.as_bytes());
-        }
-        visit_directory_names(directory, expected.len(), |name| {
-            if !expected.remove(name.to_bytes()) {
-                return Err(unverified());
-            }
-            Ok(())
-        })
-        .map_err(|_| unverified())?;
-        if !expected.is_empty() {
-            return Err(unverified());
-        }
-
-        let lineage = transition
-            .migration_lineage_sha256
-            .as_ref()
-            .ok_or_else(unverified)?;
-        let original = transition.candidate.as_ref().ok_or_else(unverified)?;
-        let plan = transition
-            .stable_retirement
-            .as_ref()
-            .ok_or_else(unverified)?;
-        if crate::legacy_retirement::inventory(plan)? != transition.expected_retired {
-            return Err(unverified());
-        }
-        let runtimes = open_optional_directory(directory, c"runtimes")?.ok_or_else(unverified)?;
-        let path = root.join(layout::RUNTIMES);
-        let before = owned_directory(&path, &runtimes)?;
-        crate::require_plain_unix_descriptor_permissions(&path, &runtimes)?;
-        if before.device != receipt.identity.device {
-            return Err(unverified());
-        }
-        let mut active = None;
-        let mut found_standalone = false;
-        visit_directory_names(&runtimes, MAX_RUNTIME_ENTRIES, |name| {
-            let id = name.to_str().map_err(|_| unverified())?;
-            if !crate::host_inspection::is_runtime_id(id) {
-                return Err(unverified());
-            }
-            let runtime =
-                read_runtime_metadata_at(&path, &runtimes, name)?.ok_or_else(unverified)?;
-            let kind = match runtime.record.kind {
-                RuntimeKind::Desktop
-                    if runtime
-                        .record
-                        .binaries
-                        .as_ref()
-                        .is_some_and(|path| path.is_absolute()) =>
-                {
-                    "desktop"
-                }
-                RuntimeKind::Standalone if runtime.record.binaries.is_none() => "standalone",
-                _ => return Err(unverified()),
-            };
-            if runtime.record.legacy_lineage_sha256.as_ref() != Some(lineage)
-                || runtime.record.ssh_bridge != BUNDLE_HAS_SSH_BRIDGE
-                || id == original.id
-                    && (runtime.record.kind != RuntimeKind::Desktop
-                        || runtime.record.version != original.version
-                        || runtime.record.binaries.as_ref() != Some(&original.binaries)
-                        || runtime.image_sha256.as_deref()
-                            != Some(transition.binding.candidate_content_sha256.as_str()))
-                || !id.starts_with(&format!("{kind}-{}-", runtime.record.version))
-                || parse_version(&runtime.record.version).is_err()
-                || fs::symlink_metadata(&runtime.dir)
-                    .map_err(|_| unverified())?
-                    .dev()
-                    != before.device
-            {
-                return Err(unverified());
-            }
-            let physical = crate::legacy_retirement::historical_tree_fingerprint(&runtime.dir)?;
-            crate::image::verify_unpublished_candidate(&runtime.dir)?;
-            layout::check_installed(&runtime)?;
-            let again = read_runtime_metadata_at(&path, &runtimes, name)?.ok_or_else(unverified)?;
-            if again.record != runtime.record
-                || again.image_sha256 != runtime.image_sha256
-                || crate::legacy_retirement::historical_tree_fingerprint(&runtime.dir)? != physical
-            {
-                return Err(unverified());
-            }
-            if standalone.as_deref() == Some(id) {
-                if runtime.record.kind != RuntimeKind::Standalone {
-                    return Err(unverified());
-                }
-                found_standalone = true;
-            }
-            if id == current {
-                active = Some(runtime);
-            }
-            Ok(())
-        })
-        .map_err(|_| unverified())?;
-        let active = active.ok_or_else(unverified)?;
-        if standalone.is_some() != found_standalone
-            || active.record.kind == RuntimeKind::Standalone
-                && standalone.as_deref() != Some(current.as_str())
-            || owned_directory(&path, &runtimes)? != before
-        {
-            return Err(unverified());
-        }
-        // Old retained rollback bytes are still the exact inventory; do
-        // not reopen the original mutable package or selected generation.
-        crate::legacy_retirement::verify_historical_namespace(self, plan, &active)?;
-        require_layout()?;
-        if required_owned_link(root, directory, c"current")?.as_ref() != Some(&current)
-            || required_owned_link(root, directory, c"standalone")? != standalone
-            || self.verify_legacy_historical_record(directory, transition)? != receipt
-            || owned_directory(&path, &runtimes)? != before
-        {
             return Err(unverified());
         }
         Ok(())
@@ -570,32 +456,6 @@ pub(super) fn read_local_runtime_link(
         return Err(unverified());
     }
     Ok(Some(id.to_owned()))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn required_owned_link(
-    root: &Path,
-    directory: &File,
-    name: &CStr,
-) -> Result<Option<String>, InstallError> {
-    let path = root.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-    let id = read_local_runtime_link(directory, name)?;
-    if id.is_some() {
-        let before = fs::symlink_metadata(&path).map_err(|_| unverified())?;
-        crate::legacy_permissions::no_link_acl(&path)?;
-        // SAFETY: geteuid has no arguments.
-        if !before.is_symlink()
-            || before.uid() != unsafe { libc::geteuid() }
-            || before.nlink() != 1
-            || before.dev() != directory.metadata().map_err(|_| unverified())?.dev()
-            || read_local_runtime_link(directory, name)? != id
-            || ObservedIdentity::from(&fs::symlink_metadata(&path).map_err(|_| unverified())?)
-                != ObservedIdentity::from(&before)
-        {
-            return Err(unverified());
-        }
-    }
-    Ok(id)
 }
 
 fn require_exact_link(root: &File, name: &CStr, expected: &Path) -> Result<(), InstallError> {
