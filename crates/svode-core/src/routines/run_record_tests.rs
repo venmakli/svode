@@ -2570,3 +2570,285 @@ async fn recovery_inventory_refuses_damaged_admission_even_when_sql_blocker_look
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "clearance_pending_tests.rs"]
 mod clearance_pending_tests;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn scoped_no_send_fixture() -> (
+    tempfile::TempDir,
+    SqlitePool,
+    RoutineRunAdmission,
+    crate::process::execution_scope::ExecutionScopeWitness,
+    crate::process::ProcessTree,
+) {
+    use crate::process::execution_scope::ExecutionScopePlan;
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("no-send.db")).await;
+    let mut admission = metadata();
+    let scope = boot_scope(&admission, "no-send");
+    #[cfg(target_os = "macos")]
+    let prior =
+        LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
+    #[cfg(target_os = "linux")]
+    let prior =
+        LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
+    let boot = RoutineBootWitness::new_bound(scope.clone(), prior, physical_binding()).unwrap();
+    let plan = ExecutionScopePlan::new();
+    admission.boot_witness = Some(boot.clone());
+    admission.execution_scope_id = Some(plan.id());
+    assert!(matches!(
+        admit_run(
+            &db,
+            run("no-send", &definition(), &admission, Some(Uuid::new_v4()))
+        )
+        .await
+        .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    let prepared = plan
+        .command(
+            OsStr::new("/bin/sh"),
+            &["-c".into(), "read -r input".into()],
+        )
+        .prepare()
+        .await
+        .unwrap();
+    let witness = prepared.witness().clone();
+    assert_eq!(
+        bind_admitted_execution_scope(&db, &scope, &boot, &witness)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let before = record(&db, "no-send").await;
+    let settlement = RoutineScopedNoSendSettlement::new(
+        before.clone(),
+        time(ENDED),
+        RoutineScopedNoSendReason::DispatchFailed,
+        "definite refusal",
+        "native",
+        "codex:native",
+    )
+    .unwrap();
+    assert_eq!(
+        record_admitted_scoped_no_send_checked(
+            &db,
+            admission.runtime,
+            &witness,
+            &settlement,
+            || Ok(())
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(record(&db, "no-send").await, before);
+    let tree = prepared.activate().await.unwrap();
+    (temp, db, admission, witness, tree)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+#[tokio::test]
+async fn live_scoped_no_send_exact_atomic_link_readback_and_fence() {
+    use RoutineRunChangeResult::*;
+    for (reason, status, code) in [
+        (
+            RoutineScopedNoSendReason::DispatchFailed,
+            RoutineRunTerminalStatus::Failed,
+            RoutineRunReasonCode::DispatchFailed,
+        ),
+        (
+            RoutineScopedNoSendReason::Cancelled,
+            RoutineRunTerminalStatus::Stopped,
+            RoutineRunReasonCode::Cancelled,
+        ),
+    ] {
+        let (_temp, db, admission, witness, _tree) = scoped_no_send_fixture().await;
+        let before = record(&db, "no-send").await;
+        assert!(before.source_session_id.is_none());
+        let settlement = RoutineScopedNoSendSettlement::new(
+            before.clone(),
+            time(ENDED),
+            reason,
+            "  no send  ",
+            "native",
+            "codex:native",
+        )
+        .unwrap();
+        assert_eq!(
+            change_admitted_run(
+                &db,
+                "no-send",
+                admission.runtime,
+                time(ENDED),
+                RoutineRunChange::Settle {
+                    status,
+                    reason: Some(code.clone()),
+                    detail: None,
+                    refusal: None
+                }
+            )
+            .await
+            .unwrap(),
+            InvalidTransition,
+        );
+        let foreign = RoutineExecutionOwner {
+            instance_id: Uuid::new_v4(),
+            ..admission.runtime
+        };
+        assert_eq!(
+            record_admitted_scoped_no_send_checked(&db, foreign, &witness, &settlement, || Ok(()))
+                .await
+                .unwrap(),
+            WrongOwner
+        );
+        assert_eq!(record(&db, "no-send").await, before);
+        assert_eq!(
+            record_admitted_scoped_no_send_checked(
+                &db,
+                admission.runtime,
+                &witness,
+                &settlement,
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+            Applied
+        );
+        let terminal = record(&db, "no-send").await;
+        assert!(settlement.matches_readback(&terminal));
+        assert_eq!(terminal.terminal_status, Some(status));
+        assert_eq!(terminal.reason_code, Some(code));
+        assert_eq!(terminal.source_session_id.as_deref(), Some("native"));
+        assert_eq!(terminal.agent_session_id, "codex:native");
+        assert!(terminal.first_prompt_at.is_none());
+        assert!(terminal.has_unreleased_execution_scope());
+        assert_eq!(
+            record_admitted_scoped_no_send_checked(
+                &db,
+                admission.runtime,
+                &witness,
+                &settlement,
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+            Settled
+        );
+        let conflict = RoutineScopedNoSendSettlement::new(
+            before,
+            time(ENDED),
+            reason,
+            "different refusal",
+            "native",
+            "codex:native",
+        )
+        .unwrap();
+        assert_eq!(
+            record_admitted_scoped_no_send_checked(
+                &db,
+                admission.runtime,
+                &witness,
+                &conflict,
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+            InvalidTransition
+        );
+        assert_eq!(record(&db, "no-send").await, terminal);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+#[tokio::test]
+async fn live_scoped_no_send_rolls_back_link_on_failed_exact_recheck_or_terminal_write() {
+    use RoutineRunChangeResult::*;
+    let (_temp, db, admission, witness, _tree) = scoped_no_send_fixture().await;
+    let before = record(&db, "no-send").await;
+    let settlement = RoutineScopedNoSendSettlement::new(
+        before.clone(),
+        time(ENDED),
+        RoutineScopedNoSendReason::DispatchFailed,
+        "refused",
+        "native",
+        "codex:native",
+    )
+    .unwrap();
+    let checks = std::cell::Cell::new(0);
+    assert!(
+        record_admitted_scoped_no_send_checked(
+            &db,
+            admission.runtime,
+            &witness,
+            &settlement,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    Err(RoutineStoreError::General(
+                        "changed source after writer waits".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(record(&db, "no-send").await, before);
+    sqlx::query("CREATE TRIGGER refusal_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture terminal failure'); END").execute(&db).await.unwrap();
+    assert!(
+        record_admitted_scoped_no_send_checked(
+            &db,
+            admission.runtime,
+            &witness,
+            &settlement,
+            || Ok(()),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(record(&db, "no-send").await, before);
+    sqlx::query("DROP TRIGGER refusal_failure")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE routine_runs SET source_session_id='other', agent_session_id='codex:other' WHERE routine_run_id='no-send'").execute(&db).await.unwrap();
+    let changed = record(&db, "no-send").await;
+    assert_eq!(
+        record_admitted_scoped_no_send_checked(
+            &db,
+            admission.runtime,
+            &witness,
+            &settlement,
+            || Ok(())
+        )
+        .await
+        .unwrap(),
+        InvalidTransition
+    );
+    assert_eq!(record(&db, "no-send").await, changed);
+    sqlx::query("UPDATE routine_runs SET source_session_id=NULL, agent_session_id=? WHERE routine_run_id='no-send'").bind(&before.agent_session_id).execute(&db).await.unwrap();
+    assert_eq!(record(&db, "no-send").await, before);
+    assert_eq!(
+        record_admitted_scoped_no_send_checked(
+            &db,
+            admission.runtime,
+            &witness,
+            &settlement,
+            || Ok(())
+        )
+        .await
+        .unwrap(),
+        Applied
+    );
+    assert!(settlement.matches_readback(&record(&db, "no-send").await));
+}

@@ -3050,3 +3050,412 @@ async fn clearance_pending_native_exact_legacy_consumed_precedes_fence_without_n
     drop(work);
     f.assert_retained().await;
 }
+
+/// The same actual marked manual admission/start, with an isolated native
+/// ACP executable whose method trace proves whether a prompt reached the
+/// peer. No external service, credentials or active install is involved.
+struct MarkedNoSendFixture {
+    x: AdmissionFixture,
+    scope: RoutineBootScope,
+    work: WorkLease,
+    agents: AgentSessionHost,
+    execution: StartedLocalRoutineExecution,
+    trace: PathBuf,
+}
+
+impl MarkedNoSendFixture {
+    async fn new(id: &str) -> Self {
+        let x = AdmissionFixture::new().await;
+        let scope = x.scope(id);
+        let work = x.work(&scope);
+        let PreparedManualAdmissionResult::Admitted(admitted) = x
+            .admit(&scope, &work, None, "no-send-fixture")
+            .await
+            .unwrap()
+        else {
+            panic!("actual marked admission")
+        };
+        let scope_id = admitted
+            .record()
+            .admission
+            .as_ref()
+            .unwrap()
+            .execution_scope_id
+            .unwrap();
+        let markers = x.owner.routine_discovery_inventory(&x.host).unwrap();
+        assert_eq!(markers.len(), 1);
+        let program = x.f._root.path().join("no-send-native");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exclusive_first_host.c");
+        #[cfg(target_os = "macos")]
+        let compiler = "/usr/bin/clang";
+        #[cfg(target_os = "linux")]
+        let compiler = "/usr/bin/cc";
+        assert!(
+            std::process::Command::new(compiler)
+                .arg("-O2")
+                .arg(source)
+                .arg("-o")
+                .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let trace = x.f.space.join("no-send-wire");
+        let mut launch = x.launch(id, scope_id, markers[0].intent_id());
+        launch.program = program.clone();
+        launch.args = [
+            trace.clone(),
+            x.f.space.join("no-send-gate"),
+            x.f.space.join("no-send-change"),
+            program,
+        ]
+        .into_iter()
+        .map(|path| path.to_str().unwrap().to_owned())
+        .collect();
+        let agents = x.agents();
+        let execution = admitted
+            .start(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &x.lifecycle,
+                &work,
+                &agents,
+                launch,
+                &LaunchValues::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            execution.discovery_marker().unwrap().intent_id(),
+            markers[0].intent_id()
+        );
+        assert_eq!(
+            execution
+                .connection()
+                .execution_scope()
+                .unwrap()
+                .observation()
+                .id,
+            scope_id
+        );
+        assert!(execution.session().session_id.starts_with("new"));
+        let wire = fs::read_to_string(&trace).unwrap();
+        assert!(wire.lines().any(|line| line == "initialize"));
+        assert!(wire.lines().any(|line| line == "session/new"));
+        Self {
+            x,
+            scope,
+            work,
+            agents,
+            execution,
+            trace,
+        }
+    }
+
+    async fn record(&self) -> RoutineRunRecord {
+        read_run_by_id(&self.x.pool, &self.scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn assert_no_prompt(&self) {
+        assert!(
+            !fs::read_to_string(&self.trace)
+                .unwrap()
+                .lines()
+                .any(|line| line == "session/prompt")
+        );
+    }
+
+    fn assert_sealed(&self) {
+        assert!(
+            self.agents
+                .runtime()
+                .prompt_scoped(
+                    self.execution.connection(),
+                    self.execution.session(),
+                    &[PromptPart::text("never another task")],
+                    None,
+                    None,
+                )
+                .is_err()
+        );
+        self.assert_no_prompt();
+    }
+
+    async fn retry(&self) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        self.execution
+            .settle_no_send_refusal(&self.x.host, &self.x.owner, &self.x.lease, &self.x.runtime)
+            .await
+    }
+
+    async fn abort(
+        &mut self,
+        reason: RoutineScopedNoSendReason,
+    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        self.execution
+            .abort_before_prompt(
+                &self.x.host,
+                &self.x.owner,
+                &self.x.lease,
+                &self.x.runtime,
+                reason,
+                "actual local refusal",
+            )
+            .await
+    }
+
+    async fn close(&self) {
+        self.agents
+            .runtime()
+            .close_connection(self.execution.connection().connection())
+            .await
+            .unwrap();
+    }
+
+    async fn assert_retained_terminal(
+        &self,
+        status: RoutineRunTerminalStatus,
+        reason: RoutineRunReasonCode,
+    ) {
+        let row = self.record().await;
+        assert_eq!(row.terminal_status, Some(status));
+        assert_eq!(row.reason_code, Some(reason));
+        assert_eq!(
+            row.source_session_id.as_deref(),
+            Some(self.execution.session().session_id.as_str())
+        );
+        assert_eq!(
+            row.agent_session_id,
+            self.execution.catalog_session_id().unwrap()
+        );
+        assert!(row.first_prompt_at.is_none());
+        assert!(row.has_unreleased_execution_scope());
+        assert_eq!(self.x.marker_ids(), vec![self.scope.routine_run_id.clone()]);
+        assert_eq!(self.x.lifecycle.status().work.len(), 1);
+        assert_eq!(
+            self.x.lifecycle.status().work[0].id,
+            self.execution.original_work_id()
+        );
+        // The actual same marked owner refuses a new action even after
+        // definitive history; it may clear only the never-started new intent.
+        let next = self.x.scope("no-send-next");
+        let next_work = self.x.work(&next);
+        let PreparedManualAdmissionResult::Refused {
+            result,
+            never_started_cleared,
+        } = self
+            .x
+            .admit(&next, &next_work, None, "fixture")
+            .await
+            .unwrap()
+        else {
+            panic!("retained original scope must block a new action")
+        };
+        assert!(never_started_cleared);
+        assert!(matches!(*result, RoutineRunAdmitResult::Fenced(ref existing) if existing == &row));
+        drop(next_work);
+        assert_eq!(self.x.marker_ids(), vec![self.scope.routine_run_id.clone()]);
+        self.assert_no_prompt();
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn marked_scoped_no_send_ready_abort_records_exact_history_but_retains_scope() {
+    for (reason, status, code) in [
+        (
+            RoutineScopedNoSendReason::DispatchFailed,
+            RoutineRunTerminalStatus::Failed,
+            RoutineRunReasonCode::DispatchFailed,
+        ),
+        (
+            RoutineScopedNoSendReason::Cancelled,
+            RoutineRunTerminalStatus::Stopped,
+            RoutineRunReasonCode::Cancelled,
+        ),
+    ] {
+        let mut f = MarkedNoSendFixture::new("ready-refusal").await;
+        assert!(f.record().await.source_session_id.is_none());
+        assert_eq!(
+            f.abort(reason).await.unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        assert_eq!(f.retry().await.unwrap(), RoutineRunChangeResult::Settled);
+        f.assert_sealed();
+        f.assert_retained_terminal(status, code).await;
+        assert!(matches!(
+            f.abort(reason).await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        assert!(matches!(
+            f.execution
+                .accept_prompt(
+                    &f.x.host,
+                    &f.x.owner,
+                    &f.x.lease,
+                    &f.x.runtime,
+                    &[PromptPart::text("never replay")],
+                    None,
+                    None,
+                )
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        assert!(
+            f.execution
+                .observe_terminal(&f.x.host, &f.x.owner, &f.x.lease, &f.x.runtime)
+                .await
+                .is_err()
+        );
+        f.close().await;
+        assert_eq!(f.retry().await.unwrap(), RoutineRunChangeResult::Settled);
+        assert!(f.record().await.has_unreleased_execution_scope());
+        assert_eq!(f.x.marker_ids(), vec!["ready-refusal"]);
+        drop(f.work);
+        assert!(f.x.lifecycle.has_pending_work());
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn marked_scoped_no_send_actual_pretask_callback_rejection_is_not_protocol_receipt() {
+    let mut f = MarkedNoSendFixture::new("callback-refusal").await;
+    let mut callback = false;
+    assert!(matches!(
+        f.execution
+            .accept_prompt_observed(
+                &f.x.host,
+                &f.x.owner,
+                &f.x.lease,
+                &f.x.runtime,
+                &[PromptPart::text("must not send")],
+                None,
+                None,
+                |_| {
+                    callback = true;
+                    Err(AgentRuntimeError::WriterRequired)
+                },
+            )
+            .await,
+        Err(RoutineBootRecoveryError::Agent(
+            AgentRuntimeError::WriterRequired
+        ))
+    ));
+    assert!(callback);
+    f.assert_sealed();
+    f.assert_retained_terminal(
+        RoutineRunTerminalStatus::Failed,
+        RoutineRunReasonCode::DispatchFailed,
+    )
+    .await;
+    assert_eq!(f.retry().await.unwrap(), RoutineRunChangeResult::Settled);
+    assert!(
+        f.execution
+            .observe_terminal(&f.x.host, &f.x.owner, &f.x.lease, &f.x.runtime)
+            .await
+            .is_err()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn marked_scoped_no_send_failed_write_retry_refuses_foreign_row_and_source() {
+    for conflicting in [false, true] {
+        let mut f = MarkedNoSendFixture::new("retry-refusal").await;
+        let before = f.record().await;
+        sqlx::query("CREATE TRIGGER fixture_no_send_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture terminal failure'); END").execute(&f.x.pool).await.unwrap();
+        assert!(matches!(
+            f.abort(RoutineScopedNoSendReason::DispatchFailed).await,
+            Err(RoutineBootRecoveryError::Store(_))
+        ));
+        assert_eq!(
+            f.record().await,
+            before,
+            "canonical link and terminal must roll back together"
+        );
+        assert_eq!(f.x.marker_ids(), vec!["retry-refusal"]);
+        f.assert_sealed();
+        sqlx::query("DROP TRIGGER fixture_no_send_failure")
+            .execute(&f.x.pool)
+            .await
+            .unwrap();
+        let parked = f.x.f.space.with_file_name("parked-source");
+        fs::rename(&f.x.f.space, &parked).unwrap();
+        fs::create_dir(&f.x.f.space).unwrap();
+        assert!(f.retry().await.is_err());
+        fs::remove_dir(&f.x.f.space).unwrap();
+        fs::rename(&parked, &f.x.f.space).unwrap();
+        assert_eq!(f.record().await, before);
+        if conflicting {
+            sqlx::query("UPDATE routine_runs SET source_session_id='other', agent_session_id='scripted:other' WHERE routine_run_id='retry-refusal'").execute(&f.x.pool).await.unwrap();
+            let conflict = f.record().await;
+            assert_eq!(
+                f.retry().await.unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+            assert_eq!(f.record().await, conflict);
+            assert!(conflict.terminal_status.is_none());
+            assert!(conflict.has_unreleased_execution_scope());
+        } else {
+            assert_eq!(f.retry().await.unwrap(), RoutineRunChangeResult::Applied);
+            assert_eq!(f.retry().await.unwrap(), RoutineRunChangeResult::Settled);
+            f.assert_retained_terminal(
+                RoutineRunTerminalStatus::Failed,
+                RoutineRunReasonCode::DispatchFailed,
+            )
+            .await;
+        }
+        f.assert_no_prompt();
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn marked_scoped_no_send_closed_or_unknown_original_session_cannot_settle() {
+    let mut f = MarkedNoSendFixture::new("closed-before-abort").await;
+    let before = f.record().await;
+    f.close().await;
+    assert!(
+        f.abort(RoutineScopedNoSendReason::DispatchFailed)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        f.retry().await,
+        Err(RoutineBootRecoveryError::TurnUnavailable)
+    ));
+    assert_eq!(f.record().await, before);
+    assert!(before.terminal_status.is_none());
+    assert!(before.has_unreleased_execution_scope());
+    assert_eq!(f.x.marker_ids(), vec!["closed-before-abort"]);
+    assert!(f.x.lifecycle.has_pending_work());
+    f.assert_no_prompt();
+}

@@ -1941,7 +1941,14 @@ async fn scoped_routine_producer_refuses_callback_and_retained_inactive_work_wit
     ));
     let record = x.record().await;
     assert!(record.first_prompt_at.is_none());
-    assert!(record.terminal_status.is_none());
+    assert_eq!(
+        record.terminal_status,
+        Some(RoutineRunTerminalStatus::Failed)
+    );
+    assert_eq!(
+        record.reason_code,
+        Some(RoutineRunReasonCode::DispatchFailed)
+    );
     assert!(record.has_unreleased_execution_scope());
     assert!(!x.trace.exists());
     assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;

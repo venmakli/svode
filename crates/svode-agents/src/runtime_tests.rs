@@ -9977,3 +9977,129 @@ mod native_connection_root {
         runtime.shutdown().await;
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_no_send_opt_in_seals_only_exact_original_unprompted_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let (ready, ready_key, ready_trace) =
+        scoped_fixture(&runtime, dir.path(), "ready-refusal").await;
+    let (attempt, attempt_key, attempt_trace) =
+        scoped_fixture(&runtime, dir.path(), "attempt-refusal").await;
+    assert!(
+        runtime
+            .abort_scoped_before_prompt(&attempt, &ready_key)
+            .is_none()
+    );
+    let direct = runtime
+        .abort_scoped_before_prompt(&ready, &ready_key)
+        .unwrap();
+    assert!(direct.is_for(&runtime, &ready, &ready_key));
+    assert!(!direct.is_for(&runtime, &attempt, &ready_key));
+    assert_eq!(
+        direct.scope().observation(),
+        ready.execution_scope().unwrap().observation()
+    );
+    assert!(
+        runtime
+            .abort_scoped_before_prompt(&ready, &ready_key)
+            .is_none()
+    );
+    assert!(
+        runtime
+            .prompt_scoped(
+                &ready,
+                &ready_key,
+                &[PromptPart::text("replay")],
+                None,
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        runtime
+            .prompt(&ready_key, &[PromptPart::text("ordinary bypass")])
+            .is_err()
+    );
+    assert_eq!(received_prompts(&ready_trace), 0);
+
+    let refusal = runtime
+        .prompt_scoped_once_observed(
+            &attempt,
+            &attempt_key,
+            &[PromptPart::text("actual refusal")],
+            None,
+            None,
+            |_| Err(AgentRuntimeError::WriterRequired),
+        )
+        .err()
+        .unwrap();
+    let (error, proof) = refusal.into_parts();
+    assert!(matches!(error, AgentRuntimeError::WriterRequired));
+    let proof = proof.expect("actual current pre-task rejection sealed");
+    assert!(proof.is_for(&runtime, &attempt, &attempt_key));
+    assert!(!proof.is_for(&runtime, &ready, &attempt_key));
+    assert!(
+        runtime
+            .abort_scoped_before_prompt(&attempt, &attempt_key)
+            .is_none()
+    );
+    let duplicate = runtime
+        .prompt_scoped_once(
+            &attempt,
+            &attempt_key,
+            &[PromptPart::text("duplicate")],
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(duplicate.into_parts().1.is_none(), "no new refusal proof");
+    assert_eq!(received_prompts(&attempt_trace), 0);
+    runtime.close_connection(ready.connection()).await.unwrap();
+    runtime
+        .close_connection(attempt.connection())
+        .await
+        .unwrap();
+    assert!(proof.is_for(&runtime, &attempt, &attempt_key));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_no_send_opt_in_cannot_infer_refusal_from_active_or_closed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let (lease, key, trace) = scoped_fixture(&runtime, dir.path(), "already-accepted").await;
+    let observer = observed(&runtime);
+    let accepted = runtime
+        .prompt_scoped(&lease, &key, &[PromptPart::text("complete")], None, None)
+        .unwrap();
+    observer.until(1).await;
+    let rejection = runtime
+        .prompt_scoped_once(
+            &lease,
+            &key,
+            &[PromptPart::text("another attempt")],
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+    let (error, proof) = rejection.into_parts();
+    assert!(matches!(error, AgentRuntimeError::TurnActive));
+    assert!(proof.is_none());
+    assert!(runtime.abort_scoped_before_prompt(&lease, &key).is_none());
+    observer.release.add_permits(1);
+    let receipt = scoped_terminal(accepted).await.unwrap();
+    assert_eq!(receipt.origin(), ScopedTerminalOrigin::ProtocolResponse);
+    assert_eq!(receipt.outcome(), StopReason::EndTurn);
+    assert_eq!(received_prompts(&trace), 1);
+    assert!(runtime.abort_scoped_before_prompt(&lease, &key).is_none());
+    runtime.close_connection(lease.connection()).await.unwrap();
+    let error = runtime
+        .prompt_scoped_once(&lease, &key, &[PromptPart::text("closed")], None, None)
+        .err()
+        .unwrap();
+    assert!(error.into_parts().1.is_none());
+}

@@ -4,6 +4,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_agents::ScopedNoSendRefusal;
 use svode_agents::{
     AcpLaunch, AgentRuntime, AgentRuntimeError, ConnectionLease, LaunchRefused, LaunchValues,
     ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt, SessionTurnWitness,
@@ -13,6 +15,8 @@ use svode_agents::{
     status::StopReason,
     turns::{TurnHold, TurnMark},
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::routines::operational::{RoutineScopedNoSendReason, RoutineScopedNoSendSettlement};
 use svode_core::routines::{
     RoutineStoreError,
     boot_witness::{
@@ -759,7 +763,18 @@ enum LocalRoutineTurn {
         observed_at: DateTime<Utc>,
         receipt: Box<ScopedTerminalReceipt>,
     },
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Refused(Box<RetainedNoSendRefusal>),
     Consumed,
+}
+
+// The one actual irreversible no-send proof and immutable core settlement
+// data remain on this original execution. They permit settlement-only
+// retries, not a new task, protocol receipt, scope release or marker removal.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RetainedNoSendRefusal {
+    proof: ScopedNoSendRefusal,
+    settlement: RoutineScopedNoSendSettlement,
 }
 
 impl StartedLocalRoutineExecution {
@@ -896,22 +911,15 @@ impl StartedLocalRoutineExecution {
         Ok(())
     }
 
-    /// Fresh durable and physical checks precede the narrow in-process
-    /// acceptance callback. This also verifies the original Work's actual
-    /// working directory, independently from the Routine owner's Space.
-    fn observe_actionable_source(
+    /// Verify the same originally accepted work source independently of
+    /// its actionability. A retained no-send fence has no producer, but
+    /// its exact original physical claim/cwd must remain verifiable.
+    fn observe_original_workdir(
         &self,
         host: &RuntimeHost,
         owner: &LocalOwner,
         lease: &ProjectLease,
-        record: &RoutineRunRecord,
-    ) -> Result<(PathBuf, uuid::Uuid, RoutineProducerGeneration), RoutineBootRecoveryError> {
-        if record.terminal_status.is_some()
-            || record.first_prompt_at.is_some()
-            || record.scope_cessation_at.is_some()
-        {
-            return Err(RoutineBootRecoveryError::UnboundExecution);
-        }
+    ) -> Result<PathBuf, RoutineBootRecoveryError> {
         host.validate_accepted_agent_work_source(owner, lease, &self.accepted)
             .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
         let Work::AgentTurn {
@@ -928,6 +936,26 @@ impl StartedLocalRoutineExecution {
         if agent != &self.session.agent || !self.accepted.matches_workdir(&cwd) {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
+        Ok(cwd)
+    }
+
+    /// Fresh durable and physical checks precede the narrow in-process
+    /// acceptance callback. This also verifies the original Work's actual
+    /// working directory, independently from the Routine owner's Space.
+    fn observe_actionable_source(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        record: &RoutineRunRecord,
+    ) -> Result<(PathBuf, uuid::Uuid, RoutineProducerGeneration), RoutineBootRecoveryError> {
+        if record.terminal_status.is_some()
+            || record.first_prompt_at.is_some()
+            || record.scope_cessation_at.is_some()
+        {
+            return Err(RoutineBootRecoveryError::UnboundExecution);
+        }
+        let cwd = self.observe_original_workdir(host, owner, lease)?;
         let scope_id = self.scope_witness()?.observation().id;
         let generation = self
             .accepted
@@ -949,6 +977,196 @@ impl StartedLocalRoutineExecution {
             && turn
                 .execution_scope()
                 .is_some_and(|scope| scope.id == scope_id)
+    }
+
+    /// Explicit actual local owner abort before attempting the one prompt.
+    /// Later GitWork preparation failures use this path, not a fabricated
+    /// ACP terminal response. Cancellation/unknown during verification
+    /// cannot return this original Ready execution to dispatch.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn abort_before_prompt(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        reason: RoutineScopedNoSendReason,
+        detail: &str,
+    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        if !matches!(self.turn, LocalRoutineTurn::Ready) {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        self.turn = LocalRoutineTurn::Consumed;
+        self.protected.deactivate_producer();
+        let before = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        let cwd = self.observe_original_workdir(host, owner, lease)?;
+        let catalog_id = self.catalog_session_id()?;
+        if before.terminal_status.is_some()
+            || before.first_prompt_at.is_some()
+            || before.scope_cessation_at.is_some()
+            || before.source_session_id.as_deref().is_some_and(|actual| {
+                actual != self.session.session_id || before.agent_session_id != catalog_id
+            })
+        {
+            return Err(RoutineBootRecoveryError::UnboundExecution);
+        }
+        let proof = self
+            .agents
+            .abort_scoped_before_prompt(&self.connection, &self.session)
+            .ok_or(RoutineBootRecoveryError::UnboundExecution)?;
+        self.retain_no_send(proof, before, &cwd, reason, detail, &catalog_id)?;
+        self.settle_no_send_refusal(host, owner, lease, project_runtime)
+            .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn retain_no_send(
+        &mut self,
+        proof: ScopedNoSendRefusal,
+        before: RoutineRunRecord,
+        cwd: &std::path::Path,
+        reason: RoutineScopedNoSendReason,
+        detail: &str,
+        catalog_id: &str,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        if !matches!(self.turn, LocalRoutineTurn::Consumed)
+            || !proof.is_for(&self.agents, &self.connection, &self.session)
+            || proof.scope().observation() != self.scope_witness()?.observation()
+            || proof.workdir() != cwd
+        {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let settlement = RoutineScopedNoSendSettlement::new(
+            before,
+            Utc::now(),
+            reason,
+            detail,
+            &self.session.session_id,
+            catalog_id,
+        )
+        .ok_or(RoutineBootRecoveryError::UnboundExecution)?;
+        self.protected.deactivate_producer();
+        self.turn =
+            LocalRoutineTurn::Refused(Box::new(RetainedNoSendRefusal { proof, settlement }));
+        Ok(())
+    }
+
+    /// Retry only the immutable retained local no-send refusal's terminal
+    /// transaction/readback. A different row/link, missing marker/source,
+    /// new claim or unverified attempt leaves the existing scope fenced.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn settle_no_send_refusal(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        let LocalRoutineTurn::Refused(refusal) = &self.turn else {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        };
+        let before = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        if &before != refusal.settlement.before() && !refusal.settlement.matches_readback(&before) {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let current = || {
+            self.observe_binding(host, owner, lease, project_runtime)
+                .is_ok()
+                && self
+                    .observe_original_workdir(host, owner, lease)
+                    .is_ok_and(|cwd| cwd == refusal.proof.workdir())
+                && refusal
+                    .proof
+                    .is_for(&self.agents, &self.connection, &self.session)
+                && self
+                    .scope_witness()
+                    .is_ok_and(|scope| scope.observation() == refusal.proof.scope().observation())
+        };
+        if !current() {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let witness = self.scope_witness()?;
+        // The same native marker/cache transaction remains held through
+        // the refusal, but this continuation can never clear a marker.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let result = if let Some(marker) = &self.discovery_marker {
+            owner
+                .record_live_marked_scoped_no_send(
+                    host,
+                    lease,
+                    project_runtime,
+                    marker,
+                    &witness,
+                    &refusal.settlement,
+                    &current,
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::local::RoutineDiscoveryError::Store(error) => {
+                        RoutineBootRecoveryError::Store(error)
+                    }
+                    _ => RoutineBootRecoveryError::WrongScope,
+                })?
+        } else {
+            self.record_unmarked_no_send(
+                host,
+                owner,
+                lease,
+                project_runtime,
+                &witness,
+                refusal,
+                &current,
+            )
+            .await?
+        };
+        if matches!(
+            result,
+            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+        ) {
+            // Outside the held cache/namespace, reobserve the same actual
+            // physical owner and complete immutable terminal row.
+            let after = self
+                .verified_record(host, owner, lease, project_runtime)
+                .await?;
+            if !current() || !refusal.settlement.matches_readback(&after) {
+                return Ok(RoutineRunChangeResult::InvalidTransition);
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn record_unmarked_no_send(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        witness: &ExecutionScopeWitness,
+        refusal: &RetainedNoSendRefusal,
+        current: impl Fn() -> bool,
+    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        let source = self.observe_binding(host, owner, lease, project_runtime)?;
+        let verified = self
+            .store
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        let check = || {
+            if current() {
+                Ok(())
+            } else {
+                Err(RoutineStoreError::General(
+                    "Scoped no-send source changed".into(),
+                ))
+            }
+        };
+        Ok(verified
+            .record_scoped_no_send(self.scope.runtime, witness, &refusal.settlement, check)
+            .await?)
     }
 
     /// Bind the actual canonical session before accepting the one prompt
@@ -1056,13 +1274,8 @@ impl StartedLocalRoutineExecution {
         {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
-        let producer = observe
-            .map(|observe| {
-                let (cwd, scope_id, generation) =
-                    self.observe_actionable_source(host, owner, lease, &record)?;
-                Ok::<_, RoutineBootRecoveryError>((observe, cwd, scope_id, generation))
-            })
-            .transpose()?;
+        let (cwd, scope_id, generation) =
+            self.observe_actionable_source(host, owner, lease, &record)?;
         // Once the actual acceptance is attempted nothing here retries
         // it. The runtime task itself owns one accepted turn.
         self.turn = LocalRoutineTurn::Consumed;
@@ -1070,8 +1283,8 @@ impl StartedLocalRoutineExecution {
             _hold: hold,
             _protection: self.protected.clone(),
         });
-        let prompt = if let Some((observe, cwd, scope_id, generation)) = producer {
-            self.agents.prompt_scoped_observed(
+        let prompt = if let Some(observe) = observe {
+            self.agents.prompt_scoped_once_observed(
                 &self.connection,
                 &self.session,
                 parts,
@@ -1100,10 +1313,37 @@ impl StartedLocalRoutineExecution {
                     current()?;
                     Ok(())
                 },
-            )?
+            )
         } else {
             self.agents
-                .prompt_scoped(&self.connection, &self.session, parts, mark, Some(hold))?
+                .prompt_scoped_once(&self.connection, &self.session, parts, mark, Some(hold))
+        };
+        let prompt = match prompt {
+            Ok(prompt) => prompt,
+            Err(rejection) => {
+                let (error, proof) = rejection.into_parts();
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let _ = proof;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(proof) = proof
+                    && self
+                        .retain_no_send(
+                            proof,
+                            record,
+                            &cwd,
+                            RoutineScopedNoSendReason::DispatchFailed,
+                            &error.to_string(),
+                            &catalog_id,
+                        )
+                        .is_ok()
+                {
+                    // A failed write retains only this immutable refusal
+                    // for explicit settlement retry; never retry prompt.
+                    self.settle_no_send_refusal(host, owner, lease, project_runtime)
+                        .await?;
+                }
+                return Err(error.into());
+            }
         };
         let turn_id = prompt.turn_id().to_owned();
         self.turn = LocalRoutineTurn::Accepted(prompt);

@@ -1347,6 +1347,215 @@ async fn change_admitted_run_inner(
     Ok(result)
 }
 
+/// Definitive local dispatch refusal before any scoped prompt task. This
+/// vocabulary is not a protocol response, a process-cessation proof or
+/// external authority. The original host must separately prove the actual
+/// one-shot no-send at its acceptance boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineScopedNoSendReason {
+    DispatchFailed,
+    Cancelled,
+}
+
+impl RoutineScopedNoSendReason {
+    fn settlement(self) -> (RoutineRunTerminalStatus, RoutineRunReasonCode) {
+        match self {
+            Self::DispatchFailed => (
+                RoutineRunTerminalStatus::Failed,
+                RoutineRunReasonCode::DispatchFailed,
+            ),
+            Self::Cancelled => (
+                RoutineRunTerminalStatus::Stopped,
+                RoutineRunReasonCode::Cancelled,
+            ),
+        }
+    }
+}
+
+/// Immutable expected row and exact bounded local refusal. The actual
+/// owner retains this for settlement-only retry; it cannot choose a
+/// different row, link, time, reason or detail on a lost acknowledgement.
+/// This is only core settlement data, not the host's no-send proof.
+pub struct RoutineScopedNoSendSettlement {
+    before: RoutineRunRecord,
+    observed_at: DateTime<Utc>,
+    reason: RoutineScopedNoSendReason,
+    detail: String,
+    source_session_id: String,
+    agent_session_id: String,
+}
+
+impl RoutineScopedNoSendSettlement {
+    pub fn new(
+        before: RoutineRunRecord,
+        observed_at: DateTime<Utc>,
+        reason: RoutineScopedNoSendReason,
+        detail: &str,
+        source_session_id: &str,
+        agent_session_id: &str,
+    ) -> Option<Self> {
+        let scope_id = before.execution_scope.as_ref()?.id;
+        if before.launch != RoutineRunLaunch::Acp
+            || before.admission.as_ref()?.execution_scope_id != Some(scope_id)
+            || before.first_prompt_at.is_some()
+            || before.terminal_status.is_some()
+            || before.terminal_exit_code.is_some()
+            || before.terminal_observed_at.is_some()
+            || before.terminal_reason.is_some()
+            || before.reason_code.is_some()
+            || before.launch_refusal.is_some()
+            || before.scope_cessation_at.is_some()
+            || source_session_id.is_empty()
+            || agent_session_id.is_empty()
+            || before.source_session_id.as_deref().is_some_and(|previous| {
+                previous != source_session_id || before.agent_session_id != agent_session_id
+            })
+            || timestamp(observed_at) < before.updated_at
+        {
+            return None;
+        }
+        Some(Self {
+            before,
+            observed_at,
+            reason,
+            // Keep the bound stable through the existing settlement
+            // writer's second trim, including a truncated whitespace tail.
+            detail: bounded_text(detail).trim_end().to_owned(),
+            source_session_id: source_session_id.to_owned(),
+            agent_session_id: agent_session_id.to_owned(),
+        })
+    }
+
+    pub fn before(&self) -> &RoutineRunRecord {
+        &self.before
+    }
+
+    fn linked(&self) -> RoutineRunRecord {
+        RoutineRunRecord {
+            source_session_id: Some(self.source_session_id.clone()),
+            agent_session_id: self.agent_session_id.clone(),
+            ..self.before.clone()
+        }
+    }
+
+    /// Exact readback of only this refusal, not a generic terminal row.
+    pub fn matches_readback(&self, record: &RoutineRunRecord) -> bool {
+        let (status, reason) = self.reason.settlement();
+        let time = timestamp(self.observed_at);
+        *record
+            == RoutineRunRecord {
+                terminal_status: Some(status),
+                reason_code: Some(reason),
+                terminal_reason: Some(self.detail.clone()),
+                terminal_observed_at: Some(time.clone()),
+                session_status: None,
+                updated_at: time,
+                // Deliberately no scope cessation or first-prompt evidence.
+                ..self.linked()
+            }
+    }
+}
+
+/// Same current protected store and trusted owner's exact no-send
+/// observation. Validate the complete original row, action permit and
+/// native scope binding under one SQLite writer. Optional original session
+/// link and terminal history commit atomically; no release or marker
+/// change is authorized. The recheck belongs to the actual physical host.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn record_admitted_scoped_no_send_checked(
+    pool: &SqlitePool,
+    writer: RoutineExecutionOwner,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    settlement: &RoutineScopedNoSendSettlement,
+    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let before = settlement.before();
+    if before
+        .admission
+        .as_ref()
+        .is_none_or(|admission| admission.runtime != writer)
+    {
+        return Ok(WrongOwner);
+    }
+    if witness.awaiting_activation()
+        || before.execution_scope.as_ref() != Some(witness.observation())
+    {
+        return Ok(InvalidTransition);
+    }
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
+    let Some(record) = run_by_id(&mut transaction, &before.routine_run_id).await? else {
+        return Ok(NotFound);
+    };
+    if record
+        .admission
+        .as_ref()
+        .is_none_or(|admission| admission.runtime != writer)
+    {
+        return Ok(WrongOwner);
+    }
+    if settlement.matches_readback(&record) {
+        if !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+        {
+            return Ok(InvalidTransition);
+        }
+        recheck()?;
+        return Ok(Settled);
+    }
+    if &record != before
+        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    recheck()?;
+    if record.source_session_id.is_none() {
+        let linked = apply_run_change(
+            &mut transaction,
+            &record,
+            settlement.observed_at,
+            RoutineRunChange::LinkSession {
+                source_session_id: &settlement.source_session_id,
+                agent_session_id: &settlement.agent_session_id,
+            },
+            false,
+        )
+        .await?;
+        if linked != Applied {
+            return Ok(linked);
+        }
+    }
+    let linked = settlement.linked();
+    let (status, reason) = settlement.reason.settlement();
+    let result = apply_run_change(
+        &mut transaction,
+        &linked,
+        settlement.observed_at,
+        RoutineRunChange::Settle {
+            status,
+            reason: Some(reason),
+            detail: Some(&settlement.detail),
+            refusal: None,
+        },
+        false,
+    )
+    .await?;
+    if result != Applied {
+        return Ok(result);
+    }
+    let Some(after) = run_by_id(&mut transaction, &before.routine_run_id).await? else {
+        return Ok(InvalidTransition);
+    };
+    if !settlement.matches_readback(&after)
+        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &after).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    recheck()?;
+    transaction.commit().await?;
+    Ok(Applied)
+}
+
 /// Definitive normal results from the correlated ACP turn, or a confirmed
 /// local cancellation before prompt dispatch. The accepting host must prove
 /// the live connection/session/turn generation independently; neither the

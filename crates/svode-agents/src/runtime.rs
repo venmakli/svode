@@ -655,6 +655,60 @@ impl ScopedTerminalReceipt {
     }
 }
 
+/// Exact irreversible refusal of this original unprompted scoped session.
+/// Only the actual scoped owner can seal it under its existing admission
+/// locks. Neither an arbitrary error nor process/connection loss mints it.
+pub struct ScopedNoSendRefusal {
+    binding: SessionWriterWitness,
+    scope: ExecutionScopeWitness,
+}
+
+impl ScopedNoSendRefusal {
+    pub fn scope(&self) -> &ExecutionScopeWitness {
+        &self.scope
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.binding.cwd
+    }
+
+    /// Match the immutable original binding, including a retained lease
+    /// after the peer closes. This is refusal evidence, not cessation or a
+    /// claim that the current native process tree is still running.
+    pub fn is_for(
+        &self,
+        runtime: &AgentRuntime,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+    ) -> bool {
+        self.binding.runtime.ptr_eq(&Arc::downgrade(&runtime.inner))
+            && self
+                .binding
+                .connection
+                .ptr_eq(&Arc::downgrade(&lease.connection))
+            && self.binding.connection_id == lease.id
+            && &self.binding.key == key
+            && lease
+                .execution_scope()
+                .is_some_and(|scope| scope.observation() == self.scope.observation())
+    }
+}
+
+/// The exact opt-in attempt did not create a provider task, but a
+/// definitive refusal is available only if the same unprompted session
+/// was still positively identifiable and sealed. An absent proof is not
+/// a terminal result.
+pub struct ScopedPromptRejection {
+    error: AgentRuntimeError,
+    refusal: Option<Box<ScopedNoSendRefusal>>,
+}
+
+impl ScopedPromptRejection {
+    pub fn into_parts(self) -> (AgentRuntimeError, Option<ScopedNoSendRefusal>) {
+        (self.error, self.refusal.map(|proof| *proof))
+    }
+}
+
 struct ScopedPromptRequest<'a> {
     lease: &'a ConnectionLease,
     terminal: oneshot::Sender<ScopedTerminalReceipt>,
@@ -921,6 +975,9 @@ struct Session {
     listed: AtomicBool,
     /// This runtime created the session and no prompt went to it yet.
     unprompted: AtomicBool,
+    /// Only the opt-in original scoped dispatch owner seals an actual
+    /// unprompted refusal, under the same projection/route/RPC locks.
+    scoped_no_send: AtomicBool,
     projection: Mutex<Projection>,
     /// Locked before `projection` wherever both are held.
     interactions: Mutex<Interactions>,
@@ -3091,6 +3148,7 @@ impl AgentRuntime {
             first_prompt: Mutex::new(None),
             listed: AtomicBool::new(false),
             unprompted: AtomicBool::new(false),
+            scoped_no_send: AtomicBool::new(false),
             projection: Mutex::new(Projection::new(
                 key,
                 cwd.to_path_buf(),
@@ -3334,6 +3392,88 @@ impl AgentRuntime {
         accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
     ) -> Result<ScopedPrompt, AgentRuntimeError> {
         self.prompt_scoped_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
+    }
+
+    /// Irrevocably abort the exact current original unprompted scoped
+    /// session before dispatch. This operation performs no prompt,
+    /// native-scope release, stop, session deletion or protocol synthesis.
+    pub fn abort_scoped_before_prompt(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+    ) -> Option<ScopedNoSendRefusal> {
+        let session = self.session(key).ok()?;
+        let projection = session.projection.lock().ok()?;
+        if projection.turn_active()
+            || !session.unprompted.load(Ordering::Acquire)
+            || session.listed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.with_session_claim(lease.id, key, false, |current, connection, claim| {
+            if !Arc::ptr_eq(current, &session) || !Arc::ptr_eq(connection, &lease.connection) {
+                return None;
+            }
+            let scope = connection.execution_scope.clone()?;
+            if scope.awaiting_activation() || scope.confirmed_cessation().is_some() {
+                return None;
+            }
+            let binding = self.session_writer_witness(lease.id, key, current, connection, claim)?;
+            connection
+                .rpc
+                .while_open(|| {
+                    (!current.scoped_no_send.swap(true, Ordering::AcqRel))
+                        .then_some(ScopedNoSendRefusal { binding, scope })
+                })
+                .flatten()
+        })
+    }
+
+    /// The original accepting host opts into one definitive no-send
+    /// refusal on this actual pre-task attempt. Ordinary low-level scoped
+    /// prompt methods preserve their existing semantics.
+    pub fn prompt_scoped_once(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
+        self.prompt_scoped_once_inner(lease, key, parts, mark, hold, None)
+    }
+
+    pub fn prompt_scoped_once_observed(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
+    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
+        self.prompt_scoped_once_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
+    }
+
+    fn prompt_scoped_once_inner(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + '_>>,
+    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
+        // prompt_inner's fallible scoped acceptance, including its
+        // callback, precedes projection.begin_turn and the actual task
+        // spawn. Once accepted there is no fallible Result return before
+        // the one provider task; do not interpret any later RPC outcome
+        // as this refusal.
+        self.prompt_scoped_inner(lease, key, parts, mark, hold, accepted)
+            .map_err(|error| ScopedPromptRejection {
+                error,
+                refusal: self.abort_scoped_before_prompt(lease, key).map(Box::new),
+            })
     }
 
     fn prompt_scoped_inner(
@@ -3644,6 +3784,11 @@ impl AgentRuntime {
             .flatten();
         let scoped = {
             let mut projection = session.projection.lock().unwrap();
+            if session.scoped_no_send.load(Ordering::Acquire) {
+                // This exact original session was definitively refused
+                // before any task. No prompt path may replay that object.
+                return Err(AgentRuntimeError::WriterRequired);
+            }
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }

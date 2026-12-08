@@ -1818,6 +1818,41 @@ impl LocalOwner {
         Ok((result, false))
     }
 
+    /// Definitive local no-send outcome under the same current marked
+    /// store/namespace owner. The continuation never requests clearance,
+    /// regardless of whether the terminal write applied or was read back.
+    pub(crate) async fn record_live_marked_scoped_no_send(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        witness: &svode_core::process::execution_scope::ExecutionScopeWitness,
+        settlement: &svode_core::routines::operational::RoutineScopedNoSendSettlement,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        let (result, _) = Box::pin(self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, _markers, check| {
+                let result = verified
+                    .record_marked_scoped_no_send(
+                        &marker.0.binding.discovery_identity(),
+                        witness,
+                        settlement,
+                        check,
+                    )
+                    .await?;
+                Ok((result, false))
+            },
+        ))
+        .await?;
+        Ok(result)
+    }
+
     /// The actual marked ACP live scope release uses the existing guarded
     /// marker/store transaction. The positive native proof is essential to
     /// the only writer; an already released row alone is not that proof.

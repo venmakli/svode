@@ -668,6 +668,61 @@ impl VerifiedDiscoveryStore<'_> {
         self.read_exact_settlement_on(expected, None).await
     }
 
+    /// Exact ordinary scoped no-send outcome in the current protected
+    /// store. The actual host supplies the retained no-send proof and
+    /// physical recheck separately. This never releases a scope.
+    pub async fn record_scoped_no_send(
+        &self,
+        writer: super::model::RoutineExecutionOwner,
+        witness: &crate::process::execution_scope::ExecutionScopeWitness,
+        settlement: &super::operational::RoutineScopedNoSendSettlement,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.require_ordinary()?;
+        let check = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        check()?;
+        super::operational::record_admitted_scoped_no_send_checked(
+            &self.entry.pool,
+            writer,
+            witness,
+            settlement,
+            check,
+        )
+        .await
+    }
+
+    /// The live marked owner holds its same marker namespace and verified
+    /// cache across the refusal transaction; there is no clearance grant.
+    pub async fn record_marked_scoped_no_send(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        witness: &crate::process::execution_scope::ExecutionScopeWitness,
+        settlement: &super::operational::RoutineScopedNoSendSettlement,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        use super::{
+            model::RoutineActionType,
+            operational::{self, RoutineRunChangeResult},
+        };
+        let before = settlement.before();
+        if expected.action != RoutineActionType::RunAgent
+            || expected.execution_scope_id != Some(witness.observation().id)
+            || !operational::matches_discovery_identity(before, expected)
+            || !before
+                .admission
+                .as_ref()
+                .and_then(|admission| admission.boot_witness.as_ref())
+                .is_some_and(|boot| boot.matches_physical(expected.physical))
+        {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        self.record_scoped_no_send(expected.runtime, witness, settlement, recheck)
+            .await
+    }
+
     /// The same current marked scope's exact live cessation transaction.
     /// Never a startup proof or an independent pool; only the actual
     /// non-persistable native scope generation can perform this write.
