@@ -124,7 +124,7 @@ fn attached_with(runtime: &AgentRuntime, launch: &AcpLaunch) -> (ConnectionId, S
     let (client, agent) = tokio::io::duplex(4 * 1024 * 1024);
     let (client_read, client_write) = tokio::io::split(client);
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let id = runtime.attach(launch, client_read, client_write, None);
+    let id = runtime.attach(launch, client_read, client_write, None, false);
     (
         id,
         ScriptedAgent {
@@ -7937,6 +7937,586 @@ mod native_connection_root {
         let mut watch = runtime.watch(key).unwrap();
         runtime.cancel(key).unwrap();
         follow(&mut watch, idle).await;
+    }
+
+    fn exclusive_peer(dir: &Path) -> AcpLaunch {
+        let mut plan = peer(dir);
+        plan.args.push("unique-sessions".into());
+        plan.lists_catalog = true;
+        plan.read_only_open = true;
+        plan.draft_session = DraftSession::Deleted;
+        plan
+    }
+
+    fn requests(dir: &Path, key: &SessionKey, method: &str) -> Vec<Value> {
+        // The isolated fixture reports its own per-process trace name in
+        // its synthetic session ID. This is test evidence, not root proof.
+        let pid = key
+            .session_id
+            .strip_prefix('s')
+            .unwrap()
+            .split('-')
+            .next()
+            .unwrap();
+        std::fs::read_to_string(dir.join(format!("wire-{pid}")))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|request| request["method"] == method)
+            .collect()
+    }
+
+    fn begin_selected(
+        runtime: &AgentRuntime,
+        selected: &FirstPromptSelection,
+        text: &str,
+    ) -> SessionTurnWitness {
+        let mut accepted = None;
+        let turn = runtime
+            .prompt_selected_first(
+                selected,
+                &[PromptPart::text(text)],
+                None,
+                None,
+                None,
+                None,
+                None,
+                || Ok(()),
+                || true,
+                || true,
+                |witness, consume| {
+                    assert!(consume());
+                    accepted = Some(witness);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let witness = accepted.unwrap();
+        assert_eq!(witness.turn_id(), turn);
+        assert!(runtime.is_current_session_turn(&witness));
+        witness
+    }
+
+    fn reject_selected_replay(runtime: &AgentRuntime, selected: &FirstPromptSelection) {
+        assert!(
+            runtime
+                .prompt_selected_first(
+                    selected,
+                    &[PromptPart::text("replay")],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    || panic!("replayed selection validation"),
+                    || panic!("replayed selection current"),
+                    || panic!("replayed selection consume"),
+                    |_, _| panic!("replayed selection accepted"),
+                )
+                .is_err()
+        );
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_acquisition_separates_identical_launches_and_admits_one_selected_turn()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::new(RuntimeConfig {
+            connection_idle: Duration::from_secs(2),
+            ..Default::default()
+        });
+        let plan = exclusive_peer(dir.path());
+        assert!(!plan.session_per_connection && !plan.keeps_loaded_sessions);
+        let a = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let b = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let a_id = a.connection();
+        let b_id = b.connection();
+        assert_ne!(a_id, b_id);
+        assert!(runtime.catalog_connections().is_empty());
+        assert!(runtime.inner.slots.lock().unwrap().is_empty());
+
+        // Neutral check/acquire use a different, ordinary launch-plan
+        // owner even while both exclusive processes are running.
+        assert!(matches!(
+            runtime.check(plan.clone()).await,
+            AgentCheck::Ready { .. }
+        ));
+        assert!(a.is_open() && b.is_open());
+        let pooled = runtime.acquire(plan.clone()).await.unwrap();
+        let same = runtime.acquire(plan.clone()).await.unwrap();
+        let ordinary_id = pooled.connection();
+        assert_eq!(ordinary_id, same.connection());
+        assert_ne!(ordinary_id, a_id);
+        assert_ne!(ordinary_id, b_id);
+        assert_eq!(
+            runtime.catalog_connections(),
+            vec![CatalogConnection {
+                connection: ordinary_id,
+                agent: plan.agent.clone(),
+            }]
+        );
+        assert!(
+            runtime
+                .list_sessions(ordinary_id)
+                .await
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        let direct = runtime.connect(plan.clone()).await.unwrap();
+        assert!(
+            runtime
+                .list_sessions(direct)
+                .await
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        runtime.close_connection(direct).await.unwrap();
+
+        let wrong = SessionKey::from_acp(&plan.agent, "wrong", plan.acp_id_is_native);
+        // All guessed-ID acquisition/read routes deny *before* any
+        // provider session call, even before a selection is made.
+        assert_eq!(
+            runtime
+                .new_session(a_id, dir.path(), &[])
+                .await
+                .unwrap_err(),
+            AgentRuntimeError::ConnectionTaken
+        );
+        assert_eq!(
+            runtime
+                .new_draft_session(a_id, dir.path())
+                .await
+                .unwrap_err(),
+            AgentRuntimeError::ConnectionTaken
+        );
+        assert_eq!(
+            runtime.list_sessions(a_id).await.unwrap_err(),
+            AgentRuntimeError::ConnectionTaken
+        );
+        assert_eq!(
+            runtime
+                .list_folder_sessions(a_id, dir.path())
+                .await
+                .unwrap_err(),
+            AgentRuntimeError::ConnectionTaken
+        );
+        assert_eq!(
+            runtime
+                .open_session(
+                    a_id,
+                    &wrong,
+                    dir.path(),
+                    ExternalLiveness::Free,
+                    UnknownLiveness::NotConfirmed,
+                    &[]
+                )
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        assert_eq!(
+            runtime
+                .read_session(a_id, &wrong, dir.path(), ExternalLiveness::Free, false)
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        let launch_claim = runtime
+            .writers()
+            .claim_launch("exclusive-not-routine", Writer::Acp)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .new_launch_session(a_id, dir.path(), &LaunchValues::default(), launch_claim)
+                .await
+                .unwrap_err()
+                .error,
+            AgentRuntimeError::ConnectionTaken
+        );
+
+        // Equal numeric IDs from another runtime do not hand off the
+        // actual first selection or spend this runtime's reservation.
+        let foreign = AgentRuntime::default();
+        let foreign_lease = foreign.acquire_exclusive(plan.clone()).await.unwrap();
+        assert_eq!(foreign_lease.connection(), a_id);
+        assert!(matches!(
+            runtime
+                .create_selected_session(&foreign_lease, dir.path(), &[], None)
+                .await,
+            Err(AgentRuntimeError::ConnectionNotFound)
+        ));
+        foreign.shutdown().await;
+
+        let first = runtime
+            .create_selected_session(&a, dir.path(), &[], None)
+            .await
+            .unwrap();
+        let (b_key, second) = runtime
+            .new_draft_session_selected(&b, dir.path())
+            .await
+            .unwrap();
+        let second = second.unwrap();
+        assert_eq!(&b_key, second.session());
+        assert_ne!(first.session(), second.session());
+        assert!(matches!(
+            runtime
+                .create_selected_session(&a, dir.path(), &[], None)
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        ));
+        assert!(matches!(
+            runtime.new_draft_session_selected(&b, dir.path()).await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        ));
+        assert_eq!(
+            runtime.apply_before_first_prompt(&b_key, &[]).await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        runtime
+            .apply_selected_first_values(&second, &[], &|| true)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.prompt(first.session(), &[PromptPart::text("neutral")]),
+            Err(AgentRuntimeError::WriterRequired)
+        );
+        assert!(matches!(
+            runtime.prompt_scoped(
+                &a,
+                first.session(),
+                &[PromptPart::text("scoped")],
+                None,
+                None
+            ),
+            Err(AgentRuntimeError::WriterRequired)
+        ));
+        reject_selected_replay(&foreign, &first);
+        assert!(requests(dir.path(), first.session(), "session/prompt").is_empty());
+
+        let ordinary_key = confirmed_session(&runtime, ordinary_id, dir.path()).await;
+        let ordinary_turn = begin(&runtime, &ordinary_key, "hold");
+        let first_turn = begin_selected(&runtime, &first, "hold");
+        let second_turn = begin_selected(&runtime, &second, "hold");
+        until(|| {
+            [&ordinary_key, first.session(), second.session()]
+                .iter()
+                .all(|key| dir.path().join(&key.session_id).exists())
+        })
+        .await;
+        let connection = runtime.connection(a_id).unwrap();
+        let session = runtime.session(first.session()).unwrap();
+        let counts = || {
+            (
+                connection.holds.load(Ordering::Acquire),
+                Arc::strong_count(&runtime.inner),
+                Arc::strong_count(&connection),
+                Arc::strong_count(&session),
+            )
+        };
+        let before = counts();
+        let first_root = runtime
+            .observe_exclusive_session_connection_root(&first_turn)
+            .unwrap();
+        let same_root = runtime
+            .observe_session_connection_root(&first_turn)
+            .unwrap();
+        let second_root = runtime
+            .observe_exclusive_session_connection_root(&second_turn)
+            .unwrap();
+        let neutral_root = runtime
+            .observe_session_connection_root(&ordinary_turn)
+            .unwrap();
+        assert!(runtime.is_current_exclusive_session_connection_root(&first_root));
+        assert!(runtime.is_current_exclusive_session_connection_root(&second_root));
+        assert!(first_root.root.same_root_generation(&same_root.root));
+        assert!(!first_root.root.same_root_generation(&second_root.root));
+        assert!(!first_root.root.same_root_generation(&neutral_root.root));
+        assert!(!second_root.root.same_root_generation(&neutral_root.root));
+        assert!(
+            runtime
+                .observe_exclusive_session_connection_root(&ordinary_turn)
+                .is_none()
+        );
+        assert!(!runtime.is_current_exclusive_session_connection_root(&neutral_root));
+        assert!(
+            foreign
+                .observe_exclusive_session_connection_root(&first_turn)
+                .is_none()
+        );
+        assert!(!foreign.is_current_exclusive_session_connection_root(&first_root));
+        assert_eq!(counts(), before, "weak observation adds no owner or lease");
+        assert_eq!(before.0, 1);
+        for selected in [&first, &second] {
+            assert_eq!(
+                requests(dir.path(), selected.session(), "session/new").len(),
+                1
+            );
+            assert_eq!(
+                requests(dir.path(), selected.session(), "session/prompt").len(),
+                1
+            );
+            for method in ["session/list", "session/load", "session/delete"] {
+                assert!(requests(dir.path(), selected.session(), method).is_empty());
+            }
+            reject_selected_replay(&runtime, selected);
+        }
+        let first_writer = runtime
+            .observe_session_writer(a_id, first.session())
+            .unwrap();
+        assert!(
+            runtime
+                .observe_canonical_session_writer(first.session())
+                .is_none()
+        );
+        {
+            let _busy = connection.process.lock().await;
+            assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
+            assert!(
+                runtime
+                    .observe_exclusive_session_connection_root(&first_turn)
+                    .is_none()
+            );
+        }
+        stop(&runtime, first.session()).await;
+        assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
+        assert!(
+            runtime
+                .observe_exclusive_session_connection_root(&first_turn)
+                .is_none()
+        );
+        assert!(runtime.is_current_exclusive_session_connection_root(&second_root));
+        reject_selected_replay(&runtime, &first);
+        assert_eq!(
+            runtime.prompt(first.session(), &[PromptPart::text("second")]),
+            Err(AgentRuntimeError::WriterRequired)
+        );
+        assert_eq!(
+            runtime.prompt_canonical_observed(
+                &first_writer,
+                &[PromptPart::text("second managed")],
+                None,
+                None,
+                None,
+                || panic!("continuation check"),
+                |_| panic!("continuation accepted")
+            ),
+            Err(AgentRuntimeError::WriterRequired)
+        );
+        assert_eq!(
+            requests(dir.path(), first.session(), "session/prompt").len(),
+            1
+        );
+
+        // Closing the actual connection ends its turn; even with the
+        // explicit selection and observation still held, neither revives.
+        runtime.close_connection(b_id).await.unwrap();
+        assert!(!runtime.is_current_exclusive_session_connection_root(&second_root));
+        reject_selected_replay(&runtime, &second);
+        assert!(matches!(
+            runtime
+                .create_selected_session(&b, dir.path(), &[], None)
+                .await,
+            Err(AgentRuntimeError::ConnectionClosed)
+        ));
+        assert_eq!(
+            requests(dir.path(), second.session(), "session/prompt").len(),
+            1
+        );
+
+        // Ordinary continuation still admits another turn on its own
+        // pooled connection. Exclusive observations retain no lifetime.
+        stop(&runtime, &ordinary_key).await;
+        let ordinary_again = begin(&runtime, &ordinary_key, "hold");
+        assert!(runtime.is_current_session_turn(&ordinary_again));
+        stop(&runtime, &ordinary_key).await;
+        drop(session);
+        drop(connection);
+        drop(a);
+        until(|| runtime.connection_status(a_id).unwrap().state == ConnectionState::Closed).await;
+        assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_refusal_spends_selection_and_deletes_only_its_own_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = exclusive_peer(dir.path());
+        runtime
+            .inner
+            .add_pending_deletion(&plan.agent, "older-draft");
+        let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let (key, selected) = runtime
+            .new_draft_session_selected(&lease, dir.path())
+            .await
+            .unwrap();
+        let selected = selected.unwrap();
+        assert!(requests(dir.path(), &key, "session/delete").is_empty());
+        let mut offered = None;
+        let refused = AgentRuntimeError::SessionOrigin {
+            message: "fixture refuses Work".into(),
+        };
+        assert_eq!(
+            runtime.prompt_selected_first(
+                &selected,
+                &[PromptPart::text("refused")],
+                None,
+                None,
+                None,
+                None,
+                None,
+                || Ok(()),
+                || true,
+                || panic!("refused selection not consumed"),
+                |witness, _| {
+                    offered = Some(witness);
+                    Err(refused.clone())
+                },
+            ),
+            Err(refused)
+        );
+        let offered = offered.unwrap();
+        assert!(!runtime.is_current_session_turn(&offered));
+        assert!(
+            runtime
+                .observe_exclusive_session_connection_root(&offered)
+                .is_none()
+        );
+        reject_selected_replay(&runtime, &selected);
+        assert_eq!(
+            runtime.prompt(&key, &[PromptPart::text("ordinary")]),
+            Err(AgentRuntimeError::WriterRequired)
+        );
+        assert!(matches!(
+            runtime
+                .create_selected_session(&lease, dir.path(), &[], None)
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        ));
+        assert!(requests(dir.path(), &key, "session/prompt").is_empty());
+        assert_eq!(
+            runtime
+                .apply_selected_first_values(&selected, &[], &|| true)
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        runtime.release_selected_first(&selected).await.unwrap();
+        assert!(
+            runtime
+                .session(&key)
+                .unwrap()
+                .writer
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(requests(dir.path(), &key, "session/close").len(), 1);
+        let deleted = requests(dir.path(), &key, "session/delete");
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0]["params"]["sessionId"], key.session_id);
+        assert_eq!(runtime.inner.pending_deletions.lock().unwrap().len(), 1);
+        assert_eq!(
+            runtime.inner.pending_deletions.lock().unwrap()[0].session_id,
+            "older-draft"
+        );
+
+        // The next ordinary connection still performs the unrelated
+        // pending draft maintenance; it was never run on this work root.
+        let ordinary = runtime.acquire(plan).await.unwrap();
+        until(|| runtime.inner.pending_deletions.lock().unwrap().is_empty()).await;
+        assert_ne!(ordinary.connection(), lease.connection());
+        assert!(requests(dir.path(), &key, "session/prompt").is_empty());
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_initialization_failure_uses_existing_connection_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = peer(dir.path());
+        let mut refused = plan.clone();
+        refused.args.push("fixture-invalid".into()); // exits before ACP initialize
+        let error = runtime.acquire_exclusive(refused).await.unwrap_err();
+        let AgentRuntimeError::Initialize { connection, .. } = error else {
+            panic!("unexpected initialization error: {error}");
+        };
+        assert_eq!(
+            runtime.connection_status(connection).unwrap().state,
+            ConnectionState::Closed
+        );
+        assert!(
+            runtime
+                .connection(connection)
+                .unwrap()
+                .process
+                .lock()
+                .await
+                .is_none()
+        );
+        assert!(runtime.inner.slots.lock().unwrap().is_empty());
+        let ordinary = runtime.acquire(plan).await.unwrap();
+        assert!(ordinary.is_open());
+        assert_ne!(ordinary.connection(), connection);
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_root_and_selection_retire_on_real_root_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = peer(dir.path());
+        let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let selected = runtime
+            .create_selected_session(&lease, dir.path(), &[], None)
+            .await
+            .unwrap();
+        let turn = begin_selected(&runtime, &selected, "exit-root");
+        until(|| dir.path().join("ready").exists()).await;
+        let root = runtime
+            .observe_exclusive_session_connection_root(&turn)
+            .unwrap();
+        let connection = runtime.connection(lease.connection()).unwrap();
+        let root_exit = connection
+            .process
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .root_exit();
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), root_exit)
+            .await
+            .unwrap();
+        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+        assert!(
+            runtime
+                .observe_exclusive_session_connection_root(&turn)
+                .is_none()
+        );
+        until(|| {
+            runtime.connection_status(lease.connection()).unwrap().state == ConnectionState::Closed
+        })
+        .await;
+        let fresh = runtime.acquire_exclusive(plan).await.unwrap();
+        let replacement = runtime
+            .create_selected_session(&fresh, dir.path(), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(replacement.session(), selected.session());
+        reject_selected_replay(&runtime, &selected);
+        let new_turn = begin_selected(&runtime, &replacement, "hold");
+        until(|| dir.path().join("1").exists()).await;
+        let new_root = runtime
+            .observe_exclusive_session_connection_root(&new_turn)
+            .unwrap();
+        assert!(!new_root.root.same_root_generation(&root.root));
+        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+        assert!(runtime.is_current_exclusive_session_connection_root(&new_root));
+        runtime.shutdown().await;
     }
 
     #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]

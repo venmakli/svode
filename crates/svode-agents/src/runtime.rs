@@ -286,6 +286,13 @@ impl fmt::Debug for ConnectionLease {
     }
 }
 
+/// Only the existing selected-session owner may use a non-reusable
+/// connection. Its actual lease is required, not a caller's numeric ID.
+enum SessionAcquisition<'a> {
+    ById(ConnectionId),
+    Selected(&'a ConnectionLease),
+}
+
 /// Result of the user's explicit check of an agent: start, `initialize`,
 /// close. Each outcome is recoverable on its own (Stage 10 `03` A1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -666,9 +673,13 @@ struct Connection {
     writer_refusal: Option<String>,
     session_per_connection: bool,
     draft_session: DraftSession,
-    /// A connection of an agent with one session per connection that has
-    /// served its session.
+    /// A single-session or exclusive connection that has reserved its
+    /// session, including a refused creation.
     taken: AtomicBool,
+    /// Some only for an explicit native one-work acquisition. The existing
+    /// taken flag reserves its one session; this latch spends its one first
+    /// prompt attempt, including a refusal before provider dispatch.
+    exclusive_first_attempted: Option<AtomicBool>,
     rpc: Arc<RpcClient>,
     state: Mutex<ConnectionState>,
     info: Mutex<Option<AgentInfo>>,
@@ -756,13 +767,33 @@ impl AgentRuntime {
     /// Starts the agent process and runs `initialize`. Only called on an
     /// explicit lifecycle boundary for an agent the user connected.
     pub async fn connect(&self, launch: AcpLaunch) -> Result<ConnectionId, AgentRuntimeError> {
+        self.connect_fresh(launch, false).await
+    }
+
+    /// Prepare a fresh native connection for one selected session and
+    /// one first prompt attempt. It is never a catalogue or pooled
+    /// connection, even before the session starts. The same normal
+    /// lease, session and turn owners govern its lifetime.
+    pub async fn acquire_exclusive(
+        &self,
+        launch: AcpLaunch,
+    ) -> Result<ConnectionLease, AgentRuntimeError> {
+        self.initialized_lease(self.connect_fresh(launch, true).await)
+            .await
+    }
+
+    async fn connect_fresh(
+        &self,
+        launch: AcpLaunch,
+        exclusive: bool,
+    ) -> Result<ConnectionId, AgentRuntimeError> {
         let mut command = tokio::process::Command::new(&launch.program);
         command.args(&launch.args);
         Self::configure_launch(&mut command, &launch);
         let tree = ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
             message: error.to_string(),
         })?;
-        self.connect_tree(launch, tree).await
+        self.connect_tree(launch, tree, exclusive).await
     }
 
     /// A fresh connection for a prepared, separately admitted local
@@ -790,7 +821,15 @@ impl AgentRuntime {
             return Err(error);
         }
         let tree = prepared.activate().await.map_err(spawn_error)?;
-        match self.connect_tree(launch, tree).await {
+        self.initialized_lease(self.connect_tree(launch, tree, false).await)
+            .await
+    }
+
+    async fn initialized_lease(
+        &self,
+        initialized: Result<ConnectionId, AgentRuntimeError>,
+    ) -> Result<ConnectionLease, AgentRuntimeError> {
+        match initialized {
             Ok(id) => Ok(ConnectionLease::new(id, self.connection(id)?)),
             Err(error) => {
                 if let AgentRuntimeError::Initialize { connection, .. } = &error {
@@ -820,12 +859,13 @@ impl AgentRuntime {
         &self,
         launch: AcpLaunch,
         mut tree: ProcessTree,
+        exclusive: bool,
     ) -> Result<ConnectionId, AgentRuntimeError> {
         let child = tree.child();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let id = self.attach(&launch, stdout, stdin, Some(tree));
+        let id = self.attach(&launch, stdout, stdin, Some(tree), exclusive);
         let connection = self.connection(id)?;
         let mut stderr_task = tokio::spawn(collect_stderr(stderr, connection.stderr.clone()));
         if let Err(error) = self.initialize(&connection).await {
@@ -862,6 +902,7 @@ impl AgentRuntime {
         reader: R,
         writer: W,
         process: Option<ProcessTree>,
+        exclusive: bool,
     ) -> ConnectionId
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -888,6 +929,7 @@ impl AgentRuntime {
             session_per_connection: launch.session_per_connection || launch.keeps_loaded_sessions,
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
+            exclusive_first_attempted: exclusive.then(|| AtomicBool::new(false)),
             rpc,
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
@@ -999,33 +1041,24 @@ impl AgentRuntime {
         {
             return Ok(ConnectionLease::new(id, connection));
         }
-        match self.connect(launch).await {
-            Ok(id) => {
-                let connection = self.connection(id)?;
-                *connection.slot.lock().unwrap() = Some(slot.clone());
-                *current = Some(id);
-                Ok(ConnectionLease::new(id, connection))
-            }
-            Err(error) => {
-                if let AgentRuntimeError::Initialize { connection, .. } = &error {
-                    let _ = self.close_connection(*connection).await;
-                }
-                Err(error)
-            }
-        }
+        let lease = self.initialized_lease(self.connect(launch).await).await?;
+        *lease.connection.slot.lock().unwrap() = Some(slot.clone());
+        *current = Some(lease.id);
+        Ok(lease)
     }
 
     /// Gives the connection of an agent with one session per connection,
     /// or of one that keeps its loaded sessions in memory, to the session
     /// about to start on it: once taken, its plan's next acquire starts
     /// another connection, its list no longer stands for the catalogue and
-    /// it loads no session again.
+    /// it loads no session again. An explicit exclusive connection always
+    /// takes its one reservation, regardless of the adapter's declaration.
     async fn take_for_session(
         &self,
         id: ConnectionId,
         connection: &Connection,
     ) -> Result<(), AgentRuntimeError> {
-        if !connection.session_per_connection {
+        if !connection.session_per_connection && !connection.is_exclusive() {
             return Ok(());
         }
         if connection.taken.swap(true, Ordering::Relaxed) {
@@ -1062,8 +1095,8 @@ impl AgentRuntime {
     }
 
     /// Find the current ordinary canonical ACP writer through the actual
-    /// session route, not a connection ID supplied by a caller. A prepared
-    /// execution-scope connection has its own Routine producer.
+    /// session route, not a connection ID supplied by a caller. Prepared
+    /// execution scopes and exclusive first prompts have separate admission.
     pub fn observe_canonical_session_writer(
         &self,
         key: &SessionKey,
@@ -1078,7 +1111,10 @@ impl AgentRuntime {
             .find(|(_, connection)| Arc::ptr_eq(connection, &observed.connection))?
             .0;
         self.with_session_writer(id, key, |session, connection, claim| {
-            if !Arc::ptr_eq(&observed, session) || connection.execution_scope.is_some() {
+            if !Arc::ptr_eq(&observed, session)
+                || connection.execution_scope.is_some()
+                || connection.is_exclusive()
+            {
                 return None;
             }
             let witness = self.session_writer_witness(id, key, session, connection, claim)?;
@@ -1128,6 +1164,34 @@ impl AgentRuntime {
         };
         self.is_current_session_connection_root(&observed)
             .then_some(observed)
+    }
+
+    /// The same weak native observation, restricted to a turn from a
+    /// non-reusable, explicitly selected one-work connection. This does
+    /// not establish the accepting host Work or actual native caller.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn observe_exclusive_session_connection_root(
+        &self,
+        turn: &SessionTurnWitness,
+    ) -> Option<SessionConnectionRootObservation> {
+        if !turn.writer.connection.upgrade()?.has_exclusive_attempt() {
+            return None;
+        }
+        self.observe_session_connection_root(turn)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn is_current_exclusive_session_connection_root(
+        &self,
+        observed: &SessionConnectionRootObservation,
+    ) -> bool {
+        observed
+            .turn
+            .writer
+            .connection
+            .upgrade()
+            .is_some_and(|connection| connection.has_exclusive_attempt())
+            && self.is_current_session_connection_root(observed)
     }
 
     /// Check live turn, owning tree and sampled root again. Never take
@@ -1367,6 +1431,7 @@ impl AgentRuntime {
             .iter()
             .filter(|(_, connection)| {
                 connection.lists_catalog
+                    && !connection.is_exclusive()
                     && connection.execution_scope.is_none()
                     && connection.is_open()
                     && !connection.taken.load(Ordering::Relaxed)
@@ -1413,6 +1478,7 @@ impl AgentRuntime {
     ) -> Result<SessionList, AgentRuntimeError> {
         let connection = self.connection(id)?;
         connection.require_open()?;
+        connection.require_reusable()?;
         if connection.info.lock().unwrap().is_none() {
             self.initialize(&connection).await?;
         }
@@ -1590,7 +1656,7 @@ impl AgentRuntime {
     ) -> Result<SessionKey, LaunchRefused> {
         let refused = |error| LaunchRefused { error, left: None };
         let session = self
-            .start_session(id, cwd, Some(claim))
+            .start_session(SessionAcquisition::ById(id), cwd, Some(claim))
             .await
             .map_err(refused)?;
         let mut applied = 0;
@@ -1713,7 +1779,9 @@ impl AgentRuntime {
         settings: &[SettingValue],
         origin: Option<Arc<PendingSessionOrigin>>,
     ) -> Result<SessionKey, AgentRuntimeError> {
-        let session = self.create_session_entry(id, cwd, settings, origin).await?;
+        let session = self
+            .create_session_entry(SessionAcquisition::ById(id), cwd, settings, origin)
+            .await?;
         Ok(self.register_created(session))
     }
 
@@ -1721,13 +1789,15 @@ impl AgentRuntime {
     /// proof comes from its actual object, before publishing the key.
     pub(crate) async fn create_selected_session(
         &self,
-        id: ConnectionId,
+        lease: &ConnectionLease,
         cwd: &Path,
         settings: &[SettingValue],
         origin: Option<Arc<PendingSessionOrigin>>,
     ) -> Result<FirstPromptSelection, AgentRuntimeError> {
-        let session = self.create_session_entry(id, cwd, settings, origin).await?;
-        let Some(selection) = self.created_first_selection(id, &session) else {
+        let session = self
+            .create_session_entry(SessionAcquisition::Selected(lease), cwd, settings, origin)
+            .await?;
+        let Some(selection) = self.created_first_selection(lease.id, &session) else {
             self.close_session(&session).await;
             self.delete_unprompted(&session).await;
             return Err(AgentRuntimeError::WriterRequired);
@@ -1760,12 +1830,12 @@ impl AgentRuntime {
 
     async fn create_session_entry(
         &self,
-        id: ConnectionId,
+        acquisition: SessionAcquisition<'_>,
         cwd: &Path,
         settings: &[SettingValue],
         origin: Option<Arc<PendingSessionOrigin>>,
     ) -> Result<Arc<Session>, AgentRuntimeError> {
-        let session = self.start_session(id, cwd, None).await?;
+        let session = self.start_session(acquisition, cwd, None).await?;
         if let Some(origin) = origin {
             let key = session.key();
             let result = tokio::task::spawn_blocking(move || record_origin(&key, &origin))
@@ -1792,12 +1862,11 @@ impl AgentRuntime {
     /// value applies and before it is handed out.
     async fn start_session(
         &self,
-        id: ConnectionId,
+        acquisition: SessionAcquisition<'_>,
         cwd: &Path,
         launch_claim: Option<WriterClaim>,
     ) -> Result<Arc<Session>, AgentRuntimeError> {
-        let connection = self.connection(id)?;
-        connection.require_open()?;
+        let (id, connection) = self.session_acquisition(&acquisition)?;
         if connection.info.lock().unwrap().is_none() {
             self.initialize(&connection).await?;
         }
@@ -1841,6 +1910,27 @@ impl AgentRuntime {
         Ok(session)
     }
 
+    fn session_acquisition(
+        &self,
+        acquisition: &SessionAcquisition<'_>,
+    ) -> Result<(ConnectionId, Arc<Connection>), AgentRuntimeError> {
+        let id = match acquisition {
+            SessionAcquisition::ById(id) => *id,
+            SessionAcquisition::Selected(lease) => lease.id,
+        };
+        let connection = self.connection(id)?;
+        connection.require_open()?;
+        match acquisition {
+            SessionAcquisition::ById(_) => connection.require_reusable()?,
+            SessionAcquisition::Selected(lease) => {
+                if !Arc::ptr_eq(&connection, &lease.connection) {
+                    return Err(AgentRuntimeError::ConnectionNotFound);
+                }
+            }
+        }
+        Ok((id, connection))
+    }
+
     fn register_created(&self, session: Arc<Session>) -> SessionKey {
         let key = session.key();
         let agent = session.connection.agent.clone();
@@ -1863,16 +1953,27 @@ impl AgentRuntime {
         id: ConnectionId,
         cwd: &Path,
     ) -> Result<SessionKey, AgentRuntimeError> {
-        Ok(self.new_draft_session_selected(id, cwd).await?.0)
+        Ok(self
+            .create_draft_session(SessionAcquisition::ById(id), cwd)
+            .await?
+            .0)
     }
 
     pub(crate) async fn new_draft_session_selected(
         &self,
-        id: ConnectionId,
+        lease: &ConnectionLease,
         cwd: &Path,
     ) -> Result<(SessionKey, Option<FirstPromptSelection>), AgentRuntimeError> {
-        let connection = self.connection(id)?;
-        connection.require_open()?;
+        self.create_draft_session(SessionAcquisition::Selected(lease), cwd)
+            .await
+    }
+
+    async fn create_draft_session(
+        &self,
+        acquisition: SessionAcquisition<'_>,
+        cwd: &Path,
+    ) -> Result<(SessionKey, Option<FirstPromptSelection>), AgentRuntimeError> {
+        let (id, connection) = self.session_acquisition(&acquisition)?;
         if connection.info.lock().unwrap().is_none() {
             self.initialize(&connection).await?;
         }
@@ -1880,8 +1981,15 @@ impl AgentRuntime {
         if !draft.opens() || (draft.deletes() && !connection.declares_delete()) {
             return Err(AgentRuntimeError::DraftUnsupported);
         }
-        let session = self.create_session_entry(id, cwd, &[], None).await?;
+        let session = self
+            .create_session_entry(acquisition, cwd, &[], None)
+            .await?;
         let selected = self.created_first_selection(id, &session);
+        if connection.is_exclusive() && selected.is_none() {
+            self.close_session(&session).await;
+            self.delete_unprompted(&session).await;
+            return Err(AgentRuntimeError::WriterRequired);
+        }
         let key = self.register_created(session.clone());
         if draft.deletes() {
             self.inner
@@ -1901,6 +2009,7 @@ impl AgentRuntime {
         settings: &[SettingValue],
     ) -> Result<(), AgentRuntimeError> {
         let session = self.session(key)?;
+        session.connection.require_reusable()?;
         self.apply_first_values(&session, settings, None).await
     }
 
@@ -1969,6 +2078,14 @@ impl AgentRuntime {
             let projection = session.projection.lock().unwrap();
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
+            }
+            if session
+                .connection
+                .exclusive_first_attempted
+                .as_ref()
+                .is_some_and(|attempted| attempted.load(Ordering::Acquire))
+            {
+                return Err(AgentRuntimeError::ConnectionTaken);
             }
             if self
                 .with_current_prompt_writer(writer, &session, true, None, || ())
@@ -2339,6 +2456,7 @@ impl AgentRuntime {
         let directory = directory.into();
         let connection = self.connection(id)?;
         connection.require_open()?;
+        connection.require_reusable()?;
         if *key
             != SessionKey::from_acp(
                 &connection.agent,
@@ -2466,6 +2584,7 @@ impl AgentRuntime {
         let directory = directory.into();
         let connection = self.connection(id)?;
         connection.require_open()?;
+        connection.require_reusable()?;
         if *key
             != SessionKey::from_acp(
                 &connection.agent,
@@ -2905,6 +3024,26 @@ impl AgentRuntime {
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
+        if let Some(attempted) = &session.connection.exclusive_first_attempted {
+            // Spend only the exact selected first handoff. A neutral,
+            // scoped, continuation, foreign or guessed-key call cannot
+            // consume it or get as far as custody/provider admission.
+            let Some(request) = canonical.as_ref().filter(|request| request.first) else {
+                return Err(AgentRuntimeError::WriterRequired);
+            };
+            let projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            self.with_current_prompt_writer(request.writer, &session, true, None, || {
+                if attempted.swap(true, Ordering::AcqRel) {
+                    Err(AgentRuntimeError::ConnectionTaken)
+                } else {
+                    Ok(())
+                }
+            })
+            .ok_or(AgentRuntimeError::WriterRequired)??;
+        }
         if session.writer.lock().unwrap().is_none() {
             return Err(AgentRuntimeError::WriterRequired);
         }
@@ -3466,7 +3605,9 @@ impl AgentRuntime {
             .insert(connection.agent.clone(), info.clone());
         *connection.info.lock().unwrap() = Some(info);
         connection.set_state(ConnectionState::Ready);
-        self.delete_pending(connection);
+        if !connection.is_exclusive() {
+            self.delete_pending(connection);
+        }
         Ok(())
     }
 
@@ -3768,6 +3909,26 @@ impl Session {
 }
 
 impl Connection {
+    fn is_exclusive(&self) -> bool {
+        self.exclusive_first_attempted.is_some()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn has_exclusive_attempt(&self) -> bool {
+        self.taken.load(Ordering::Acquire)
+            && self
+                .exclusive_first_attempted
+                .as_ref()
+                .is_some_and(|attempted| attempted.load(Ordering::Acquire))
+    }
+
+    fn require_reusable(&self) -> Result<(), AgentRuntimeError> {
+        if self.is_exclusive() {
+            return Err(AgentRuntimeError::ConnectionTaken);
+        }
+        Ok(())
+    }
+
     async fn list_filesystem_check<T: Send + 'static>(
         &self,
         deadline: Instant,

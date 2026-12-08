@@ -492,11 +492,7 @@ impl AgentSessionHost {
         };
         let mut session = None;
         if launch.draft_session.opens() {
-            match self
-                .runtime
-                .new_draft_session_selected(lease.connection(), cwd)
-                .await
-            {
+            match self.runtime.new_draft_session_selected(&lease, cwd).await {
                 Ok((key, selected)) => {
                     session = Some(Arc::new(DraftSession {
                         key,
@@ -774,7 +770,7 @@ impl AgentSessionHost {
             Some(PreparedFirstPrompt {
                 selected: Arc::new(
                     self.runtime
-                        .create_selected_session(lease.connection(), cwd, settings, origin.clone())
+                        .create_selected_session(&lease, cwd, settings, origin.clone())
                         .await?,
                 ),
                 accepted,
