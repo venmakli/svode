@@ -51,7 +51,7 @@ impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
     pub(in crate::update) fn publish_failed_inactive_standby(
         self,
         layout: &Layout,
-    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
         self.publish_failed_inactive_standby_with(layout, |_, _| Ok(()))
     }
 
@@ -60,7 +60,7 @@ impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
         self,
         layout: &Layout,
         interrupt: impl FnMut(FailedStandbyCheckpoint, &Path) -> Result<(), InstallError>,
-    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
         self.publish_failed_inactive_standby_with(layout, interrupt)
     }
 
@@ -68,14 +68,22 @@ impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
         self,
         layout: &Layout,
         mut interrupt: impl FnMut(FailedStandbyCheckpoint, &Path) -> Result<(), InstallError>,
-    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
         self.recheck(layout)?;
         let Self {
             observation: read,
             authored,
             source,
         } = self;
-        let candidate = authored.ok_or_else(update_changed)?;
+        let Some(candidate) = authored else {
+            read.require_recovered_failed_base(layout)?;
+            if read.standalone().is_some() {
+                return Err(unverified());
+            }
+            // Ordinary Desktop/no-standby is a no-op even while retaining
+            // its exact recovered Failed and original error.
+            return Ok(None);
+        };
         let adjustment = read.build_failed_standby_intent(layout, &candidate)?;
         let read = read.write_failed_adjustment(
             layout,
@@ -98,7 +106,7 @@ impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
             interrupt: &mut interrupt,
         };
         layout.switch_observed(root, layout::STANDALONE, &candidate, &mut publisher)?;
-        publisher.finish()
+        publisher.finish().map(Some)
     }
 }
 

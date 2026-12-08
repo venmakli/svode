@@ -96,6 +96,7 @@ fn historical_failed_standby_writer_actual_double_update_live_and_effective_wait
             }
             Ok(())
         })
+        .unwrap()
         .unwrap();
     assert_eq!(
         checkpoints,
@@ -141,6 +142,7 @@ fn historical_failed_standby_writer_actual_double_update_live_and_effective_wait
     let second_id = runtime_id(&second).unwrap();
     let committed = authored
         .publish_failed_inactive_standby(&fixture.layout)
+        .unwrap()
         .unwrap();
     assert_eq!(committed.failed_standby_cut(), Some(Cut::Stable));
     assert_eq!(committed.effective_pending_standby(), Some(second_id));
@@ -303,6 +305,8 @@ fn exercise_interruption(stop: At, expected: Option<Cut>, new_selected: bool) {
                 );
             }
         }
+        let selected_ref = [new_id];
+        let extras = if new_selected { &selected_ref[..] } else { &[] };
         assert_cut(
             &fixture,
             &transaction,
@@ -310,7 +314,7 @@ fn exercise_interruption(stop: At, expected: Option<Cut>, new_selected: bool) {
             &failed,
             Cut::Stable,
             if new_selected { new_id } else { old_id },
-            if new_selected { &[new_id] } else { &[] },
+            extras,
         );
     }
     assert_original_failed(&fixture, &failed);
