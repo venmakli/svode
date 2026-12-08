@@ -3,9 +3,39 @@
 
 use super::*;
 use crate::identity::{AcceptedTerminalHostWorkWitness, RuntimeHost};
-use crate::lifecycle::Lifecycle;
+use crate::lifecycle::{Lifecycle, TerminalWorkWitness};
 use crate::local::{AcceptedAgent, LocalOwner};
 use crate::project_runtime::{ProjectRuntime, RetainedTerminalProject};
+
+/// Publication of the actual initial direct native command on its original
+/// terminal Operation Work. The Arc owns only immutable weak observation
+/// metadata, not a process, PTY, WorkLease or physical project claim.
+#[derive(Clone)]
+pub struct AcceptedTerminalPublication(Arc<TerminalPublication>);
+
+struct TerminalPublication {
+    command: ManagedTerminalCommandWitness,
+    host_work: Arc<AcceptedTerminalHostWorkWitness>,
+    native: native::NativeCaptureWitness,
+}
+
+impl AcceptedTerminalPublication {
+    pub fn command(&self) -> &ManagedTerminalCommandWitness {
+        &self.0.command
+    }
+
+    pub fn work_id(&self) -> u64 {
+        self.work().id()
+    }
+
+    pub(crate) fn work(&self) -> &TerminalWorkWitness {
+        self.0.host_work.terminal_work()
+    }
+
+    pub(crate) fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// In-process composition of the standalone accepting host. No request
 /// supplied ProjectLease, WorkLease, cwd, agent identity or source; those
@@ -82,6 +112,57 @@ impl<'a> PreparedTerminalHost<'a> {
         Ok(observed)
     }
 
+    /// This is reached only from the actual native sample boundary. The
+    /// old pre-write observation and merely queued/pending command cannot
+    /// create a publication. Physical/native checks precede the narrow
+    /// existing Lifecycle WorkEntry commit; no native I/O under its lock.
+    pub(super) fn publish_native_capture(
+        &self,
+        process: &TerminalProcess,
+        command: &ManagedTerminalCommandWitness,
+    ) {
+        let Some(prepared) = process.generated_resume.as_ref() else {
+            return;
+        };
+        if !self.is_current(process, prepared) {
+            return;
+        }
+        let Some(host_work) = prepared.accepted_host_work.as_ref() else {
+            return;
+        };
+        let Some(native) = prepared.native_capture.as_ref().and_then(|capture| {
+            capture.publication_witness(process, &prepared.generation.facts.args)
+        }) else {
+            return;
+        };
+        self.lifecycle
+            .publish_terminal_capture(AcceptedTerminalPublication(Arc::new(TerminalPublication {
+                command: command.clone(),
+                host_work: host_work.clone(),
+                native,
+            })));
+    }
+
+    fn matches_publication(
+        &self,
+        process: &TerminalProcess,
+        publication: &AcceptedTerminalPublication,
+    ) -> bool {
+        let Some(prepared) = process.generated_resume.as_ref() else {
+            return false;
+        };
+        prepared
+            .accepted_host_work
+            .as_ref()
+            .is_some_and(|work| Arc::ptr_eq(work, &publication.0.host_work))
+            && prepared
+                .native_capture
+                .as_ref()
+                .is_some_and(|capture| capture.matches_publication(&publication.0.native))
+            && self.is_current(process, prepared)
+            && self.lifecycle.matches_terminal_publication(publication)
+    }
+
     pub(super) fn is_current(&self, process: &TerminalProcess, prepared: &GeneratedResume) -> bool {
         let Some(observed) = prepared.accepted_host_work.as_ref() else {
             return false;
@@ -118,7 +199,40 @@ impl TerminalManager {
         host: PreparedTerminalHost<'_>,
         observe: impl FnOnce(ManagedTerminalCommandWitness) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.start_agent_command_inner(session, spawn, Some(observe), Some(host))
+        self.start_agent_command_inner(
+            session,
+            spawn,
+            Some(observe),
+            Some(host),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Revalidate one original PTY publication from the actual accepted
+    /// request's immutable snapshot. This is individual candidate evidence,
+    /// not unique classification among all producers or permission to use a
+    /// tool. The old host/command/native caller proof remains the owner.
+    pub(crate) fn matches_accepted_terminal_publication(
+        &self,
+        publication: &AcceptedTerminalPublication,
+        host: PreparedTerminalHost<'_>,
+        accepted: &AcceptedAgent,
+    ) -> bool {
+        if !accepted.contains_terminal_publication(publication, host.lifecycle, host.owner) {
+            return false;
+        }
+        let instance = host.host.identity().instance_id;
+        let Some(peer) = accepted.native_peer(instance) else {
+            return false;
+        };
+        self.with_current_managed_command(publication.command(), |process, _| {
+            host.matches_publication(process, publication)
+                && native::current_native_peer_matches(process, accepted)
+                && host.matches_publication(process, publication)
+                && accepted.native_peer(instance) == Some(peer)
+        })
+        .unwrap_or(false)
     }
 
     /// Re-observe the exact original held Work, runtime/project claim,

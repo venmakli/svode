@@ -21,7 +21,8 @@ use crate::{ChannelRegistry, Connection, Projection};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
     agent_sessions::operations_host::AcceptedExclusiveTurn,
-    lifecycle::{AgentLifecycleWitness, Lifecycle},
+    lifecycle::{AgentAcceptancePublications, AgentLifecycleWitness, Lifecycle},
+    terminal::{AcceptedTerminalPublication, PreparedTerminalHost, TerminalManager},
 };
 
 pub mod control;
@@ -145,9 +146,9 @@ struct PreparedAgentAcceptingOwner {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-struct AcceptedOrdinaryPeerEvidence {
+struct AcceptedPeerEvidence {
     accepting: Arc<PreparedAgentAcceptingOwner>,
-    publications: Vec<AcceptedExclusiveTurn>,
+    publications: AgentAcceptancePublications,
 }
 
 impl AgentListener {
@@ -192,24 +193,21 @@ impl AgentListener {
         // have completed. One synchronous observation of the original Work
         // inventory at this actual accept; never refresh it while serving.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let ordinary = self.prepared.as_ref().and_then(|accepting| {
+        let evidence = self.prepared.as_ref().and_then(|accepting| {
             if !accepting.owner.is_present() {
                 return None;
             }
             let publications = accepting.lifecycle.acceptance_snapshot()?;
-            accepting
-                .owner
-                .is_present()
-                .then(|| AcceptedOrdinaryPeerEvidence {
-                    accepting: accepting.clone(),
-                    publications,
-                })
+            accepting.owner.is_present().then(|| AcceptedPeerEvidence {
+                accepting: accepting.clone(),
+                publications,
+            })
         });
         Ok(AcceptedAgent {
             stream,
             host: self.host.clone(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            ordinary,
+            evidence,
         })
     }
 }
@@ -220,7 +218,7 @@ pub struct AcceptedAgent {
     stream: platform::AgentStream,
     host: Arc<RuntimeHost>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    ordinary: Option<AcceptedOrdinaryPeerEvidence>,
+    evidence: Option<AcceptedPeerEvidence>,
 }
 
 impl AcceptedAgent {
@@ -242,9 +240,9 @@ impl AcceptedAgent {
     /// with later Work. Neither is evidence of an unmanaged caller.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn ordinary_publications(&self) -> Option<&[AcceptedExclusiveTurn]> {
-        self.ordinary
+        self.evidence
             .as_ref()
-            .map(|evidence| evidence.publications.as_slice())
+            .map(|evidence| evidence.publications.ordinary.as_slice())
     }
 
     /// Individual ordinary peer evidence. This does not establish unique
@@ -261,13 +259,14 @@ impl AcceptedAgent {
         claim: &ProjectLease,
         runtime: &svode_agents::AgentRuntime,
     ) -> bool {
-        let Some(evidence) = self.ordinary.as_ref() else {
+        let Some(evidence) = self.evidence.as_ref() else {
             return false;
         };
         if !evidence.accepting.lifecycle.same_owner(lifecycle)
             || !evidence.accepting.owner.same_owner(owner)
             || !evidence
                 .publications
+                .ordinary
                 .iter()
                 .any(|original| original.same_publication(publication))
         {
@@ -286,6 +285,49 @@ impl AcceptedAgent {
             && self.native_peer(instance) == Some(peer)
             && validate().is_ok()
             && self.native_peer(instance) == Some(peer)
+    }
+
+    /// The PTY candidates come from the same immutable accepting
+    /// Lifecycle cut as the ordinary publications. Pending/unknown native
+    /// command capture is not a publication. No later refresh of this
+    /// accepted request; absence is not unmanaged evidence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn terminal_publications(&self) -> Option<&[AcceptedTerminalPublication]> {
+        self.evidence
+            .as_ref()
+            .map(|evidence| evidence.publications.terminal.as_slice())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn contains_terminal_publication(
+        &self,
+        publication: &AcceptedTerminalPublication,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+    ) -> bool {
+        self.evidence.as_ref().is_some_and(|evidence| {
+            evidence.accepting.lifecycle.same_owner(lifecycle)
+                && evidence.accepting.owner.same_owner(owner)
+                && evidence
+                    .publications
+                    .terminal
+                    .iter()
+                    .any(|original| original.same_publication(publication))
+        })
+    }
+
+    /// Individual current native direct PTY candidate evidence from this
+    /// actual accepted stream, not an authority grant or a producer
+    /// classification. Only the original terminal's actual owner may
+    /// recheck the physical Work/capture and current native peer.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn matches_current_terminal_peer(
+        &self,
+        publication: &AcceptedTerminalPublication,
+        manager: &TerminalManager,
+        host: PreparedTerminalHost<'_>,
+    ) -> bool {
+        manager.matches_accepted_terminal_publication(publication, host, self)
     }
 
     /// Admit the unmanaged owner on the existing byte-channel dispatcher.

@@ -8,7 +8,7 @@ pub use operations::{
 mod managed_command;
 use managed_command::GeneratedResume;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use managed_command::PreparedTerminalHost;
+pub use managed_command::{AcceptedTerminalPublication, PreparedTerminalHost};
 pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};
 mod process_tree;
 mod pty_ready;

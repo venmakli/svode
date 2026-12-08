@@ -523,3 +523,407 @@ async fn native_terminal_host_binding_rechecks_owner_before_same_generated_write
     assert!(!native.fixture.marker("stopped-before-write").exists());
     native.fixture.manager.kill(&session.pty_id).unwrap();
 }
+
+async fn prepared_listener(native: &NativeFixture) -> AgentListener {
+    AgentListener::bind_prepared(
+        native.fixture.host.clone(),
+        &native.fixture.owner,
+        &native.fixture.lifecycle,
+    )
+    .await
+    .unwrap()
+}
+
+fn hosted_pty(
+    native: &NativeFixture,
+    projects: &ProjectRuntime,
+    spawn: &AgentTerminalSpawn,
+) -> TerminalSession {
+    native.pty_with_hold(
+        spawn,
+        TerminalHost::default(),
+        Some(TerminalProjectHold::Standalone(
+            projects.hold_project(&native.fixture.project.root).unwrap(),
+        )),
+        Some(native.fixture.work()),
+    )
+}
+
+fn publication_for(peer: &AcceptedAgent, work_id: u64) -> AcceptedTerminalPublication {
+    peer.terminal_publications()
+        .unwrap()
+        .iter()
+        .find(|publication| publication.work_id() == work_id)
+        .expect("actual original terminal Work publication")
+        .clone()
+}
+
+fn pause_at_capture(
+    native: &NativeFixture,
+    projects: Arc<ProjectRuntime>,
+    session: TerminalSession,
+    spawn: AgentTerminalSpawn,
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<Result<(), AppError>>,
+) {
+    let manager = native.fixture.manager.clone();
+    let host = native.fixture.host.clone();
+    let owner = native.fixture.owner.clone();
+    let lifecycle = native.fixture.lifecycle.clone();
+    let (sampled, at_sample) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let start = thread::spawn(move || {
+        let context = PreparedTerminalHost::new(&host, &owner, &projects, &lifecycle);
+        manager.start_agent_command_inner(
+            session,
+            spawn,
+            Some(|_| Ok(())),
+            Some(context),
+            Some(&|| {
+                sampled.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(15)).unwrap();
+            }),
+        )
+    });
+    (at_sample, release, start)
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix private socket, PTY and compiler (macOS signing where applicable)"]
+async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
+    if !in_clean_fixture_shell(
+        "host_binding::actual_terminal_publication_snapshot_same_peer_and_two_work",
+        false,
+    ) {
+        return;
+    }
+    let native = NativeFixture::new_for(Placement::Standalone);
+    let mut listener = prepared_listener(&native).await;
+    let fixture = &native.fixture;
+    let root = &fixture.project.root;
+    let projects = Arc::new(ProjectRuntime::default());
+    let _preparation = projects
+        .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
+        .unwrap();
+    let context = prepared_host(&native, &projects);
+    let mut spawn = native.spawn_direct("repeat-peer");
+    let late_gate = fixture.marker("late-request");
+    spawn.command.args.extend([
+        "repeat-peer".to_owned(),
+        late_gate.to_str().unwrap().to_owned(),
+    ]);
+    let session = hosted_pty(&native, &projects, &spawn);
+    let first_work = fixture.lifecycle.status().work[0].id;
+    let (sampled, release, start) =
+        pause_at_capture(&native, projects.clone(), session.clone(), spawn.clone());
+    sampled.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The actual direct CLI ran and connected a real native descendant.
+    // Capture has been positively sampled but its original WorkEntry
+    // publication is not yet committed at this actual accept.
+    let early = accept(&mut listener).await;
+    assert!(early.ordinary_publications().unwrap().is_empty());
+    assert!(early.terminal_publications().unwrap().is_empty());
+    assert_eq!(fixture.lifecycle.status().work.len(), 1);
+    release.send(()).unwrap();
+    start.join().unwrap().unwrap();
+
+    fs::write(&late_gate, "").unwrap();
+    let late = accept(&mut listener).await;
+    let instance = fixture.host.identity().instance_id;
+    assert!(early.native_peer(instance).is_some());
+    assert!(early.native_peer(instance) == late.native_peer(instance));
+    assert_eq!(late.terminal_publications().unwrap().len(), 1);
+    let first = publication_for(&late, first_work);
+    assert_eq!(first.command().pty_id(), &session.pty_id);
+    let facts = first.command().facts().unwrap();
+    assert_eq!(facts.args, spawn.command.args);
+    assert_eq!(facts.program, spawn.command.program);
+    assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(!early.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(early.terminal_publications().unwrap().is_empty());
+
+    // Two actual independent direct jobs/Work entries, no session or
+    // shell-name heuristics. The second request sees the coherent current
+    // snapshot, the original request cannot be refreshed with its peer.
+    let second_spawn = native.spawn_direct("second-publication");
+    let second_session = hosted_pty(&native, &projects, &second_spawn);
+    let second_work = fixture
+        .lifecycle
+        .status()
+        .work
+        .iter()
+        .find(|work| work.id != first_work)
+        .unwrap()
+        .id;
+    prepared_start(&native, context, second_session.clone(), second_spawn);
+    let second_peer = accept(&mut listener).await;
+    assert_eq!(second_peer.terminal_publications().unwrap().len(), 2);
+    let second = publication_for(&second_peer, second_work);
+    assert!(fixture.lifecycle.matches_terminal_publication(&first));
+    assert!(fixture.lifecycle.matches_terminal_publication(&second));
+    assert!(second_peer.matches_current_terminal_peer(&second, &fixture.manager, context));
+    assert!(!second_peer.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(!late.matches_current_terminal_peer(&second, &fixture.manager, context));
+    assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert_eq!(late.terminal_publications().unwrap().len(), 1);
+
+    let _foreign_socket = tokio::net::UnixStream::connect(&native.endpoint)
+        .await
+        .unwrap();
+    let foreign = accept(&mut listener).await;
+    assert_eq!(foreign.terminal_publications().unwrap().len(), 2);
+    assert!(!foreign.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(!foreign.matches_current_terminal_peer(&second, &fixture.manager, context));
+    assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
+
+    fs::write(native.stop_file("repeat-peer"), "").unwrap();
+    wait_for(&fixture.marker("repeat-peer"), "ran\n");
+    fs::write(native.stop_file("second-publication"), "").unwrap();
+    wait_for(&fixture.marker("second-publication"), "ran\n");
+    // The persistent shells still own their Work, but the actual command
+    // and peers do not. Snapshots retain no shell or Work hold.
+    assert_eq!(fixture.lifecycle.status().work.len(), 2);
+    assert!(!late.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(!second_peer.matches_current_terminal_peer(&second, &fixture.manager, context));
+    fixture.manager.kill(&session.pty_id).unwrap();
+    fixture.manager.kill(&second_session.pty_id).unwrap();
+    assert!(fixture.lifecycle.status().work.is_empty());
+    assert!(!fixture.lifecycle.matches_terminal_publication(&first));
+    assert!(!fixture.lifecycle.matches_terminal_publication(&second));
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix private socket, PTY and compiler (macOS signing where applicable)"]
+async fn actual_terminal_publication_retarget_exit_and_same_literal_reentry_refuse() {
+    if !in_clean_fixture_shell(
+        "host_binding::actual_terminal_publication_retarget_exit_and_same_literal_reentry_refuse",
+        false,
+    ) {
+        return;
+    }
+    let native = NativeFixture::new_for(Placement::Standalone);
+    let mut listener = prepared_listener(&native).await;
+    let fixture = &native.fixture;
+    let root = &fixture.project.root;
+    let projects = ProjectRuntime::default();
+    let _preparation = projects
+        .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
+        .unwrap();
+    let context = prepared_host(&native, &projects);
+    let spawn = native.spawn_direct("original");
+    let session = hosted_pty(&native, &projects, &spawn);
+    let work_id = fixture.lifecycle.status().work[0].id;
+    let witness = prepared_start(&native, context, session.clone(), spawn.clone());
+    let peer = accept(&mut listener).await;
+    let publication = publication_for(&peer, work_id);
+    assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+
+    let other_projects = ProjectRuntime::default();
+    let _other_preparation = other_projects
+        .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
+        .unwrap();
+    assert!(!peer.matches_current_terminal_peer(
+        &publication,
+        &fixture.manager,
+        prepared_host(&native, &other_projects)
+    ));
+    let same_label = same_label_lifecycle(&native);
+    assert!(!peer.matches_current_terminal_peer(
+        &publication,
+        &fixture.manager,
+        PreparedTerminalHost::new(&fixture.host, &fixture.owner, &projects, &same_label)
+    ));
+
+    let other = fixture._temp.path().join("alternate project");
+    fs::create_dir_all(other.join(".svode")).unwrap();
+    fs::write(other.join(".svode/config.json"), r#"{"name":"Other"}"#).unwrap();
+    retarget_project(&native, &other);
+    assert!(native.has_peer(&witness, &peer));
+    assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    retarget_project(&native, root);
+    assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+
+    let parked = fixture.cwd.with_file_name("parked");
+    fs::rename(&fixture.cwd, &parked).unwrap();
+    fs::create_dir(&fixture.cwd).unwrap();
+    assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    fs::remove_dir(&fixture.cwd).unwrap();
+    fs::rename(&parked, &fixture.cwd).unwrap();
+    assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+
+    fs::write(native.stop_file("original"), "").unwrap();
+    wait_for(&fixture.marker("original"), "ran\n");
+    assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(fixture.manager.is_current_managed_command(&witness));
+    assert_eq!(fixture.lifecycle.status().work[0].id, work_id);
+    // Same literal CLI command typed in the same persistent shell, not a
+    // new generated prepared admission. A fresh actual request gets the
+    // old publication candidate, but cannot match or remint its root.
+    fs::remove_file(native.stop_file("original")).unwrap();
+    fixture
+        .manager
+        .write(
+            &session.pty_id,
+            &agent_initial_shell_input(&spawn.command.program, &spawn.command.args),
+        )
+        .unwrap();
+    let later = accept(&mut listener).await;
+    assert_eq!(later.terminal_publications().unwrap().len(), 1);
+    assert!(publication.same_publication(&publication_for(&later, work_id)));
+    assert!(!later.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    fs::write(native.stop_file("original"), "").unwrap();
+    wait_for(&fixture.marker("original"), "ran\nran\n");
+    fixture.manager.kill(&session.pty_id).unwrap();
+    assert!(fixture.lifecycle.status().work.is_empty());
+    assert!(!fixture.lifecycle.matches_terminal_publication(&publication));
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix private socket, PTY and compiler (macOS signing where applicable)"]
+async fn actual_terminal_publication_source_loss_between_sample_and_commit() {
+    if !in_clean_fixture_shell(
+        "host_binding::actual_terminal_publication_source_loss_between_sample_and_commit",
+        false,
+    ) {
+        return;
+    }
+    let native = NativeFixture::new_for(Placement::Standalone);
+    let mut listener = prepared_listener(&native).await;
+    let fixture = &native.fixture;
+    let root = &fixture.project.root;
+    let projects = Arc::new(ProjectRuntime::default());
+    let _preparation = projects
+        .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
+        .unwrap();
+    let spawn = native.spawn_direct("source-loss");
+    let session = hosted_pty(&native, &projects, &spawn);
+    let (sampled, release, start) =
+        pause_at_capture(&native, projects.clone(), session.clone(), spawn);
+    sampled.recv_timeout(Duration::from_secs(5)).unwrap();
+    let peer = accept(&mut listener).await;
+    assert!(peer.terminal_publications().unwrap().is_empty());
+    let other = fixture._temp.path().join("lost source");
+    fs::create_dir_all(other.join(".svode")).unwrap();
+    fs::write(other.join(".svode/config.json"), r#"{"name":"Other"}"#).unwrap();
+    retarget_project(&native, &other);
+    release.send(()).unwrap();
+    start.join().unwrap().unwrap();
+    // A successful ordinary literal CLI launch is not proof of Work
+    // source publication; restoring the path cannot mint it later.
+    retarget_project(&native, root);
+    let _foreign_socket = tokio::net::UnixStream::connect(&native.endpoint)
+        .await
+        .unwrap();
+    let later = accept(&mut listener).await;
+    assert!(later.terminal_publications().unwrap().is_empty());
+    assert_eq!(fixture.lifecycle.status().work.len(), 1);
+    assert!(
+        peer.native_peer(fixture.host.identity().instance_id)
+            .is_some()
+    );
+    drop(peer);
+    wait_for(&fixture.marker("source-loss"), "ran\n");
+    fixture.manager.kill(&session.pty_id).unwrap();
+    assert!(fixture.lifecycle.status().work.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix private socket, PTY and compiler (macOS signing where applicable)"]
+async fn actual_terminal_publication_pending_input_or_attach_never_publishes() {
+    if !in_clean_fixture_shell(
+        "host_binding::actual_terminal_publication_pending_input_or_attach_never_publishes",
+        true,
+    ) {
+        return;
+    }
+    let native = NativeFixture::new_for(Placement::Standalone);
+    let mut listener = prepared_listener(&native).await;
+    let fixture = &native.fixture;
+    let root = &fixture.project.root;
+    let projects = Arc::new(ProjectRuntime::default());
+    let _preparation = projects
+        .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
+        .unwrap();
+    let context = prepared_host(&native, &projects);
+    for attach in [false, true] {
+        let name = if attach {
+            "pending-attach"
+        } else {
+            "pending-input"
+        };
+        let spawn = native.spawn_direct(name);
+        let session = hosted_pty(&native, &projects, &spawn);
+        let manager = fixture.manager.clone();
+        let host = fixture.host.clone();
+        let owner = fixture.owner.clone();
+        let lifecycle = fixture.lifecycle.clone();
+        let retained_projects = projects.clone();
+        let owner_session = session.clone();
+        let (publish, get_witness) = mpsc::sync_channel(1);
+        let start = thread::spawn(move || {
+            let accepted_host =
+                PreparedTerminalHost::new(&host, &owner, &retained_projects, &lifecycle);
+            manager.start_agent_command_observed_with_host(
+                owner_session,
+                spawn,
+                accepted_host,
+                |witness| {
+                    publish.send(witness).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        let witness = get_witness.recv_timeout(Duration::from_secs(3)).unwrap();
+        {
+            let sessions = fixture.manager.sessions.lock().unwrap();
+            let prepared = sessions[&session.pty_id].generated_resume.as_ref().unwrap();
+            assert!(
+                prepared
+                    .native_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.is_pending())
+            );
+        }
+        let _foreign_socket = tokio::net::UnixStream::connect(&native.endpoint)
+            .await
+            .unwrap();
+        let early = accept(&mut listener).await;
+        assert!(early.terminal_publications().unwrap().is_empty());
+
+        if attach {
+            let view = fixture
+                .manager
+                .attach_panel(
+                    &fixture.project,
+                    &session.pty_id,
+                    TerminalClient {
+                        connection: "competing-view".into(),
+                        device: Uuid::new_v4(),
+                        name: "fixture".into(),
+                    },
+                    0,
+                    true,
+                )
+                .unwrap();
+            drop(view);
+        } else {
+            fixture.manager.write(&session.pty_id, ":\n").unwrap();
+        }
+        fs::write(std::env::var_os(SHELL_RELEASE).unwrap(), "").unwrap();
+        start.join().unwrap().unwrap();
+        // The actual literal command still runs, but cancellation of its
+        // pending capture cannot turn its native caller into a publication.
+        let peer = accept(&mut listener).await;
+        assert!(peer.terminal_publications().unwrap().is_empty());
+        assert!(fixture.manager.is_current_managed_command(&witness));
+        assert!(!has_host_peer(&native, context, &witness, &peer));
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        drop(peer);
+        wait_for(&fixture.marker(name), "ran\n");
+        fixture.manager.kill(&session.pty_id).unwrap();
+        assert!(fixture.lifecycle.status().work.is_empty());
+    }
+}

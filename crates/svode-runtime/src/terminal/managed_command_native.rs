@@ -64,8 +64,12 @@ pub(super) struct NativeInitialCommand {
 enum Phase {
     WaitingForInitialForeground,
     InitialForeground(NativeProcessObservation),
-    Captured(NativeProcessObservation),
+    Captured(Arc<NativeProcessObservation>),
 }
+
+/// Exact weak identity of the positively observed capture on the original
+/// native command. It owns neither a process handle nor its PTY/Work.
+pub(super) struct NativeCaptureWitness(Weak<NativeProcessObservation>);
 
 enum Sample {
     Pending,
@@ -159,7 +163,7 @@ impl NativeInitialCommand {
         {
             return Sample::Refused;
         }
-        self.phase = Phase::Captured(job.clone());
+        self.phase = Phase::Captured(Arc::new(job.clone()));
         Sample::Captured
     }
 
@@ -175,6 +179,24 @@ impl NativeInitialCommand {
             && self.expected.matches_current_argv(job, args)
             && foreground(process) == Some(job.process_group())
             && self.shell.is_current(process)
+    }
+
+    /// Only the original positively sampled, still-current direct command
+    /// can publish. Never sample another process or remint this capture.
+    pub(super) fn publication_witness(
+        &self,
+        process: &TerminalProcess,
+        args: &[String],
+    ) -> Option<NativeCaptureWitness> {
+        let Phase::Captured(job) = &self.phase else {
+            return None;
+        };
+        self.current_job(process, job, args)
+            .then(|| NativeCaptureWitness(Arc::downgrade(job)))
+    }
+
+    pub(super) fn matches_publication(&self, witness: &NativeCaptureWitness) -> bool {
+        matches!(&self.phase, Phase::Captured(job) if witness.0.ptr_eq(&Arc::downgrade(job)))
     }
 
     fn matches_peer(
@@ -209,7 +231,12 @@ impl TerminalManager {
     /// while waiting for a command to appear. The prepared blocking path
     /// samples the first observed foreground generation, not unobserved
     /// shell startup/precmd transitions or provider wrapper/argv lineage.
-    pub(super) fn capture_initial_native(&self, witness: &ManagedTerminalCommandWitness) {
+    pub(super) fn capture_initial_native(
+        &self,
+        witness: &ManagedTerminalCommandWitness,
+        host: Option<PreparedTerminalHost<'_>>,
+        #[cfg(test)] before_publication: Option<&dyn Fn()>,
+    ) {
         let deadline = Instant::now() + CAPTURE_WAIT;
         loop {
             let sample = self.with_current_managed_command(witness, |process, panel| {
@@ -222,6 +249,17 @@ impl TerminalManager {
                     Sample::Refused => None,
                     sample => {
                         process.generated_resume.as_mut()?.native_capture = Some(capture);
+                        if matches!(sample, Sample::Captured)
+                            && let Some(host) = host
+                        {
+                            // Test synchronization at the real native
+                            // sample-before-publication boundary only.
+                            #[cfg(test)]
+                            if let Some(gate) = before_publication {
+                                gate();
+                            }
+                            host.publish_native_capture(process, witness);
+                        }
                         Some(sample)
                     }
                 }

@@ -13,7 +13,7 @@ mod native;
 #[path = "managed_command_host.rs"]
 mod host_work;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use host_work::PreparedTerminalHost;
+pub use host_work::{AcceptedTerminalPublication, PreparedTerminalHost};
 
 /// Facts of the generated command and the terminal that admitted it. The
 /// physical project/Work and active command child must be proved separately.
@@ -70,7 +70,7 @@ pub(super) struct GeneratedResume {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     native_capture: Option<native::NativeInitialCommand>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    accepted_host_work: Option<crate::identity::AcceptedTerminalHostWorkWitness>,
+    accepted_host_work: Option<Arc<crate::identity::AcceptedTerminalHostWorkWitness>>,
 }
 
 impl GeneratedResume {
@@ -223,6 +223,8 @@ impl TerminalManager {
             None::<fn(ManagedTerminalCommandWitness) -> Result<(), AppError>>,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             None,
+            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+            None,
         )
     }
 
@@ -243,6 +245,8 @@ impl TerminalManager {
             Some(observe),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             None,
+            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+            None,
         )
     }
 
@@ -254,6 +258,8 @@ impl TerminalManager {
         #[cfg(any(target_os = "macos", target_os = "linux"))] accepted_host: Option<
             PreparedTerminalHost<'_>,
         >,
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        before_native_publication: Option<&dyn Fn()>,
     ) -> Result<(), AppError> {
         let id = session.pty_id.clone();
         let data = agent_initial_shell_input(&spawn.command.program, &spawn.command.args);
@@ -315,7 +321,7 @@ impl TerminalManager {
                 // the original terminal's own retained Work and claim.
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(host) = accepted_host {
-                    prepared.accepted_host_work = Some(host.observe(process, &prepared)?);
+                    prepared.accepted_host_work = Some(Arc::new(host.observe(process, &prepared)?));
                 }
                 // The original PTY has never admitted other input or a view.
                 // Snapshot the native shell and exact selected image before
@@ -382,10 +388,15 @@ impl TerminalManager {
         } else {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(generation) = generation {
-                self.capture_initial_native(&ManagedTerminalCommandWitness {
-                    pty_id: id,
-                    generation,
-                });
+                self.capture_initial_native(
+                    &ManagedTerminalCommandWitness {
+                        pty_id: id,
+                        generation,
+                    },
+                    accepted_host,
+                    #[cfg(test)]
+                    before_native_publication,
+                );
             }
         }
         result

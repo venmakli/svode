@@ -159,6 +159,10 @@ pub(crate) struct AcceptedTerminalHostWorkWitness {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl AcceptedTerminalHostWorkWitness {
+    pub(crate) fn terminal_work(&self) -> &TerminalWorkWitness {
+        &self.work
+    }
+
     pub(crate) fn project(&self) -> &ProjectAddress {
         &self.work.project
     }

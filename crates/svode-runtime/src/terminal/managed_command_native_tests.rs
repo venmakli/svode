@@ -94,6 +94,17 @@ static int mark_transition(const char *path, const char *state) {
     return fclose(marker);
 }
 
+static int connect_fixture(const char *path) {
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) _exit(4);
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) _exit(5);
+    strcpy(addr.sun_path, path);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) _exit(6);
+    return sock;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     // These modes are only for the synthetic native process fixtures.
@@ -103,17 +114,32 @@ int main(int argc, char **argv) {
     int changed_exec = argc >= 8 && strcmp(argv[4], "self-exec-mutated") == 0;
     int resumed = changed_exec || (changing_exec && access(argv[6], F_OK) == 0);
     int changing_cwd = argc >= 8 && strcmp(argv[4], "change-cwd-fixture") == 0;
+    int repeat_peer = argc >= 6 && strcmp(argv[4], "repeat-peer") == 0;
     pid_t child = resumed ? -1 : fork();
     if (child < 0 && !resumed) return 3;
     if (resumed && mark_transition(argv[7], changed_exec ? "altered" : "restored") != 0) return 10;
     if (child == 0) {
-        int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (sock < 0) _exit(4);
-        struct sockaddr_un addr = {0};
-        addr.sun_family = AF_UNIX;
-        if (strlen(argv[1]) >= sizeof(addr.sun_path)) _exit(5);
-        strcpy(addr.sun_path, argv[1]);
-        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) _exit(6);
+        int sock = connect_fixture(argv[1]);
+        // One actual nested connector generation, two request-bound
+        // sockets. The second may connect only after the fixture gate.
+        if (repeat_peer) {
+            pid_t parent = getppid();
+            int open = 1;
+            while (getppid() == parent && access(argv[5], F_OK) != 0 && access(argv[3], F_OK) != 0) {
+                struct pollfd fd = {sock, POLLIN, 0};
+                if (poll(&fd, 1, 25) != 0) { open = 0; break; }
+            }
+            if (open && getppid() == parent && access(argv[3], F_OK) != 0) {
+                int later = connect_fixture(argv[1]);
+                while (getppid() == parent && access(argv[3], F_OK) != 0) {
+                    struct pollfd fds[2] = {{sock, POLLIN, 0}, {later, POLLIN, 0}};
+                    if (poll(fds, 2, 25) != 0) break;
+                }
+                close(later);
+            }
+            close(sock);
+            _exit(0);
+        }
         // A harmless nested connector lives until the accepted side closes
         // or the test requests its normal exit through an isolated file.
         while (access(argv[3], F_OK) != 0) {
