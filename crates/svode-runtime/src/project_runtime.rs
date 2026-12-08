@@ -39,7 +39,8 @@ pub(crate) use startup::StartupGate;
 pub use startup::{
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
     CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
-    CurrentRoutinePreflightError, CurrentRoutineReady, PreparedCurrentManualDispatch,
+    CurrentRoutinePreflightError, CurrentRoutineReady, LocalMcpActiveContextUpdate,
+    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentManualDispatch,
     PreparedCurrentManualExecution, PreparedLocalMcpClaim, StartupRecoveryMarker,
     StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };

@@ -308,6 +308,19 @@ impl ProjectPlacement {
         self.0.identity.clone()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn with_local_mcp_active_context(
+        &self,
+        registry: svode_runtime::ChannelRegistry,
+        caller: &svode_runtime::Connection,
+    ) -> svode_runtime::ChannelRegistry {
+        registry.with_local_mcp_active_context(
+            self.runtime_handle(),
+            self.0.projects.clone(),
+            caller,
+        )
+    }
+
     pub(super) fn projects(&self) -> &ProjectRuntime {
         &self.0.projects
     }

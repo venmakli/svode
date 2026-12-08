@@ -483,6 +483,98 @@ impl StartupGate {
     }
 }
 
+/// A volatile observation, never a hold. Retain the same weak native
+/// generation and source snapshot for later re-observation.
+pub(super) struct ObservedLocalActiveSource {
+    pub(super) address: ProjectAddress,
+    pub(super) target: ActiveProjectContext,
+    snapshot: ClaimSnapshot,
+    generation: crate::local::ProjectLeaseWitness,
+}
+
+impl ProjectRuntime {
+    /// Read the exact registered and currently served source under the same
+    /// native and lifecycle owner as local MCP claim admission. This never
+    /// acquires a claim, opens a source or admits Work. The projection's
+    /// synchronous publication/recheck runs before releasing these guards.
+    pub(super) async fn with_observed_local_active_source<T>(
+        &self,
+        address: &ProjectAddress,
+        space_id: Option<&str>,
+        previous: Option<&ObservedLocalActiveSource>,
+        observe: impl FnOnce(ObservedLocalActiveSource) -> T,
+    ) -> Result<T, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let gate = self.startup.as_ref().ok_or_else(unverified)?;
+        let resolved = gate
+            .host
+            .resolve_space(address, space_id)
+            .map_err(|_| unverified())?;
+        let target = ActiveProjectContext {
+            project_path: system_path::user_facing_path(&resolved.project_path),
+            active_space_id: resolved.space_id.clone(),
+            active_space_path: system_path::user_facing_path(&resolved.space_path),
+        };
+        let before = gate.snapshot_local_mcp_candidate(&target)?;
+        let owner = before.registered_owner().ok_or_else(unverified)?;
+        let root = &owner.registration.root;
+        if owner.registration.id != address.project_id || root != &resolved.project_path {
+            return Err(unverified());
+        }
+        if previous.is_some_and(|source| {
+            source.address != *address
+                || source.target.active_space_id != target.active_space_id
+                || !source.snapshot.same(&before)
+        }) {
+            return Err(unverified());
+        }
+        let _project = self.lifecycle_gate(root).lock_owned().await;
+        let _scan = gate.scan.lock().await;
+
+        let served = self.served_roots.lock().unwrap().contains(root);
+        if !before.same(&gate.snapshot_local_mcp_candidate(&target)?)
+            || !served
+            || !self.index.is_project_open(root).await
+            || !self.startup_allows_path(root)
+        {
+            return Err(unverified());
+        }
+        let key = self
+            .index
+            .key_for_project_space_id(root, target.active_space_id.as_deref())
+            .await
+            .map_err(|_| unverified())?;
+        if self
+            .index
+            .dir_for_key(&key)
+            .await
+            .map_err(|_| unverified())?
+            .canonicalize()?
+            != resolved.space_path
+        {
+            return Err(unverified());
+        }
+        let lease = gate
+            .existing_local_mcp_lease(&before)?
+            .ok_or_else(unverified)?;
+        if previous.is_some_and(|source| !lease.matches_generation(&source.generation))
+            || !before.same(&gate.snapshot_local_mcp_candidate(&target)?)
+        {
+            return Err(unverified());
+        }
+        gate.verify_local_mcp_lease(&before, &lease)?;
+        let generation = lease.observe_generation();
+        // The projection cannot extend the physical claim's lifetime.
+        drop(lease);
+        Ok(observe(ObservedLocalActiveSource {
+            address: address.clone(),
+            target,
+            snapshot: before,
+            generation,
+        }))
+    }
+}
+
 impl ProjectRuntime {
     /// Prepared in-process claim only, from the shared frozen resolver
     /// candidate and this exact elected startup owner. No external identity,

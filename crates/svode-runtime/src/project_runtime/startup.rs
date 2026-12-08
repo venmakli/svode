@@ -30,6 +30,8 @@ use crate::routine_execution::boot_witness::{
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
+mod active_projection;
+pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 mod current_dispatch;
 pub use current_dispatch::{
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
@@ -177,6 +179,7 @@ pub(crate) struct StartupGate {
     claims: Weak<Claims>,
     inventory: Mutex<Inventory>,
     scan: tokio::sync::Mutex<()>,
+    active_projection: Mutex<active_projection::ActiveProjectionState>,
 }
 
 impl StartupGate {
@@ -187,6 +190,7 @@ impl StartupGate {
             claims: Arc::downgrade(claims),
             inventory: Mutex::default(),
             scan: tokio::sync::Mutex::default(),
+            active_projection: Mutex::default(),
         }
     }
 

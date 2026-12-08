@@ -57,6 +57,8 @@ pub struct RuntimeHost {
     identity: RuntimeIdentity,
     pub(crate) outcomes: OperationOutcomes,
     session_attachments: crate::session_attachments::SessionAttachments,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    local_interface_generation: std::sync::atomic::AtomicU64,
 }
 
 impl RuntimeHost {
@@ -69,7 +71,20 @@ impl RuntimeHost {
             identity,
             outcomes: OperationOutcomes::default(),
             session_attachments,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_interface_generation: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn next_local_interface_generation(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        self.local_interface_generation
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                previous.checked_add(1)
+            })
+            .ok()
+            .map(|previous| previous + 1)
     }
 
     pub fn session_attachments(&self) -> &crate::session_attachments::SessionAttachments {

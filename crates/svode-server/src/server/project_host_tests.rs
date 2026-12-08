@@ -715,3 +715,6 @@ async fn local_mcp_work_native_actual_server_placement_admits_one_private_operat
     assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
     f.assert_unopened(outside).await;
 }
+
+#[path = "project_host_local_active_context_tests.rs"]
+mod local_active_context;

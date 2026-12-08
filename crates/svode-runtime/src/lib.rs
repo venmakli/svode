@@ -92,6 +92,8 @@ pub struct Connection {
 struct LocalInterfaceAcceptance {
     host: std::sync::Weak<identity::RuntimeHost>,
     stream: std::sync::Weak<()>,
+    generation: Option<u64>,
+    publisher_bound: std::sync::atomic::AtomicBool,
 }
 
 impl Connection {
@@ -133,6 +135,8 @@ impl Connection {
         connection.local_interface = Some(LocalInterfaceAcceptance {
             host: std::sync::Arc::downgrade(host),
             stream: std::sync::Arc::downgrade(stream),
+            generation: host.next_local_interface_generation(),
+            publisher_bound: std::sync::atomic::AtomicBool::new(false),
         });
         connection
     }
@@ -151,6 +155,26 @@ impl Connection {
                     .is_some_and(|actual| std::sync::Arc::ptr_eq(host, &actual))
                     && accepted.stream.upgrade().is_some()
             })
+    }
+
+    /// One publisher can be bound to this actual accepted stream, not a
+    /// delayed channel Hello or a caller-supplied identity.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn take_local_active_publisher(
+        &self,
+        host: &std::sync::Arc<identity::RuntimeHost>,
+    ) -> Option<(u64, std::sync::Weak<()>)> {
+        use std::sync::atomic::Ordering;
+        if !self.is_current_local_interface(host) {
+            return None;
+        }
+        let accepted = self.local_interface.as_ref()?;
+        let generation = accepted.generation?;
+        accepted
+            .publisher_bound
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        Some((generation, accepted.stream.clone()))
     }
 
     pub(crate) fn with_device_name(mut self, name: Option<String>) -> Self {
@@ -202,6 +226,7 @@ pub enum Capability {
     LocalProjectOpen,
     ProjectCatalogue,
     LocalAutomationHold,
+    LocalMcpActiveContext,
     ProjectSelection,
     ProjectRemoval,
     ProjectProvisioning,

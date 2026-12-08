@@ -776,9 +776,14 @@ async fn serve(
                                             }
                                         }
                                     }),
-                                None => registry
-                                    .with_project_catalogue(runtime.clone())
-                                    .with_local_automation(runtime.clone()),
+                                None => {
+                                    let registry = registry
+                                        .with_project_catalogue(runtime.clone())
+                                        .with_local_automation(runtime.clone());
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    let registry = placement.with_local_mcp_active_context(registry, &caller);
+                                    registry
+                                },
                             }
                         },
                         BUILD,
