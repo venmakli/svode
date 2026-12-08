@@ -61,6 +61,44 @@ impl ProjectPlacement {
         data: &Path,
         lifecycle: svode_runtime::lifecycle::Lifecycle,
     ) -> Self {
+        Self::compose(identity, data, ProjectRuntime::default(), lifecycle)
+    }
+
+    /// Prepare the existing server placement with the elected listener's
+    /// owner and one matched startup-protected runtime/lifecycle. Production
+    /// startup still selects `new` until the recovery and bootstrap gates.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "prepared startup composition; not yet selected by serve"
+        )
+    )]
+    pub(super) fn prepared_startup_recovery(
+        listener: &svode_runtime::local::LocalListener,
+        identity: Arc<RuntimeHost>,
+        data: &Path,
+        guarantees: svode_runtime::lifecycle::Guarantees,
+    ) -> Result<
+        (Self, svode_runtime::lifecycle::Lifecycle),
+        svode_runtime::local::RoutineDiscoveryError,
+    > {
+        let (projects, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+            identity.clone(),
+            listener.owner().clone(),
+            guarantees,
+        )?;
+        let placement = Self::compose(identity, data, projects, lifecycle.clone());
+        Ok((placement, lifecycle))
+    }
+
+    fn compose(
+        identity: Arc<RuntimeHost>,
+        data: &Path,
+        projects: ProjectRuntime,
+        lifecycle: svode_runtime::lifecycle::Lifecycle,
+    ) -> Self {
         let executor = Handle::current();
         let setup = AgentSetupHost::new(data, identity.config_dir().to_path_buf());
         if let Err(error) = setup.seed_default_agent() {
@@ -73,7 +111,7 @@ impl ProjectPlacement {
         ));
         let terminals = svode_runtime::terminal::TerminalManager::new(agents.runtime().writers());
         let catalog = AgentSessionCatalog::new().for_host(&identity);
-        let projects = Arc::new(ProjectRuntime::default());
+        let projects = Arc::new(projects);
         let signals = Arc::new(SignalSubscriptions::default());
         let enabled_signals = signals.clone();
         setup.on_enabled_changed(move || {
@@ -632,3 +670,7 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "project_host_tests.rs"]
+mod tests;

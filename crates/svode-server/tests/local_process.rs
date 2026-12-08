@@ -358,8 +358,11 @@ async fn local_control_admits_distinct_existing_projects_after_host_only_handsha
     timeout(Duration::from_secs(35), async {
         use svode_runtime::project_open::{LIST_OPERATION, OPEN_OPERATION};
 
-        let installation = Installation::isolated();
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::Builder::new()
+            .prefix("sv-open-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let installation = Installation::isolated_in(fixture.path());
         let a = fixture.path().join("a");
         let b = fixture.path().join("b");
         let alias = fixture.path().join("alias");
@@ -430,6 +433,7 @@ async fn local_control_admits_distinct_existing_projects_after_host_only_handsha
                 body
             );
             assert!(path.join(".svode/index.db").exists());
+            assert!(path.join(".svode/routines.db").exists());
             assert!(matches!(
                 observer.claim_project(path),
                 Err(LocalError::ProjectOwned(owner)) if owner.instance_id == client.hello().instance_id
