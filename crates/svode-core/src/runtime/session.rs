@@ -25,11 +25,11 @@ use crate::actors::resolver::ActorCatalogState;
 use crate::git::GitError;
 use crate::git::access::{RepositoryAccessSnapshot, RepositoryAccessState};
 use crate::git::state::GitRuntime;
-use crate::index::IndexKey;
 use crate::index::freshness::{IndexFreshness, IndexUnavailable};
 use crate::index::resolver::ProjectSpacesCache;
 use crate::index::state::IndexRuntimeState;
 use crate::index::update::IndexUpdateState;
+use crate::index::{CurrentShortSourceGuard, IndexKey};
 use crate::page::PageSourceError;
 use crate::page::nonce::WriteNonceRegistry;
 use crate::routines::store_state::RoutineStoreState;
@@ -221,17 +221,64 @@ impl ProjectSession {
         self.index.freshness(keys).await
     }
 
-    async fn check_index(
+    /// Prepare the exact current short source through the same index check
+    /// gate and actual shared Routine store. The borrow, not a cached flag or
+    /// caller-provided key, authorizes this one current observation.
+    pub async fn prepare_current_short_source(
         &self,
-        key: &IndexKey,
-    ) -> Result<(), crate::index::update::IndexUpdateError> {
-        let gate = self
-            .index_checks
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<IndexFreshness, IndexUnavailable> {
+        let key = source.key();
+        let failed = |error: &dyn std::fmt::Display| {
+            IndexUnavailable::new(vec![IndexUnavailable::failed(key, error)])
+        };
+        if self.owns_routines || self.project() != Some(key.project()) {
+            return Err(failed(&"Current short owner changed"));
+        }
+        source.recheck().await.map_err(|error| failed(&error))?;
+        let gate = self.index_check_gate(key).await;
+        let _check = gate.lock().await;
+        // Refuse unknown/lost protected storage before opening or changing
+        // the index. Hold the same per-key store and source through the
+        // complete reconciliation and returned freshness observation.
+        // Keep the shared guarded SQLite/open and reconciliation
+        // futures off the caller's (potentially deeply nested) stack.
+        let store = Box::pin(self.routines.hold_current_short_source(source))
+            .await
+            .map_err(|error| failed(&error))?;
+        self.index
+            .get_or_create_current_short_source(source)
+            .await
+            .map_err(|error| failed(&error))?;
+        if !self.index.verified_within(key, INDEX_RECHECK_WINDOW).await {
+            Box::pin(self.updates.reconcile_current_short_source(
+                &self.index,
+                self.git().cli().ok(),
+                &store,
+            ))
+            .await
+            .map_err(|error| failed(&error))?;
+        }
+        store.recheck().await.map_err(|error| failed(&error))?;
+        let freshness = self.index.freshness(std::slice::from_ref(key)).await?;
+        store.recheck().await.map_err(|error| failed(&error))?;
+        Ok(freshness)
+    }
+
+    async fn index_check_gate(&self, key: &IndexKey) -> Arc<Mutex<()>> {
+        self.index_checks
             .lock()
             .await
             .entry(key.clone())
             .or_default()
-            .clone();
+            .clone()
+    }
+
+    async fn check_index(
+        &self,
+        key: &IndexKey,
+    ) -> Result<(), crate::index::update::IndexUpdateError> {
+        let gate = self.index_check_gate(key).await;
         let _check = gate.lock().await;
         if self.index.verified_within(key, INDEX_RECHECK_WINDOW).await {
             return Ok(());

@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
 use super::{RoutineStoreError, authority, storage};
-use crate::index::{IndexKey, db};
+use crate::index::{CurrentShortSourceGuard, IndexKey, check_short_source, db};
 
 /// A prepared host's existing claimed/ready source admission. The opaque
 /// operation hold retains that same physical claim while the store opens;
@@ -56,6 +56,39 @@ struct CachedRoutinePool {
     // Source identity for protected ordinary readers as well as verified
     // execution. It is not a second pool/claim or a database proof.
     protected_dir: Option<Arc<same_file::Handle>>,
+}
+
+/// The existing per-key store lock and exact cached pool held during a
+/// current short index observation. This gives neither discovery nor
+/// Routine action/admission authority.
+pub(crate) struct CurrentShortRoutineStore<'a> {
+    store: &'a RoutineStoreState,
+    source: &'a dyn CurrentShortSourceGuard,
+    entry: CachedRoutinePool,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl CurrentShortRoutineStore<'_> {
+    pub(crate) fn source(&self) -> &dyn CurrentShortSourceGuard {
+        self.source
+    }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.entry.pool
+    }
+
+    pub(crate) async fn recheck(&self) -> Result<(), RoutineStoreError> {
+        self.source.recheck().await?;
+        if self.entry.pool.is_closed() {
+            return Err(unavailable_file());
+        }
+        self.store.use_cached(
+            self.source.space_dir(),
+            self.entry.clone(),
+            ReopenPolicy::CurrentShortSource,
+        )?;
+        Ok(())
+    }
 }
 
 /// Narrow discovery guard retaining the actual protected cache entry,
@@ -1129,10 +1162,16 @@ fn require_same_incarnation(
 
 async fn create_verified_initial_pool(
     space_dir: &Path,
+    source: Option<&dyn CurrentShortSourceGuard>,
 ) -> Result<(SqlitePool, DatabaseIncarnation), RoutineStoreError> {
     verify_initialization_paths(space_dir)?;
     authority::require_unused_storage(space_dir)?;
     require_absent_sidecars(space_dir)?;
+    if let Some(source) = source {
+        source.recheck().await?;
+    }
+    let storage_dir = space_dir.join(".svode");
+    let storage_identity = same_file::Handle::from_path(&storage_dir)?;
     let identity = reserve_initial_database(space_dir)?;
     verify_initialization_paths(space_dir)?;
     require_same_incarnation(space_dir, identity)?;
@@ -1142,13 +1181,25 @@ async fn create_verified_initial_pool(
     // SQLite. Check the reserved incarnation again before schema changes.
     let pool = storage::open_reserved_pool(&storage::database_path(space_dir)).await?;
     let initialized = async {
+        if let Some(source) = source {
+            source.recheck().await?;
+        }
         verify_initialization_paths(space_dir)?;
         require_same_incarnation(space_dir, identity)?;
         authority::require_unused_storage(space_dir)?;
         storage::initialize_schema(&pool).await?;
+        if let Some(source) = source {
+            source.recheck().await?;
+        }
         require_same_incarnation(space_dir, identity)?;
         verify_initialization_paths(space_dir)?;
-        authority::mark_initial_storage_ready(space_dir)?;
+        authority::mark_initial_storage_ready(space_dir, || {
+            verify_initialization_paths(space_dir)?;
+            if same_file::Handle::from_path(&storage_dir)? != storage_identity {
+                return Err(unavailable_file());
+            }
+            require_same_incarnation(space_dir, identity)
+        })?;
         require_same_incarnation(space_dir, identity)?;
         Ok::<(), RoutineStoreError>(())
     }
@@ -1169,11 +1220,15 @@ enum ReopenPolicy {
     Current,
     VerifiedCurrent,
     PrepareVerifiedInitial,
+    CurrentShortSource,
 }
 
 impl ReopenPolicy {
     fn verify_file(self) -> bool {
-        matches!(self, Self::VerifiedCurrent | Self::PrepareVerifiedInitial)
+        matches!(
+            self,
+            Self::VerifiedCurrent | Self::PrepareVerifiedInitial | Self::CurrentShortSource
+        )
     }
 
     fn prepare_initial(self) -> bool {
@@ -1500,18 +1555,59 @@ impl RoutineStoreState {
         let lock = self.key_lock(key).await;
         let _guard = lock.lock().await;
         let _current = self.hold_scope(key, space_dir).await?;
+        self.open_locked(key, space_dir, policy, None).await
+    }
+
+    /// One current admitted short observation, never the startup/recovery
+    /// or generic path-based scope. Keep the same open/close lock until the
+    /// index projection has finished using this exact operational pool.
+    pub(crate) async fn hold_current_short_source<'a>(
+        &'a self,
+        source: &'a dyn CurrentShortSourceGuard,
+    ) -> Result<CurrentShortRoutineStore<'a>, RoutineStoreError> {
+        if !self.startup_existing_only || !self.is_protected() {
+            return Err(unavailable_file());
+        }
+        source.recheck().await?;
+        let key = source.key();
+        let dir = source.space_dir();
+        let guard = self.key_lock(key).await.lock_owned().await;
+        source.recheck().await?;
+        self.open_locked(key, dir, ReopenPolicy::CurrentShortSource, Some(source))
+            .await?;
+        let entry = self.cached(key).await.ok_or_else(unavailable_file)?;
+        let store = CurrentShortRoutineStore {
+            store: self,
+            source,
+            entry,
+            _guard: guard,
+        };
+        store.recheck().await?;
+        Ok(store)
+    }
+
+    async fn open_locked(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+        policy: ReopenPolicy,
+        source: Option<&dyn CurrentShortSourceGuard>,
+    ) -> Result<SqlitePool, RoutineStoreError> {
+        check_short_source(source, key, space_dir).await?;
         if policy.prepare_initial() {
             verify_initialization_paths(space_dir)?;
             // Malformed authority cannot open/change even a cold DB.
             authority::storage_was_created(space_dir)?;
         }
         if let Some(entry) = self.cached(key).await {
+            check_short_source(source, key, space_dir).await?;
             return self.use_cached(space_dir, entry, policy);
         }
         self.pools.lock().await.remove(key);
+        check_short_source(source, key, space_dir).await?;
         let protected_dir = self.protected_dir(space_dir)?;
         let (pool, verified_file) = if self.is_protected() {
-            self.open_protected(space_dir, policy, key, protected_dir.as_ref())
+            self.open_protected(space_dir, policy, key, protected_dir.as_ref(), source)
                 .await?
         } else if policy == ReopenPolicy::OrdinaryCreate {
             Self::open_ordinary(space_dir, false).await?
@@ -1520,7 +1616,12 @@ impl RoutineStoreState {
         };
         if self.is_protected() {
             let checked = async {
-                let _scope = self.hold_scope(key, space_dir).await?;
+                let _scope = if source.is_none() {
+                    self.hold_scope(key, space_dir).await?
+                } else {
+                    check_short_source(source, key, space_dir).await?;
+                    None
+                };
                 self.require_protected_dir(space_dir, protected_dir.as_ref())
             }
             .await;
@@ -1531,14 +1632,28 @@ impl RoutineStoreState {
                 return Err(error);
             }
         }
-        self.pools.lock().await.insert(
-            key.clone(),
-            CachedRoutinePool {
-                pool: pool.clone(),
-                verified_file,
-                protected_dir,
-            },
-        );
+        let entry = CachedRoutinePool {
+            pool: pool.clone(),
+            verified_file,
+            protected_dir,
+        };
+        let mut pools = self.pools.lock().await;
+        if let Some(source) = source {
+            let checked = async {
+                source.recheck().await?;
+                // The pool-map lock may also have waited. Reverify the
+                // exact file before publishing this cache generation.
+                self.use_cached(space_dir, entry.clone(), policy)?;
+                Ok::<(), RoutineStoreError>(())
+            }
+            .await;
+            if let Err(error) = checked {
+                drop(pools);
+                pool.close().await;
+                return Err(error);
+            }
+        }
+        pools.insert(key.clone(), entry);
         Ok(pool)
     }
 
@@ -1586,12 +1701,26 @@ impl RoutineStoreState {
         policy: ReopenPolicy,
         key: &IndexKey,
         protected_dir: Option<&Arc<same_file::Handle>>,
+        source: Option<&dyn CurrentShortSourceGuard>,
     ) -> Result<(SqlitePool, Option<DatabaseIncarnation>), RoutineStoreError> {
         verify_initialization_paths(space_dir)?;
         let before = inspect_database_file(space_dir)?;
         authority::storage_was_created(space_dir)?;
         if before.is_none() {
             require_absent_sidecars(space_dir)?;
+        }
+        if policy == ReopenPolicy::CurrentShortSource {
+            // The actual startup-gated short scope may initialize only a
+            // truly unused source. Existing protected storage is opened
+            // strict/non-migrating; no ordinary recovery fallback.
+            let source = source.ok_or_else(unavailable_file)?;
+            source.recheck().await?;
+            self.require_protected_dir(space_dir, protected_dir)?;
+            if let Some(identity) = before {
+                return Self::open_existing_verified(space_dir, identity).await;
+            }
+            let (pool, identity) = create_verified_initial_pool(space_dir, Some(source)).await?;
+            return Ok((pool, Some(identity)));
         }
         if self.startup_existing_only {
             if before.is_none()
@@ -1681,7 +1810,7 @@ impl RoutineStoreState {
             observe_database_file(space_dir)
         };
         if policy.prepare_initial() && allow_create && before.is_none() {
-            let (pool, identity) = create_verified_initial_pool(space_dir).await?;
+            let (pool, identity) = create_verified_initial_pool(space_dir, None).await?;
             return Ok((pool, Some(identity)));
         }
         if policy.verify_file() && before.is_none() {
@@ -1903,6 +2032,149 @@ mod prepared_tests {
             let hold = TestStartupHold(self.current.clone());
             hold.recheck()?;
             Ok(Box::new(hold))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct CurrentShortFixture {
+        key: IndexKey,
+        current: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl CurrentShortSourceGuard for CurrentShortFixture {
+        fn key(&self) -> &IndexKey {
+            &self.key
+        }
+
+        fn space_dir(&self) -> &Path {
+            self.key.project()
+        }
+
+        fn recheck(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), crate::index::IndexError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                if self.current.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(crate::index::IndexError::Index(
+                        "Current source lost".into(),
+                    ))
+                }
+            })
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn current_short_store_shares_key_lock_without_widening_ordinary_or_startup_scope() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (root, key) = fixture();
+        let dir = root.path();
+        let source = CurrentShortFixture {
+            key: key.clone(),
+            current: true.into(),
+        };
+        let ordinary = Arc::new(TestStartupScope::default());
+        let owner = RoutineStoreState::protected_startup_recovery(ordinary.clone());
+        assert!(owner.get_or_create(&key, dir).await.is_err());
+        assert!(owner.hold_startup_discovery_store(&key, dir).await.is_err());
+        assert!(!storage::database_path(dir).exists());
+
+        let store = owner.hold_current_short_source(&source).await.unwrap();
+        assert!(authority::storage_was_created(dir).unwrap());
+        assert!(store.recheck().await.is_ok());
+        let original = store.entry.verified_file.unwrap();
+        let existing_pool = store.pool().clone();
+        assert!(owner.get_or_create(&key, dir).await.is_err());
+        assert!(owner.hold_startup_discovery_store(&key, dir).await.is_err());
+
+        let mut queued = Box::pin(owner.hold_current_short_source(&source));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        source.current.store(false, SeqCst);
+        assert!(store.recheck().await.is_err());
+        drop(store);
+        assert!(queued.await.is_err());
+        assert!(!existing_pool.is_closed());
+        source.current.store(true, SeqCst);
+        let again = owner.hold_current_short_source(&source).await.unwrap();
+        assert!(again.entry.verified_file == Some(original));
+        assert_eq!(owner.open_keys_for_project(dir).await, [key.clone()]);
+        drop(again);
+        ordinary.ready.store(true, SeqCst);
+        assert!(owner.get_or_create(&key, dir).await.is_ok());
+        owner.close_key(&key).await;
+        assert!(existing_pool.is_closed());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn current_short_store_initial_marker_refuses_replaced_reservation_under_local_lock() {
+        let (root, _) = fixture();
+        let dir = root.path();
+        let identity = reserve_initial_database(dir).unwrap();
+        let original_path = storage::database_path(dir);
+        let parked = dir.join(".svode/parked.db");
+        fs::rename(&original_path, parked).unwrap();
+        fs::write(&original_path, b"different file").unwrap();
+
+        assert!(
+            authority::mark_initial_storage_ready(dir, || {
+                require_same_incarnation(dir, identity)
+            })
+            .is_err()
+        );
+        assert!(!authority::storage_was_created(dir).unwrap());
+        assert_eq!(fs::read(&original_path).unwrap(), b"different file");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn current_short_store_refuses_lost_corrupt_unmarked_or_old_storage_without_repair() {
+        for mode in ["lost", "corrupt", "unmarked", "old"] {
+            let (root, key) = fixture();
+            let dir = root.path();
+            let path = storage::database_path(dir);
+            let marker = dir.join(".svode/local.json");
+            let old = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+            let pool = old.prepare_verified_initial(&key, dir).await.unwrap();
+            if mode == "old" {
+                let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                sqlx::query("DROP TABLE routine_event_queue")
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap();
+                writer.commit().await.unwrap();
+            }
+            old.close_key(&key).await;
+            match mode {
+                "lost" => fs::remove_file(&path).unwrap(),
+                "corrupt" => fs::write(&path, b"not sqlite").unwrap(),
+                "unmarked" => fs::remove_file(&marker).unwrap(),
+                _ => {}
+            }
+            let before = fs::read(&path).ok();
+            let authority_before = fs::read(&marker).ok();
+            let owner = RoutineStoreState::protected_startup_recovery(Arc::new(
+                TestStartupScope::default(),
+            ));
+            let source = CurrentShortFixture {
+                key,
+                current: true.into(),
+            };
+            assert!(
+                owner.hold_current_short_source(&source).await.is_err(),
+                "{mode}"
+            );
+            assert!(owner.open_keys_for_project(dir).await.is_empty());
+            assert_eq!(fs::read(&path).ok(), before, "{mode}");
+            assert_eq!(fs::read(&marker).ok(), authority_before, "{mode}");
         }
     }
 
@@ -2874,7 +3146,7 @@ mod prepared_tests {
         .unwrap();
         let config = root.path().join(".svode/local.json");
         let before = fs::read(&config).unwrap();
-        assert!(authority::mark_initial_storage_ready(root.path()).is_err());
+        assert!(authority::mark_initial_storage_ready(root.path(), || Ok(())).is_err());
         assert_eq!(fs::read(&config).unwrap(), before);
         assert!(authority::recovery_required(root.path()).unwrap());
     }

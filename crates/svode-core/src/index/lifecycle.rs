@@ -5,7 +5,10 @@ use std::sync::Arc;
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::{IndexError, IndexKey, open_prepared_pool};
+use super::{
+    CurrentShortSourceGuard, IndexError, IndexKey, check_short_source,
+    open_prepared_pool_for_source,
+};
 
 /// The registry lock covers open, schema replacement, publication and close.
 /// Queries and source reconciliation use cloned pools outside this lock.
@@ -82,41 +85,101 @@ pub fn index_path(space_dir: &Path) -> PathBuf {
 }
 
 pub async fn open(
-    mut pools: OwnedMutexGuard<IndexPools>,
+    pools: OwnedMutexGuard<IndexPools>,
     key: IndexKey,
     dir: PathBuf,
 ) -> Result<SqlitePool, IndexError> {
     // Keep the lock in the worker if its caller is cancelled. A close waits
     // for publication and drains that pool before allowing another open.
-    tokio::spawn(async move {
-        let storage = dir.join(".svode");
-        std::fs::create_dir_all(&storage)?;
-        let path = storage.canonicalize()?.join(INDEX_FILE_NAME);
-        let path = if path.exists() {
-            path.canonicalize()?
-        } else {
-            path
-        };
-        let pool = match pools.physical.get(&path) {
-            Some(physical) => physical.pool.clone(),
-            None => {
-                let pool = open_prepared_pool(&path).await?;
-                pools.physical.insert(
-                    path.clone(),
-                    PhysicalPool {
-                        pool: pool.clone(),
-                        inspection: Arc::new(Mutex::new(())),
-                        deletion: Arc::new(Mutex::new(())),
-                    },
-                );
-                pool
-            }
-        };
-        pools.owners.insert(key, path);
-        Ok(pool)
-    })
+    tokio::spawn(async move { open_inner(pools, key, dir, None).await })
+        .await
+        .map_err(|error| IndexError::Index(format!("index initializer task failed: {error}")))?
+}
+
+/// Unlike an ordinary detached initializer, this operation borrows the
+/// admitted request. Keep the same registry/pool writer, but no independently
+/// detached authority may survive the borrow.
+pub(super) async fn open_current_short_source(
+    pools: OwnedMutexGuard<IndexPools>,
+    source: &dyn CurrentShortSourceGuard,
+) -> Result<SqlitePool, IndexError> {
+    open_inner(
+        pools,
+        source.key().clone(),
+        source.space_dir().to_path_buf(),
+        Some(source),
+    )
     .await
-    .map_err(|error| IndexError::Index(format!("index initializer task failed: {error}")))?
+}
+
+async fn open_inner(
+    mut pools: OwnedMutexGuard<IndexPools>,
+    key: IndexKey,
+    dir: PathBuf,
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<SqlitePool, IndexError> {
+    check_short_source(source, &key, &dir).await?;
+    let storage = dir.join(".svode");
+    if source.is_some() {
+        // A protected read may not replace a link with a new index or
+        // follow a cache pathname outside the exact admitted source.
+        let metadata = std::fs::symlink_metadata(&storage)?;
+        if !metadata.is_dir() {
+            return Err(IndexError::Index(
+                "Current short storage is not a directory".into(),
+            ));
+        }
+        match std::fs::symlink_metadata(storage.join(INDEX_FILE_NAME)) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(IndexError::Index(
+                    "Current short index is not a file".into(),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+    } else {
+        std::fs::create_dir_all(&storage)?;
+    }
+    let path = storage.canonicalize()?.join(INDEX_FILE_NAME);
+    let path = if path.exists() {
+        path.canonicalize()?
+    } else {
+        path
+    };
+    if let Some(pool) = pools.get(&key) {
+        if source.is_some() && pools.owners.get(&key) != Some(&path) {
+            return Err(IndexError::Index(
+                "Current short index owner changed".into(),
+            ));
+        }
+        return Ok(pool);
+    }
+    let pool = match pools.physical.get(&path) {
+        Some(physical) => physical.pool.clone(),
+        None => {
+            let pool = open_prepared_pool_for_source(&path, source).await?;
+            if let Err(error) = check_short_source(source, &key, &dir).await {
+                // Only this unpublished handle, not a different current
+                // path or another owner's physical pool, may be closed.
+                pool.close().await;
+                return Err(error);
+            }
+            pools.physical.insert(
+                path.clone(),
+                PhysicalPool {
+                    pool: pool.clone(),
+                    inspection: Arc::new(Mutex::new(())),
+                    deletion: Arc::new(Mutex::new(())),
+                },
+            );
+            pool
+        }
+    };
+    pools.owners.insert(key, path);
+    Ok(pool)
 }
 
 pub async fn cleanup_using<F, Fut, E>(

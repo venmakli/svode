@@ -87,8 +87,14 @@ pub(super) fn require_unused_storage(space_dir: &Path) -> Result<(), RoutineStor
 /// Recheck under the existing local config mutation lock before marking
 /// a newly initialized store ready. Do not overwrite a concurrent recovery
 /// marker or a previously established authority decision.
-pub(super) fn mark_initial_storage_ready(space_dir: &Path) -> Result<(), RoutineStoreError> {
+pub(super) fn mark_initial_storage_ready(
+    space_dir: &Path,
+    recheck_reserved_file: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(), RoutineStoreError> {
     local::mutate_with(space_dir, |local| {
+        // The local metadata lock may have waited. A replaced directory
+        // or reserved database cannot receive this initial-ready marker.
+        recheck_reserved_file()?;
         let routines = local
             .routines
             .get_or_insert_with(RoutinesLocalConfig::default);

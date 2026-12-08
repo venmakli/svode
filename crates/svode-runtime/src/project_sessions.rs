@@ -36,7 +36,10 @@ mod protected;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use protected::LocalMcpAdmission;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use protected::{AdmittedLocalMcpRequest, PreparedLocalMcpRequest, ProtectedSessionError};
+pub use protected::{
+    AdmittedLocalMcpRequest, LocalMcpSourceObservation, PreparedLocalMcpRequest,
+    ProtectedSessionError,
+};
 
 /// Period without requests after which a session is closed. Not a public
 /// contract.

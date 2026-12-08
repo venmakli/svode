@@ -74,12 +74,32 @@ pub async fn reconcile_projection_from_index(
     index_pool: &SqlitePool,
     space_dir: &Path,
 ) -> Result<(), ObservationError> {
+    reconcile_projection_from_index_checked(routines_pool, index_pool, space_dir, || {
+        Box::pin(async { Ok::<(), ObservationError>(()) })
+    })
+    .await
+}
+
+pub(crate) async fn reconcile_projection_from_index_checked<
+    'a,
+    E: From<ObservationError> + Send,
+>(
+    routines_pool: &SqlitePool,
+    index_pool: &SqlitePool,
+    space_dir: &Path,
+    recheck: impl Fn()
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), E>> + Send + 'a>>
+    + Send
+    + Sync,
+) -> Result<(), E> {
+    recheck().await?;
     let rows = sqlx::query(
         "SELECT file_path, title, collection_root_path, fields, created, updated \
          FROM pages WHERE in_collection = 1 AND is_item_head = 1 ORDER BY file_path",
     )
     .fetch_all(index_pool)
-    .await?;
+    .await
+    .map_err(ObservationError::from)?;
     let snapshots = rows
         .into_iter()
         .map(|row| snapshot_from_row(row, space_dir))
@@ -90,7 +110,8 @@ pub async fn reconcile_projection_from_index(
          ORDER BY source_path",
     )
     .fetch_all(index_pool)
-    .await?
+    .await
+    .map_err(ObservationError::from)?
     .into_iter()
     .filter_map(|schema_path| {
         if schema_path == "schema.yaml" {
@@ -104,30 +125,41 @@ pub async fn reconcile_projection_from_index(
     .collect::<BTreeSet<_>>();
     let observed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
 
-    let mut transaction = routines_pool.begin().await?;
+    recheck().await?;
+    let mut transaction = routines_pool
+        .begin()
+        .await
+        .map_err(ObservationError::from)?;
+    recheck().await?;
     sqlx::query("DELETE FROM routine_owner_roots")
         .execute(&mut *transaction)
-        .await?;
+        .await
+        .map_err(ObservationError::from)?;
     for owner_path in owner_paths {
         sqlx::query("INSERT INTO routine_owner_roots (owner_path) VALUES (?)")
             .bind(owner_path)
             .execute(&mut *transaction)
-            .await?;
+            .await
+            .map_err(ObservationError::from)?;
     }
     sqlx::query("DELETE FROM routine_observation_baseline")
         .execute(&mut *transaction)
-        .await?;
+        .await
+        .map_err(ObservationError::from)?;
     for snapshot in snapshots {
         sqlx::query(
             "INSERT INTO routine_observation_baseline (entry_path, snapshot_json, observed_at) VALUES (?, ?, ?)",
         )
         .bind(&snapshot.item_path)
-        .bind(serde_json::to_string(&snapshot)?)
+        .bind(serde_json::to_string(&snapshot).map_err(ObservationError::from)?)
         .bind(&observed_at)
         .execute(&mut *transaction)
-        .await?;
+        .await
+        .map_err(ObservationError::from)?;
     }
-    transaction.commit().await?;
+    recheck().await?;
+    transaction.commit().await.map_err(ObservationError::from)?;
+    recheck().await?;
     Ok(())
 }
 

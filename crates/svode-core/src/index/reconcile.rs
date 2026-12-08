@@ -5,7 +5,7 @@ use crate::index::manifest::{
 use crate::index::page_projection::build_page_with_dates;
 use crate::index::rows::upsert_page;
 use crate::index::state::IndexRuntimeState;
-use crate::index::{IndexError, IndexKey};
+use crate::index::{CurrentShortSourceGuard, IndexError, IndexKey, check_short_source};
 use crate::page::dates::{GitDateExecutor, derive_date_overrides};
 use std::collections::{BTreeMap, HashMap};
 
@@ -23,6 +23,15 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
     state: &IndexRuntimeState,
     key: &IndexKey,
 ) -> Result<ReconcileOutcome, IndexError> {
+    reconcile_pool_with_source(executor, state, key, None).await
+}
+
+pub(super) async fn reconcile_pool_with_source<E: GitDateExecutor>(
+    executor: Option<&E>,
+    state: &IndexRuntimeState,
+    key: &IndexKey,
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<ReconcileOutcome, IndexError> {
     let Some(pool) = state.existing_pool(key).await else {
         return Ok(ReconcileOutcome::Rebuild);
     };
@@ -32,25 +41,31 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
     let previous = read_source_manifest(&pool).await?;
     let dir = state.dir_for_key(key).await?;
     let skip = state.skip_folders_for(key).await;
+    check_short_source(source, key, &dir).await?;
     let inventory_dir = dir.clone();
     let inventory = tokio::task::spawn_blocking(move || {
         crate::index::inventory::collect_reindex_inventory(&inventory_dir, &skip)
     })
     .await
     .map_err(|error| IndexError::Index(format!("source inventory task failed: {error}")))??;
+    check_short_source(source, key, &dir).await?;
 
     if inventory.scan_failure_count > 0 {
         let lock = state.reindex_lock(key).await;
         let _guard = lock.lock().await;
+        check_short_source(source, key, &dir).await?;
         if read_generation(&pool).await? != Some(start_generation) {
             return Ok(ReconcileOutcome::Retry);
         }
         let mut tx = pool.begin().await?;
+        check_short_source(source, key, &dir).await?;
         sqlx::query("UPDATE knowledge_manifest SET failure_count = ? WHERE singleton = 1")
             .bind(inventory.scan_failure_count as i64)
             .execute(&mut *tx)
             .await?;
+        check_short_source(source, key, &dir).await?;
         tx.commit().await?;
+        check_short_source(source, key, &dir).await?;
         return Ok(ReconcileOutcome::Applied);
     }
 
@@ -120,6 +135,7 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
 
     let lock = state.reindex_lock(key).await;
     let _guard = lock.lock().await;
+    check_short_source(source, key, &dir).await?;
     if read_generation(&pool).await? != Some(start_generation) {
         return Ok(ReconcileOutcome::Retry);
     }
@@ -133,6 +149,7 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
         Some(executor) => derive_date_overrides(executor, &dir, &changed_paths).await,
         None => Default::default(),
     };
+    check_short_source(source, key, &dir).await?;
     let mut built_pages = HashMap::new();
     for record in &mut changed_records {
         tokio::task::yield_now().await;
@@ -179,7 +196,9 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
         }
     }
 
+    check_short_source(source, key, &dir).await?;
     let mut tx = pool.begin().await?;
+    check_short_source(source, key, &dir).await?;
     let mut knowledge_changed = false;
     for path in &deleted_paths {
         sqlx::query("DELETE FROM pages WHERE file_path = ?")
@@ -244,8 +263,12 @@ pub async fn reconcile_pool<E: GitDateExecutor>(
         source_manifest_changed || knowledge_changed,
     )
     .await?;
+    check_short_source(source, key, &dir).await?;
     tx.commit().await?;
-    state.cleanup_reconciled_index(key, &pool).await;
+    check_short_source(source, key, &dir).await?;
+    if source.is_none() {
+        state.cleanup_reconciled_index(key, &pool).await;
+    }
     Ok(ReconcileOutcome::Applied)
 }
 

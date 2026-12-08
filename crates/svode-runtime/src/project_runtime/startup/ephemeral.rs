@@ -178,6 +178,43 @@ impl PreparedLocalMcpClaim {
         self.ephemeral.is_some()
     }
 
+    /// Resolve the original active target to the one physical ready source
+    /// of the already selected owner. An explicit child alias never opens
+    /// a second root store; a child outside the owner's ready tree has no
+    /// current operational key.
+    pub(crate) fn current_active_source(
+        &self,
+    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
+        let candidate = self
+            .snapshot
+            .candidate
+            .sources
+            .iter()
+            .find(|source| {
+                source.id == self.target.active_space_id
+                    && system_path::user_facing_path(&source.path) == self.target.active_space_path
+            })
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let tree = self
+            .snapshot
+            .registered_owner()
+            .map_or(&self.snapshot.candidate, |owner| &owner.tree);
+        let source = tree
+            .sources
+            .iter()
+            .find(|source| source.physical == candidate.physical && source.path == candidate.path)
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let project = self.owner_project().to_path_buf();
+        let key = match &source.id {
+            Some(space_id) => IndexKey::Space {
+                project,
+                space_id: space_id.clone(),
+            },
+            None => IndexKey::Root(project),
+        };
+        Ok((key, source.path.clone()))
+    }
+
     /// Derive a real saved address only from the original verified owner.
     /// A lost host is not an unregistered source.
     pub(crate) fn registered_address(

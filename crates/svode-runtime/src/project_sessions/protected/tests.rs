@@ -612,3 +612,292 @@ async fn local_mcp_work_native_retired_source_revokes_recheck_but_retains_actual
     assert!(f.owner.project_owner(&f.root).unwrap().is_none());
     f.assert_no_effects().await;
 }
+
+async fn admit_source(f: &Fixture, cwd: Option<&Path>) -> AdmittedLocalMcpRequest {
+    f.runtime
+        .admit_local_mcp_request(
+            &f.lifecycle,
+            f.request(&f.root, cwd).await,
+            f.services.clone(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn current_short_source_native_unregistered_root_and_child_use_actual_short_and_shared_store()
+{
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let registry_before = std::fs::read(registry::file(f.host.config_dir())).unwrap();
+    std::fs::write(f.root.join("root-note.md"), "# Root note\n").unwrap();
+    std::fs::write(f.root.join("child/child-note.md"), "# Child note\n").unwrap();
+    std::fs::write(f.root.join("child/schema.yaml"), "columns: []\nviews: []\n").unwrap();
+    let root = admit_source(&f, None).await;
+    let child = admit_source(&f, Some(&f.root.join("child"))).await;
+    assert!(root.prepared().same_entry(child.prepared()));
+    let session = root.prepared().lease().entry.session.as_ref().unwrap();
+    assert!(session.project().is_none());
+    assert!(
+        f.runtime
+            .routines()
+            .open_keys_for_project(&f.root)
+            .await
+            .is_empty()
+    );
+    let result = f
+        .runtime
+        .prepare_admitted_local_mcp_source(&f.lifecycle, &root)
+        .await
+        .unwrap();
+    let root_key = IndexKey::Root(f.root.clone());
+    assert_eq!(result.key, root_key);
+    assert_eq!(result.space_dir, f.root);
+    assert!(result.freshness.verified_at.is_some());
+    assert_eq!(
+        f.runtime.routines().open_keys_for_project(&f.root).await,
+        [root_key.clone()]
+    );
+    assert!(!f.root.join("child/.svode/routines.db").exists());
+    assert!(!f.root.join("child/.svode/index.db").exists());
+
+    let child_result = f
+        .runtime
+        .prepare_admitted_local_mcp_source(&f.lifecycle, &child)
+        .await
+        .unwrap();
+    let child_key = IndexKey::Space {
+        project: f.root.clone(),
+        space_id: "child".into(),
+    };
+    assert_eq!(child_result.key, child_key);
+    assert_eq!(child_result.space_dir, f.root.join("child"));
+    let actual = f.runtime.routines().open_keys_for_project(&f.root).await;
+    assert_eq!(actual.len(), 2);
+    assert!(actual.contains(&root_key) && actual.contains(&child_key));
+    for (key, file) in [(&root_key, "root-note.md"), (&child_key, "child-note.md")] {
+        let pool = session.index().existing_pool(key).await.unwrap();
+        let files =
+            sqlx::query_scalar::<_, String>("SELECT file_path FROM pages ORDER BY file_path")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(files, [file]);
+    }
+    // An independent read-only test observer confirms that the actual
+    // shared operational store, not an index-only substitute, was
+    // reconciled from this child-owned index. No automatic event is made.
+    let operational = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(f.root.join("child/.svode/routines.db"))
+            .read_only(true)
+            .create_if_missing(false),
+    )
+    .await
+    .unwrap();
+    let owners: Vec<String> =
+        sqlx::query_scalar("SELECT owner_path FROM routine_owner_roots ORDER BY owner_path")
+            .fetch_all(&operational)
+            .await
+            .unwrap();
+    let baseline: Vec<String> = sqlx::query_scalar(
+        "SELECT entry_path FROM routine_observation_baseline ORDER BY entry_path",
+    )
+    .fetch_all(&operational)
+    .await
+    .unwrap();
+    assert_eq!(owners, ["."]);
+    assert_eq!(baseline, ["child-note.md"]);
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routine_event_queue")
+        .fetch_one(&operational)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    operational.close().await;
+    assert!(f.runtime.index().project_roots().await.is_empty());
+    // Neither ordinary scope nor a raw key can use the current short
+    // cache, even while this real request/claim exists.
+    assert!(
+        f.runtime
+            .routines()
+            .get_or_create(&root_key, &f.root)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(registry::file(f.host.config_dir())).unwrap(),
+        registry_before
+    );
+    let index_pool = session.index().existing_pool(&root_key).await.unwrap();
+    drop((root, child));
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    assert!(index_pool.is_closed());
+    assert_eq!(
+        f.runtime
+            .routines()
+            .open_keys_for_project(&f.root)
+            .await
+            .len(),
+        2
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+    // The one placement owner (not short close) drains its shared cache.
+    f.runtime.routines().close_all().await;
+    assert!(
+        f.runtime
+            .routines()
+            .open_keys_for_project(&f.root)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn current_short_source_native_unknown_history_refuses_before_index_or_store_repair() {
+    for mode in ["lost", "corrupt"] {
+        let f = Fixture::new(IDLE_CLOSE, false).await;
+        let admitted = admit_source(&f, None).await;
+        let db = f.root.join(".svode/routines.db");
+        if mode == "lost" {
+            svode_core::routines::authority::mark_storage_ready(&f.root).unwrap();
+        } else {
+            std::fs::write(&db, b"not sqlite").unwrap();
+        }
+        let local = f.root.join(".svode/local.json");
+        let before_db = std::fs::read(&db).ok();
+        let before_local = std::fs::read(&local).ok();
+        assert!(
+            f.runtime
+                .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+                .await
+                .is_err()
+        );
+        assert!(!f.root.join(".svode/index.db").exists());
+        assert_eq!(std::fs::read(&db).ok(), before_db);
+        assert_eq!(std::fs::read(&local).ok(), before_local);
+        assert!(
+            f.runtime
+                .routines()
+                .open_keys_for_project(&f.root)
+                .await
+                .is_empty()
+        );
+        assert!(f.lifecycle.has_pending_work());
+        drop(admitted);
+        assert!(f.runtime.sessions().close_at(&f.root).await);
+        f.await_retired().await;
+    }
+}
+
+#[tokio::test]
+async fn current_short_source_native_rechecks_after_existing_index_pool_lock_wait() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let admitted = admit_source(&f, None).await;
+    f.runtime
+        .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+        .await
+        .unwrap();
+    let session = admitted.prepared().lease().entry.session.as_ref().unwrap();
+    let lock = session.index().pools.lock().await;
+    let mut waiting = Box::pin(
+        f.runtime
+            .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    let parked = f.root.with_file_name("parked");
+    std::fs::rename(&f.root, &parked).unwrap();
+    std::fs::create_dir_all(f.root.join(".svode")).unwrap();
+    std::fs::write(
+        f.root.join(".svode/config.json"),
+        r#"{"name":"Replacement"}"#,
+    )
+    .unwrap();
+    drop(lock);
+    assert!(waiting.await.is_err());
+    assert!(!f.root.join(".svode/index.db").exists());
+    assert!(!f.root.join(".svode/routines.db").exists());
+    assert!(f.lifecycle.has_pending_work());
+    assert_eq!(
+        f.owner.project_owner(&parked).unwrap(),
+        Some(f.owner.identity())
+    );
+    drop(admitted);
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    assert!(f.owner.project_owner(&parked).unwrap().is_none());
+    f.runtime.routines().close_all().await;
+}
+
+#[tokio::test]
+async fn current_short_source_native_replaced_storage_during_pool_wait_is_not_adopted() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let admitted = admit_source(&f, None).await;
+    f.runtime
+        .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+        .await
+        .unwrap();
+    let session = admitted.prepared().lease().entry.session.as_ref().unwrap();
+    let lock = session.index().pools.lock().await;
+    let mut waiting = Box::pin(
+        f.runtime
+            .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    let storage = f.root.join(".svode");
+    let parked = f.root.with_file_name("parked-storage");
+    std::fs::rename(&storage, &parked).unwrap();
+    std::fs::create_dir(&storage).unwrap();
+    std::fs::copy(parked.join("config.json"), storage.join("config.json")).unwrap();
+    drop(lock);
+    assert!(waiting.await.is_err());
+    assert!(!storage.join("index.db").exists());
+    assert!(!storage.join("routines.db").exists());
+    assert!(!storage.join("local.json").exists());
+    assert!(f.lifecycle.has_pending_work());
+    drop(admitted);
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    f.runtime.routines().close_all().await;
+}
+
+#[tokio::test]
+async fn current_short_source_native_active_request_finishes_on_same_closing_entry() {
+    let f = Fixture::new(IDLE_CLOSE, false).await;
+    let admitted = admit_source(&f, None).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            f.runtime.sessions().close_at(&f.root)
+        )
+        .await
+        .is_err()
+    );
+    assert!(admitted.prepared().closing());
+    // This is the original admitted task, not a fresh request sneaking
+    // into a closing entry. Its real source remains owned throughout.
+    let result = f
+        .runtime
+        .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+        .await
+        .unwrap();
+    assert_eq!(result.key, IndexKey::Root(f.root.clone()));
+    assert!(f.lifecycle.has_pending_work());
+    assert!(
+        f.runtime
+            .prepare_local_mcp_request(f.claim(&f.root, None).await, f.services.clone())
+            .await
+            .is_err()
+    );
+    drop(admitted);
+    assert!(f.runtime.sessions().close_at(&f.root).await);
+    f.await_retired().await;
+    assert!(f.lifecycle.status().work.is_empty());
+    f.runtime.routines().close_all().await;
+}

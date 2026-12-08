@@ -1,3 +1,4 @@
+use super::{CurrentShortSourceGuard, check_short_source};
 use crate::git::path::{RootMode, repo_relative_from_base};
 use crate::index::IndexError;
 use crate::index::inventory::collect_reindex_inventory;
@@ -142,6 +143,37 @@ pub async fn full_reindex_for_target<E: GitDateExecutor>(
     space_dir: &Path,
     skip_top_level: &[String],
 ) -> Result<bool, IndexError> {
+    full_reindex_for_target_with_source(
+        executor,
+        pool,
+        project_dir,
+        space_dir,
+        skip_top_level,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn full_reindex_for_target_with_source<E: GitDateExecutor>(
+    executor: Option<&E>,
+    pool: &SqlitePool,
+    project_dir: &Path,
+    space_dir: &Path,
+    skip_top_level: &[String],
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<bool, IndexError> {
+    // The guarded caller derives these paths from its single owner key.
+    // Ordinary callers have no such additional request-specific scope.
+    let recheck = async || -> Result<(), IndexError> {
+        if let Some(source) = source {
+            if source.key().project() != project_dir {
+                return Err(IndexError::Index("Current short project changed".into()));
+            }
+            check_short_source(Some(source), source.key(), space_dir).await?;
+        }
+        Ok(())
+    };
+    recheck().await?;
     tracing::debug!("full reindex of space: {}", space_dir.display());
 
     // ── Phase 1: filesystem walk + parse, no locks held ──────────────────
@@ -152,6 +184,7 @@ pub async fn full_reindex_for_target<E: GitDateExecutor>(
     })
     .await
     .map_err(|error| IndexError::Index(format!("source inventory task failed: {error}")))??;
+    recheck().await?;
     let markdown_sources = inventory.markdown_sources;
     let collection_sources = inventory.collection_sources;
     let mut source_manifest = inventory.source_manifest;
@@ -167,6 +200,7 @@ pub async fn full_reindex_for_target<E: GitDateExecutor>(
         None => Default::default(),
     };
 
+    recheck().await?;
     let assets_dir = space_dir.join(".assets");
     let mut asset_files: Vec<PathBuf> = Vec::new();
     if assets_dir.is_dir() {
@@ -306,7 +340,9 @@ pub async fn full_reindex_for_target<E: GitDateExecutor>(
     knowledge_artifacts.sort_by(|left, right| left.source_path.cmp(&right.source_path));
 
     // ── Phase 2: short pure-SQL transaction ──────────────────────────────
+    recheck().await?;
     let mut tx = pool.begin().await?;
+    recheck().await?;
 
     sqlx::query("DELETE FROM pages").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM assets").execute(&mut *tx).await?;
@@ -331,7 +367,9 @@ pub async fn full_reindex_for_target<E: GitDateExecutor>(
     for asset in &assets {
         insert_asset(&mut *tx, asset).await?;
     }
+    recheck().await?;
     tx.commit().await?;
+    recheck().await?;
 
     tracing::debug!(
         "full reindex done: {} pages ({} skipped), {} assets ({} skipped)",

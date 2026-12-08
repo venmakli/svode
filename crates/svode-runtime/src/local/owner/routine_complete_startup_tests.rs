@@ -1225,3 +1225,157 @@ async fn local_mcp_work_native_registered_alias_and_distinct_nested_source_share
     assert!(!nested.join(".svode/index.db").exists());
     startup.assert_no_ordinary_open().await;
 }
+
+#[tokio::test]
+async fn current_short_source_native_registered_alias_reuses_actual_store_then_served_index() {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+    use svode_core::{
+        actors::resolver::ActorCatalogState, git::state::GitRuntime,
+        page::nonce::WriteNonceRegistry, runtime::session::SharedProjectSessionServices,
+    };
+
+    let f = Fixture::new().await;
+    let root = f.project.clone();
+    let child = root.join("child");
+    let startup = GlobalFixture::restart(f).await;
+    assert_eq!(
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no markers"))
+            .await
+            .unwrap()
+            .state,
+        StartupRecoveryState::Clean
+    );
+    let services = SharedProjectSessionServices {
+        git: Arc::new(GitRuntime::without_cli()),
+        access: Arc::new(RepositoryAccessState::new()),
+        nonces: Arc::new(WriteNonceRegistry::new()),
+        actors: Arc::new(ActorCatalogState::new()),
+        access_store: startup.host.config_dir().join("repository-access.json"),
+    };
+    let target = resolve_context(
+        Some(startup.host.config_dir()),
+        CallerPaths {
+            project_path: Some(&child),
+            caller_cwd: None,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let admit = || async {
+        let claim = startup
+            .runtime
+            .prepare_local_mcp_claim(&target)
+            .await
+            .unwrap();
+        let prepared = startup
+            .runtime
+            .prepare_local_mcp_request(claim, services.clone())
+            .await
+            .unwrap();
+        startup
+            .runtime
+            .admit_local_mcp_request(&startup.lifecycle, prepared, services.clone())
+            .await
+            .unwrap()
+    };
+    let key = IndexKey::Space {
+        project: root.clone(),
+        space_id: "child".into(),
+    };
+    let before_keys = startup
+        .runtime
+        .routines()
+        .open_keys_for_project(&root)
+        .await;
+    assert!(before_keys.contains(&key));
+    let short = admit().await;
+    assert!(!short.prepared().uses_served_index());
+    assert_eq!(
+        short.target().project_path,
+        svode_core::system_path::user_facing_path(&child)
+    );
+    let result = startup
+        .runtime
+        .prepare_admitted_local_mcp_source(&startup.lifecycle, &short)
+        .await
+        .unwrap();
+    assert_eq!(result.key, key);
+    assert_eq!(result.space_dir, child);
+    assert!(result.freshness.verified_at.is_some());
+    assert!(startup.runtime.index().project_roots().await.is_empty());
+    assert!(
+        startup
+            .runtime
+            .routines()
+            .open_keys_for_project(&child)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        startup
+            .runtime
+            .routines()
+            .open_keys_for_project(&root)
+            .await
+            .len(),
+        before_keys.len()
+    );
+    drop(short);
+    startup.runtime.sessions().close(&root).await;
+    assert!(
+        startup
+            .runtime
+            .routines()
+            .open_keys_for_project(&root)
+            .await
+            .contains(&key)
+    );
+
+    startup
+        .runtime
+        .open_claimed_project(
+            &NoEffects,
+            &root,
+            startup.owner.claim_project(&root).unwrap(),
+        )
+        .await
+        .unwrap();
+    startup.runtime.await_index_tasks().await;
+    let served = admit().await;
+    assert!(served.prepared().uses_served_index());
+    let served_pool = startup.runtime.index().existing_pool(&key).await.unwrap();
+    let served_freshness = startup
+        .runtime
+        .index()
+        .freshness(std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    let result = startup
+        .runtime
+        .prepare_admitted_local_mcp_source(&startup.lifecycle, &served)
+        .await
+        .unwrap();
+    assert_eq!(result.key, key);
+    assert_eq!(result.space_dir, child);
+    assert_eq!(result.freshness.verified_at, served_freshness.verified_at);
+    assert!(
+        startup
+            .runtime
+            .routines()
+            .open_keys_for_project(&child)
+            .await
+            .is_empty()
+    );
+    drop(served);
+    startup.runtime.sessions().close(&root).await;
+    assert!(!served_pool.is_closed());
+    startup
+        .runtime
+        .close_project(&NoEffects, &root, false)
+        .await;
+    assert!(served_pool.is_closed());
+    assert!(startup.lifecycle.status().work.is_empty());
+}

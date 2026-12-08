@@ -3,6 +3,8 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use svode_core::index::freshness::IndexUnavailable;
+use svode_core::index::{CurrentShortSourceGuard, IndexError};
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::session::SharedProjectSessionServices;
 use tokio::sync::watch;
@@ -22,6 +24,12 @@ pub enum ProtectedSessionError {
     Unavailable,
     #[error("The local MCP operation was not admitted: {0:?}")]
     Work(RuntimeError),
+    #[error(transparent)]
+    Index(#[from] IndexError),
+    #[error(transparent)]
+    IndexUnavailable(#[from] IndexUnavailable),
+    #[error(transparent)]
+    Session(#[from] SessionError),
 }
 
 pub(super) struct ProtectedEntry {
@@ -124,6 +132,148 @@ impl AdmittedLocalMcpRequest {
 
     pub(crate) fn matches_work(&self, lifecycle: &Lifecycle) -> bool {
         lifecycle.matches_local_mcp_work(&self.work, &self.request)
+    }
+}
+
+/// Result of the current admitted source observation. Its key and
+/// freshness identify what was read, not a reusable operation credential.
+pub struct LocalMcpSourceObservation {
+    pub key: IndexKey,
+    pub space_dir: PathBuf,
+    pub freshness: IndexFreshness,
+}
+
+struct AdmittedShortSource<'a> {
+    runtime: &'a ProjectRuntime,
+    lifecycle: &'a Lifecycle,
+    request: &'a AdmittedLocalMcpRequest,
+    index: &'a IndexRuntimeState,
+    key: IndexKey,
+    dir: PathBuf,
+    storage: same_file::Handle,
+}
+
+impl AdmittedShortSource<'_> {
+    fn storage_identity(dir: &Path) -> Result<same_file::Handle, IndexError> {
+        let storage = dir.join(".svode");
+        if !std::fs::symlink_metadata(&storage)?.is_dir() {
+            return Err(IndexError::Index(
+                "Current short storage is not a directory".into(),
+            ));
+        }
+        Ok(same_file::Handle::from_path(storage)?)
+    }
+
+    async fn recheck_current(&self) -> Result<(), ProtectedSessionError> {
+        self.runtime
+            .recheck_admitted_local_mcp_request(self.lifecycle, self.request)
+            .await?;
+        if self.request.prepared().claim().current_active_source()?
+            != (self.key.clone(), self.dir.clone())
+        {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        // Verify that this exact selected cache still resolves the one
+        // physical ready source of the original request, never a different
+        // child or a key supplied by the caller.
+        let key = self
+            .index
+            .key_for_project_space_id(
+                self.key.project(),
+                IndexRuntimeState::space_id_for_key(&self.key).as_deref(),
+            )
+            .await?;
+        if key != self.key
+            || !self.index.is_project_open(self.key.project()).await
+            || self.index.dir_for_key(&key).await? != self.dir
+            || Self::storage_identity(&self.dir)? != self.storage
+        {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        self.runtime
+            .recheck_admitted_local_mcp_request(self.lifecycle, self.request)
+            .await
+    }
+}
+
+impl CurrentShortSourceGuard for AdmittedShortSource<'_> {
+    fn key(&self) -> &IndexKey {
+        &self.key
+    }
+
+    fn space_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn recheck(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), IndexError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            self.recheck_current()
+                .await
+                .map_err(|error| IndexError::Index(error.to_string()))
+        })
+    }
+}
+
+impl ProjectRuntime {
+    /// Current read/index preparation of the actual admitted target. The
+    /// Work retains this same protected entry/claim while all effects
+    /// finish, including a close that is waiting on the request.
+    pub async fn prepare_admitted_local_mcp_source(
+        &self,
+        lifecycle: &Lifecycle,
+        request: &AdmittedLocalMcpRequest,
+    ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
+        self.recheck_admitted_local_mcp_request(lifecycle, request)
+            .await?;
+        let prepared = request.prepared();
+        let (key, dir) = prepared.claim().current_active_source()?;
+        // Capture storage identity before the potentially awaited short
+        // cache binding; never adopt a replacement seen only afterwards.
+        let storage = AdmittedShortSource::storage_identity(&dir)?;
+        let entry = &prepared.lease().entry;
+        let protected = entry
+            .protected
+            .as_ref()
+            .ok_or(ProtectedSessionError::Unavailable)?;
+        let index = match &entry.session {
+            Some(session) => {
+                // Binding reads the actual owner cache only; no index or
+                // operational store is opened until the narrow guard below.
+                session.open_project(prepared.owner_project()).await?;
+                self.recheck_admitted_local_mcp_request(lifecycle, request)
+                    .await?;
+                session.index()
+            }
+            None => protected
+                .served_index
+                .as_ref()
+                .ok_or(ProtectedSessionError::Unavailable)?,
+        };
+        let source = AdmittedShortSource {
+            runtime: self,
+            lifecycle,
+            request,
+            index,
+            key,
+            dir,
+            storage,
+        };
+        source.recheck_current().await?;
+        let freshness = match &entry.session {
+            Some(session) => Box::pin(session.prepare_current_short_source(&source)).await?,
+            // A served read observes current freshness of its existing
+            // index, with no short pool or competing ordinary verification.
+            None => index.freshness(std::slice::from_ref(&source.key)).await?,
+        };
+        source.recheck_current().await?;
+        Ok(LocalMcpSourceObservation {
+            key: source.key,
+            space_dir: source.dir,
+            freshness,
+        })
     }
 }
 

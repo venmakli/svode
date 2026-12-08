@@ -11,7 +11,7 @@ use super::backlinks::BacklinkIndex;
 use super::freshness::Verification;
 use super::lifecycle::IndexPools;
 use super::resolver::{ProjectSpacesCache, SpaceStatus, resolve_index_target};
-use super::{IndexError, IndexKey};
+use super::{CurrentShortSourceGuard, IndexError, IndexKey};
 
 #[derive(Clone, Default)]
 pub struct IndexRuntimeState {
@@ -223,6 +223,17 @@ impl IndexRuntimeState {
         }
         let dir = self.dir_for_key(key).await?;
         super::lifecycle::open(pools, key.clone(), dir).await
+    }
+
+    pub(crate) async fn get_or_create_current_short_source(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<SqlitePool, IndexError> {
+        source.recheck().await?;
+        let pools = self.pools.clone().lock_owned().await;
+        // The same existing pool registry serializes this open. Its
+        // initializer rechecks the borrowed source after waiting.
+        super::lifecycle::open_current_short_source(pools, source).await
     }
 
     pub async fn existing_pool(&self, key: &IndexKey) -> Option<SqlitePool> {

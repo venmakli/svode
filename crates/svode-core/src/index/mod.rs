@@ -56,34 +56,87 @@ pub enum IndexError {
     Index(String),
 }
 
+/// One admitted, exact current short-session source. The accepting host
+/// retains the actual request, Work and physical claim for this borrow.
+/// This seam is deliberately distinct from ordinary/startup store scope.
+pub trait CurrentShortSourceGuard: Send + Sync {
+    fn key(&self) -> &IndexKey;
+    fn space_dir(&self) -> &std::path::Path;
+    fn recheck(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), IndexError>> + Send + '_>>;
+}
+
+pub(crate) async fn check_short_source(
+    source: Option<&dyn CurrentShortSourceGuard>,
+    key: &IndexKey,
+    dir: &std::path::Path,
+) -> Result<(), IndexError> {
+    if let Some(source) = source {
+        if source.key() != key || source.space_dir() != dir {
+            return Err(IndexError::Index("Current short source changed".into()));
+        }
+        source.recheck().await?;
+    }
+    Ok(())
+}
+
 pub async fn open_prepared_pool(db_path: &std::path::Path) -> Result<sqlx::SqlitePool, IndexError> {
+    open_prepared_pool_for_source(db_path, None).await
+}
+
+async fn open_prepared_pool_for_source(
+    db_path: &std::path::Path,
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<sqlx::SqlitePool, IndexError> {
+    let recheck = async || -> Result<(), IndexError> {
+        if let Some(source) = source {
+            source.recheck().await?;
+        }
+        Ok(())
+    };
+    recheck().await?;
+    let checked_pool = async |pool: &sqlx::SqlitePool| -> Result<(), IndexError> {
+        if let Err(error) = recheck().await {
+            pool.close().await;
+            return Err(error);
+        }
+        Ok(())
+    };
     let (reason, found) = match db::create_pool(db_path).await {
-        Ok(pool) => match db::schema_status(&pool).await {
-            Ok(db::SchemaStatus::Current) => return Ok(pool),
-            Ok(db::SchemaStatus::Uninitialized) => {
-                if let Err(error) = db::ensure_schema(&pool).await {
+        Ok(pool) => {
+            checked_pool(&pool).await?;
+            let schema = db::schema_status(&pool).await;
+            checked_pool(&pool).await?;
+            match schema {
+                Ok(db::SchemaStatus::Current) => return Ok(pool),
+                Ok(db::SchemaStatus::Uninitialized) => {
+                    if let Err(error) = db::ensure_schema(&pool).await {
+                        db::close_pool(&pool).await;
+                        return Err(error);
+                    }
+                    checked_pool(&pool).await?;
+                    return Ok(pool);
+                }
+                Ok(db::SchemaStatus::Incompatible(found)) => {
                     db::close_pool(&pool).await;
-                    return Err(error);
+                    (db::QuarantineReason::Incompatible, found)
                 }
-                return Ok(pool);
-            }
-            Ok(db::SchemaStatus::Incompatible(found)) => {
-                db::close_pool(&pool).await;
-                (db::QuarantineReason::Incompatible, found)
-            }
-            Err(error) => {
-                db::close_pool(&pool).await;
-                if !db::is_corrupt_database_error(&error) {
-                    return Err(error);
+                Err(error) => {
+                    db::close_pool(&pool).await;
+                    if !db::is_corrupt_database_error(&error) {
+                        return Err(error);
+                    }
+                    (db::QuarantineReason::Corrupt, None)
                 }
-                (db::QuarantineReason::Corrupt, None)
             }
-        },
+        }
         Err(error) if db::is_corrupt_database_error(&error) => {
             (db::QuarantineReason::Corrupt, None)
         }
         Err(error) => return Err(error),
     };
+    recheck().await?;
     tracing::warn!(
         store = "index",
         owner = %db_path.display(),
@@ -93,11 +146,14 @@ pub async fn open_prepared_pool(db_path: &std::path::Path) -> Result<sqlx::Sqlit
         "quarantining index database family; source rebuild required"
     );
     db::quarantine_database_family(db_path, reason)?;
+    recheck().await?;
     let replacement = db::create_pool(db_path).await?;
+    checked_pool(&replacement).await?;
     if let Err(error) = db::ensure_schema(&replacement).await {
         db::close_pool(&replacement).await;
         return Err(error);
     }
+    checked_pool(&replacement).await?;
     tracing::info!(
         store = "index",
         owner = %db_path.display(),
