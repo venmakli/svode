@@ -26,6 +26,32 @@ use svode_runtime::subscriptions::SignalSubscriptions;
 use svode_runtime::watcher::{ByteSourceChanges, ByteSourceObservation, WatchHost};
 use tokio::runtime::Handle;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_runtime::{
+    project_runtime::{
+        CurrentRoutinePromptRefusal, CurrentRoutinePromptResult, CurrentRoutineTaskOutcome,
+        PreparedCurrentRoutineExecution,
+    },
+    routine_execution::boot_witness::{RoutineBootRecoveryError, RoutinePromptProducer},
+};
+
+/// Internal result of actual accepted prompt transfer to the existing host
+/// executor. The observation remains weak and is never a public credential.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "prepared task; not a published server route")
+)]
+pub(super) enum CurrentRoutineTaskStart<'a> {
+    Accepted {
+        publication: Box<RoutinePromptProducer>,
+        git_key: String,
+        completion:
+            tokio::task::JoinHandle<Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError>>,
+    },
+    Refused(Box<CurrentRoutinePromptRefusal<'a>>),
+}
+
 #[derive(Clone)]
 pub(super) struct ProjectPlacement(Arc<Installation>);
 
@@ -308,6 +334,71 @@ impl ProjectPlacement {
                 routine_id,
                 expected_fingerprint,
             )
+            .await
+    }
+
+    /// Consume the original prepared scope of this exact placement. At
+    /// actual acceptance, transfer the lifetime-free handoff to its own
+    /// executor in the same continuation, without another await or Work.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared task; not a published server route")
+    )]
+    pub(super) async fn start_current_routine_task<'a>(
+        &self,
+        handoff: Box<PreparedCurrentRoutineExecution<'a>>,
+    ) -> Result<CurrentRoutineTaskStart<'a>, RoutineBootRecoveryError> {
+        if !handoff.belongs_to_placement(
+            &self.0.projects,
+            &self.0.lifecycle,
+            self.git_service(),
+            self.actor_access(),
+            self.setup(),
+        ) {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let mut publication = None;
+        match handoff
+            .accept_prompt(|producer| {
+                publication = Some(producer);
+                Ok(())
+            })
+            .await
+        {
+            CurrentRoutinePromptResult::Accepted(accepted) => {
+                let publication = publication.expect("actual accepted prompt publication");
+                let git_key = accepted.git_key().to_owned();
+                let placement = self.clone();
+                let completion = self.executor().spawn(async move {
+                    let _placement = placement;
+                    accepted.follow_terminal().await
+                });
+                Ok(CurrentRoutineTaskStart::Accepted {
+                    publication: Box::new(publication),
+                    git_key,
+                    completion,
+                })
+            }
+            CurrentRoutinePromptResult::Refused(refusal) => {
+                Ok(CurrentRoutineTaskStart::Refused(refusal))
+            }
+        }
+    }
+
+    /// Explicit retained receipt settlement only for an exact observation
+    /// of this placement's original accepted task, not another dispatch.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared receipt retry; no published route")
+    )]
+    pub(super) async fn retry_current_routine_task_receipt(
+        &self,
+        publication: &RoutinePromptProducer,
+    ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
+        self.projects()
+            .retry_current_routine_receipt(&self.0.lifecycle, self.git_service(), publication)
             .await
     }
 

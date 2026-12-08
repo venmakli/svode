@@ -1218,3 +1218,77 @@ async fn actual_prepared_server_current_prompt_automatic_changed_active_coordina
         assert_eq!(x.f.lifecycle.status().work.len(), 1);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
+    use svode_core::git::versions::turns;
+    let x = AutomaticRoutineFixture::new(false).await;
+    let (mut listener, reply, _end, trace) = current_native_custody_fixture(&x.f, false).await;
+    let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
+        panic!("actual original automatic scope");
+    };
+    let record = handoff.record().clone();
+    let early = accept_current_fixture_peer(&mut listener).await;
+    let CurrentRoutineTaskStart::Accepted {
+        publication,
+        git_key,
+        completion,
+    } =
+        x.f.placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+    else {
+        panic!("actual automatic prompt");
+    };
+    drop(completion);
+    let late = accept_current_fixture_peer(&mut listener).await;
+    // The actual response is still gated: allow the executor to enter
+    // its waiter before requiring a live native peer check under timeout.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let matches = || {
+        late.matches_current_owned_routine_peer(
+            &publication,
+            &x.f.lifecycle,
+            x.f.listener.owner(),
+            x.f.placement.projects(),
+        )
+    };
+    assert!(
+        !early
+            .matches_current_owned_routine_peer(
+                &publication,
+                &x.f.lifecycle,
+                x.f.listener.owner(),
+                x.f.placement.projects(),
+            )
+            .await
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), matches())
+            .await
+            .unwrap()
+    );
+    assert!(turns::work_for_turn(&git_key).is_some());
+    fs::write(reply, "done").unwrap();
+    let row = await_current_task_close(&x.f, &x.pool, &record, &publication, &git_key).await;
+    assert!(!matches().await);
+    assert_current_task_scope_fence(&x.f, &row, publication.work_id());
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count(),
+        1
+    );
+    assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
+    assert!(
+        x.f.placement
+            .retry_current_routine_task_receipt(&publication)
+            .await
+            .is_err()
+    );
+    x.f.placement.agents().shutdown().await;
+}

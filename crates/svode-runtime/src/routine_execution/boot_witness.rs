@@ -1889,6 +1889,31 @@ impl StartedLocalRoutineExecution {
         Ok(Some(result))
     }
 
+    /// After this execution's actual ordinary receipt has been durably
+    /// settled, end only its original scoped connection. Closing a
+    /// connection is not proof of process cessation; the existing release
+    /// owner must independently observe that native scope's proof.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn close_confirmed_terminal_connection(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        let record = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        self.require_link(&record, &self.catalog_session_id()?)?;
+        if !matches!(self.turn, LocalRoutineTurn::Consumed) || record.terminal_status.is_none() {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        self.agents
+            .close_connection(self.connection.connection())
+            .await?;
+        Ok(())
+    }
+
     /// Only the actual current retained process witness may release an
     /// already terminal scope. Root exit, EOF or lease/connection closure
     /// alone is not positive cessation evidence.

@@ -4072,3 +4072,594 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
     .await
     .unwrap();
 }
+
+// Observe the original session close separately from the native scope
+// evidence. Polling here is only test readback of a detached executor.
+async fn await_current_task_close(
+    f: &RecoveryClaimFixture,
+    pool: &sqlx::SqlitePool,
+    record: &svode_core::routines::model::RoutineRunRecord,
+    publication: &svode_runtime::routine_execution::boot_witness::RoutinePromptProducer,
+    key: &str,
+) -> svode_core::routines::model::RoutineRunRecord {
+    use svode_agents::activity::ConnectionState;
+    use svode_core::{
+        git::versions::turns,
+        routines::{model::RoutineRunTerminalStatus, operational::read_run_by_id},
+    };
+    let runtime = f.placement.agents().runtime();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = read_run_by_id(pool, &record.routine_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.terminal_status.is_some()
+                && runtime
+                    .watch(publication.session())
+                    .unwrap()
+                    .snapshot
+                    .connection
+                    == ConnectionState::Closed
+                && turns::work_for_turn(key).is_none()
+                && !turns::holds(&f.project)
+            {
+                // The exact duplicate-refusal lookup also synchronizes
+                // with the custody lock if native release is still running.
+                assert!(
+                    f.placement
+                        .retry_current_routine_task_receipt(publication)
+                        .await
+                        .is_err()
+                );
+                let row = read_run_by_id(pool, &record.routine_run_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.terminal_status, Some(RoutineRunTerminalStatus::Done));
+                assert!(row.first_prompt_at.is_some());
+                assert_eq!(row.admission, record.admission);
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn assert_current_task_scope_fence(
+    f: &RecoveryClaimFixture,
+    record: &svode_core::routines::model::RoutineRunRecord,
+    work_id: u64,
+) {
+    let marks = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    // Both Unix process owners deliberately leave cessation unconfirmed
+    // (root/group or exact systemd stop cannot rule out migrated children).
+    assert!(record.has_unreleased_execution_scope());
+    assert_eq!(f.lifecycle.status().work[0].id, work_id);
+    assert_eq!(marks.len(), 1);
+    assert!(
+        !f.lifecycle
+            .stop_for_update(Some(&f.lifecycle.status().confirmation))
+    );
+    assert!(record.scope_cessation_at.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_current_task_manual_detached_caller_and_join_handle() {
+    use svode_core::git::versions::turns;
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    let (mut listener, reply, _end, trace) = current_native_custody_fixture(&f, false).await;
+    open_clean_current_fixture(&f).await;
+    // A separate ordinary connection is held in the exact same runtime.
+    // Closing the original Routine must not shut this one down.
+    let runtime = f.placement.agents().runtime();
+    let unrelated = runtime
+        .acquire(svode_agents::AcpLaunch {
+            agent: "unrelated-fixture".into(),
+            program,
+            args: vec![],
+            environment: None,
+            env: Default::default(),
+            cwd: f.project.clone(),
+            acp_id_is_native: true,
+            lists_catalog: false,
+            read_only_open: false,
+            reads_during_external_turn: false,
+            writer_refusal: None,
+            session_per_connection: false,
+            keeps_loaded_sessions: false,
+            draft_session: Default::default(),
+        })
+        .await
+        .unwrap();
+    let (record, early, publication, key) = {
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("actual original scope");
+        };
+        let record = handoff.record().clone();
+        let early = accept_current_fixture_peer(&mut listener).await;
+        let CurrentRoutineTaskStart::Accepted {
+            publication,
+            git_key,
+            completion,
+        } = f
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("actual original prompt");
+        };
+        drop(completion);
+        (record, early, publication, git_key)
+        // No caller or JoinHandle owns the Work now.
+    };
+    let late = accept_current_fixture_peer(&mut listener).await;
+    // The actual response is still gated: allow the executor to enter
+    // its waiter before requiring a live native peer check under timeout.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let matches = || {
+        late.matches_current_owned_routine_peer(
+            &publication,
+            &f.lifecycle,
+            f.listener.owner(),
+            f.placement.projects(),
+        )
+    };
+    assert!(
+        !early
+            .matches_current_owned_routine_peer(
+                &publication,
+                &f.lifecycle,
+                f.listener.owner(),
+                f.placement.projects()
+            )
+            .await
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), matches())
+            .await
+            .unwrap()
+    );
+    assert!(turns::work_for_turn(&key).is_some());
+    assert!(matches!(
+        f.placement.retry_current_routine_task_receipt(&publication).await,
+        Err(svode_runtime::routine_execution::boot_witness::RoutineBootRecoveryError::TurnUnavailable)
+    ));
+    assert!(
+        matches().await,
+        "retry cannot revoke or acquire the live prompt"
+    );
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    fs::write(reply, "done").unwrap();
+    let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
+    assert!(!matches().await);
+    assert!(unrelated.is_open());
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count(),
+        1
+    );
+    assert!(
+        f.placement
+            .retry_current_routine_task_receipt(&publication)
+            .await
+            .is_err()
+    );
+    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_current_task_retained_receipt_only_after_work_drop() {
+    use svode_agents::activity::ConnectionState;
+    use svode_core::{
+        git::versions::turns,
+        routines::operational::{RoutineRunChangeResult, read_run_by_id},
+    };
+    use svode_runtime::{
+        project_runtime::PreparedCurrentManualDispatch,
+        routine_execution::boot_witness::RoutineBootRecoveryError,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, _, routine_id) = seed_current_fixture(&f).await;
+    let (mut listener, reply, _end, trace) = current_native_custody_fixture(&f, false).await;
+    open_clean_current_fixture(&f).await;
+    let (record, publication, key, completion, liveness) = {
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("actual original scope");
+        };
+        let record = handoff.record().clone();
+        let liveness = handoff.custody_liveness_for_test();
+        let _early = accept_current_fixture_peer(&mut listener).await;
+        let CurrentRoutineTaskStart::Accepted {
+            publication,
+            git_key,
+            completion,
+        } = f
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("actual original prompt");
+        };
+        (record, publication, git_key, completion, liveness)
+    };
+    let late = accept_current_fixture_peer(&mut listener).await;
+    let matches = || {
+        late.matches_current_owned_routine_peer(
+            &publication,
+            &f.lifecycle,
+            f.listener.owner(),
+            f.placement.projects(),
+        )
+    };
+    assert!(matches().await);
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let before = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fixture_task_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture task failure'); END").execute(&pool).await.unwrap();
+    fs::write(reply, "done").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), completion)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    // The task and its original WorkLease have returned. Their exact
+    // holder is still in the retention fence, but no longer actionable.
+    assert!(liveness());
+    assert_eq!(f.lifecycle.status().work[0].id, publication.work_id());
+    assert!(!matches().await);
+    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(before.clone())
+    );
+    assert!(turns::work_for_turn(&key).is_some());
+    assert_ne!(
+        f.placement
+            .agents()
+            .runtime()
+            .watch(publication.session())
+            .unwrap()
+            .snapshot
+            .connection,
+        ConnectionState::Closed
+    );
+
+    let foreign = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, foreign_program, foreign_routine_id) = seed_current_fixture(&foreign).await;
+    fs::write(foreign_program.with_extension("hold-prompt"), "").unwrap();
+    open_clean_current_fixture(&foreign).await;
+    let (foreign_publication, foreign_key, foreign_completion) = {
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&foreign).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) = actual_manual_dispatch(
+            &foreign,
+            &caller,
+            manual_operation(&foreign),
+            &foreign_routine_id,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("foreign original scope");
+        };
+        let CurrentRoutineTaskStart::Accepted {
+            publication,
+            git_key,
+            completion,
+        } = foreign
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("foreign original prompt");
+        };
+        (publication, git_key, completion)
+    };
+    // A different protected generation may have the same Work number.
+    // Runtime and Git owner substitution also cannot settle our receipt.
+    assert_eq!(foreign_publication.work_id(), publication.work_id());
+    assert!(matches!(
+        f.placement
+            .retry_current_routine_task_receipt(&foreign_publication)
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    assert!(matches!(
+        foreign
+            .placement
+            .retry_current_routine_task_receipt(&publication)
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    assert!(matches!(
+        f.placement
+            .projects()
+            .retry_current_routine_receipt(
+                &foreign.lifecycle,
+                f.placement.git_service(),
+                &publication
+            )
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    assert!(matches!(
+        f.placement
+            .projects()
+            .retry_current_routine_receipt(
+                &f.lifecycle,
+                foreign.placement.git_service(),
+                &publication
+            )
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    fs::remove_file(foreign_program.with_extension("hold-prompt")).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(15), foreign_completion)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .ordinary,
+        Some(RoutineRunChangeResult::Applied)
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while turns::work_for_turn(&foreign_key).is_some() || turns::holds(&foreign.project) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    sqlx::query("DROP TRIGGER fixture_task_failure")
+        .execute(&pool)
+        .await
+        .unwrap();
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(
+        f.placement
+            .retry_current_routine_task_receipt(&publication)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(before)
+    );
+    assert!(turns::work_for_turn(&key).is_some());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+    let outcome = f
+        .placement
+        .retry_current_routine_task_receipt(&publication)
+        .await
+        .unwrap();
+    assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
+    assert!(matches!(
+        outcome.cessation,
+        Some(Ok(RoutineRunChangeResult::InvalidTransition))
+    ));
+    let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
+    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert!(!matches().await);
+    assert!(
+        f.placement
+            .retry_current_routine_task_receipt(&publication)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(row)
+    );
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count(),
+        1
+    );
+    f.placement.agents().shutdown().await;
+    foreign.placement.agents().shutdown().await;
+    drop(f);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while liveness() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("receipt holder must not form a strong placement cycle");
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_task_transport_loss_has_no_synthetic_receipt() {
+    use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    fs::write(program.with_extension("terminal-mode"), "lost").unwrap();
+    fs::write(program.with_extension("hold-prompt"), "").unwrap();
+    open_clean_current_fixture(&f).await;
+    let (record, publication, key, completion, prompt) = {
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("actual original scope");
+        };
+        let record = handoff.record().clone();
+        let prompt = handoff.prompt().to_owned();
+        let CurrentRoutineTaskStart::Accepted {
+            publication,
+            git_key,
+            completion,
+        } = f
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("actual original prompt");
+        };
+        (record, publication, git_key, completion, prompt)
+    };
+    await_current_fixture_prompt(&program, &prompt).await;
+    fs::remove_file(program.with_extension("hold-prompt")).unwrap();
+    if let Ok(outcome) = tokio::time::timeout(Duration::from_secs(15), completion)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        assert!(outcome.ordinary.is_none());
+        assert!(outcome.cessation.is_none());
+    }
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.terminal_status.is_none());
+    assert!(row.first_prompt_at.is_none());
+    assert!(row.has_unreleased_execution_scope());
+    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert!(turns::work_for_turn(&key).is_some());
+    assert!(
+        f.placement
+            .retry_current_routine_task_receipt(&publication)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
+        Some(row)
+    );
+    assert_eq!(
+        fs::read_to_string(program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    // Cleanup the deliberately unresolved Git fixture, not a new outcome.
+    f.placement.git_service().end_turn_later_holding(key, None);
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send() {
+    use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_runtime::{
+        project_runtime::PreparedCurrentManualDispatch,
+        routine_execution::boot_witness::RoutineBootRecoveryError,
+    };
+    for wrong_placement in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (_, program, routine_id) = seed_current_fixture(&f).await;
+        open_clean_current_fixture(&f).await;
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("actual original scope");
+        };
+        let record = handoff.record().clone();
+        if wrong_placement {
+            let foreign = RecoveryClaimFixture::new_with_anchor(true).await;
+            assert!(matches!(
+                foreign.placement.start_current_routine_task(handoff).await,
+                Err(RoutineBootRecoveryError::WrongScope)
+            ));
+            assert!(foreign.lifecycle.status().work.is_empty());
+        } else {
+            f.placement.setup().set_default_agent(None).unwrap();
+            let CurrentRoutineTaskStart::Refused(refusal) = f
+                .placement
+                .start_current_routine_task(handoff)
+                .await
+                .unwrap()
+            else {
+                panic!("changed actual selection must not spawn task");
+            };
+            assert_eq!(refusal.record().routine_run_id, record.routine_run_id);
+        }
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let row = read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.first_prompt_at.is_none());
+        assert!(row.has_unreleased_execution_scope());
+        assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+        assert!(!program.with_extension("prompted").exists());
+        assert!(!turns::holds(&f.project));
+        f.placement.agents().shutdown().await;
+    }
+}

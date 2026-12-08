@@ -390,16 +390,88 @@ pub enum CurrentRoutinePromptResult<'a> {
 
 /// One original scoped execution and its original Git settlement state. The
 /// protected Work retains this allocation only at successful prompt
-/// publication. It owns no Lifecycle, ProjectRuntime, GitService or WorkLease
-/// back-reference; the actual accepted handoff owns those placement handles.
+/// publication. It has no strong Lifecycle, ProjectRuntime, GitService or
+/// WorkLease back-reference; the accepted handoff owns the placement handles.
+/// The weak GitService identity is only for exact retained receipt settlement.
 pub(crate) struct CurrentRoutineExecutionCustody {
     pub(crate) execution: StartedLocalRoutineExecution,
     git_key: Option<Arc<str>>,
+    git_owner: Weak<GitService>,
     version_work: Option<VersionWork>,
     git_close_scheduled: bool,
 }
 
+/// A prepared task's ordinary receipt result is independent of its later
+/// scoped connection close and native cessation determination. A verified
+/// ordinary result must not become an error if that separate fence remains.
+#[derive(Debug)]
+pub struct CurrentRoutineTaskOutcome {
+    pub ordinary: Option<RoutineRunChangeResult>,
+    pub cessation: Option<Result<RoutineRunChangeResult, RoutineBootRecoveryError>>,
+}
+
 impl CurrentRoutineExecutionCustody {
+    async fn settle_received(
+        &mut self,
+        gate: &StartupGate,
+        claim: &ProjectLease,
+        runtime: &ProjectRuntime,
+        git: &GitService,
+    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
+        let observe =
+            self.execution
+                .settle_received_terminal(&gate.host, &gate.owner, claim, runtime);
+        let result =
+            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
+        self.close_git_for_terminal(result.as_ref(), git, claim);
+        Ok(result)
+    }
+
+    /// Scope release follows only an ordinary receipt's confirmed write and
+    /// its exact Git once-close. A close or release error cannot revise the
+    /// ordinary result or imply that the native scope ceased.
+    async fn finish_task(
+        &self,
+        ordinary: Option<RoutineRunChangeResult>,
+        gate: &StartupGate,
+        claim: &ProjectLease,
+        runtime: &ProjectRuntime,
+    ) -> CurrentRoutineTaskOutcome {
+        let cessation = if matches!(
+            ordinary,
+            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
+        ) && self.git_close_scheduled
+        {
+            let closed = self
+                .execution
+                .close_confirmed_terminal_connection(&gate.host, &gate.owner, claim, runtime)
+                .await;
+            // An already closed connection may no longer be in the
+            // runtime table. Only the independently verified retained
+            // witness can prove native cessation, whatever close returns.
+            let released = self
+                .execution
+                .release_after_process_cessation(&gate.host, &gate.owner, claim, runtime)
+                .await;
+            Some(
+                if matches!(
+                    released,
+                    Ok(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
+                ) {
+                    released
+                } else {
+                    closed.and(released)
+                },
+            )
+        } else {
+            None
+        };
+        CurrentRoutineTaskOutcome {
+            ordinary,
+            cessation,
+        }
+    }
+
     fn close_git_for_terminal(
         &mut self,
         result: Option<&RoutineRunChangeResult>,
@@ -515,22 +587,30 @@ impl AcceptedCurrentRoutineExecution {
                 Err(RoutineBootRecoveryError::TurnUnavailable) => {
                     // Under this same lock no Accepted state can appear
                     // between the missing-wait check and a receipt-only retry.
-                    let version_work = custody.version_work.clone();
-                    let observe = custody.execution.settle_received_terminal(
-                        &gate.host,
-                        &gate.owner,
-                        &self.claim,
-                        &self.runtime,
-                    );
-                    let result = crate::identity::scope_version_work(version_work, observe).await?;
-                    custody.close_git_for_terminal(result.as_ref(), &self.git, &self.claim);
-                    return Ok(result);
+                    return custody
+                        .settle_received(gate, &self.claim, &self.runtime, &self.git)
+                        .await;
                 }
                 Err(error) => return Err(error),
             }
         };
         let observation = wait.observe().await;
         self.complete_terminal_wait(observation).await
+    }
+
+    /// Consume the lifetime-free original accepted handoff in the actual
+    /// placement's task. The sole WorkLease moves with it. Waiting for the
+    /// one-shot observation happens outside custody, and losing the task
+    /// cannot fabricate an ordinary outcome or release its fence.
+    pub async fn follow_terminal(
+        mut self: Box<Self>,
+    ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
+        let observation = self.begin_terminal_wait().await?.observe().await;
+        let ordinary = self.complete_terminal_wait(observation).await?;
+        let custody = self.custody.lock().await;
+        Ok(custody
+            .finish_task(ordinary, self.gate(), &self.claim, &self.runtime)
+            .await)
     }
 
     /// Separately recheck the exact process scope and marked durable
@@ -590,6 +670,23 @@ impl CurrentRoutinePromptRefusal<'_> {
 }
 
 impl<'a> PreparedCurrentRoutineExecution<'a> {
+    /// A host task may consume only a prepared handoff of its own actual
+    /// placement, not a similar source or another installation's handles.
+    pub fn belongs_to_placement(
+        &self,
+        runtime: &Arc<ProjectRuntime>,
+        lifecycle: &Lifecycle,
+        git: &Arc<GitService>,
+        access: &RepositoryAccessState,
+        setup: &AgentSetupHost,
+    ) -> bool {
+        Arc::ptr_eq(self.host.runtime, runtime)
+            && self.host.lifecycle.same_owner(lifecycle)
+            && Arc::ptr_eq(self.host.git, git)
+            && std::ptr::eq(self.host.access, access)
+            && std::ptr::eq(self.host.setup, setup)
+    }
+
     pub fn record(&self) -> &RoutineRunRecord {
         &self.record
     }
@@ -1299,6 +1396,7 @@ impl CurrentAcpSelection {
                     custody: Arc::new(tokio::sync::Mutex::new(CurrentRoutineExecutionCustody {
                         execution,
                         git_key: None,
+                        git_owner: Arc::downgrade(host.git),
                         version_work: None,
                         git_close_scheduled: false,
                     })),
@@ -1445,6 +1543,35 @@ impl StartupGate {
 }
 
 impl ProjectRuntime {
+    /// Explicit receipt-only retry for an original publication already
+    /// observed at acceptance. The retained Work may now be nonactionable;
+    /// neither its publication nor its custody grants any new admission.
+    /// Match under State and release it before locking the original holder.
+    pub async fn retry_current_routine_receipt(
+        &self,
+        lifecycle: &Lifecycle,
+        git: &Arc<GitService>,
+        publication: &RoutinePromptProducer,
+    ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        let (custody, claim) = lifecycle
+            .retained_routine_custody(publication)
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        let mut custody = custody.lock().await;
+        if !custody.git_owner.ptr_eq(&Arc::downgrade(git)) {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        // Never begin a waiter or invoke the prompt owner from this path.
+        // Only the original Received state is eligible; the receipt owner
+        // rechecks the exact current physical source, row, claim and store.
+        let ordinary = custody.settle_received(gate, &claim, self, git).await?;
+        Ok(custody.finish_task(ordinary, gate, &claim, self).await)
+    }
+
     /// Inspect an actual protected placement's existing source without
     /// opening a Project/index/store, accepting Work or acquiring a claim.
     /// Current dispatch will later have to bind its original Work and

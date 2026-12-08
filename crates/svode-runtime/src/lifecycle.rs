@@ -496,6 +496,11 @@ struct Inner {
 }
 
 impl Lifecycle {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn new(instance_id: Uuid, guarantees: Guarantees) -> Self {
         Self(Arc::new(Inner {
             instance_id,
@@ -963,9 +968,34 @@ impl Lifecycle {
         ProjectLease,
     )> {
         let state = self.0.state.lock().ok()?;
-        let id = publication.work_id();
-        state.agent_work(id)?;
-        let entry = state.work.get(&id)?;
+        state.agent_work(publication.work_id())?;
+        Self::match_routine_custody(&state, publication)
+    }
+
+    /// Receipt settlement alone may find the original protected entry after
+    /// its task and WorkLease are gone. This is not a live producer lookup
+    /// and never reactivates the Work or supplies new dispatch authority.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn retained_routine_custody(
+        &self,
+        publication: &RoutinePromptProducer,
+    ) -> Option<(
+        Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+        ProjectLease,
+    )> {
+        let state = self.0.state.lock().ok()?;
+        Self::match_routine_custody(&state, publication)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn match_routine_custody(
+        state: &State,
+        publication: &RoutinePromptProducer,
+    ) -> Option<(
+        Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
+        ProjectLease,
+    )> {
+        let entry = state.work.get(&publication.work_id())?;
         let protection = entry.protection.as_ref()?;
         if !entry.routine_prompt.as_ref()?.same_publication(publication)
             || !publication.matches_generation(&RoutineProducerGeneration(Arc::downgrade(

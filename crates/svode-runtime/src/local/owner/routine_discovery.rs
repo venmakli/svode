@@ -141,6 +141,11 @@ impl HeldRoutineDiscovery<'_> {
     }
 }
 
+// A single borrow lifetime for the existing transaction recheck. Rust
+// cannot generalize the separate reference/object lifetimes of a bare
+// &dyn Fn in a Send lending async closure; no effect or ownership lives here.
+struct MarkedStoreRecheck<'a>(&'a (dyn Fn() -> Result<(), RoutineStoreError> + Sync + 'a));
+
 /// Only a current startup inventory's original anchor and local boot
 /// observation can open the historical counterpart of the marked store.
 struct PriorRecoveryBoot<'a> {
@@ -1158,6 +1163,7 @@ impl LocalOwner {
             protection,
             current_work,
             async |verified, evidence, check| {
+                let check = check.0;
                 let (result, no_effect) = verified
                     .admit_marked_routine(
                         binding.intent_id,
@@ -1312,6 +1318,7 @@ impl LocalOwner {
             protection,
             current_work,
             async |verified, evidence, check| {
+                let check = check.0;
                 let current = async || {
                     check()?;
                     if !repository
@@ -1401,6 +1408,7 @@ impl LocalOwner {
             marker,
             current_work,
             async |verified, _markers, check| {
+                let check = check.0;
                 let current = async || {
                     check()?;
                     if !repository
@@ -1513,7 +1521,7 @@ impl LocalOwner {
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
             &MarkedAdmissionClearance<'_>,
-            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+            MarkedStoreRecheck<'_>,
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
@@ -1527,6 +1535,7 @@ impl LocalOwner {
             marker,
             current_work,
             async |verified, markers, check| {
+                let check = check.0;
                 let observe = || {
                     protection
                         .observe_other_routine_protections(
@@ -1567,7 +1576,7 @@ impl LocalOwner {
                         ))
                     }
                 };
-                let result = operation(verified, &evidence, &recheck).await?;
+                let result = operation(verified, &evidence, MarkedStoreRecheck(&recheck)).await?;
                 recheck()?;
                 Ok(result)
             },
@@ -1588,7 +1597,7 @@ impl LocalOwner {
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
             &[RoutineDiscoveryMarker],
-            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+            MarkedStoreRecheck<'_>,
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
         self.with_verified_marked_store(host, lease, runtime, marker, None, current_work, operation)
@@ -1608,7 +1617,7 @@ impl LocalOwner {
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
             &[RoutineDiscoveryMarker],
-            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+            MarkedStoreRecheck<'_>,
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
         self.with_verified_marked_store_then(
@@ -1638,7 +1647,7 @@ impl LocalOwner {
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
             &[RoutineDiscoveryMarker],
-            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+            MarkedStoreRecheck<'_>,
         ) -> Result<(T, bool), RoutineDiscoveryError>,
         after_clear: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
@@ -1771,7 +1780,8 @@ impl LocalOwner {
                 )
             })
         };
-        let (result, clear) = operation(&verified, &inventory.markers, &check).await?;
+        let (result, clear) =
+            operation(&verified, &inventory.markers, MarkedStoreRecheck(&check)).await?;
         recheck()?;
         recheck_prior_owner()?;
         self.recheck_verified_discovery_namespace(
@@ -1838,6 +1848,7 @@ impl LocalOwner {
             marker,
             current_work,
             async |verified, _markers, check| {
+                let check = check.0;
                 let result = verified
                     .record_marked_scoped_no_send(
                         &marker.0.binding.discovery_identity(),
@@ -1875,6 +1886,7 @@ impl LocalOwner {
             marker,
             current_work,
             async |verified, _markers, check| {
+                let check = check.0;
                 let result = verified
                     .record_marked_protocol_outcome(
                         &marker.0.binding.discovery_identity(),
@@ -1906,7 +1918,7 @@ impl LocalOwner {
         observed_at: chrono::DateTime<chrono::Utc>,
         witness: &svode_core::process::execution_scope::ExecutionScopeWitness,
         proof: &svode_core::process::execution_scope::ConfirmedExecutionCessation,
-        current_work: impl Fn() -> bool + Sync,
+        current_work: impl Fn() -> bool + Sync + Send,
         release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         if !witness.is_same_generation(proof) {
@@ -1920,18 +1932,7 @@ impl LocalOwner {
             before,
             observed_at,
             current_work,
-            async |verified, check| {
-                Ok(verified
-                    .release_marked_acp_scope_after_process_cessation(
-                        &marker.0.binding.discovery_identity(),
-                        before,
-                        observed_at,
-                        witness,
-                        proof,
-                        check,
-                    )
-                    .await?)
-            },
+            Some((witness, proof)),
             release_work,
         )
         .await
@@ -1950,12 +1951,11 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
         before: &RoutineRunRecord,
         observed_at: chrono::DateTime<chrono::Utc>,
-        current_work: impl Fn() -> bool + Sync,
-        write_release: impl AsyncFnOnce(
-            &VerifiedDiscoveryStore<'_>,
-            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
-        )
-            -> Result<RoutineRunChangeResult, RoutineDiscoveryError>,
+        current_work: impl Fn() -> bool + Sync + Send,
+        native_release: Option<(
+            &svode_core::process::execution_scope::ExecutionScopeWitness,
+            &svode_core::process::execution_scope::ConfirmedExecutionCessation,
+        )>,
         release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         let binding = &marker.0.binding;
@@ -1979,44 +1979,72 @@ impl LocalOwner {
         if before.terminal_status.is_none() {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         }
-        let (result, cleared) = self
-            .with_verified_marked_store_then(
-                host,
-                lease,
-                runtime,
-                marker,
-                None,
-                current_work,
-                async |verified, _markers, check| {
-                    let result = write_release(verified, check).await?;
-                    let released = match result {
-                        RoutineRunChangeResult::Applied => {
-                            Some(observed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-                        }
-                        RoutineRunChangeResult::Settled => before.scope_cessation_at.clone(),
-                        _ => return Ok((result, false)),
-                    };
-                    let expected = RoutineRunRecord {
-                        scope_cessation_at: released,
-                        ..before.clone()
-                    };
-                    if expected.scope_cessation_at.is_none()
-                        || expected.has_unreleased_execution_scope()
-                        || !verified
-                            .read_exact_matching_settlement(
+        // Keep the terminal task's existing owner future Send: take the
+        // exact native proof rather than a nested lending async callback.
+        let settlement: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(RoutineRunChangeResult, bool), RoutineDiscoveryError>,
+                    > + Send
+                    + '_,
+            >,
+        > = Box::pin(self.with_verified_marked_store_then(
+            host,
+            lease,
+            runtime,
+            marker,
+            None,
+            current_work,
+            async |verified, _markers, check| {
+                let check = check.0;
+                let result = match native_release {
+                    Some((witness, proof)) => {
+                        verified
+                            .release_marked_acp_scope_after_process_cessation(
                                 &binding.discovery_identity(),
-                                &expected,
+                                before,
+                                observed_at,
+                                witness,
+                                proof,
+                                check,
                             )
                             .await?
-                    {
-                        return Err(RoutineDiscoveryError::Unverified);
                     }
-                    check()?;
-                    Ok((result, true))
-                },
-                release_work,
-            )
-            .await?;
+                    // Existing isolated post-verified fixture: read
+                    // the exact already-released row, never write it.
+                    #[cfg(any(test, feature = "test-support"))]
+                    None => {
+                        check()?;
+                        RoutineRunChangeResult::Settled
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    None => return Err(RoutineDiscoveryError::Unverified),
+                };
+                let released = match result {
+                    RoutineRunChangeResult::Applied => {
+                        Some(observed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    }
+                    RoutineRunChangeResult::Settled => before.scope_cessation_at.clone(),
+                    _ => return Ok((result, false)),
+                };
+                let expected = RoutineRunRecord {
+                    scope_cessation_at: released,
+                    ..before.clone()
+                };
+                if expected.scope_cessation_at.is_none()
+                    || expected.has_unreleased_execution_scope()
+                    || !verified
+                        .read_exact_matching_settlement(&binding.discovery_identity(), &expected)
+                        .await?
+                {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                check()?;
+                Ok((result, true))
+            },
+            release_work,
+        ));
+        let (result, cleared) = settlement.await?;
         if matches!(
             result,
             RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
@@ -2038,7 +2066,7 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
         released: &RoutineRunRecord,
-        current_work: impl Fn() -> bool + Sync,
+        current_work: impl Fn() -> bool + Sync + Send,
         release_work: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         self.settle_live_marked_scope_then(
@@ -2049,10 +2077,7 @@ impl LocalOwner {
             released,
             chrono::Utc::now(),
             current_work,
-            async |_verified, check| {
-                check()?;
-                Ok(RoutineRunChangeResult::Settled)
-            },
+            None,
             release_work,
         )
         .await
@@ -2141,6 +2166,7 @@ impl LocalOwner {
                 }),
                 current_startup,
                 async |verified, _markers, check| {
+                    let check = check.0;
                     let result = verified
                         .recover_marked_acp_after_boot(
                             &exact,
@@ -2228,6 +2254,7 @@ impl LocalOwner {
                 }),
                 current_startup,
                 async |verified, _markers, check| {
+                    let check = check.0;
                     let result = verified
                         .recover_marked_property_after_boot(
                             &exact,
@@ -2292,6 +2319,7 @@ impl LocalOwner {
                 marker,
                 current_work,
                 async |verified, _markers, check| {
+                    let check = check.0;
                     Ok((
                         verified
                             .permit_marked_property_action(
@@ -2333,6 +2361,7 @@ impl LocalOwner {
                 marker,
                 current_work,
                 async |verified, _markers, check| {
+                    let check = check.0;
                     let result = match settlement {
                         MarkedPropertySettlement::BeforeAction { action, detail } => {
                             verified
