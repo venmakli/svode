@@ -22,6 +22,7 @@ const IDENTIFIER: &str = "svode-prehost";
 const RESTART: &str = "SVODE_INSTALL_RESTART";
 const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
 const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
+const INVALID: &str = "INSTALL_UPDATE_INVALID";
 const CONTENDED: &str = "INSTALL_UPDATE_IN_PROGRESS";
 
 struct Fixture {
@@ -141,8 +142,12 @@ impl Fixture {
             &["status"],
         ] {
             let output = run(self.command().args(args)).await;
-            assert_refusal(&output, expected);
-            assert_eq!(self.snapshot(), before, "{args:?}");
+            assert_refusal(&output, expected, args);
+            assert_eq!(
+                self.snapshot(),
+                before,
+                "{args:?}: expected {expected} without effects"
+            );
         }
     }
 
@@ -181,12 +186,14 @@ async fn run(command: &mut Command) -> Output {
         .unwrap()
 }
 
-fn assert_refusal(output: &Output, expected: &str) {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
+fn assert_refusal(output: &Output, expected: &str, route: &[&str]) {
+    let context = || format!("{route:?}: expected {expected}: {output:?}");
+    assert_eq!(output.status.code(), Some(1), "{}", context());
+    assert!(output.stdout.is_empty(), "{}", context());
     assert!(
         String::from_utf8_lossy(&output.stderr).starts_with(&format!("svode-server: {expected}:")),
-        "{output:?}"
+        "{}",
+        context()
     );
 }
 
@@ -199,13 +206,39 @@ async fn direct_prehost_refuses_pending_without_config_installation_or_project_e
     fixture.parse_only().await;
     assert!(!fixture.config.exists());
 
-    // Neither an invalid completed journal nor missing journal with
-    // retained migration evidence authorizes ordinary recovery.
+    // A real retiring journal renamed into the completed slot has no
+    // final proof. The slot also applies stricter file metadata validation:
+    // macOS temp files can inherit a group other than the effective group.
+    // Observe the shared classifier's exact refusal, not an OS guess.
     let journal = fixture.layout.root().join("pending-install.json");
     let completed = fixture.layout.root().join(".legacy-completed.json");
     fs::rename(&journal, &completed).unwrap();
-    fixture.all_routes_refused("INSTALL_UPDATE_INVALID").await;
+    let before = fixture.snapshot();
+    let refusal = fixture.layout.guard_ordinary_pending().unwrap_err();
+    let metadata = fs::metadata(&completed).unwrap();
+    // SAFETY: getegid reads no caller memory.
+    let group_matches = metadata.gid() == unsafe { libc::getegid() };
+    eprintln!(
+        "Renamed retiring receipt: {}, mode {:o}, effective group matches: {group_matches}",
+        refusal.code,
+        metadata.mode() & 0o7777,
+    );
+    assert!(
+        matches!(refusal.code, INVALID | UNKNOWN),
+        "Unexpected completed slot classification: {refusal}"
+    );
+    assert_eq!(fixture.snapshot(), before);
+    fixture.all_routes_refused(refusal.code).await;
+    fs::remove_file(&completed).unwrap();
+
+    // A malformed raw record must deterministically be invalid on both
+    // platforms; unlike the real journal, it cannot reach proof checks.
+    fs::write(&completed, b"{malformed").unwrap();
+    fs::set_permissions(&completed, Permissions::from_mode(0o600)).unwrap();
+    fixture.all_routes_refused(INVALID).await;
     fs::remove_file(completed).unwrap();
+
+    // Losing the journal while retirement evidence survives still refuses.
     device::create_config_dir(&fixture.layout.root().join(".legacy-retired")).unwrap();
     fixture.all_routes_refused(UNKNOWN).await;
     assert!(!fixture.config.exists());
@@ -257,7 +290,15 @@ async fn direct_prehost_refusal_precedes_inherited_restart_and_rollback() {
             Ok(())
         });
     }
-    assert_refusal(&run(&mut command).await, PENDING);
+    assert_refusal(
+        &run(&mut command).await,
+        PENDING,
+        &[
+            "--project",
+            fixture.project.to_str().unwrap(),
+            "(inherited root handoff)",
+        ],
+    );
     assert_eq!(fixture.snapshot(), before);
     assert!(!fixture.config.exists());
     assert_refusal(
@@ -267,6 +308,7 @@ async fn direct_prehost_refusal_precedes_inherited_restart_and_rollback() {
             .env(RESTART, "invalid"))
         .await,
         PENDING,
+        &["--serve-on-demand", "(invalid handoff)"],
     );
     assert_eq!(fixture.snapshot(), before);
 
