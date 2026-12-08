@@ -1,6 +1,11 @@
-use std::{future::Future, pin::Pin};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use serde_json::{Map, Value};
+use svode_tools::{
+    catalog::is_mutating_tool,
+    dispatch::{requires_project, served_definitions},
+    host::ToolHost,
+};
 
 use crate::{
     Capability, Connection, Kind, Projection, RuntimeError, Scope, channel::ResolvedAddress,
@@ -35,9 +40,92 @@ type ChannelAdmission = dyn Fn(ResolvedAddress) -> Pin<Box<dyn Future<Output = R
 /// One complete capability with its owner on this byte-channel placement.
 pub struct ChannelCapability {
     pub(crate) capability: Capability,
-    pub(crate) select: fn(&str) -> Option<(Scope, Kind)>,
+    pub(crate) select: OperationMembership,
     pub(crate) dispatch: Box<ChannelDispatch>,
     pub(crate) authorize_outcome: Box<ChannelAdmission>,
+}
+
+/// Operation names are local to a projection. Interface membership is its
+/// existing typed registry; Agent membership is the exact served catalog.
+pub(crate) enum OperationMembership {
+    Interface(fn(&str) -> Option<(Scope, Kind)>),
+    Agent(ServedAgentOperations),
+}
+
+/// Only the registry can construct this membership, from served definitions.
+pub(crate) struct ServedAgentOperations(HashMap<&'static str, (Scope, Kind)>);
+
+impl OperationMembership {
+    fn projection(&self) -> Projection {
+        match self {
+            Self::Interface(_) => Projection::Interface,
+            Self::Agent(_) => Projection::Agent,
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<(Scope, Kind)> {
+        match self {
+            Self::Interface(select) => select(name),
+            Self::Agent(operations) => operations.0.get(name).copied(),
+        }
+    }
+}
+
+impl ChannelCapability {
+    /// Prepare the Agent-only call group from an actual host's served tools.
+    /// The placement must supply the invocation owner; this gate does not
+    /// create a ToolHost, choose a RequestTarget, establish managed provenance
+    /// or activate a listener. No tools are bound at ordinary startup yet.
+    pub fn bind_agent_tools<H, F, T>(host: Arc<H>, invoke: F) -> Option<Self>
+    where
+        H: ToolHost + Send + 'static,
+        F: Fn(Arc<H>, String, Map<String, Value>, ResolvedAddress) -> T + Send + Sync + 'static,
+        T: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+    {
+        let operations: HashMap<_, _> = served_definitions(host.as_ref())
+            .into_iter()
+            .map(|definition| {
+                let name = definition.name;
+                let scope = if requires_project(name) {
+                    Scope::Project
+                } else {
+                    Scope::Host
+                };
+                let kind = match is_mutating_tool(name) {
+                    Some(true) => Kind::Change,
+                    Some(false) => Kind::Read,
+                    None => unreachable!("served definitions come from the tool catalog"),
+                };
+                (name, (scope, kind))
+            })
+            .collect();
+        if operations.is_empty() {
+            return None;
+        }
+        let invoke = Arc::new(invoke);
+        Some(Self {
+            capability: Capability::AgentTools,
+            select: OperationMembership::Agent(ServedAgentOperations(operations)),
+            dispatch: Box::new(move |name, invocation| {
+                let Invocation::Channel { params, address } = invocation else {
+                    return Box::pin(async { Err(RuntimeError::ProjectionDenied) });
+                };
+                let invoke = invoke.clone();
+                let host = host.clone();
+                let name = name.to_owned();
+                Box::pin(async move {
+                    Ok(ChannelReply {
+                        encoded: encode_result(invoke(host, name, params, address).await?, true)
+                            .await?,
+                        stop: None,
+                    })
+                })
+            }),
+            authorize_outcome: Box::new(|_| {
+                Box::pin(async { Err(RuntimeError::ProjectionDenied) })
+            }),
+        })
+    }
 }
 
 /// The placement binds owners for the capabilities it can actually serve.
@@ -77,6 +165,11 @@ impl ChannelRegistry {
     }
 
     pub(crate) fn push(&mut self, group: ChannelCapability) {
+        assert_eq!(
+            group.capability == Capability::AgentTools,
+            group.select.projection() == Projection::Agent,
+            "the served tool catalog is Agent-only"
+        );
         assert!(
             !self
                 .groups
@@ -129,12 +222,15 @@ impl ChannelRegistry {
     }
 
     pub(crate) fn capabilities(&self, connection: &Connection) -> Vec<Capability> {
-        match connection.projection() {
-            Projection::Interface => self.groups.iter().map(|group| group.capability).collect(),
-            Projection::Agent => Vec::new(),
-        }
+        self.groups
+            .iter()
+            .filter(|group| group.select.projection() == connection.projection())
+            .map(|group| group.capability)
+            .collect()
     }
 
+    /// The existing upload, positioned stream and interest APIs are
+    /// Interface-owned. An Agent call capability never grants these controls.
     pub(crate) fn admit_capability(
         &self,
         connection: &Connection,
@@ -143,12 +239,16 @@ impl ChannelRegistry {
         if connection.projection() != Projection::Interface {
             return Err(RuntimeError::ProjectionDenied);
         }
-        if self
+        if self.groups.iter().any(|group| {
+            group.select.projection() == connection.projection() && group.capability == capability
+        }) {
+            Ok(())
+        } else if self
             .groups
             .iter()
             .any(|group| group.capability == capability)
         {
-            Ok(())
+            Err(RuntimeError::ProjectionDenied)
         } else {
             Err(RuntimeError::CapabilityUnavailable)
         }
@@ -159,13 +259,25 @@ impl ChannelRegistry {
         connection: &Connection,
         name: &str,
     ) -> Result<(Scope, Kind, &ChannelCapability), RuntimeError> {
-        if connection.projection() != Projection::Interface {
-            return Err(RuntimeError::ProjectionDenied);
+        let projection = connection.projection();
+        let mut owned = false;
+        for group in &self.groups {
+            if group.select.projection() == projection {
+                owned = true;
+                if let Some((scope, kind)) = group.select.lookup(name) {
+                    return Ok((scope, kind, group));
+                }
+            }
         }
-        self.groups
-            .iter()
-            .find_map(|group| (group.select)(name).map(|(scope, kind)| (scope, kind, group)))
-            .ok_or(RuntimeError::CapabilityUnavailable)
+        if (projection == Projection::Agent && !owned)
+            || self.groups.iter().any(|group| {
+                group.select.projection() != projection && group.select.lookup(name).is_some()
+            })
+        {
+            Err(RuntimeError::ProjectionDenied)
+        } else {
+            Err(RuntimeError::CapabilityUnavailable)
+        }
     }
 }
 
@@ -277,9 +389,9 @@ macro_rules! operations {
                 let admission = host.clone();
                 Some($crate::ChannelCapability {
                     capability: $crate::Capability::$capability,
-                    select: |name| Self::lookup(name)
+                    select: $crate::registry::OperationMembership::Interface(|name| Self::lookup(name)
                         .filter(|op| !op.uses_channel_stream())
-                        .map(|op| (op.scope(), op.kind())),
+                        .map(|op| (op.scope(), op.kind()))),
                     dispatch: Box::new(move |name, invocation| {
                         let operation = Self::lookup(name).expect("operation selected from this group");
                         let host = host.clone();

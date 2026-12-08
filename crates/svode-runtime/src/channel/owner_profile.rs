@@ -32,11 +32,11 @@ impl ChannelRegistry {
     pub fn with_owner_profile(mut self, runtime: Arc<RuntimeHost>, caller: CallerIdentity) -> Self {
         self.push(ChannelCapability {
             capability: Capability::OwnerIdentity,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 CONFIRM_OWNER_PROFILE | UPDATE_OWNER_PROFILE => Some((Scope::Host, Kind::Change)),
                 READ_OWNER_PROFILE => Some((Scope::Host, Kind::Read)),
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let name = name.to_owned();
                 let runtime = runtime.clone();

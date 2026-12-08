@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod agent_projection;
 mod mutations;
 
 use futures_util::future::BoxFuture;

@@ -904,11 +904,11 @@ impl Lifecycle {
         let lifecycle = self.clone();
         ChannelCapability {
             capability: Capability::Lifecycle,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 STATUS_OPERATION => Some((Scope::Host, Kind::Read)),
                 STOP_OPERATION => Some((Scope::Host, Kind::Change)),
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let lifecycle = lifecycle.clone();
                 let status = name == STATUS_OPERATION;

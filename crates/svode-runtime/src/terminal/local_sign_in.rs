@@ -274,12 +274,12 @@ impl ChannelRegistry {
         let owner = runtime.identity().owner().device_id;
         self.push(ChannelCapability {
             capability: Capability::LocalAgentSignIn,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 START => Some((Scope::Host, Kind::Change)),
                 WRITE | RESIZE | CLOSE => Some((Scope::Host, Kind::Change)),
                 PATHS | RESOURCES => Some((Scope::Host, Kind::Read)),
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let (setup, manager, runtime, connection, lifecycle) = (
                     setup.clone(),

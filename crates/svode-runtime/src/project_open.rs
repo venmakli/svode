@@ -127,7 +127,7 @@ where
     let repair = Arc::new(repair);
     ChannelCapability {
         capability: Capability::LocalProjectOpen,
-        select: |name| match name {
+        select: crate::registry::OperationMembership::Interface(|name| match name {
             LOCAL_LAST_VIEW_OPERATION | LOCAL_NATIVE_PROJECT_PATH | LOCAL_CONFIG_REPAIR_READ => {
                 Some((Scope::Host, Kind::Read))
             }
@@ -138,7 +138,7 @@ where
                 Some((Scope::Host, Kind::Create))
             }
             _ => None,
-        },
+        }),
         dispatch: Box::new(move |name, invocation| {
             let runtime = runtime.clone();
             let view_operation = matches!(
@@ -305,12 +305,12 @@ impl ChannelRegistry {
     pub fn with_project_catalogue(mut self, runtime: Arc<RuntimeHost>) -> Self {
         self.push(ChannelCapability {
             capability: Capability::ProjectCatalogue,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 LIST_LOCAL_PROJECTS_OPERATION | LIST_OPERATION | SNAPSHOT_OPERATION => {
                     Some((Scope::Host, Kind::Read))
                 }
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let runtime = runtime.clone();
                 let operation =
@@ -334,11 +334,11 @@ impl ChannelRegistry {
         let open = Arc::new(open);
         self.push(ChannelCapability {
             capability: Capability::ProjectSelection,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 LIST_OPERATION | SNAPSHOT_OPERATION => Some((Scope::Host, Kind::Read)),
                 SELECT_OPERATION => Some((Scope::Host, Kind::Create)),
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let catalogue = CatalogueOperation::lookup(name);
                 let runtime = runtime.clone();

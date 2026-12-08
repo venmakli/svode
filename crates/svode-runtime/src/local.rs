@@ -253,12 +253,14 @@ mod tests {
         assert_eq!(client.hello().caller, host.identity().owner());
         assert_eq!(client.hello().instance_id, host.identity().instance_id);
         assert!(client.hello().capabilities.is_empty());
-        assert!(matches!(
-            client
-                .call(RequestAddress::Host, "attachments_list", Map::new())
-                .await,
-            Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
-        ));
+        for operation in ["attachments_list", "get_svode_guide", "write_page"] {
+            assert!(matches!(
+                client
+                    .call(RequestAddress::Host, operation, Map::new())
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+            ));
+        }
         assert!(matches!(
             client
                 .set_signal_interest(RequestAddress::Host, Capability::Attachments, true)

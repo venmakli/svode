@@ -116,11 +116,11 @@ impl ChannelRegistry {
         let held = Arc::new(Mutex::new(None::<LocalAutomationLease>));
         self.push(ChannelCapability {
             capability: Capability::LocalAutomationHold,
-            select: |name| match name {
+            select: crate::registry::OperationMembership::Interface(|name| match name {
                 SET_LOCAL_AUTOMATION_HOLD => Some((Scope::Host, Kind::Subscription)),
                 LOCAL_AUTOMATION_CONTEXT => Some((Scope::Host, Kind::Read)),
                 _ => None,
-            },
+            }),
             dispatch: Box::new(move |name, invocation| {
                 let read_context = name == LOCAL_AUTOMATION_CONTEXT;
                 let lifecycle = lifecycle.clone();

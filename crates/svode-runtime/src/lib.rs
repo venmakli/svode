@@ -171,6 +171,8 @@ pub enum Capability {
     NavigationExpansion,
     PersonalViewQuery,
     Mcp,
+    /// The Agent projection's served catalog, not Interface MCP settings.
+    AgentTools,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

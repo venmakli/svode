@@ -172,8 +172,9 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
         "runtime byte channel negotiated"
     );
     let signals = Arc::new(SignalQueue::default());
-    let interests = resources
-        .signals
+    let interests = (connection.projection() == crate::Projection::Interface)
+        .then_some(resources.signals)
+        .flatten()
         .map(|sources| Interests::connect(sources, signals.clone()));
     let registry = build_registry(
         interests.as_ref().map(Interests::subscriber),
@@ -362,6 +363,9 @@ impl Server<'_> {
         &self,
         kind: Kind,
     ) -> Result<Option<svode_core::git::version_context::VersionWork>, RuntimeError> {
+        if self.caller.projection() != crate::Projection::Interface {
+            return Ok(None);
+        }
         match self.registry.git_runtime.as_deref() {
             Some(git) => self.runtime.request_version_work(git, self.caller, kind),
             None => Ok(None),
@@ -381,7 +385,9 @@ impl Server<'_> {
                 key,
             } => {
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
-                let registered_metadata = self.registry.local_registered_metadata
+                let interface = self.caller.projection() == crate::Projection::Interface;
+                let registered_metadata = interface
+                    && self.registry.local_registered_metadata
                     && scope == crate::Scope::Project
                     && crate::project_open::registered_metadata_operation(&operation);
                 let resolved = address
@@ -394,11 +400,18 @@ impl Server<'_> {
                         },
                     )
                     .await?;
-                let project = match &resolved {
-                    ResolvedAddress::Host => None,
-                    ResolvedAddress::Project(project) | ResolvedAddress::Space { project, .. } => {
-                        Some(project.clone())
+                // The Interface's automatic project/version context and Work
+                // admission are not Agent provenance. The prepared Agent
+                // group classifies calls only; its later actual ToolHost must
+                // establish the target and Work at its own accepting boundary.
+                let project = if interface {
+                    match &resolved {
+                        ResolvedAddress::Host => None,
+                        ResolvedAddress::Project(project)
+                        | ResolvedAddress::Space { project, .. } => Some(project.clone()),
                     }
+                } else {
+                    None
                 };
                 match (kind, key) {
                     (Kind::Create, None) => return Err(RuntimeError::OperationKeyRequired),
@@ -467,7 +480,8 @@ impl Server<'_> {
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the
                 // caller requested cancellation.
-                let lease = if group.capability != Capability::Lifecycle
+                let lease = if interface
+                    && group.capability != Capability::Lifecycle
                     && group.capability != Capability::ProjectRemoval
                     && (kind == Kind::Change || !matches!(address, RequestAddress::Host))
                 {
@@ -546,6 +560,11 @@ impl Server<'_> {
                 operation,
                 key,
             } => {
+                // Agent calls use only ordinary Read/Change admission in this
+                // prepared gate, not Interface's keyed outcome API.
+                if self.caller.projection() != crate::Projection::Interface {
+                    return Err(RuntimeError::ProjectionDenied);
+                }
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
                 let resolved = address
                     .resolve(scope, self.runtime, self.caller, self.may_serve)
