@@ -2589,3 +2589,625 @@ fn historical_desktop_author_refuses_changed_source_or_topology_after_real_copy(
         assert_denied(&fixture);
     }
 }
+
+fn pending_fixture(
+    fixture: &Bootstrap,
+    phase: Phase,
+    version: &str,
+) -> (Runtime, Runtime, Pending) {
+    let previous = fixture.layout.active().unwrap();
+    let candidate = ordinary_image(
+        fixture,
+        RuntimeKind::Desktop,
+        version,
+        b"prior pending launcher",
+    );
+    let pending = Pending {
+        candidate: runtime_id(&candidate).unwrap().to_owned(),
+        previous: Some(runtime_id(&previous).unwrap().to_owned()),
+        standalone: fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|runtime| runtime_id(runtime).unwrap().to_owned()),
+        phase,
+        confirmation: None,
+        error: (phase == Phase::Failed).then(|| "previous restart failed".into()),
+    };
+    write_ordinary_fixture_pending(fixture, &pending);
+    (previous, candidate, pending)
+}
+
+fn actual_ordinary_pending(fixture: &Bootstrap) -> Pending {
+    PendingJournal::decode(&fs::read(fixture.journal()).unwrap())
+        .unwrap()
+        .ordinary()
+        .unwrap()
+}
+
+fn stage_historical_waiting(fixture: &Bootstrap, desktop: &DesktopRuntime<'_>) -> Pending {
+    let transaction = fixture.layout.installation_lock().unwrap();
+    let root = File::open(fixture.layout.root()).unwrap();
+    let read = fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)
+        .unwrap();
+    let authored = read
+        .author_desktop_candidate(&fixture.layout, desktop)
+        .unwrap();
+    let candidate = authored.authored().unwrap();
+    let expected = waiting_pending(
+        candidate,
+        Some(authored.observation().current()),
+        authored.observation().standalone(),
+    )
+    .unwrap();
+    assert_eq!(expected.candidate, runtime_id(candidate).unwrap());
+    assert_eq!(
+        expected.previous.as_deref(),
+        Some(runtime_id(authored.observation().current()).unwrap())
+    );
+    assert_eq!(
+        expected.standalone.as_deref(),
+        authored
+            .observation()
+            .standalone()
+            .map(|runtime| runtime_id(runtime).unwrap())
+    );
+    assert!(
+        expected.phase == Phase::Waiting
+            && expected.confirmation.is_none()
+            && expected.error.is_none()
+    );
+    let receipt = snapshot(&completed(fixture));
+    let current = identity(&fixture.layout.root().join(layout::CURRENT));
+    let standby_path = fixture.layout.root().join(layout::STANDALONE);
+    let standby = standby_path.exists().then(|| identity(&standby_path));
+    let root_identity = identity(fixture.layout.root());
+    let runtimes_identity = identity(&fixture.layout.root().join(layout::RUNTIMES));
+    let runtimes = runtime_fingerprints(fixture);
+    let launchers =
+        crate::legacy_retirement::historical_tree_fingerprint(&fixture.layout.root().join("bin"))
+            .unwrap();
+    let retired = crate::legacy_retirement::historical_tree_fingerprint(
+        &fixture.layout.root().join(".legacy-retired"),
+    )
+    .unwrap();
+
+    let staged = authored
+        .author_waiting_pending(&fixture.layout)
+        .unwrap()
+        .unwrap();
+    assert!(staged.pending() == Some(&expected));
+    assert!(actual_ordinary_pending(fixture) == expected);
+    assert_eq!(
+        fs::read(fixture.journal()).unwrap(),
+        serde_json::to_vec(&PendingJournal::Ordinary(expected.clone())).unwrap()
+    );
+    assert_eq!(mode(&fixture.journal()), 0o600);
+    assert_eq!(snapshot(&completed(fixture)), receipt);
+    assert_eq!(
+        identity(&fixture.layout.root().join(layout::CURRENT)),
+        current
+    );
+    assert_eq!(
+        standby_path.exists().then(|| identity(&standby_path)),
+        standby
+    );
+    assert_eq!(
+        identity(&fixture.layout.root().join(layout::RUNTIMES)),
+        runtimes_identity
+    );
+    assert_eq!(runtime_fingerprints(fixture), runtimes);
+    let after_root = identity(fixture.layout.root());
+    assert_eq!(
+        (
+            after_root.device,
+            after_root.inode,
+            after_root.uid,
+            after_root.gid,
+            after_root.mode
+        ),
+        (
+            root_identity.device,
+            root_identity.inode,
+            root_identity.uid,
+            root_identity.gid,
+            root_identity.mode
+        )
+    );
+    assert_eq!(
+        crate::legacy_retirement::historical_tree_fingerprint(&fixture.layout.root().join("bin"))
+            .unwrap(),
+        launchers
+    );
+    assert_eq!(
+        crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join(".legacy-retired")
+        )
+        .unwrap(),
+        retired
+    );
+    assert_ne!(
+        staged.current().dir,
+        staged.runtime(&expected.candidate).unwrap().dir
+    );
+    assert!(!fs::read_dir(fixture.layout.root()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".pending-install.json.")
+    }));
+    assert!(fixture.layout.guard_ordinary_pending().is_err());
+    expected
+}
+
+#[test]
+fn historical_pending_author_live_new_waiting_and_failed_replacement() {
+    if !isolated("historical_pending_author_live_new_waiting_and_failed_replacement") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    let active = fixture.layout.active().unwrap();
+    let standby = ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.20", b"standby");
+    fixture.layout.set_standalone(&standby).unwrap();
+    let receipt = snapshot(&completed(&fixture));
+    let live = File::open(fixture.layout.root()).unwrap();
+    live.lock_shared().unwrap();
+    assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+
+    let first = stage_historical_waiting(
+        &fixture,
+        &DesktopRuntime {
+            version: "0.0.13",
+            ..fixture.desktop()
+        },
+    );
+    {
+        // A known Waiting confirmation belongs only to its exact old
+        // candidate; the same ordinary new Pending starts without it.
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        fixture
+            .layout
+            .write_pending_journal_at(
+                &root,
+                &PendingJournal::Ordinary(Pending {
+                    confirmation: Some("old confirmation".into()),
+                    ..first.clone()
+                }),
+            )
+            .unwrap();
+        drop(transaction);
+    }
+    let first_slot = identity(&fixture.journal());
+    assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    fs::write(
+        fixture.bin.join(crate::SERVER_BINARY),
+        b"new immutable desktop",
+    )
+    .unwrap();
+    let second = stage_historical_waiting(
+        &fixture,
+        &DesktopRuntime {
+            version: "0.0.14",
+            ..fixture.desktop()
+        },
+    );
+    assert_ne!(first.candidate, second.candidate);
+    assert_ne!(identity(&fixture.journal()).inode, first_slot.inode);
+    assert!(fixture.layout.runtime_dir(&first.candidate).is_dir());
+    assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+    drop(live);
+
+    // Failed is replaceable only after the exact prior current/standby and
+    // current launchers have been restored. Its version no longer blocks.
+    let failed = Pending {
+        phase: Phase::Failed,
+        error: Some("restart failed".into()),
+        ..second.clone()
+    };
+    write_ordinary_fixture_pending(&fixture, &failed);
+    let third = stage_historical_waiting(
+        &fixture,
+        &DesktopRuntime {
+            version: "0.0.13",
+            ..fixture.desktop()
+        },
+    );
+    assert_ne!(third.candidate, first.candidate);
+    assert!(fixture.layout.runtime_dir(&second.candidate).is_dir());
+    assert_prepared_ordinary(&fixture, &active, Some(&standby), Some(&third));
+    assert_eq!(snapshot(&completed(&fixture)), receipt);
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_pending_author_unchanged_and_incomplete_recovery_no_write() {
+    if !isolated("historical_pending_author_unchanged_and_incomplete_recovery_no_write") {
+        return;
+    }
+    let fixture = historical_ordinary_fixture();
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        let authored = read
+            .author_desktop_candidate(&fixture.layout, &fixture.desktop())
+            .unwrap();
+        assert!(authored.authored().is_none());
+        assert!(
+            authored
+                .author_waiting_pending(&fixture.layout)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+        assert!(!fixture.journal().exists());
+    }
+    let launcher = fs::read(fixture.bin.join(LAUNCHER_BINARY)).unwrap();
+    pending_fixture(&fixture, Phase::Failed, "0.0.15");
+    fs::write(fixture.bin.join(LAUNCHER_BINARY), launcher).unwrap();
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let before = installation_fingerprint(&fixture);
+        let authored = read
+            .author_desktop_candidate(&fixture.layout, &fixture.desktop())
+            .unwrap();
+        assert!(authored.authored().is_none());
+        assert!(
+            authored
+                .author_waiting_pending(&fixture.layout)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(installation_fingerprint(&fixture), before);
+    }
+    let prior = snapshot(&fixture.journal());
+    let incomplete = fixture.layout.runtime_dir(".staging-desktop-0.0.14-abc");
+    fs::create_dir(&incomplete).unwrap();
+    fs::set_permissions(&incomplete, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        assert!(!read.incomplete_stages().is_empty());
+        let authored = read
+            .author_desktop_candidate(
+                &fixture.layout,
+                &DesktopRuntime {
+                    version: "0.0.13",
+                    ..fixture.desktop()
+                },
+            )
+            .unwrap();
+        assert!(authored.authored().is_some());
+        let before = installation_fingerprint(&fixture);
+        assert!(authored.author_waiting_pending(&fixture.layout).is_err());
+        assert_eq!(installation_fingerprint(&fixture), before);
+        assert_eq!(snapshot(&fixture.journal()), prior);
+    }
+    assert!(incomplete.is_dir());
+    assert_denied(&fixture);
+}
+
+#[test]
+fn historical_pending_author_refuses_known_mixed_or_selected_prior_transition() {
+    if !isolated("historical_pending_author_refuses_known_mixed_or_selected_prior_transition") {
+        return;
+    }
+    for change in [
+        "waiting-mixed",
+        "waiting-selected",
+        "failed-mixed",
+        "failed-selected",
+        "standby-swapped",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        if change == "standby-swapped" {
+            let previous =
+                ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.13", b"old standby");
+            fixture.layout.activate(&previous).unwrap();
+            fixture.layout.set_standalone(&previous).unwrap();
+            install_fixture_launchers(&fixture, &previous);
+            let candidate =
+                ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.14", b"new standby");
+            write_ordinary_fixture_pending(
+                &fixture,
+                &waiting_pending(&candidate, Some(&previous), Some(&previous)).unwrap(),
+            );
+            install_fixture_launchers(&fixture, &candidate);
+            fixture.layout.set_standalone(&candidate).unwrap();
+        } else {
+            let phase = if change.starts_with("waiting") {
+                Phase::Waiting
+            } else {
+                Phase::Failed
+            };
+            let (_, candidate, _) = pending_fixture(&fixture, phase, "0.0.13");
+            if change.ends_with("mixed") {
+                fs::copy(
+                    candidate.binary(LAUNCHER_BINARY),
+                    fixture.layout.launcher("svode"),
+                )
+                .unwrap();
+            } else {
+                install_fixture_launchers(&fixture, &candidate);
+                fixture.layout.activate(&candidate).unwrap();
+            }
+        }
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let authored = read
+            .author_desktop_candidate(
+                &fixture.layout,
+                &DesktopRuntime {
+                    version: "0.0.15",
+                    ..fixture.desktop()
+                },
+            )
+            .unwrap();
+        assert!(authored.authored().is_some());
+        let before = installation_fingerprint(&fixture);
+        assert!(
+            authored.author_waiting_pending(&fixture.layout).is_err(),
+            "{change}"
+        );
+        assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+    }
+}
+
+#[test]
+fn historical_pending_author_refuses_stale_cut_source_or_candidate_before_write() {
+    if !isolated("historical_pending_author_refuses_stale_cut_source_or_candidate_before_write") {
+        return;
+    }
+    for change in [
+        "source",
+        "image",
+        "current",
+        "retiring",
+        "booting",
+        "unknown-temp",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let (active, _, pending) = pending_fixture(&fixture, Phase::Waiting, "0.0.13");
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let authored = read
+            .author_desktop_candidate(
+                &fixture.layout,
+                &DesktopRuntime {
+                    version: "0.0.14",
+                    ..fixture.desktop()
+                },
+            )
+            .unwrap();
+        match change {
+            "source" => {
+                fs::write(fixture.bin.join(crate::SERVER_BINARY), b"source changed").unwrap()
+            }
+            "image" => fs::write(
+                authored.authored().unwrap().binary(crate::SERVER_BINARY),
+                b"candidate changed",
+            )
+            .unwrap(),
+            "current" => fixture.layout.activate(&active).unwrap(),
+            "retiring" | "booting" => fixture
+                .layout
+                .write_pending_journal_at(
+                    &root,
+                    &PendingJournal::Ordinary(Pending {
+                        phase: if change == "retiring" {
+                            Phase::Retiring
+                        } else {
+                            Phase::Booting
+                        },
+                        ..pending
+                    }),
+                )
+                .unwrap(),
+            "unknown-temp" => {
+                let temp = fixture.layout.root().join(".pending-install.json.unknown");
+                fs::write(&temp, b"unknown partial journal").unwrap();
+                fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = installation_fingerprint(&fixture);
+        assert!(
+            authored.author_waiting_pending(&fixture.layout).is_err(),
+            "{change}"
+        );
+        assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+    }
+}
+
+#[test]
+fn historical_pending_author_refuses_torn_or_changed_state_at_actual_pre_rename() {
+    if !isolated("historical_pending_author_refuses_torn_or_changed_state_at_actual_pre_rename") {
+        return;
+    }
+    for change in [
+        "new-torn-slot",
+        "replacement-slot",
+        "substituted-temp",
+        "torn-temp",
+        "mixed-launchers",
+        "source",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let prior = if change == "new-torn-slot" {
+            None
+        } else {
+            Some(pending_fixture(&fixture, Phase::Waiting, "0.0.13"))
+        };
+        let transaction = fixture.layout.installation_lock().unwrap();
+        let root = File::open(fixture.layout.root()).unwrap();
+        let read = fixture
+            .layout
+            .prepare_historical_ordinary(&transaction, &root)
+            .unwrap();
+        let authored = read
+            .author_desktop_candidate(
+                &fixture.layout,
+                &DesktopRuntime {
+                    version: "0.0.14",
+                    ..fixture.desktop()
+                },
+            )
+            .unwrap();
+        let receipt = snapshot(&completed(&fixture));
+        let mut observed_slot = None;
+        let mut unknown_temp = None;
+        let result = authored.author_waiting_pending_with_interruption(
+            &fixture.layout,
+            |temp| {
+                assert!(temp.is_file());
+                assert!(fixture.layout.guard_ordinary_pending().is_err());
+                match change {
+                    "new-torn-slot" => {
+                        fs::write(fixture.journal(), b"{torn").unwrap();
+                        fs::set_permissions(fixture.journal(), fs::Permissions::from_mode(0o600))
+                            .unwrap();
+                    }
+                    "replacement-slot" => {
+                        let pending = &prior.as_ref().unwrap().2;
+                        fixture
+                            .layout
+                            .write_pending_journal_at(
+                                &root,
+                                &PendingJournal::Ordinary(Pending {
+                                    confirmation: Some("other".into()),
+                                    ..pending.clone()
+                                }),
+                            )
+                            .unwrap();
+                    }
+                    "substituted-temp" => {
+                        fs::remove_file(temp).unwrap();
+                        fs::write(temp, b"unknown replacement leaf").unwrap();
+                        fs::set_permissions(temp, fs::Permissions::from_mode(0o600)).unwrap();
+                        unknown_temp = Some((temp.to_path_buf(), snapshot(temp)));
+                    }
+                    "torn-temp" => {
+                        fs::write(temp, b"torn same inode").unwrap();
+                        unknown_temp = Some((temp.to_path_buf(), snapshot(temp)));
+                    }
+                    "mixed-launchers" => {
+                        let candidate = &prior.as_ref().unwrap().1;
+                        fs::copy(
+                            candidate.binary(LAUNCHER_BINARY),
+                            fixture.layout.launcher("svode"),
+                        )
+                        .unwrap();
+                    }
+                    "source" => fs::write(
+                        fixture.bin.join(crate::SERVER_BINARY),
+                        b"source changed after sync",
+                    )
+                    .unwrap(),
+                    _ => unreachable!(),
+                }
+                observed_slot = Some(snapshot(&fixture.journal()));
+            },
+            || panic!("must not commit an uncertain journal"),
+        );
+        assert!(result.is_err(), "{change}");
+        assert_eq!(
+            snapshot(&fixture.journal()),
+            observed_slot.expect("actual pre-rename hook")
+        );
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        if let Some((temp, expected)) = unknown_temp {
+            assert_eq!(snapshot(&temp), expected); // Never unlink a substituted writer leaf.
+        }
+    }
+}
+
+#[test]
+fn historical_pending_author_lost_readback_retains_actual_durable_waiting() {
+    if !isolated("historical_pending_author_lost_readback_retains_actual_durable_waiting") {
+        return;
+    }
+    for change in ["source", "current", "slot-identity"] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let receipt = snapshot(&completed(&fixture));
+        let mut expected_pending = None;
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let root = File::open(fixture.layout.root()).unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            let authored = read
+                .author_desktop_candidate(
+                    &fixture.layout,
+                    &DesktopRuntime {
+                        version: "0.0.13",
+                        ..fixture.desktop()
+                    },
+                )
+                .unwrap();
+            let expected =
+                waiting_pending(authored.authored().unwrap(), Some(&active), None).unwrap();
+            let result = authored.author_waiting_pending_with_interruption(
+                &fixture.layout,
+                |_| (),
+                || {
+                    assert!(actual_ordinary_pending(&fixture) == expected);
+                    match change {
+                        "source" => fs::write(
+                            fixture.bin.join(crate::SERVER_BINARY),
+                            b"changed after rename",
+                        )
+                        .unwrap(),
+                        "current" => fixture.layout.activate(&active).unwrap(),
+                        "slot-identity" => fixture
+                            .layout
+                            .write_pending_journal_at(
+                                &root,
+                                &PendingJournal::Ordinary(expected.clone()),
+                            )
+                            .unwrap(),
+                        _ => unreachable!(),
+                    }
+                    expected_pending = Some(snapshot(&fixture.journal()));
+                },
+            );
+            assert!(result.is_err(), "{change}");
+        }
+        assert_eq!(
+            snapshot(&fixture.journal()),
+            expected_pending.expect("durable actual rename"),
+            "{change}"
+        );
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        let pending = actual_ordinary_pending(&fixture);
+        assert_prepared_ordinary(&fixture, &active, None, Some(&pending));
+        assert_denied(&fixture);
+    }
+}

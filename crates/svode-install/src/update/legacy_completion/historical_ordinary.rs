@@ -113,6 +113,11 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         }
         layout::check_source(desktop.binaries, desktop.payload)?;
         let image = desktop.immutable_image_sha256()?;
+        let source = PreparedDesktopSource {
+            binaries: desktop.binaries.to_owned(),
+            payload: desktop.payload.to_owned(),
+            image: image.clone(),
+        };
         let record = desktop_record(desktop, Some(self.lineage().to_owned()));
         let pending = self
             .pending()
@@ -123,10 +128,11 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         if desktop_matches(self.current(), &record, Some(&image))
             && pending.is_none_or(|runtime| runtime.record.kind != RuntimeKind::Desktop)
         {
-            require_desktop_image(desktop, &image)?;
+            source.verify()?;
             return Ok(PreparedHistoricalDesktopCandidate {
                 observation: self.reobserve(layout)?,
                 authored: None,
+                source,
             });
         }
         require_newer_than(
@@ -158,7 +164,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         layout::verify_unpublished_image(&candidate, &record, &image)?;
         let physical = crate::legacy_retirement::historical_tree_fingerprint(&candidate.dir)?;
         after_copy(&candidate);
-        require_desktop_image(desktop, &image)?;
+        source.verify()?;
         let observation = layout.prepare_historical_ordinary(self.transaction, self.root)?;
         let id = runtime_id(&candidate)?;
         if owned_directory(&runtime_parent_path, &runtime_parent)?
@@ -178,6 +184,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         Ok(PreparedHistoricalDesktopCandidate {
             observation,
             authored: Some(candidate),
+            source,
         })
     }
 
@@ -190,31 +197,40 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
     }
 }
 
-fn require_desktop_image(desktop: &DesktopRuntime<'_>, image: &str) -> Result<(), InstallError> {
-    layout::check_source(desktop.binaries, desktop.payload)?;
-    if desktop.immutable_image_sha256()? != image {
-        return Err(InstallError::new(
-            "INSTALL_IMAGE_CHANGED",
-            "The prepared Desktop source image changed",
-        ));
+struct PreparedDesktopSource {
+    binaries: PathBuf,
+    payload: PathBuf,
+    image: String,
+}
+
+impl PreparedDesktopSource {
+    fn verify(&self) -> Result<(), InstallError> {
+        layout::check_source(&self.binaries, &self.payload)?;
+        if crate::image::digest(&self.binaries, &self.payload)? != self.image {
+            return Err(InstallError::new(
+                "INSTALL_IMAGE_CHANGED",
+                "The prepared Desktop source image changed",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The exact post-authoring read stays borrowed from the existing
 /// transaction. A subsequent writer must re-observe before any mutation.
 #[allow(
     dead_code,
-    reason = "prepared candidate; ordinary Pending writing follows separately"
+    reason = "prepared candidate; ordinary publication and serving remain disabled"
 )]
 pub(in crate::update) struct PreparedHistoricalDesktopCandidate<'a> {
     observation: PreparedHistoricalOrdinary<'a>,
     authored: Option<Runtime>,
+    source: PreparedDesktopSource,
 }
 
 #[allow(
     dead_code,
-    reason = "prepared candidate; ordinary Pending writing follows separately"
+    reason = "prepared candidate; ordinary publication and serving remain disabled"
 )]
 impl<'a> PreparedHistoricalDesktopCandidate<'a> {
     pub(in crate::update) fn observation(&self) -> &PreparedHistoricalOrdinary<'a> {
@@ -223,6 +239,109 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
 
     pub(in crate::update) fn authored(&self) -> Option<&Runtime> {
         self.authored.as_ref()
+    }
+
+    /// Write only the existing ordinary Waiting journal. The immutable
+    /// author result is consumed under its same borrowed transaction/root;
+    /// an unchanged image has no new journal or publication handoff.
+    pub(in crate::update) fn author_waiting_pending(
+        self,
+        layout: &Layout,
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
+        self.author_waiting_pending_with(layout, |_| (), || ())
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) fn author_waiting_pending_with_interruption(
+        self,
+        layout: &Layout,
+        before_rename: impl FnOnce(&Path),
+        after_rename: impl FnOnce(),
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
+        self.author_waiting_pending_with(layout, before_rename, after_rename)
+    }
+
+    fn author_waiting_pending_with(
+        self,
+        layout: &Layout,
+        before_rename: impl FnOnce(&Path),
+        after_rename: impl FnOnce(),
+    ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
+        let before = &self.observation;
+        before.reobserve(layout)?;
+        self.source.verify()?;
+        let Some(candidate) = &self.authored else {
+            before.reobserve(layout)?;
+            return Ok(None);
+        };
+
+        if !before.incomplete_stages().is_empty()
+            || before.pending().is_some_and(|pending| {
+                !matches!(pending.phase, Phase::Waiting | Phase::Failed)
+                    || pending.previous.as_deref() != Some(before.verified.current.as_str())
+                    || pending.standalone != before.verified.standalone
+            })
+        {
+            // Leave an interrupted publication or rollback, including a
+            // selected prior candidate, to the existing recovery owner.
+            return Err(update_in_progress());
+        }
+        if crate::legacy_retirement::verify_historical_launcher_pair(layout, &[before.current()])?
+            != before.verified.cut.namespace.1
+        {
+            return Err(unverified());
+        }
+        before.reobserve(layout)?;
+        let pending = waiting_pending(candidate, Some(before.current()), before.standalone())?;
+        let journal = PendingJournal::Ordinary(pending.clone());
+        let (written, staged_identity) = layout.write_pending_journal_checked(
+            before.root,
+            &journal,
+            before.pending().is_none(),
+            |staged| {
+                before_rename(
+                    &layout
+                        .root()
+                        .join(std::ffi::OsStr::from_bytes(staged.name.to_bytes())),
+                );
+                self.source.verify()?;
+                let JournalClassification::PreparedHistorical(verified) = layout
+                    .classify_journal_with_parent(
+                        before.root,
+                        Some(before.transaction),
+                        Some(staged),
+                    )?
+                else {
+                    return Err(unverified());
+                };
+                if !before
+                    .verified
+                    .cut
+                    .only_staged_journal(&verified.cut, staged.identity)
+                {
+                    return Err(unverified());
+                }
+                Ok(())
+            },
+        )?;
+        after_rename();
+        self.source.verify()?;
+        let observation = layout.prepare_historical_ordinary(before.transaction, before.root)?;
+        let cut = &observation.verified.cut;
+        let identity = crate::ObservedIdentity::from(
+            &crate::legacy_permissions::require_same_open(&layout.root().join(PENDING), &written)?,
+        );
+        if !before
+            .verified
+            .cut
+            .only_replaced_pending(cut, &identity, &staged_identity)
+            || observation.pending() != Some(&pending)
+        {
+            return Err(unverified());
+        }
+        // The exact durable Waiting may remain after a lost acknowledgement,
+        // but only this readback provides the prepared publication handoff.
+        Ok(Some(observation))
     }
 }
 
@@ -239,6 +358,7 @@ struct HistoricalCut {
     runtimes: ObservedIdentity,
     receipt: ObservedEntry,
     pending: Option<ObservedEntry>,
+    staged: Option<ObservedIdentity>,
     current: Selector,
     standalone: Option<Selector>,
     entries: BTreeMap<String, String>,
@@ -250,20 +370,12 @@ impl HistoricalCut {
         // Only the contents of runtimes/ may change. Its own timestamps,
         // size and link count may follow the new direct child, but its
         // physical directory, owner and mode must still be the same.
-        let parent_identity = |identity: &ObservedIdentity| {
-            (
-                identity.device,
-                identity.inode,
-                identity.uid,
-                identity.gid,
-                identity.mode,
-            )
-        };
         self.root == after.root
             && self.parent == after.parent
-            && parent_identity(&self.runtimes) == parent_identity(&after.runtimes)
+            && same_physical_owner_mode(&self.runtimes, &after.runtimes)
             && self.receipt == after.receipt
             && self.pending == after.pending
+            && self.staged == after.staged
             && self.current == after.current
             && self.standalone == after.standalone
             && self.namespace == after.namespace
@@ -275,6 +387,62 @@ impl HistoricalCut {
                 .iter()
                 .all(|(name, entry)| after.entries.get(name) == Some(entry))
     }
+
+    // One private journal leaf may be created/replaced in the installation
+    // root. All other state, including the runtime directory's metadata and
+    // every runtime image, must still be the exact post-author observation.
+    fn same_except_root_journal(&self, after: &Self) -> bool {
+        same_physical_owner_mode(&self.root, &after.root)
+            && self.parent == after.parent
+            && self.runtimes == after.runtimes
+            && self.receipt == after.receipt
+            && self.current == after.current
+            && self.standalone == after.standalone
+            && self.entries == after.entries
+            && self.namespace == after.namespace
+    }
+
+    fn only_staged_journal(&self, after: &Self, staged: &ObservedIdentity) -> bool {
+        self.staged.is_none()
+            && after.staged.as_ref() == Some(staged)
+            && self.pending == after.pending
+            && self.same_except_root_journal(after)
+    }
+
+    fn only_replaced_pending(
+        &self,
+        after: &Self,
+        written: &ObservedIdentity,
+        staged: &ObservedIdentity,
+    ) -> bool {
+        self.staged.is_none()
+            && after.staged.is_none()
+            && after
+                .pending
+                .as_ref()
+                .is_some_and(|pending| &pending.identity == written)
+            && same_renamed_journal(staged, written)
+            && self.same_except_root_journal(after)
+    }
+}
+
+fn same_physical_owner_mode(before: &ObservedIdentity, after: &ObservedIdentity) -> bool {
+    (
+        before.device,
+        before.inode,
+        before.uid,
+        before.gid,
+        before.mode,
+    ) == (after.device, after.inode, after.uid, after.gid, after.mode)
+}
+
+fn same_renamed_journal(before: &ObservedIdentity, after: &ObservedIdentity) -> bool {
+    // A native rename may change ctime, never the file's content identity,
+    // mode, inode, link count, or mtime.
+    same_physical_owner_mode(before, after)
+        && before.links == after.links
+        && before.size == after.size
+        && before.modified == after.modified
 }
 
 impl Layout {
@@ -287,7 +455,7 @@ impl Layout {
         transaction: &'a File,
         root: &'a File,
     ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
-        match self.classify_journal_with_parent(root, Some(transaction))? {
+        match self.classify_journal_with_parent(root, Some(transaction), None)? {
             JournalClassification::PreparedHistorical(verified) => Ok(PreparedHistoricalOrdinary {
                 transaction,
                 root,
@@ -303,6 +471,7 @@ impl Layout {
         transaction: Option<&File>,
         transition: &LegacyTransition,
         pending: Option<Pending>,
+        staged: Option<&StagedJournal<'_>>,
     ) -> Result<VerifiedHistorical, InstallError> {
         let parent_path = self.root().parent().ok_or_else(unverified)?;
         let opened;
@@ -315,10 +484,20 @@ impl Layout {
                 &opened
             }
         };
-        let verified =
-            self.observe_historical_ordinary(directory, parent, transition, pending.as_ref())?;
-        let after =
-            self.observe_historical_ordinary(directory, parent, transition, pending.as_ref())?;
+        let verified = self.observe_historical_ordinary(
+            directory,
+            parent,
+            transition,
+            pending.as_ref(),
+            staged,
+        )?;
+        let after = self.observe_historical_ordinary(
+            directory,
+            parent,
+            transition,
+            pending.as_ref(),
+            staged,
+        )?;
         if verified.cut != after.cut {
             return Err(unverified());
         }
@@ -331,6 +510,7 @@ impl Layout {
         parent: &File,
         transition: &LegacyTransition,
         pending: Option<&Pending>,
+        staged: Option<&StagedJournal<'_>>,
     ) -> Result<VerifiedHistorical, InstallError> {
         let root = self.root();
         let parent_path = root.parent().ok_or_else(unverified)?;
@@ -349,6 +529,9 @@ impl Layout {
         require_layout()?;
         let receipt = self.verify_legacy_historical_record(directory, transition)?;
         let pending_cut = observe_ordinary_pending(root, directory, pending)?;
+        let staged_cut = staged
+            .map(|staged| observe_staged_journal(root, directory, staged))
+            .transpose()?;
         let current = owned_selector(root, directory, c"current")?.ok_or_else(unverified)?;
         let standalone = owned_selector(root, directory, c"standalone")?;
         let mut expected = std::collections::HashSet::from([
@@ -363,6 +546,11 @@ impl Layout {
         }
         if pending.is_some() {
             expected.insert(PENDING.as_bytes());
+        }
+        if let Some(staged) = staged
+            && !expected.insert(staged.name.to_bytes())
+        {
+            return Err(unverified());
         }
         visit_directory_names(directory, expected.len(), |name| {
             if !expected.remove(name.to_bytes()) {
@@ -503,6 +691,10 @@ impl Layout {
             || owned_selector(root, directory, c"standalone")? != standalone
             || self.verify_legacy_historical_record(directory, transition)? != receipt
             || observe_ordinary_pending(root, directory, pending)? != pending_cut
+            || staged
+                .map(|staged| observe_staged_journal(root, directory, staged))
+                .transpose()?
+                != staged_cut
             || owned_directory(&path, &runtimes)? != runtimes_identity
         {
             return Err(unverified());
@@ -513,6 +705,7 @@ impl Layout {
             runtimes: runtimes_identity,
             receipt,
             pending: pending_cut,
+            staged: staged_cut,
             current,
             standalone,
             entries,
@@ -571,6 +764,55 @@ fn require_absent_record(path: &Path, directory: &File) -> Result<(), InstallErr
         return Err(unverified());
     }
     Ok(())
+}
+
+fn observe_staged_journal(
+    root: &Path,
+    directory: &File,
+    staged: &StagedJournal<'_>,
+) -> Result<ObservedIdentity, InstallError> {
+    let path = root.join(std::ffi::OsStr::from_bytes(staged.name.to_bytes()));
+    let before = crate::legacy_permissions::require_same_open(&path, staged.file)?;
+    let identity = ObservedIdentity::from(&before);
+    if &identity != staged.identity
+        || !before.is_file()
+        || !observable_mode(&before)
+        || before.mode() & 0o7777 != 0o600
+        || identity.device != directory.metadata().map_err(|_| unverified())?.dev()
+        || identity.size != staged.bytes.len() as u64
+        || staged.bytes.len() > MAX_PENDING_JOURNAL_BYTES
+    {
+        return Err(unverified());
+    }
+    let mut file = open_at(
+        directory,
+        staged.name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    )
+    .map_err(|_| unverified())?;
+    crate::require_plain_unix_descriptor_permissions(&path, &file)?;
+    if ObservedIdentity::from(&crate::legacy_permissions::require_same_open(&path, &file)?)
+        != identity
+    {
+        return Err(unverified());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(staged.bytes.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unverified())?;
+    if bytes != staged.bytes
+        || ObservedIdentity::from(&crate::legacy_permissions::require_same_open(&path, &file)?)
+            != identity
+        || ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+            &path,
+            staged.file,
+        )?) != identity
+    {
+        return Err(unverified());
+    }
+    Ok(identity)
 }
 
 fn observe_ordinary_pending(

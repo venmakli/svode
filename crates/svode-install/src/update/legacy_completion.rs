@@ -132,14 +132,18 @@ impl Layout {
         &self,
         directory: &File,
     ) -> Result<JournalClassification, InstallError> {
-        self.classify_journal_with_parent(directory, None)
+        self.classify_journal_with_parent(directory, None, None)
     }
 
     fn classify_journal_with_parent(
         &self,
         directory: &File,
         _transaction: Option<&File>,
+        _staged: Option<&StagedJournal<'_>>,
     ) -> Result<JournalClassification, InstallError> {
+        if _staged.is_some() && _transaction.is_none() {
+            return Err(unverified());
+        }
         let root = self.root();
         let before = owned_directory(root, directory)?;
         let pending = self.read_journal_at(directory, JournalSlot::Pending)?;
@@ -160,6 +164,7 @@ impl Layout {
                                 _transaction,
                                 transition,
                                 pending,
+                                _staged,
                             )?,
                         ))
                     }
@@ -189,6 +194,10 @@ impl Layout {
                 JournalClassification::PendingOrOrdinary(ordinary)
             }
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if _staged.is_some() && !matches!(&result, JournalClassification::PreparedHistorical(_)) {
+            return Err(unverified());
+        }
         if owned_directory(root, directory)? != before {
             return Err(unverified());
         }

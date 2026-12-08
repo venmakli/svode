@@ -422,6 +422,21 @@ pub(crate) fn verify_historical_namespace(
     if !unchanged(&before, &metadata(&backup)?) {
         return Err(changed());
     }
+    let launcher_cut = verify_historical_launcher_pair(layout, launcher_sources)?;
+    if historical_tree_fingerprint(&backup)? != retired_cut {
+        return Err(changed());
+    }
+    Ok((retired_cut, launcher_cut))
+}
+
+/// Verify both stable launcher leaves against the exact allowed immutable
+/// image(s) using the same native namespace observer.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn verify_historical_launcher_pair(
+    layout: &Layout,
+    launcher_sources: &[&crate::layout::Runtime],
+) -> Result<String, InstallError> {
+    let root = layout.root();
     let bin = root.join("bin");
     let dir = open_directory(&bin)?;
     let before = metadata(&bin)?;
@@ -442,11 +457,10 @@ pub(crate) fn verify_historical_namespace(
     require_directory(&bin, &dir)?;
     if !unchanged(&before, &metadata(&bin)?)
         || historical_tree_fingerprint(&bin)? != fingerprint_before
-        || historical_tree_fingerprint(&backup)? != retired_cut
     {
         return Err(changed());
     }
-    Ok((retired_cut, fingerprint_before))
+    Ok(fingerprint_before)
 }
 
 /// Current private tree observation, not a comparison with the original

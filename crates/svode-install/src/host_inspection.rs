@@ -244,7 +244,7 @@ pub(crate) enum Phase {
     Failed,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub candidate: String,
     pub previous: Option<String>,

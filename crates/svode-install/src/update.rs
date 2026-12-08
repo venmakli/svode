@@ -49,6 +49,20 @@ mod ordinary_removal;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use legacy_completion::guard_effective_account_ingress;
 
+/// A transient leaf owned only by the same durable journal writer. A
+/// historical re-observation may tolerate this exact file, not any prefix
+/// or caller-provided name.
+#[allow(
+    dead_code,
+    reason = "only the prepared native historical owner reads this writer evidence"
+)]
+struct StagedJournal<'a> {
+    name: &'a CStr,
+    file: &'a File,
+    bytes: &'a [u8],
+    identity: &'a crate::ObservedIdentity,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JournalSlot {
     Pending,
@@ -238,24 +252,11 @@ impl Layout {
     /// process holds the active installation.
     pub(crate) fn stage_update(&self, candidate: &Runtime) -> Result<bool, InstallError> {
         let idle = self.try_idle_installation()?;
-        let pending = Pending {
-            candidate: runtime_id(candidate)?.to_owned(),
-            previous: self
-                .active()
-                .as_ref()
-                .map(runtime_id)
-                .transpose()?
-                .map(str::to_owned),
-            standalone: self
-                .standalone()
-                .as_ref()
-                .map(runtime_id)
-                .transpose()?
-                .map(str::to_owned),
-            phase: Phase::Waiting,
-            confirmation: None,
-            error: None,
-        };
+        let pending = waiting_pending(
+            candidate,
+            self.active().as_ref(),
+            self.standalone().as_ref(),
+        )?;
         self.write_pending(&pending)?;
         if let Some(_idle) = idle {
             if let Err(error) = self.publish(&pending) {
@@ -1741,6 +1742,20 @@ impl Layout {
         pending: &PendingJournal,
         initial_only: bool,
     ) -> Result<(), InstallError> {
+        self.write_pending_journal_checked(directory, pending, initial_only, |_| Ok(()))
+            .map(|_| ())
+    }
+
+    // The prepared historical owner can re-observe its exact original cut
+    // while this writer's one private temporary leaf is present. The same
+    // implementation owns creation, sync, rename and the directory barrier.
+    fn write_pending_journal_checked(
+        &self,
+        directory: &File,
+        pending: &PendingJournal,
+        initial_only: bool,
+        before_rename: impl FnOnce(&StagedJournal<'_>) -> Result<(), InstallError>,
+    ) -> Result<(File, crate::ObservedIdentity), InstallError> {
         let root = self.root();
         let path = root.join(PENDING);
         let name = CString::new(PENDING).expect("constant");
@@ -1759,13 +1774,26 @@ impl Layout {
             0o600,
         )
         .map_err(|error| InstallError::io(&temporary, error))?;
+        let mut staged_identity = None;
         let result = (|| {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|error| InstallError::io(&temporary, error))?;
+            let identity = crate::ObservedIdentity::from(
+                &file
+                    .metadata()
+                    .map_err(|error| InstallError::io(&temporary, error))?,
+            );
+            staged_identity = Some(identity.clone());
+            before_rename(&StagedJournal {
+                name: &temporary_name,
+                file: &file,
+                bytes: &bytes,
+                identity: &identity,
+            })?;
             if initial_only {
-                // A nonparticipating legacy writer must not be able to
-                // introduce a record which this first receipt replaces.
+                // An initial publication must never replace a record
+                // introduced by a nonparticipating writer.
                 crate::legacy_retirement::rename_exclusive(
                     directory,
                     &temporary_name,
@@ -1790,13 +1818,22 @@ impl Layout {
             }
             directory
                 .sync_all()
-                .map_err(|error| InstallError::io(root, error))
+                .map_err(|error| InstallError::io(root, error))?;
+            Ok(identity)
         })();
-        if result.is_err() {
-            // SAFETY: leaf name was uniquely created by this transaction.
+        if result.is_err()
+            && crate::legacy_permissions::require_same_open(&temporary, &file).is_ok_and(|actual| {
+                staged_identity
+                    .as_ref()
+                    .is_none_or(|expected| crate::ObservedIdentity::from(&actual) == *expected)
+            })
+        {
+            // SAFETY: the temporary leaf still identifies this transaction's
+            // own created file, and any completed write remains exact. Never
+            // remove a substituted or altered unknown journal.
             unsafe { libc::unlinkat(directory.as_raw_fd(), temporary_name.as_ptr(), 0) };
         }
-        result
+        result.map(|identity| (file, identity))
     }
 
     pub(crate) fn remove_pending(&self) -> Result<(), InstallError> {
@@ -2079,6 +2116,21 @@ fn check_executable(binary: &Path) -> Result<(), InstallError> {
         "INSTALL_RUNTIME_START_FAILED",
         format!("{} failed its version check", binary.display()),
     ))
+}
+
+fn waiting_pending(
+    candidate: &Runtime,
+    previous: Option<&Runtime>,
+    standby: Option<&Runtime>,
+) -> Result<Pending, InstallError> {
+    Ok(Pending {
+        candidate: runtime_id(candidate)?.to_owned(),
+        previous: previous.map(runtime_id).transpose()?.map(str::to_owned),
+        standalone: standby.map(runtime_id).transpose()?.map(str::to_owned),
+        phase: Phase::Waiting,
+        confirmation: None,
+        error: None,
+    })
 }
 
 fn applicable_pending(pending: &Pending) -> Option<&Pending> {
