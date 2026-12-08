@@ -33,6 +33,22 @@ pub struct RuntimeRecord {
     pub legacy_lineage_sha256: Option<String>,
 }
 
+/// The public inspection record remains unchanged. Older readers ignore the
+/// extra content identity; legacy link-only and standalone records lack it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredRuntime {
+    #[serde(flatten)]
+    pub(crate) record: RuntimeRecord,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "imageSha256"
+    )]
+    pub(crate) image_sha256: Option<String>,
+}
+
+pub(crate) const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
+
 fn deserialize_present_lineage<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -301,6 +317,13 @@ pub(crate) fn legacy_transition_pending() -> InstallError {
     InstallError::new(
         LEGACY_TRANSITION_PENDING,
         "A legacy installation transition is pending. Its recorded progress is not activation evidence.",
+    )
+}
+
+pub(crate) fn legacy_completion_unverified() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
+        "Legacy installation completion or migration lineage is unavailable or unverified",
     )
 }
 

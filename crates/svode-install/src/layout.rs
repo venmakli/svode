@@ -7,9 +7,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::InstallError;
+use crate::host_inspection::StoredRuntime;
 use crate::{LAUNCHERS, LEGACY_SERVER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord, SERVER_BINARY};
 
 pub(crate) const CURRENT: &str = "current";
@@ -24,20 +23,6 @@ pub struct Runtime {
     pub dir: PathBuf,
     pub record: RuntimeRecord,
     pub(crate) image_sha256: Option<String>,
-}
-
-/// The public inspection record remains unchanged. Older readers ignore the
-/// extra content identity; legacy link-only and standalone records lack it.
-#[derive(Serialize, Deserialize)]
-struct StoredRuntime {
-    #[serde(flatten)]
-    record: RuntimeRecord,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        rename = "imageSha256"
-    )]
-    image_sha256: Option<String>,
 }
 
 impl Runtime {

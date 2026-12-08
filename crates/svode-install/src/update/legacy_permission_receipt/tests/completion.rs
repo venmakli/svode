@@ -605,6 +605,93 @@ fn select(fixture: &Bootstrap, provider: &mut impl LegacyConfigTargetProvider) {
     );
 }
 
+fn portable_refusal(fixture: &Bootstrap, expected: &str) {
+    use crate::host_inspection::{HostInstallation, can_deliver, install_offer};
+    let mut shell = Command::new("/bin/sh")
+        .arg("-s")
+        .env_clear()
+        .env("HOME", fixture.layout.root().parent().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(crate::portable_inspection::SCRIPT.as_bytes())
+        .unwrap();
+    let output = shell.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report = crate::portable_inspection::parse(&output.stdout).unwrap();
+    assert!(
+        matches!(&report.installation, HostInstallation::Unknown { code, .. } if code == expected),
+        "{report:?}"
+    );
+    assert!(!can_deliver(&report));
+    assert_eq!(install_offer(&report, "9.0.0"), None);
+}
+
+#[test]
+fn portable_refusal_native_pending_orphan_completed_and_retired_receipts() {
+    if !isolated("portable_refusal_native_pending_orphan_completed_and_retired_receipts") {
+        return;
+    }
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let fixture = Bootstrap::synthetic();
+    let _provider = prepare(&fixture, &acquisitions, &recovered);
+    let runtime = stage_candidate(&fixture);
+    assert!(runtime.record.legacy_lineage_sha256.is_some());
+    let journal = snapshot(&fixture.journal());
+    let candidate = snapshot(&runtime.dir.join(layout::RECORD));
+    let current = identity(&fixture.layout.root().join("current"));
+    let root = identity(fixture.layout.root());
+    portable_refusal(&fixture, "INSTALL_LEGACY_TRANSITION_PENDING");
+    assert_eq!(snapshot(&fixture.journal()), journal);
+    assert_eq!(identity(fixture.layout.root()), root);
+    fs::remove_file(fixture.journal()).unwrap();
+    assert!(!fixture.layout.root().join(".legacy-retired").exists());
+    assert!(!completed(&fixture).exists());
+    portable_refusal(&fixture, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+    assert_eq!(snapshot(&runtime.dir.join(layout::RECORD)), candidate);
+    assert_eq!(identity(&fixture.layout.root().join("current")), current);
+    let staged = runtime.dir.with_file_name(format!(
+        ".staging-{}",
+        runtime.dir.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::rename(&runtime.dir, &staged).unwrap();
+    portable_refusal(&fixture, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+    assert_eq!(snapshot(&staged.join(layout::RECORD)), candidate);
+    assert!(!fixture.journal().exists());
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+
+    let fixture = Bootstrap::synthetic();
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    fs::create_dir(&provider.config_path).unwrap();
+    fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775)).unwrap();
+    select(&fixture, &mut provider);
+    finish(&fixture, &mut provider, 'b').unwrap();
+    let sealed = snapshot(&completed(&fixture));
+    let selection = identity(&fixture.layout.root().join("current"));
+    let retired_path = fixture.layout.root().join(".legacy-retired");
+    let retired = identity(&retired_path);
+    let root = identity(fixture.layout.root());
+    portable_refusal(&fixture, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+    assert_eq!(snapshot(&completed(&fixture)), sealed);
+    assert_eq!(identity(&retired_path), retired);
+    assert_eq!(identity(&fixture.layout.root().join("current")), selection);
+    assert_eq!(identity(fixture.layout.root()), root);
+    fs::remove_file(completed(&fixture)).unwrap();
+    portable_refusal(&fixture, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+    assert_eq!(identity(&retired_path), retired);
+    assert_eq!(identity(&fixture.layout.root().join("current")), selection);
+    assert!(!completed(&fixture).exists());
+    assert!(!fixture.journal().exists());
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn legacy_completion_final_exact_native_move_and_read_only_reopen() {
     if !isolated("legacy_completion_final_exact_native_move_and_read_only_reopen") {

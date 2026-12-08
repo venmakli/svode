@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use crate::InstallError;
 use crate::archive::StandaloneTarget;
 use crate::host_inspection::{
-    HostInspection, HostInstallation, InspectionSource, Pending, PendingJournal, RuntimeEvidence,
-    inspect_installation, update_in_progress,
+    HostInspection, HostInstallation, InspectionSource, MAX_RUNTIME_RECORD_BYTES, Pending,
+    PendingJournal, RuntimeEvidence, RuntimeRecord, StoredRuntime, inspect_installation,
+    legacy_completion_unverified, update_in_progress,
 };
 
 pub const SCRIPT: &str = concat!(
@@ -34,12 +35,23 @@ struct Evidence<'a> {
     has_server: bool,
 }
 
+impl Evidence<'_> {
+    fn runtime_record(&self) -> Result<RuntimeRecord, InstallError> {
+        if self.record.len() > MAX_RUNTIME_RECORD_BYTES {
+            return Err(unreadable());
+        }
+        let stored: StoredRuntime = serde_json::from_str(self.record).map_err(|_| unreadable())?;
+        Ok(stored.record)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Snapshot<'a> {
     Absent,
     Unknown,
     Present {
         root: &'a str,
+        reserved_legacy: bool,
         is_project: bool,
         current: &'a str,
         standalone: &'a str,
@@ -78,7 +90,7 @@ fn snapshot<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<Snapshot<'
     match next(fields)? {
         "absent" => Ok(Snapshot::Absent),
         "unknown" => Ok(Snapshot::Unknown),
-        "present" => {
+        status @ ("present" | "present-legacy") => {
             let root = next(fields)?;
             if !root.starts_with('/') {
                 return Err(malformed());
@@ -104,12 +116,13 @@ fn snapshot<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<Snapshot<'
                     has_payload: yes(fields)?,
                     has_server: yes(fields)?,
                 };
-                if runtimes.insert(id, evidence).is_some() {
+                if runtimes.len() >= 128 || runtimes.insert(id, evidence).is_some() {
                     return Err(malformed());
                 }
             }
             Ok(Snapshot::Present {
                 root,
+                reserved_legacy: status == "present-legacy",
                 is_project,
                 current,
                 standalone,
@@ -172,16 +185,36 @@ impl InspectionSource for Snapshot<'_> {
     }
 
     fn pending(&self) -> Result<Option<Pending>, InstallError> {
-        let Self::Present { pending, .. } = self else {
+        let Self::Present {
+            pending,
+            reserved_legacy,
+            runtimes,
+            ..
+        } = self
+        else {
             return Err(unreadable());
         };
-        pending
+        // Preserve the existing typed refusal for a legacy pending journal.
+        let pending = pending
             .map(|record| {
                 PendingJournal::decode(record.as_bytes())
                     .map_err(|_| unreadable())?
                     .ordinary()
             })
-            .transpose()
+            .transpose()?;
+        // A portable snapshot can refuse delivery but cannot attest to
+        // native completion or authorize historical serving. Even metadata
+        // for an unselected or staged generation can retain migration
+        // lineage after the pending journal has disappeared.
+        if *reserved_legacy {
+            return Err(legacy_completion_unverified());
+        }
+        for evidence in runtimes.values() {
+            if evidence.runtime_record()?.legacy_lineage_sha256.is_some() {
+                return Err(legacy_completion_unverified());
+            }
+        }
+        Ok(pending)
     }
 
     fn runtime(&self, id: &str) -> Result<RuntimeEvidence, InstallError> {
@@ -189,7 +222,7 @@ impl InspectionSource for Snapshot<'_> {
             return Err(unreadable());
         };
         let evidence = runtimes.get(id).ok_or_else(unreadable)?;
-        let record = serde_json::from_str(evidence.record).map_err(|_| unreadable())?;
+        let record = evidence.runtime_record()?;
         Ok(RuntimeEvidence {
             record,
             has_cli: evidence.has_cli,

@@ -4,6 +4,8 @@
 use super::*;
 use crate::ObservedIdentity;
 use crate::candidate_tree::visit_directory_names;
+use crate::host_inspection::MAX_RUNTIME_RECORD_BYTES;
+pub(super) use crate::host_inspection::legacy_completion_unverified as unverified;
 use crate::legacy_permissions::{observable_mode, require_same_open};
 use crate::legacy_transition::LegacyTransition;
 use std::os::unix::ffi::OsStrExt;
@@ -14,14 +16,6 @@ pub(crate) const COMPLETED_RECEIPT: &str = ".legacy-completed.json";
 // never a recursive scan of the user's home or the installed package.
 const MAX_ROOT_ENTRIES: usize = 256;
 const MAX_RUNTIME_ENTRIES: usize = 128;
-const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
-
-pub(super) fn unverified() -> InstallError {
-    InstallError::new(
-        "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-        "Legacy installation completion or migration lineage is unavailable or unverified",
-    )
-}
 
 pub(super) enum JournalClassification {
     PendingOrOrdinary(Option<PendingJournal>),
