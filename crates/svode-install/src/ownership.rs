@@ -149,17 +149,37 @@ pub(crate) fn create_desktop_runtime(
     image: Option<&str>,
     directories: RuntimeDirectoryMode,
 ) -> Result<Runtime, InstallError> {
+    create_source_runtime(
+        layout,
+        desktop.binaries,
+        desktop.payload,
+        record,
+        image,
+        directories,
+    )
+}
+
+// The existing installer owns both linked Desktop generations and copied
+// generations. Historical authoring may select only the immutable path.
+fn create_source_runtime(
+    layout: &Layout,
+    binaries: &Path,
+    payload: &Path,
+    record: &RuntimeRecord,
+    image: Option<&str>,
+    directories: RuntimeDirectoryMode,
+) -> Result<Runtime, InstallError> {
     layout.create_runtime(record, image, directories, |dir| {
         if let Some(expected) = image {
-            crate::image::fill(
+            crate::image::fill(dir, binaries, payload, expected, directories)
+        } else {
+            layout::fill_runtime(
                 dir,
-                desktop.binaries,
-                desktop.payload,
-                expected,
+                binaries,
+                payload,
+                record.kind == RuntimeKind::Desktop,
                 directories,
             )
-        } else {
-            layout::fill_runtime(dir, desktop.binaries, desktop.payload, true, directories)
         }
     })
 }
@@ -225,6 +245,68 @@ pub fn install_delivered_with_consent(
     install_archive(layout, source, version, true, Some(expected))
 }
 
+// Source/record/create are shared with the descriptor-bound historical
+// author; unpacked local archives do not themselves prove a lineage or
+// delivered consent.
+pub(crate) struct StandaloneArchive<'a> {
+    pub(crate) binaries: PathBuf,
+    pub(crate) payload: PathBuf,
+    version: &'a str,
+}
+
+impl<'a> StandaloneArchive<'a> {
+    pub(crate) fn open(source: &Path, version: &'a str) -> Result<Self, InstallError> {
+        let archive = Self {
+            binaries: source.join("bin"),
+            payload: source.join(PAYLOAD),
+            version,
+        };
+        layout::check_source(&archive.binaries, &archive.payload)?;
+        Ok(archive)
+    }
+
+    pub(crate) fn record(&self, lineage: Option<String>) -> RuntimeRecord {
+        RuntimeRecord {
+            kind: RuntimeKind::Standalone,
+            version: self.version.to_string(),
+            binaries: None,
+            ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+            legacy_lineage_sha256: lineage,
+        }
+    }
+
+    pub(crate) fn create(
+        &self,
+        layout: &Layout,
+        record: &RuntimeRecord,
+        image: Option<&str>,
+        directories: RuntimeDirectoryMode,
+    ) -> Result<Runtime, InstallError> {
+        create_source_runtime(
+            layout,
+            &self.binaries,
+            &self.payload,
+            record,
+            image,
+            directories,
+        )
+    }
+}
+
+pub(crate) fn require_archive_owner(
+    delivered: bool,
+    desktop: Option<&Runtime>,
+    desktop_update: impl FnOnce() -> Result<bool, InstallError>,
+) -> Result<(), InstallError> {
+    if (delivered && desktop.is_some()) || desktop_update()? {
+        return Err(InstallError::new(
+            "INSTALL_OWNER_CHANGED",
+            "Svode Desktop owns this installation. Update the desktop app on this machine.",
+        ));
+    }
+    Ok(())
+}
+
 fn install_archive(
     layout: &Layout,
     source: &Path,
@@ -233,8 +315,7 @@ fn install_archive(
     consent: Option<&str>,
 ) -> Result<StandaloneInstall, InstallError> {
     layout.check_not_project()?;
-    let (binaries, payload) = (source.join("bin"), source.join(PAYLOAD));
-    layout::check_source(&binaries, &payload)?;
+    let archive = StandaloneArchive::open(source, version)?;
     let _transaction = layout.installation_lock()?;
     if let Some(expected) = consent {
         use crate::host_inspection::{
@@ -250,32 +331,11 @@ fn install_archive(
     }
     layout.prepare_update()?;
     let desktop = active_desktop(layout);
-    if (delivered && desktop.is_some()) || layout.has_desktop_update()? {
-        return Err(InstallError::new(
-            "INSTALL_OWNER_CHANGED",
-            "Svode Desktop owns this installation. Update the desktop app on this machine.",
-        ));
-    }
+    require_archive_owner(delivered, desktop.as_ref(), || layout.has_desktop_update())?;
     layout.require_newer(version, RuntimeKind::Standalone)?;
-    let launcher = binaries.join(LAUNCHER_BINARY);
-    let record = RuntimeRecord {
-        kind: RuntimeKind::Standalone,
-        version: version.to_string(),
-        binaries: None,
-        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
-        legacy_lineage_sha256: None,
-    };
-    let create = || {
-        layout.create_runtime(&record, None, RuntimeDirectoryMode::Ordinary, |dir| {
-            layout::fill_runtime(
-                dir,
-                &binaries,
-                &payload,
-                false,
-                RuntimeDirectoryMode::Ordinary,
-            )
-        })
-    };
+    let launcher = archive.binaries.join(LAUNCHER_BINARY);
+    let record = archive.record(None);
+    let create = || archive.create(layout, &record, None, RuntimeDirectoryMode::Ordinary);
 
     if let Some(desktop) = desktop {
         layout.guard_standby_change()?;

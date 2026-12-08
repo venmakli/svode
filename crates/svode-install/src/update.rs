@@ -1986,16 +1986,7 @@ impl Layout {
     }
 
     pub(crate) fn guard_standby_change(&self) -> Result<(), InstallError> {
-        if self
-            .read_pending()?
-            .is_some_and(|pending| pending.phase != Phase::Failed)
-        {
-            return Err(InstallError::new(
-                "INSTALL_UPDATE_IN_PROGRESS",
-                "An active installation update is pending. Check its state before changing the standby bundle.",
-            ));
-        }
-        Ok(())
+        require_standby_change(self.read_pending()?.as_ref())
     }
 
     pub(crate) fn pending_directories(&self) -> Result<Vec<PathBuf>, InstallError> {
@@ -2257,6 +2248,16 @@ fn waiting_pending(
         error: None,
         historical_restart_origin: None,
     })
+}
+
+fn require_standby_change(pending: Option<&Pending>) -> Result<(), InstallError> {
+    if pending.is_some_and(|pending| pending.phase != Phase::Failed) {
+        return Err(InstallError::new(
+            "INSTALL_UPDATE_IN_PROGRESS",
+            "An active installation update is pending. Check its state before changing the standby bundle.",
+        ));
+    }
+    Ok(())
 }
 
 fn applicable_pending(pending: &Pending) -> Option<&Pending> {

@@ -5,7 +5,10 @@
 use super::*;
 use crate::ObservedEntry;
 use crate::legacy_permissions::observe_journal;
-use crate::ownership::{create_desktop_runtime, desktop_matches, desktop_record};
+use crate::ownership::{
+    StandaloneArchive, create_desktop_runtime, desktop_matches, desktop_record,
+    require_archive_owner,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,10 +125,11 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         }
         layout::check_source(desktop.binaries, desktop.payload)?;
         let image = desktop.immutable_image_sha256()?;
-        let source = PreparedDesktopSource {
+        let source = PreparedImageSource {
             binaries: desktop.binaries.to_owned(),
             payload: desktop.payload.to_owned(),
             image: image.clone(),
+            kind: RuntimeKind::Desktop,
         };
         let record = desktop_record(desktop, Some(self.lineage().to_owned()));
         let pending = self
@@ -150,19 +154,152 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
             RuntimeKind::Desktop,
             [Some(self.current()), self.standalone(), pending],
         )?;
+        let (observation, candidate) = self.author_immutable_candidate(
+            layout,
+            &source,
+            &record,
+            || {
+                create_desktop_runtime(
+                    layout,
+                    desktop,
+                    &record,
+                    Some(&image),
+                    layout::RuntimeDirectoryMode::Owned,
+                )
+            },
+            after_copy,
+        )?;
+        Ok(PreparedHistoricalDesktopCandidate {
+            observation,
+            authored: Some(candidate),
+            source,
+        })
+    }
+
+    /// Prepare a local unpacked Standalone archive only. Delivered offers
+    /// still use the existing consent/owner gate and cannot borrow this
+    /// private historical observation as delivery authorization.
+    pub(in crate::update) fn author_standalone_candidate(
+        self,
+        layout: &Layout,
+        archive: &Path,
+        version: &str,
+    ) -> Result<PreparedHistoricalStandaloneCandidate<'a>, InstallError> {
+        self.author_standalone_candidate_with(layout, archive, version, |_| ())
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) fn author_standalone_candidate_with_interruption(
+        self,
+        layout: &Layout,
+        archive: &Path,
+        version: &str,
+        after_copy: impl FnOnce(&Runtime),
+    ) -> Result<PreparedHistoricalStandaloneCandidate<'a>, InstallError> {
+        self.author_standalone_candidate_with(layout, archive, version, after_copy)
+    }
+
+    fn author_standalone_candidate_with(
+        self,
+        layout: &Layout,
+        archive: &Path,
+        version: &str,
+        after_copy: impl FnOnce(&Runtime),
+    ) -> Result<PreparedHistoricalStandaloneCandidate<'a>, InstallError> {
+        self.reobserve(layout)?;
+        layout.check_not_project()?;
+        if !archive.is_absolute() {
+            return Err(unverified());
+        }
+        let archive = StandaloneArchive::open(archive, version)?;
+        if self
+            .pending()
+            .is_some_and(|pending| matches!(pending.phase, Phase::Retiring | Phase::Booting))
+        {
+            // The existing restart owner must recover before changing an
+            // installed candidate or standby; this author is read/copy only.
+            return Err(update_in_progress());
+        }
+        let pending = self
+            .pending()
+            .and_then(applicable_pending)
+            .map(|pending| self.runtime(&pending.candidate).ok_or_else(unverified))
+            .transpose()?;
+        // The exact historical cut already verifies the active image.
+        // Never treat an extra fallible executable lookup as evidence that
+        // Desktop no longer owns the copied runtime.
+        let desktop =
+            (self.current().record.kind == RuntimeKind::Desktop).then_some(self.current());
+        require_archive_owner(false, desktop, || {
+            Ok(pending.is_some_and(|runtime| runtime.record.kind == RuntimeKind::Desktop))
+        })?;
+        require_newer_than(
+            version,
+            &parse_version(version)?,
+            RuntimeKind::Standalone,
+            [Some(self.current()), self.standalone(), pending],
+        )?;
+        if desktop.is_some() {
+            require_standby_change(self.pending())?;
+        }
+        let record = archive.record(Some(self.lineage().to_owned()));
+        let image = crate::image::digest(&archive.binaries, &archive.payload)?;
+        let source = PreparedImageSource {
+            binaries: archive.binaries.clone(),
+            payload: archive.payload.clone(),
+            image,
+            kind: RuntimeKind::Standalone,
+        };
+        if desktop.is_some() && self.standalone().is_none() {
+            // The existing local installer does not create a hidden standby
+            // here. Stable launchers are already verified, not rewritten.
+            source.verify()?;
+            return Ok(PreparedHistoricalStandaloneCandidate {
+                observation: self.reobserve(layout)?,
+                authored: None,
+                source,
+            });
+        }
+        self.reobserve(layout)?;
+        let (observation, candidate) = self.author_immutable_candidate(
+            layout,
+            &source,
+            &record,
+            || {
+                archive.create(
+                    layout,
+                    &record,
+                    Some(&source.image),
+                    layout::RuntimeDirectoryMode::Owned,
+                )
+            },
+            after_copy,
+        )?;
+        Ok(PreparedHistoricalStandaloneCandidate {
+            observation,
+            authored: Some(candidate),
+            source,
+        })
+    }
+
+    /// Common immutable generation author, for both Desktop and Standalone.
+    /// Only the typed historical observation can supply the lineage and
+    /// admit the new physical runtime directory to its exact cut.
+    fn author_immutable_candidate(
+        self,
+        layout: &Layout,
+        source: &PreparedImageSource,
+        record: &RuntimeRecord,
+        create: impl FnOnce() -> Result<Runtime, InstallError>,
+        after_copy: impl FnOnce(&Runtime),
+    ) -> Result<(PreparedHistoricalOrdinary<'a>, Runtime), InstallError> {
         let runtime_parent_path = layout.root().join(layout::RUNTIMES);
         let runtime_parent =
             open_optional_directory(self.root, c"runtimes")?.ok_or_else(unverified)?;
         if owned_directory(&runtime_parent_path, &runtime_parent)? != self.verified.cut.runtimes {
             return Err(unverified());
         }
-        let candidate = create_desktop_runtime(
-            layout,
-            desktop,
-            &record,
-            Some(&image),
-            layout::RuntimeDirectoryMode::Owned,
-        )?;
+        let candidate = create()?;
         // The image and its exact record are never selected here. An
         // unknown post-copy result leaves any generation unselected, not
         // adopted, removed, or assumed to be safe to serve.
@@ -170,7 +307,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         runtime_parent
             .sync_all()
             .map_err(|error| InstallError::io(&runtime_parent_path, error))?;
-        layout::verify_unpublished_image(&candidate, &record, &image)?;
+        layout::verify_unpublished_image(&candidate, record, &source.image)?;
         let physical = crate::legacy_retirement::historical_tree_fingerprint(&candidate.dir)?;
         after_copy(&candidate);
         source.verify()?;
@@ -190,11 +327,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         {
             return Err(unverified());
         }
-        Ok(PreparedHistoricalDesktopCandidate {
-            observation,
-            authored: Some(candidate),
-            source,
-        })
+        Ok((observation, candidate))
     }
 
     fn reobserve(&self, layout: &Layout) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
@@ -206,19 +339,23 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
     }
 }
 
-struct PreparedDesktopSource {
+struct PreparedImageSource {
     binaries: PathBuf,
     payload: PathBuf,
     image: String,
+    kind: RuntimeKind,
 }
 
-impl PreparedDesktopSource {
+impl PreparedImageSource {
     fn verify(&self) -> Result<(), InstallError> {
         layout::check_source(&self.binaries, &self.payload)?;
         if crate::image::digest(&self.binaries, &self.payload)? != self.image {
             return Err(InstallError::new(
                 "INSTALL_IMAGE_CHANGED",
-                "The prepared Desktop source image changed",
+                match self.kind {
+                    RuntimeKind::Desktop => "The prepared Desktop source image changed",
+                    RuntimeKind::Standalone => "The prepared Standalone source image changed",
+                },
             ));
         }
         Ok(())
@@ -234,7 +371,7 @@ impl PreparedDesktopSource {
 pub(in crate::update) struct PreparedHistoricalDesktopCandidate<'a> {
     observation: PreparedHistoricalOrdinary<'a>,
     authored: Option<Runtime>,
-    source: PreparedDesktopSource,
+    source: PreparedImageSource,
 }
 
 #[allow(
@@ -320,6 +457,41 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
                 },
             )
             .map(Some)
+    }
+}
+
+/// Exact unselected Standalone generation, or a Desktop/no-standby no-op.
+/// Unlike the Desktop candidate, this handoff cannot yet write a Pending or
+/// change a standby selector. The subsequent ordinary owner must observe the
+/// same borrowed cut and source before either action.
+#[allow(
+    dead_code,
+    reason = "prepared standalone; ordinary publication remains disabled"
+)]
+pub(in crate::update) struct PreparedHistoricalStandaloneCandidate<'a> {
+    observation: PreparedHistoricalOrdinary<'a>,
+    authored: Option<Runtime>,
+    source: PreparedImageSource,
+}
+
+#[allow(
+    dead_code,
+    reason = "prepared standalone; ordinary publication remains disabled"
+)]
+impl<'a> PreparedHistoricalStandaloneCandidate<'a> {
+    pub(in crate::update) fn observation(&self) -> &PreparedHistoricalOrdinary<'a> {
+        &self.observation
+    }
+
+    pub(in crate::update) fn authored(&self) -> Option<&Runtime> {
+        self.authored.as_ref()
+    }
+
+    pub(in crate::update) fn recheck(&self, layout: &Layout) -> Result<(), InstallError> {
+        self.observation.reobserve(layout)?;
+        self.source.verify()?;
+        self.observation.reobserve(layout)?;
+        Ok(())
     }
 }
 
