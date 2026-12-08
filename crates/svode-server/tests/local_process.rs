@@ -74,16 +74,19 @@ impl Installation {
     /// A fixture whose config parent is also private. Use when a test
     /// observes files next to the installation, not only within it.
     fn isolated_in(home: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
         let config_base = if cfg!(target_os = "macos") {
             home.join("Library/Application Support")
         } else {
             home.join("config")
         };
-        fs::create_dir_all(&config_base).unwrap();
+        device::create_config_dir(&config_base).unwrap();
         let config = tempfile::Builder::new()
             .prefix("qa-")
             .tempdir_in(&config_base)
             .unwrap();
+        fs::set_permissions(config.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let data = if cfg!(target_os = "macos") {
             config.path().to_owned()
         } else {

@@ -38,7 +38,7 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         let config = fixture.path().join("config");
         let data = fixture.path().join("data");
         let project = fixture.path().join("project");
-        fs::create_dir(&config).unwrap();
+        svode_core::runtime::device::create_config_dir(&config).unwrap();
         fs::create_dir(&data).unwrap();
         scaffold::scaffold(&project, "Prepared", "", "", scaffold::Storage::Own).unwrap();
         let project = project.canonicalize().unwrap();
