@@ -534,6 +534,16 @@ impl SessionConnectionRootObservation {
             && observed.claim.same_claim_generation(&supplied.claim)
             && observed.cwd == supplied.cwd
     }
+
+    /// Native ancestry only, not a current session proof. The host must
+    /// validate this original turn/root with its actual runtime both before
+    /// and after observing the accepted native peer relationship.
+    pub fn has_current_peer_ancestry(
+        &self,
+        peer: &svode_core::process::native_sources::NativeProcessObservation,
+    ) -> bool {
+        self.root.has_current_peer_ancestry(peer)
+    }
 }
 
 /// The receipt of an actual canonical prompt admission. Its optional

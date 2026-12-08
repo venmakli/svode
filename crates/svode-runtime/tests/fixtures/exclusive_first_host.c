@@ -4,11 +4,78 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+// Optional fixture-only private Unix peer. The same long-lived native
+// child connects once at initialization and again after the accepted
+// prompt reaches the wire. It retains both independent sockets, not ACP
+// pipes. Its own end gate can prove peer loss with the root still active.
+static int open_fixture_peer(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {0};
+    address.sun_family = AF_UNIX;
+    if (fd < 0 || strlen(path) >= sizeof(address.sun_path))
+        _exit(112);
+    strcpy(address.sun_path, path);
+    socklen_t length = offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1;
+#ifdef __APPLE__
+    address.sun_len = length;
+#endif
+    if (connect(fd, (struct sockaddr *)&address, length) != 0)
+        _exit(113);
+    return fd;
+}
+
+static void peer_late_gate(char *gate, size_t size, const char *end, pid_t root) {
+    if (snprintf(gate, size, "%s.late-%ld", end, (long)root) >= size)
+        _exit(114);
+}
+
+static void connect_fixture_peer(void) {
+    const char *path = getenv("SVODE_FIXTURE_AGENT_SOCKET");
+    const char *end = getenv("SVODE_FIXTURE_PEER_END");
+    if (!path || !end)
+        return;
+    signal(SIGCHLD, SIG_IGN);
+    pid_t root = getpid(), child = fork();
+    if (child < 0)
+        _exit(111);
+    if (child != 0)
+        return;
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
+    close(STDERR_FILENO);
+    char gate[4096];
+    peer_late_gate(gate, sizeof(gate), end, root);
+    int early = open_fixture_peer(path);
+    while (getppid() == root && access(end, F_OK) != 0 && access(gate, F_OK) != 0)
+        usleep(10000);
+    if (getppid() == root && access(end, F_OK) != 0) {
+        int late = open_fixture_peer(path);
+        while (getppid() == root && access(end, F_OK) != 0)
+            usleep(10000);
+        close(late);
+    }
+    close(early);
+    _exit(0);
+}
 
 static void mark(const char *path, const char *name) {
     FILE *file = fopen(path, "a");
     if (!file || fprintf(file, "%s\n", name) < 0 || fclose(file) != 0)
         _exit(90);
+}
+
+static void permit_fixture_peer_prompt(void) {
+    const char *end = getenv("SVODE_FIXTURE_PEER_END");
+    if (!end)
+        return;
+    char gate[4096];
+    peer_late_gate(gate, sizeof(gate), end, getpid());
+    mark(gate, "prompt");
 }
 
 static void created(unsigned long long id, int count) {
@@ -63,6 +130,7 @@ int main(int argc, char **argv) {
         *end = '\0';
         mark(log, method);
         if (strcmp(method, "initialize") == 0) {
+            connect_fixture_peer();
             char mode[4096];
             if (snprintf(mode, sizeof(mode), "%s.resume-mode", gate) >= sizeof(mode))
                 return 107;
@@ -131,6 +199,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(method, "session/set_config_option") == 0) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, settings_next);
         } else if (strcmp(method, "session/prompt") == 0) {
+            permit_fixture_peer_prompt();
             char reply[4096];
             if (snprintf(reply, sizeof(reply), "%s.%d", gate, ++prompts) >= sizeof(reply))
                 return 98;

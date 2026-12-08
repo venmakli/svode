@@ -105,6 +105,13 @@ impl ProcessTreeRootObservation {
     pub fn same_root_generation(&self, other: &Self) -> bool {
         self.tree.ptr_eq(&other.tree) && self.process == other.process && self.image == other.image
     }
+
+    /// Sample the existing bounded native ancestry relation to this exact
+    /// root. This is not a proof that the owning tree or its turn is live;
+    /// the actual owner must recheck those on both sides of this observation.
+    pub fn has_current_peer_ancestry(&self, peer: &NativeProcessObservation) -> bool {
+        peer.has_current_ancestor(&self.process)
+    }
 }
 
 impl ProcessTree {

@@ -18,6 +18,11 @@ use crate::channel::{
 };
 use crate::identity::RuntimeHost;
 use crate::{ChannelRegistry, Connection, Projection};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::{
+    agent_sessions::operations_host::AcceptedExclusiveTurn,
+    lifecycle::{AgentLifecycleWitness, Lifecycle},
+};
 
 pub mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -126,18 +131,85 @@ fn agent_endpoint(placement: Placement) -> &'static str {
 pub struct AgentListener {
     listener: platform::AgentListener,
     host: Arc<RuntimeHost>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    prepared: Option<Arc<PreparedAgentAcceptingOwner>>,
+}
+
+/// Only evidence of the existing owners, not a second Lifecycle or
+/// physical owner. This will also be the accepting boundary for the other
+/// producer kinds when their publications are ready.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct PreparedAgentAcceptingOwner {
+    lifecycle: AgentLifecycleWitness,
+    owner: owner::AgentOwnerWitness,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct AcceptedOrdinaryPeerEvidence {
+    accepting: Arc<PreparedAgentAcceptingOwner>,
+    publications: Vec<AcceptedExclusiveTurn>,
 }
 
 impl AgentListener {
     pub async fn bind(host: Arc<RuntimeHost>, placement: Placement) -> Result<Self, LocalError> {
         let listener = platform::AgentListener::bind(host.config_dir(), placement).await?;
-        Ok(Self { listener, host })
+        Ok(Self {
+            listener,
+            host,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            prepared: None,
+        })
+    }
+
+    /// Bind the same private Agent endpoint of the actual standalone
+    /// accepting owner. No alternate listener or startup/serving path.
+    /// The placement is derived from the existing elected owner, and only
+    /// this exact Lifecycle generation supplies later accept snapshots.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn bind_prepared(
+        host: Arc<RuntimeHost>,
+        owner: &LocalOwner,
+        lifecycle: &Lifecycle,
+    ) -> Result<Self, LocalError> {
+        let lifecycle = lifecycle
+            .observe_agent_accepting_owner(host.identity().instance_id)
+            .ok_or_else(|| LocalError::UnknownOwner(host.config_dir().to_owned()))?;
+        let accepting = Arc::new(PreparedAgentAcceptingOwner {
+            lifecycle,
+            owner: owner.observe_agent_accepting_owner(&host)?,
+        });
+        let mut listener = Self::bind(host, owner.identity().placement).await?;
+        // Do not attach a prepared observation across an installation
+        // replacement during actual native socket/lease construction.
+        owner.observe_agent_accepting_owner(&listener.host)?;
+        listener.prepared = Some(accepting);
+        Ok(listener)
     }
 
     pub async fn accept(&mut self) -> Result<AcceptedAgent, LocalError> {
+        let stream = self.listener.accept().await?;
+        // Native peer authentication and immutable peer generation capture
+        // have completed. One synchronous observation of the original Work
+        // inventory at this actual accept; never refresh it while serving.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let ordinary = self.prepared.as_ref().and_then(|accepting| {
+            if !accepting.owner.is_present() {
+                return None;
+            }
+            let publications = accepting.lifecycle.acceptance_snapshot()?;
+            accepting
+                .owner
+                .is_present()
+                .then(|| AcceptedOrdinaryPeerEvidence {
+                    accepting: accepting.clone(),
+                    publications,
+                })
+        });
         Ok(AcceptedAgent {
-            stream: self.listener.accept().await?,
+            stream,
             host: self.host.clone(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ordinary,
         })
     }
 }
@@ -147,6 +219,8 @@ impl AgentListener {
 pub struct AcceptedAgent {
     stream: platform::AgentStream,
     host: Arc<RuntimeHost>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ordinary: Option<AcceptedOrdinaryPeerEvidence>,
 }
 
 impl AcceptedAgent {
@@ -161,6 +235,57 @@ impl AcceptedAgent {
             return None;
         }
         self.stream.native_peer()
+    }
+
+    /// Immutable accept-time ordinary publication candidates only. An
+    /// absent observation, or a present empty snapshot, cannot be replaced
+    /// with later Work. Neither is evidence of an unmanaged caller.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn ordinary_publications(&self) -> Option<&[AcceptedExclusiveTurn]> {
+        self.ordinary
+            .as_ref()
+            .map(|evidence| evidence.publications.as_slice())
+    }
+
+    /// Individual ordinary peer evidence. This does not establish unique
+    /// origin across other producers, authorization or dispatch. Use only
+    /// the original publication on this accepted stream and the placement's
+    /// actual current owner, claim and agent runtime. Repeat the physical,
+    /// turn/root and native peer checks around bounded native ancestry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn matches_current_ordinary_peer(
+        &self,
+        publication: &AcceptedExclusiveTurn,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        runtime: &svode_agents::AgentRuntime,
+    ) -> bool {
+        let Some(evidence) = self.ordinary.as_ref() else {
+            return false;
+        };
+        if !evidence.accepting.lifecycle.same_owner(lifecycle)
+            || !evidence.accepting.owner.same_owner(owner)
+            || !evidence
+                .publications
+                .iter()
+                .any(|original| original.same_publication(publication))
+        {
+            return false;
+        }
+        let instance = self.host.identity().instance_id;
+        let Some(peer) = self.native_peer(instance) else {
+            return false;
+        };
+        let validate =
+            || publication.validate_native_root(&self.host, lifecycle, owner, claim, runtime);
+        let Ok(root) = validate() else {
+            return false;
+        };
+        root.has_current_peer_ancestry(peer)
+            && self.native_peer(instance) == Some(peer)
+            && validate().is_ok()
+            && self.native_peer(instance) == Some(peer)
     }
 
     /// Admit the unmanaged owner on the existing byte-channel dispatcher.

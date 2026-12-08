@@ -66,6 +66,22 @@ impl Drop for LockedFile {
 #[derive(Clone)]
 pub struct LocalOwner(Arc<Instance>);
 
+/// The actual elected local owner at Agent listener binding. Retaining
+/// this evidence cannot retain the instance lock or any project claim.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) struct AgentOwnerWitness(Weak<Instance>);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AgentOwnerWitness {
+    pub(super) fn same_owner(&self, owner: &LocalOwner) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&owner.0))
+    }
+
+    pub(super) fn is_present(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
 struct Instance {
     // Release ownership before the platform state directory handle.
     _liveness: LockedFile,
@@ -169,6 +185,15 @@ impl LocalOwner {
 
     pub fn identity(&self) -> OwnerIdentity {
         self.0.identity
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn observe_agent_accepting_owner(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<AgentOwnerWitness, LocalError> {
+        self.verified_namespace(host, host.config_dir())?;
+        Ok(AgentOwnerWitness(Arc::downgrade(&self.0)))
     }
 
     #[cfg(unix)]

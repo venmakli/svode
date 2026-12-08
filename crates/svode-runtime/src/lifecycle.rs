@@ -427,6 +427,23 @@ impl State {
 #[derive(Clone)]
 pub struct Lifecycle(Arc<Inner>);
 
+/// Weak identity of the existing host's actual Lifecycle owner. An Agent
+/// listener can sample publications at accept without keeping that owner
+/// (or its Work inventory) alive for an accepted stream.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct AgentLifecycleWitness(Weak<Inner>);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AgentLifecycleWitness {
+    pub(crate) fn same_owner(&self, owner: &Lifecycle) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&owner.0))
+    }
+
+    pub(crate) fn acceptance_snapshot(&self) -> Option<Vec<AcceptedExclusiveTurn>> {
+        Lifecycle(self.0.upgrade()?).exclusive_publication_snapshot()
+    }
+}
+
 struct Inner {
     instance_id: Uuid,
     guarantees: Guarantees,
@@ -461,6 +478,17 @@ impl Lifecycle {
             .expect("new lifecycle owner")
             .startup = Some(startup);
         owner
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn has_startup_gate(
+        &self,
+        startup: &Arc<crate::project_runtime::StartupGate>,
+    ) -> bool {
+        self.0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| Arc::ptr_eq(gate, startup))
     }
 
     fn startup_blocks_shutdown(&self) -> bool {
@@ -855,15 +883,27 @@ impl Lifecycle {
     /// does not prove current turn/root/physical source or grant authority.
     /// Revalidate each observation outside the lifecycle lock.
     pub fn accepted_exclusive_turns(&self) -> Vec<AcceptedExclusiveTurn> {
-        let Ok(state) = self.0.state.lock() else {
-            return Vec::new();
-        };
-        state
-            .work
-            .iter()
-            .filter(|(id, _)| state.agent_work(**id).is_some())
-            .filter_map(|(_, entry)| entry.exclusive_turn.clone())
-            .collect()
+        self.exclusive_publication_snapshot().unwrap_or_default()
+    }
+
+    fn exclusive_publication_snapshot(&self) -> Option<Vec<AcceptedExclusiveTurn>> {
+        let state = self.0.state.lock().ok()?;
+        Some(
+            state
+                .work
+                .iter()
+                .filter(|(id, _)| state.agent_work(**id).is_some())
+                .filter_map(|(_, entry)| entry.exclusive_turn.clone())
+                .collect(),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn observe_agent_accepting_owner(
+        &self,
+        instance_id: Uuid,
+    ) -> Option<AgentLifecycleWitness> {
+        (self.0.instance_id == instance_id).then(|| AgentLifecycleWitness(Arc::downgrade(&self.0)))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

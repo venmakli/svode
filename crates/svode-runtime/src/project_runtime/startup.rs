@@ -973,6 +973,24 @@ impl ProjectRuntime {
         Ok((projects, lifecycle))
     }
 
+    /// Prepared native Agent accept observation using this real existing
+    /// placement's protected owner and exact Lifecycle. The listener
+    /// remains dormant to normal server startup; no second registry,
+    /// tool, Work or route is created.
+    pub async fn bind_prepared_agent_listener(
+        &self,
+        lifecycle: &Lifecycle,
+    ) -> Result<crate::local::AgentListener, crate::local::LocalError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(|| {
+                crate::local::LocalError::UnknownOwner(PathBuf::from("Agent listener"))
+            })?;
+        crate::local::AgentListener::bind_prepared(gate.host.clone(), &gate.owner, lifecycle).await
+    }
+
     /// Retain only the actual elected owner's physical lease for an exact
     /// current registered ProjectAddress. This route never opens the project,
     /// index, operational stores or watchers, and never admits Work. An
@@ -1199,6 +1217,49 @@ mod tests {
     use crate::lifecycle::{
         BootStart, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
     };
+
+    #[tokio::test]
+    async fn actual_prepared_agent_listener_uses_its_lifecycle_and_weak_owner() {
+        let fixture = tempfile::Builder::new()
+            .prefix("peer-host-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let host = Arc::new(RuntimeHost::open(&fixture.path().join("config")).unwrap());
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let guarantees = Guarantees {
+            mode: RuntimeMode::OnDemand,
+            supervisor: Supervisor::Foreground,
+            last_logout: LoginSurvival::Unknown,
+            boot_start: BootStart::NotStarted,
+            condition: HostCondition::ForegroundProcess,
+            action: OwnerAction::ConnectExplicitly,
+        };
+        let other = Lifecycle::new(host.identity().instance_id, guarantees);
+        let (runtime, lifecycle) =
+            ProjectRuntime::prepared_startup_recovery(host.clone(), owner, guarantees).unwrap();
+        assert!(runtime.bind_prepared_agent_listener(&other).await.is_err());
+        let mut listener = runtime
+            .bind_prepared_agent_listener(&lifecycle)
+            .await
+            .unwrap();
+        let _client = tokio::net::UnixStream::connect(host.config_dir().join(".rt/as"))
+            .await
+            .unwrap();
+        let accepted = listener.accept().await.unwrap();
+        assert!(accepted.ordinary_publications().unwrap().is_empty());
+        assert!(lifecycle.status().work.is_empty());
+        drop(runtime);
+        drop(lifecycle);
+        // The dormant listener and accepted stream retain their original
+        // socket lease but neither keeps the elected owner/Lifecycle there.
+        let _replacement = LocalOwner::elect_for_test(&host).unwrap();
+        let _later_client = tokio::net::UnixStream::connect(host.config_dir().join(".rt/as"))
+            .await
+            .unwrap();
+        let later = listener.accept().await.unwrap();
+        assert!(later.ordinary_publications().is_none());
+        assert!(accepted.ordinary_publications().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn recovery_only_claim_rechecks_registration_after_wait_and_retains_exact_generation() {
