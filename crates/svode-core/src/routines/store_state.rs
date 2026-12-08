@@ -165,35 +165,13 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(())
     }
 
-    /// A neutral read of the *same* blockers as marked admission. A
-    /// recovery-only store cannot answer current-dispatch questions.
-    /// No row is reserved, and neither this result nor this hold is a permit.
-    pub async fn admission_blocker(
-        &self,
-        owner_path: &str,
-        routine_id: &str,
-    ) -> Result<Option<super::operational::RoutineAdmissionBlocker>, RoutineStoreError> {
-        self.require_ordinary()?;
-        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
-        self.recheck_incarnation()?;
-        let mut transaction = self.entry.pool.begin().await?;
-        let blocker =
-            super::operational::read_admission_blocker(&mut transaction, owner_path, routine_id)
-                .await?;
-        transaction.commit().await?;
-        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
-        self.recheck_incarnation()?;
-        Ok(blocker)
-    }
-
     /// A neutral current-source observation of the same admission
     /// blockers plus other exact retained marker/Work evidence. The
     /// actual host owns that evidence and its complete selection; this
     /// read snapshot is never an action, no-effect or admission permit.
     pub async fn clearance_admission_blocker(
         &self,
-        source: &super::operational::clearance_pending::RoutineClearanceSource<'_>,
-        other: &super::operational::clearance_pending::OtherRoutineClearanceEvidence<'_>,
+        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
     ) -> Result<
         Option<super::operational::clearance_pending::RoutineClearanceBlocker>,
         RoutineStoreError,
@@ -202,13 +180,9 @@ impl VerifiedDiscoveryStore<'_> {
         let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
         self.recheck_incarnation()?;
         let mut transaction = self.entry.pool.begin().await?;
-        let blocker = super::operational::clearance_pending::read_clearance_admission_blocker(
-            &mut transaction,
-            source,
-            self.identity,
-            other,
-        )
-        .await?;
+        let blocker = evidence
+            .read_blocker(&mut transaction, self.identity)
+            .await?;
         transaction.commit().await?;
         let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
         self.recheck_incarnation()?;
@@ -2191,10 +2165,48 @@ mod prepared_tests {
         let scope = Arc::new(TestStartupScope::default());
         scope.current.store(true, SeqCst);
         let store = RoutineStoreState::protected_startup_recovery(scope.clone());
+        use super::super::operational::clearance_pending::{
+            MarkedAdmissionClearance, OtherRoutineClearanceEvidence, RoutineClearanceSource,
+        };
+        use super::super::{
+            boot_witness::RoutinePhysicalBootBinding,
+            model::{RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind},
+        };
+        let descriptor = RoutineOwnerDescriptor {
+            kind: RoutineOwnerKind::Project,
+            space_id: "root".into(),
+            owner_path: ".".into(),
+        };
+        let physical = RoutinePhysicalBootBinding::new(
+            "p-1-1".into(),
+            "p-1-2".into(),
+            "p-1-3".into(),
+            "p-1-3".into(),
+        )
+        .unwrap();
+        let evidence = MarkedAdmissionClearance {
+            source: RoutineClearanceSource {
+                project_id: "project",
+                owner: &descriptor,
+                routine_id: "routine",
+                runtime: RoutineExecutionOwner {
+                    machine_id: uuid::Uuid::new_v4(),
+                    instance_id: uuid::Uuid::new_v4(),
+                },
+                physical: &physical,
+            },
+            other: OtherRoutineClearanceEvidence::default(),
+            retained_unknown: false,
+        };
         let verified = store.hold_startup_discovery_store(&key, dir).await.unwrap();
         assert!(verified.incarnation() == original);
         assert!(!verified.has_recovery_blockers().await.unwrap());
-        assert!(verified.admission_blocker(".", "routine").await.is_err());
+        assert!(
+            verified
+                .clearance_admission_blocker(&evidence)
+                .await
+                .is_err()
+        );
         assert!(verified.require_ordinary().is_err());
         assert!(verified.require_startup().is_ok());
         assert!(store.get_or_create(&key, dir).await.is_err());
@@ -2232,7 +2244,7 @@ mod prepared_tests {
         assert!(guard.require_ordinary().is_ok());
         assert!(
             guard
-                .admission_blocker(".", "routine")
+                .clearance_admission_blocker(&evidence)
                 .await
                 .unwrap()
                 .is_none()

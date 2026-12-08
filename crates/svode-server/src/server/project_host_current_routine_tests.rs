@@ -1017,3 +1017,399 @@ async fn actual_prepared_server_current_routine_collection_event_selection_is_ne
     );
     assert!(!program.with_extension("started").exists());
 }
+
+/// Actual elected placement fixture. Its explicit candidate Work is
+/// created by the setup, never by the neutral preflight under test.
+struct CurrentClearanceCandidate {
+    scope: svode_core::routines::boot_witness::RoutineBootScope,
+    admission: svode_core::routines::model::RoutineRunAdmission,
+    definition: RoutineDefinition,
+    fingerprint: String,
+    lease: svode_runtime::local::ProjectLease,
+    work: svode_runtime::lifecycle::WorkLease,
+}
+
+impl CurrentClearanceCandidate {
+    fn new(
+        f: &RecoveryClaimFixture,
+        ready: &svode_runtime::project_runtime::CurrentRoutineReady,
+        routine_id: &str,
+        run_id: &str,
+    ) -> Self {
+        use svode_core::routines::{
+            boot_witness::RoutineBootScope,
+            model::{
+                RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
+                RoutineRunAdmission, RoutineRunInitiator,
+            },
+        };
+        let CurrentRoutineAction::RunAgent(action) = &ready.action else {
+            panic!("agent fixture");
+        };
+        let lease = f.listener.owner().claim_project(&f.project).unwrap();
+        let runtime = RoutineExecutionOwner {
+            machine_id: ready.address.machine_id,
+            instance_id: f.host.identity().instance_id,
+        };
+        let scope = RoutineBootScope {
+            runtime,
+            project_id: ready.address.project_id.clone(),
+            owner: ready.owner().descriptor.clone(),
+            routine_id: routine_id.into(),
+            routine_run_id: run_id.into(),
+            launch_id: format!("launch-{run_id}"),
+        };
+        let admission = RoutineRunAdmission {
+            project_id: scope.project_id.clone(),
+            owner: scope.owner.clone(),
+            executor: RoutineExecutionAgent::Agent {
+                actor_id: action.executor.actor_reference.clone(),
+                agent: Some(action.executor.agent.as_str().into()),
+            },
+            trigger: RoutineExecutionTrigger::Manual,
+            initiator: RoutineRunInitiator::Explicit {
+                caller: f.host.identity().owner(),
+            },
+            runtime,
+            boot_witness: None,
+            execution_scope_id: None,
+            property_owner_boot_witness: None,
+        };
+        let work = f
+            .lifecycle
+            .admit_in_project(
+                Work::AgentTurn {
+                    agent: action.launch.agent.clone(),
+                    session: None,
+                    cwd: f.project.clone(),
+                },
+                Some(ready.address.clone()),
+            )
+            .unwrap();
+        Self {
+            scope,
+            admission,
+            definition: ready.candidate.definition.clone(),
+            fingerprint: ready.candidate.execution_fingerprint.clone(),
+            lease,
+            work,
+        }
+    }
+
+    fn run(&self) -> svode_core::routines::operational::NewAdmittedRoutineRun<'_> {
+        svode_core::routines::operational::NewAdmittedRoutineRun {
+            routine_run_id: &self.scope.routine_run_id,
+            routine_id: &self.scope.routine_id,
+            definition_fingerprint: &self.fingerprint,
+            definition: &self.definition,
+            admission: &self.admission,
+            operation_key: None,
+            launch_id: Some(&self.scope.launch_id),
+            accepted_at: "2026-12-08T00:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn prepared(
+        &self,
+        f: &RecoveryClaimFixture,
+    ) -> svode_runtime::routine_execution::boot_witness::PreparedLocalRoutineExecution {
+        svode_runtime::routine_execution::boot_witness::PreparedLocalRoutineExecution::prepare(
+            &f.host,
+            f.listener.owner(),
+            &self.lease,
+            self.scope.clone(),
+        )
+        .unwrap()
+    }
+
+    async fn retain_contender(
+        &self,
+        f: &RecoveryClaimFixture,
+        intent: &svode_runtime::local::RoutineDiscoveryIntent,
+        attempt_marker: bool,
+    ) -> Result<(), svode_runtime::routine_execution::boot_witness::PreparedRoutineAdmissionError>
+    {
+        self.prepared(f)
+            .retain_marker_contender_for_test(
+                &f.host,
+                f.listener.owner(),
+                &self.lease,
+                f.placement.projects(),
+                &f.lifecycle,
+                &self.work,
+                self.run(),
+                intent,
+                attempt_marker,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_clearance_pending_exact_marker_and_work_only() {
+    use svode_core::routines::{
+        model::{RoutineRunLaunch, RoutineRunTerminalStatus},
+        operational::{
+            NewRoutineRun, create_run, latest_run_record, read_run_by_id, record_terminal_outcome,
+        },
+    };
+    use svode_runtime::routine_execution::boot_witness::PreparedManualAdmissionResult;
+
+    for work_only in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+        open_clean_current_fixture(&f).await;
+        let CurrentRoutineDispatch::Ready(ready) =
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap()
+        else {
+            panic!("actual initial ready");
+        };
+        let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "original");
+        let owner = f.listener.owner();
+        let PreparedManualAdmissionResult::Admitted(admitted) = candidate
+            .prepared(&f)
+            .admit_manual(
+                &f.host,
+                owner,
+                &candidate.lease,
+                f.placement.projects(),
+                &f.lifecycle,
+                &candidate.work,
+                candidate.run(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("actual marked fixture admission");
+        };
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        // Same existing post-verified fixture as the native admission tests,
+        // no spawned process and no positive native cessation proof.
+        let old = admitted
+            .seed_post_verified_terminal_for_test(&pool, "2026-12-08T00:00:02Z", true)
+            .await;
+        drop(candidate.work);
+        assert!(old.scope_cessation_at.is_some());
+        if work_only {
+            assert!(
+                admitted
+                    .interrupt_released_clearance_for_test(
+                        &f.host,
+                        owner,
+                        &candidate.lease,
+                        f.placement.projects(),
+                        &old,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        let markers = owner.routine_discovery_inventory(&f.host).unwrap();
+        assert_eq!(markers.len(), if work_only { 0 } else { 1 });
+        let work_before = f.lifecycle.status();
+        assert_eq!(work_before.work.len(), 1);
+
+        // The exact released row remains relevant even after the portable
+        // definition changes and a newer ordinary history entry exists.
+        definition.body = "Changed definition, same portable Routine".into();
+        let definition_path = f.project.join(".routines/review.md");
+        let changed =
+            parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap();
+        fs::write(&definition_path, &changed).unwrap();
+        let definition_json = serde_json::to_string(&definition).unwrap();
+        create_run(
+            &pool,
+            NewRoutineRun {
+                routine_run_id: "newer-history",
+                routine_id: &routine_id,
+                owner_path: ".",
+                trigger_type: "manual",
+                definition_fingerprint: "newer",
+                definition_json: &definition_json,
+                launch_id: "newer-history-launch",
+                source: "codex",
+                source_session_id: None,
+                agent_session_id: "codex:newer-history",
+                created_at: "2026-12-08T00:05:00Z",
+                launch: &RoutineRunLaunch::Acp,
+            },
+        )
+        .await
+        .unwrap();
+        record_terminal_outcome(
+            &pool,
+            "newer-history",
+            RoutineRunTerminalStatus::Stopped,
+            None,
+            "newer ordinary history",
+            "2026-12-08T00:05:02Z",
+        )
+        .await
+        .unwrap();
+        let newer = latest_run_record(&pool, ".", &routine_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(newer.routine_run_id, "newer-history");
+        let anchor_path = f.config.join("routine-discovery-integrity-v1");
+        let anchor = fs::read(&anchor_path).unwrap();
+        assert!(matches!(
+            current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
+            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(row)) if *row == old
+        ));
+        assert_eq!(f.lifecycle.status(), work_before);
+        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
+        assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
+        assert_eq!(read_run_by_id(&pool, "original").await.unwrap(), Some(old));
+        assert_eq!(
+            read_run_by_id(&pool, "newer-history").await.unwrap(),
+            Some(newer)
+        );
+        assert_eq!(fs::read_to_string(&definition_path).unwrap(), changed);
+        assert!(!program.with_extension("started").exists());
+    }
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_clearance_pending_pre_row_and_unknown() {
+    use svode_core::routines::operational::read_run_by_id;
+    use svode_runtime::local::RoutineDiscoveryIntent;
+
+    for (attempt_marker, interrupted) in [(false, false), (true, false), (true, true)] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (_, program, routine_id) = seed_current_fixture(&f).await;
+        open_clean_current_fixture(&f).await;
+        let CurrentRoutineDispatch::Ready(ready) =
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap()
+        else {
+            panic!("actual initial ready");
+        };
+        let owner = f.listener.owner();
+        let unrelated = CurrentClearanceCandidate::new(&f, &ready, "another-routine", "unrelated");
+        let unrelated_intent = RoutineDiscoveryIntent::generate();
+        unrelated
+            .retain_contender(&f, &unrelated_intent, true)
+            .await
+            .unwrap();
+        let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "contender");
+        let own_intent = RoutineDiscoveryIntent::generate();
+        // The actual namespace writer detects a conflicting bound marker
+        // for the same intent ID; the attempted original Work remains
+        // unknown even though that unrelated marker is not relevant.
+        let intent = if interrupted {
+            &unrelated_intent
+        } else {
+            &own_intent
+        };
+        let prepared = candidate.retain_contender(&f, intent, attempt_marker).await;
+        assert_eq!(prepared.is_err(), interrupted);
+        let markers = owner.routine_discovery_inventory(&f.host).unwrap();
+        assert_eq!(
+            markers.len(),
+            if attempt_marker && !interrupted { 2 } else { 1 }
+        );
+        let work_before = f.lifecycle.status();
+        let anchor_path = f.config.join("routine-discovery-integrity-v1");
+        let anchor = fs::read(&anchor_path).unwrap();
+        let result = current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap();
+        if interrupted {
+            assert!(matches!(
+                result,
+                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown)
+            ));
+        } else {
+            assert!(matches!(result, CurrentRoutineDispatch::Ready(_)));
+        }
+        let pool = f
+            .placement
+            .projects()
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        assert!(read_run_by_id(&pool, "contender").await.unwrap().is_none());
+        assert!(read_run_by_id(&pool, "unrelated").await.unwrap().is_none());
+        assert_eq!(f.lifecycle.status(), work_before);
+        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
+        assert_eq!(fs::read(anchor_path).unwrap(), anchor);
+        assert!(!program.with_extension("started").exists());
+    }
+}
+
+#[tokio::test]
+async fn actual_prepared_server_current_routine_clearance_pending_wait_rechecks_source() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    // The existing Routine store opens four connections. Exhaust them
+    // until this real neutral read owns the native namespace over its
+    // asynchronous SQLite acquisition.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let work_before = f.lifecycle.status();
+    let owner = f.listener.owner();
+    let markers = owner.routine_discovery_inventory(&f.host).unwrap();
+    let anchor_path = f.config.join("routine-discovery-integrity-v1");
+    let anchor = fs::read(&anchor_path).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.config.join(".rt/p"))
+        .unwrap();
+    let mut preflight = Box::pin(current_preflight(&f, current_manual(&routine_id, None)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = &mut preflight => panic!("neutral read escaped the held SQLite pool"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            match lock.try_lock() {
+                Ok(()) => lock.unlock().unwrap(),
+                Err(std::fs::TryLockError::WouldBlock) => break,
+                Err(error) => panic!("native namespace probe: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // The old held store cannot authorize the new registered source.
+    // Change the actual registration target while this exact read waits,
+    // then release the original pool and require a fail-closed result.
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    drop(held);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), &mut preflight)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(f.lifecycle.status(), work_before);
+    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
+    assert_eq!(fs::read(anchor_path).unwrap(), anchor);
+    assert!(!f.placement.projects().owns_project(&f.replacement));
+    assert!(!database_path(&f.replacement).exists());
+    assert!(!program.with_extension("started").exists());
+}

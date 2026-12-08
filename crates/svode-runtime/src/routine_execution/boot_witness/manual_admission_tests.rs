@@ -2329,48 +2329,18 @@ async fn seed_released_marked_fixture(
     RoutineRunRecord,
     Uuid,
 ) {
-    use svode_core::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
-
     let work = x.work(scope);
     let PreparedManualAdmissionResult::Admitted(admitted) =
         x.admit(scope, &work, None, "fixture").await.unwrap()
     else {
         panic!("fixture admission")
     };
-    let scope_id = admitted
-        .record()
-        .admission
-        .as_ref()
-        .unwrap()
-        .execution_scope_id
-        .unwrap();
-    // Persisted fixture scope data only, never a process witness.
-    #[cfg(target_os = "macos")]
-    let kind = ExecutionScopeKind::UnixBootOnly;
-    #[cfg(target_os = "linux")]
-    let kind: ExecutionScopeKind = {
-        let unit = format!("svode-execution-{}.scope", scope_id.simple());
-        serde_json::from_value(serde_json::json!({
-            "kind": "linux_systemd",
-            "unit": unit,
-            "invocation": Uuid::new_v4().simple().to_string(),
-            "controlGroup": format!("/user.scope/{unit}"),
-        }))
-        .unwrap()
-    };
-    let observation = ExecutionScopeObservation { id: scope_id, kind };
-    assert!(observation.valid());
     let time =
         (accepted_at() + chrono::Duration::seconds(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
-    sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id=?")
-            .bind(serde_json::to_string(&observation).unwrap())
-            .bind(&time).bind(&time).bind(released.then_some(&time))
-            .bind(&scope.routine_run_id).execute(&x.pool).await.unwrap();
-    let row = read_run_by_id(&x.pool, &scope.routine_run_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.scope_cessation_at.is_some(), released);
+    let row = admitted
+        .seed_post_verified_terminal_for_test(&x.pool, &time, released)
+        .await;
+    let scope_id = row.admission.as_ref().unwrap().execution_scope_id.unwrap();
     drop(work);
     (admitted, row, scope_id)
 }

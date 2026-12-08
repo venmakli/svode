@@ -39,7 +39,7 @@ pub use windows::{
 mod owner;
 pub(crate) use owner::ProjectLeaseWitness;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use owner::RoutineDiscoveryCut;
+pub(crate) use owner::{HeldRoutineDiscovery, RoutineDiscoveryCut};
 pub use owner::{
     LocalOwner, LocalStartup, ProjectLease, lock_startup, server_lease_held, try_lock_startup,
 };

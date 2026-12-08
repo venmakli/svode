@@ -410,20 +410,47 @@ impl Lifecycle {
         &self,
         startup: &Arc<crate::project_runtime::StartupGate>,
         project: &ProjectAddress,
+        held: Option<&crate::local::HeldRoutineDiscovery<'_>>,
     ) -> Result<(), RuntimeError> {
         let state = self.0.state.lock().unwrap();
-        if !self
-            .0
-            .startup
-            .as_ref()
-            .is_some_and(|gate| Arc::ptr_eq(gate, startup) && gate.allows_project(project))
-        {
+        if !self.0.startup.as_ref().is_some_and(|gate| {
+            Arc::ptr_eq(gate, startup)
+                && match held {
+                    Some(cut) => gate.allows_project_at_discovery_cut(project, cut),
+                    None => gate.allows_project(project),
+                }
+        }) {
             return Err(RuntimeError::operation(
                 "routine_startup_recovery_fenced",
                 (),
             ));
         }
         state.check_admission(Some(project))
+    }
+
+    /// Neutral read of the same retained generations as actual marked
+    /// admission. No candidate exists to exclude and no Work is created.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn observe_current_routine_protections(
+        &self,
+        claim: &ProjectLease,
+        project_root: &Path,
+        source: &RoutineClearanceSource<'_>,
+        database: DatabaseIncarnation,
+    ) -> Option<ObservedRoutineProtections> {
+        let state = self.0.state.lock().ok()?;
+        if self.0.instance_id != source.runtime.instance_id
+            || self.0.startup.is_none()
+            || state
+                .check_admission(Some(&ProjectAddress {
+                    machine_id: source.runtime.machine_id,
+                    project_id: source.project_id.to_owned(),
+                }))
+                .is_err()
+        {
+            return None;
+        }
+        Some(state.observe_routine_protections(claim, project_root, source, database, None))
     }
 
     /// Only a matching retained original current Work is live authority.
@@ -1377,6 +1404,88 @@ impl ObservedRoutineProtections {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+impl State {
+    fn observe_routine_protections(
+        &self,
+        claim: &ProjectLease,
+        project_root: &Path,
+        source: &RoutineClearanceSource<'_>,
+        database: DatabaseIncarnation,
+        excluded_work: Option<u64>,
+    ) -> ObservedRoutineProtections {
+        let generation = claim.observe_generation();
+        let mut result = Vec::new();
+        let mut unknown = false;
+        for (&id, work) in &self.work {
+            let Some(entry) = &work.protection else {
+                continue;
+            };
+            if excluded_work == Some(id) {
+                continue;
+            }
+            let (project, descriptor, routine) = entry.intent.routine_identity();
+            if routine != source.routine_id || descriptor.owner_path != source.owner.owner_path {
+                continue;
+            }
+            let same_claim = entry.claim.matches_generation(&generation);
+            let same_logical =
+                project == source.project_id && descriptor.space_id == source.owner.space_id;
+            let same_physical = matches!(&entry.marker_stage, RoutineMarkerStage::Attempted {physical,..} if physical == source.physical);
+            if !same_logical
+                && !same_physical
+                && !(same_claim && descriptor.space_id == source.owner.space_id)
+            {
+                continue;
+            }
+            // Relevant mismatched actual protection remains unknown, not
+            // a known-empty inventory. Preserve it in the snapshot so the
+            // existing ordinary typed refusal can win without no-effect
+            // permission, rather than throwing away its arbitration.
+            let runtime_matches = match &entry.intent {
+                RetainedRoutineIntent::Agent { scope, .. } => scope.runtime == source.runtime,
+                RetainedRoutineIntent::Property(intent) => {
+                    intent.admission.runtime == source.runtime
+                }
+            };
+            let exact_source = same_claim
+                && same_logical
+                && descriptor == source.owner
+                && runtime_matches
+                && entry.project_root == project_root;
+            if !exact_source {
+                unknown = true;
+            } else {
+                match &entry.marker_stage {
+                    RoutineMarkerStage::BeforeAttempt(_) => {
+                        // This exact stage is protected by the outer namespace
+                        // transaction, so no marker/row attempt can start.
+                        continue;
+                    }
+                    RoutineMarkerStage::Attempted {
+                        physical,
+                        database: other_database,
+                        ..
+                    } if physical != source.physical || *other_database != database => {
+                        unknown = true
+                    }
+                    _ => (),
+                }
+            }
+            result.push(ObservedRoutineProtection {
+                work_id: id,
+                generation: Arc::downgrade(&entry.generation),
+                intent: entry.intent.clone(),
+                stage: entry.marker_stage.clone(),
+            });
+        }
+        ObservedRoutineProtections {
+            entries: result,
+            unknown,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl RetainedRoutineIntent {
     fn routine_identity(&self) -> (&str, &RoutineOwnerDescriptor, &str) {
         match self {
@@ -1488,74 +1597,13 @@ impl RoutineWorkProtection {
         {
             return None;
         }
-        let mut result = Vec::new();
-        let mut unknown = false;
-        for (&id, work) in &state.work {
-            let Some(entry) = &work.protection else {
-                continue;
-            };
-            if id == self.work_id {
-                continue;
-            }
-            let (project, descriptor, routine) = entry.intent.routine_identity();
-            if routine != source.routine_id || descriptor.owner_path != source.owner.owner_path {
-                continue;
-            }
-            let same_claim = entry.claim.matches_generation(&generation);
-            let same_logical =
-                project == source.project_id && descriptor.space_id == source.owner.space_id;
-            let same_physical = matches!(&entry.marker_stage, RoutineMarkerStage::Attempted {physical,..} if physical == source.physical);
-            if !same_logical
-                && !same_physical
-                && !(same_claim && descriptor.space_id == source.owner.space_id)
-            {
-                continue;
-            }
-            // Relevant mismatched actual protection remains unknown, not
-            // a known-empty inventory. Preserve it in the snapshot so the
-            // existing ordinary typed refusal can win without no-effect
-            // permission, rather than throwing away its arbitration.
-            let runtime_matches = match &entry.intent {
-                RetainedRoutineIntent::Agent { scope, .. } => scope.runtime == source.runtime,
-                RetainedRoutineIntent::Property(intent) => {
-                    intent.admission.runtime == source.runtime
-                }
-            };
-            let exact_source = same_claim
-                && same_logical
-                && descriptor == source.owner
-                && runtime_matches
-                && entry.project_root == own.project_root;
-            if !exact_source {
-                unknown = true;
-            } else {
-                match &entry.marker_stage {
-                    RoutineMarkerStage::BeforeAttempt(_) => {
-                        // This exact stage is protected by the outer namespace
-                        // transaction, so no marker/row attempt can start.
-                        continue;
-                    }
-                    RoutineMarkerStage::Attempted {
-                        physical,
-                        database: other_database,
-                        ..
-                    } if physical != source.physical || *other_database != database => {
-                        unknown = true
-                    }
-                    _ => (),
-                }
-            }
-            result.push(ObservedRoutineProtection {
-                work_id: id,
-                generation: Arc::downgrade(&entry.generation),
-                intent: entry.intent.clone(),
-                stage: entry.marker_stage.clone(),
-            });
-        }
-        Some(ObservedRoutineProtections {
-            entries: result,
-            unknown,
-        })
+        Some(state.observe_routine_protections(
+            claim,
+            &own.project_root,
+            source,
+            database,
+            Some(self.work_id),
+        ))
     }
 
     pub(crate) fn matches(

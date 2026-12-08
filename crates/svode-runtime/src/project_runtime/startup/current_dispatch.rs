@@ -29,10 +29,13 @@ use svode_core::{
             select_dispatch_candidate,
         },
         model::{
-            ResolvedRoutineOwner, RoutineAction, RoutineDispatchBlockedCode, RoutineLaunchRefusal,
-            RoutineOwnerInputKind, RoutineRunRecord,
+            ResolvedRoutineOwner, RoutineAction, RoutineDispatchBlockedCode, RoutineExecutionOwner,
+            RoutineLaunchRefusal, RoutineOwnerInputKind, RoutineRunRecord,
         },
-        operational::{QueuedRoutineEvent, RoutineAdmissionBlocker},
+        operational::{
+            QueuedRoutineEvent, RoutineAdmissionBlocker,
+            clearance_pending::{RoutineClearanceBlocker, RoutineClearanceSource},
+        },
         service,
     },
 };
@@ -86,6 +89,8 @@ pub enum CurrentRoutineDispatch {
 pub enum CurrentRoutineFence {
     /// The ordinary outcome is already committed; its execution fence is not.
     RetainedExecution(Box<RoutineRunRecord>),
+    /// The exact row was released/settled, but its marker or Work remains.
+    ClearancePending(Box<RoutineRunRecord>),
     /// The remote claim may already have committed; no replay is authorized.
     PendingAutomaticIntent,
     /// Neither an actual current Work nor a verified cessation observation.
@@ -179,9 +184,10 @@ impl StartupGate {
         lifecycle: &Lifecycle,
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
+        held: Option<&HeldRoutineDiscovery<'_>>,
     ) -> Result<CurrentSource, CurrentRoutinePreflightError> {
         lifecycle
-            .check_current_routine_admission(self, address)
+            .check_current_routine_admission(self, address, held)
             .map_err(CurrentRoutinePreflightError::Admission)?;
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let lease = {
@@ -216,7 +222,7 @@ impl StartupGate {
         let owner_physical =
             LocalOwner::physical_directory_key(&owner.owner_root).map_err(|_| denied())?;
         lifecycle
-            .check_current_routine_admission(self, address)
+            .check_current_routine_admission(self, address, held)
             .map_err(CurrentRoutinePreflightError::Admission)?;
         Ok(CurrentSource {
             owner,
@@ -244,21 +250,21 @@ impl ProjectRuntime {
     ) -> Result<CurrentRoutineDispatch, CurrentRoutinePreflightError> {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self.startup.as_ref().ok_or_else(denied)?;
-        let observe = || gate.current_source(lifecycle, address, descriptor);
-        let original = observe()?;
+        let original = gate.current_source(lifecycle, address, descriptor, None)?;
         // Same ordering as project opening/closing: retain the existing
         // project service boundary, then the actual repository lock.
         let _project = self
             .lifecycle_gate(&original.owner.project_path)
             .lock_owned()
             .await;
-        let current = || -> Result<CurrentSource, CurrentRoutinePreflightError> {
-            let source = observe()?;
+        let current_at = |held: Option<&HeldRoutineDiscovery<'_>>| -> Result<CurrentSource, CurrentRoutinePreflightError> {
+            let source = gate.current_source(lifecycle, address, descriptor, held)?;
             if !original.matches(&source) {
                 return Err(denied());
             }
             Ok(source)
         };
+        let current = || current_at(None);
         let source = current()?;
         let repository = mutation_repository(git, &source.owner).await?;
         let cli = git.require_cli().map_err(AppError::from)?;
@@ -365,10 +371,30 @@ impl ProjectRuntime {
         };
         let read_blocker = || async {
             recheck_selection().await?;
-            let blocker = store
-                .admission_blocker(&owner.descriptor.owner_path, &candidate.routine_id)
-                .await?;
+            let blocker = Box::pin(gate.owner.current_routine_clearance_blocker(
+                &gate.host,
+                lifecycle,
+                &source.lease,
+                &source.owner.project_path,
+                RoutineClearanceSource {
+                    project_id: &address.project_id,
+                    owner: &owner.descriptor,
+                    routine_id: &candidate.routine_id,
+                    runtime: RoutineExecutionOwner {
+                        machine_id: address.machine_id,
+                        instance_id: gate.host.identity().instance_id,
+                    },
+                    physical: &source.binding,
+                },
+                &store,
+                |held| current_at(Some(held)).is_ok(),
+            ))
+            .await;
             current()?;
+            let blocker = blocker.map_err(|error| match error {
+                RoutineDiscoveryError::Store(store) => CurrentRoutinePreflightError::Store(store),
+                _ => denied(),
+            })?;
             Ok::<_, CurrentRoutinePreflightError>(blocker.map(|blocker| {
                 let exact = |record: &RoutineRunRecord| {
                     record.admission.as_ref().is_some_and(|run| {
@@ -378,16 +404,24 @@ impl ProjectRuntime {
                     })
                 };
                 match blocker {
-                    RoutineAdmissionBlocker::Nonterminal(run)
-                        if exact(&run)
-                            && lifecycle.has_current_routine_work(address, &run, &source.lease) =>
+                    RoutineClearanceBlocker::Existing(RoutineAdmissionBlocker::Nonterminal(
+                        run,
+                    )) if exact(&run)
+                        && lifecycle.has_current_routine_work(address, &run, &source.lease) =>
                     {
                         CurrentRoutineDispatch::AlreadyRunning(run)
                     }
-                    RoutineAdmissionBlocker::RetainedExecutionFence(run) if exact(&run) => {
+                    RoutineClearanceBlocker::Existing(
+                        RoutineAdmissionBlocker::RetainedExecutionFence(run),
+                    ) if exact(&run) => {
                         CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(run))
                     }
-                    RoutineAdmissionBlocker::PendingAutomaticIntent => {
+                    RoutineClearanceBlocker::ClearancePending(run) if exact(&run) => {
+                        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(run))
+                    }
+                    RoutineClearanceBlocker::Existing(
+                        RoutineAdmissionBlocker::PendingAutomaticIntent,
+                    ) => {
                         CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
                     }
                     _ => CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown),

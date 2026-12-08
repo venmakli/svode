@@ -36,7 +36,7 @@ use svode_core::routines::{
         DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult,
         clearance_pending::{
             MarkedAdmissionClearance, OtherRoutineClearanceEvidence, OtherRoutineMarker,
-            RoutineClearanceSource,
+            RoutineClearanceBlocker, RoutineClearanceSource,
         },
         validate_admission,
     },
@@ -54,7 +54,7 @@ use super::{
 };
 use crate::{
     identity::RuntimeHost,
-    lifecycle::RoutineWorkProtection,
+    lifecycle::{Lifecycle, ObservedRoutineProtections, RoutineWorkProtection},
     local::LocalError,
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{
@@ -116,6 +116,30 @@ pub struct RoutineDiscoveryMarker(MarkerRecord);
 
 /// Non-persistable observation of the exact installation anchor and set.
 pub(crate) struct RoutineDiscoveryCut(AnchorObservation);
+
+/// Borrowed only while the same owner transaction retains the verified
+/// complete cut. The startup admission recheck can reuse it, rather than
+/// trying to acquire the native transaction already held by this reader.
+pub(crate) struct HeldRoutineDiscovery<'a> {
+    owner: &'a LocalOwner,
+    inventory: &'a continuity::VerifiedInventory,
+    _transaction: &'a LockedFile,
+}
+
+impl HeldRoutineDiscovery<'_> {
+    pub(crate) fn matches_anchor(
+        &self,
+        owner: &LocalOwner,
+        original: &RoutineDiscoveryCut,
+    ) -> bool {
+        std::sync::Arc::ptr_eq(&self.owner.0, &owner.0)
+            && original.0.same_incarnation(&self.inventory.anchor).is_ok()
+    }
+
+    pub(crate) fn markers(&self) -> &[RoutineDiscoveryMarker] {
+        &self.inventory.markers
+    }
+}
 
 /// Only a current startup inventory's original anchor and local boot
 /// observation can open the historical counterpart of the marked store.
@@ -639,12 +663,12 @@ impl MarkerBinding {
         }
     }
 
-    fn related_routine(&self, other: &Self) -> bool {
-        self.routine_id == other.routine_id
-            && self.owner.owner_path == other.owner.owner_path
-            && (self.physical == other.physical
-                || (self.project_id == other.project_id
-                    && self.owner.space_id == other.owner.space_id))
+    fn related_routine(&self, source: &RoutineClearanceSource<'_>) -> bool {
+        self.routine_id == source.routine_id
+            && self.owner.owner_path == source.owner.owner_path
+            && (&self.physical == source.physical
+                || (self.project_id == source.project_id
+                    && self.owner.space_id == source.owner.space_id))
     }
 
     fn discovery_identity(&self) -> DiscoveryRunIdentity<'_> {
@@ -661,6 +685,43 @@ impl MarkerBinding {
             property_owner_boot_witness: binding.property_owner_boot_witness.as_deref(),
         }
     }
+}
+
+fn relevant_clearance_markers<'a>(
+    source: &RoutineClearanceSource<'_>,
+    markers: &'a [RoutineDiscoveryMarker],
+    excluded_intent: Option<Uuid>,
+) -> Vec<OtherRoutineMarker<'a>> {
+    markers
+        .iter()
+        .map(|marker| &marker.0.binding)
+        .filter(|binding| {
+            Some(binding.intent_id) != excluded_intent && binding.related_routine(source)
+        })
+        .map(|binding| OtherRoutineMarker {
+            intent_id: binding.intent_id,
+            database: binding.database,
+            identity: binding.discovery_identity(),
+        })
+        .collect()
+}
+
+fn retained_clearance_unknown(
+    source: &RoutineClearanceSource<'_>,
+    database: DatabaseIncarnation,
+    retained: &ObservedRoutineProtections,
+    markers: &[OtherRoutineMarker<'_>],
+) -> bool {
+    retained.is_unknown()
+        || !retained.observed_marker_attempts_match(markers)
+        || markers.iter().any(|other| {
+            let id = &other.identity;
+            other.database != database
+                || id.physical != source.physical
+                || id.project_id != source.project_id
+                || id.owner != source.owner
+                || id.runtime != source.runtime
+        })
 }
 
 impl LocalOwner {
@@ -1374,6 +1435,65 @@ impl LocalOwner {
     /// transaction that will enter the existing core admission writer.
     /// The original candidate's opaque Work generation is required, not
     /// a caller's bool or a reconstructed run ID.
+    /// Read the same actual clearance evidence as marked admission, but
+    /// with no own candidate or write. The caller holds the ordinary
+    /// verified store; keep its existing namespace transaction through
+    /// the SQLite read and both exact source/protection rechecks.
+    pub(crate) async fn current_routine_clearance_blocker(
+        &self,
+        host: &RuntimeHost,
+        lifecycle: &Lifecycle,
+        lease: &ProjectLease,
+        project_root: &std::path::Path,
+        source: RoutineClearanceSource<'_>,
+        verified: &VerifiedDiscoveryStore<'_>,
+        current: impl Fn(&HeldRoutineDiscovery<'_>) -> bool + Sync,
+    ) -> Result<Option<RoutineClearanceBlocker>, RoutineDiscoveryError> {
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
+        let cut = HeldRoutineDiscovery {
+            owner: self,
+            inventory: &inventory,
+            _transaction: &transaction,
+        };
+        let check = || {
+            self.recheck_verified_discovery_namespace(
+                host,
+                &transaction,
+                &namespace,
+                &inventory.anchor,
+            )?;
+            if !current(&cut) {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            verified.recheck_incarnation()?;
+            Ok(())
+        };
+        check()?;
+        let database = verified.incarnation();
+        let observe = || {
+            lifecycle.observe_current_routine_protections(lease, project_root, &source, database)
+        };
+        let retained = observe().ok_or(RoutineDiscoveryError::Unverified)?;
+        let works = retained.evidence();
+        let markers = relevant_clearance_markers(&source, cut.markers(), None);
+        let evidence = MarkedAdmissionClearance {
+            source,
+            retained_unknown: retained_clearance_unknown(&source, database, &retained, &markers),
+            other: OtherRoutineClearanceEvidence {
+                markers: &markers,
+                retained_work: &works,
+            },
+        };
+        let blocker = verified.clearance_admission_blocker(&evidence).await?;
+        check()?;
+        if !observe().is_some_and(|after| retained.same_as(&after)) {
+            return Ok(Some(RoutineClearanceBlocker::Unknown));
+        }
+        Ok(blocker)
+    }
+
     async fn with_marked_admission<T>(
         &self,
         host: &RuntimeHost,
@@ -1413,30 +1533,17 @@ impl LocalOwner {
                 };
                 let retained = observe()?;
                 let works = retained.evidence();
-                let other_markers = markers
-                    .iter()
-                    .filter(|other| {
-                        let other = &other.0.binding;
-                        other.intent_id != binding.intent_id && binding.related_routine(other)
-                    })
-                    .map(|other| OtherRoutineMarker {
-                        intent_id: other.0.binding.intent_id,
-                        database: other.0.binding.database,
-                        identity: other.0.binding.discovery_identity(),
-                    })
-                    .collect::<Vec<_>>();
-                let retained_unknown = retained.is_unknown()
-                    || !retained.observed_marker_attempts_match(&other_markers)
-                    || other_markers.iter().any(|other| {
-                        let id = &other.identity;
-                        other.database != binding.database
-                            || id.physical != &binding.physical
-                            || id.project_id != binding.project_id
-                            || id.owner != &binding.owner
-                            || id.runtime != binding.runtime
-                    });
+                let source = binding.clearance_source();
+                let other_markers =
+                    relevant_clearance_markers(&source, markers, Some(binding.intent_id));
+                let retained_unknown = retained_clearance_unknown(
+                    &source,
+                    binding.database,
+                    &retained,
+                    &other_markers,
+                );
                 let evidence = MarkedAdmissionClearance {
-                    source: binding.clearance_source(),
+                    source,
                     other: OtherRoutineClearanceEvidence {
                         markers: &other_markers,
                         retained_work: &works,
@@ -1841,7 +1948,7 @@ impl LocalOwner {
     /// Isolated post-verified fixture only: exercise the same current
     /// released-row/marker/Work ordering with an already released exact row.
     /// This never writes a scope release or constructs native proof.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn clear_live_released_scope_for_test(
         &self,
         host: &RuntimeHost,

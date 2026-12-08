@@ -17,7 +17,7 @@ use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVA
 mod routine_discovery;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use routine_discovery::{
-    MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryCut,
+    HeldRoutineDiscovery, MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryCut,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use routine_discovery::{

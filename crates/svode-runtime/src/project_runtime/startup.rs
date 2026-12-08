@@ -21,8 +21,8 @@ use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
 use crate::lifecycle::{Guarantees, Lifecycle, Work};
 use crate::local::{
-    LocalOwner, Placement, ProjectLease, RoutineDiscoveryCut, RoutineDiscoveryError,
-    RoutineDiscoveryMarker,
+    HeldRoutineDiscovery, LocalOwner, Placement, ProjectLease, RoutineDiscoveryCut,
+    RoutineDiscoveryError, RoutineDiscoveryMarker,
 };
 use crate::routine_execution::boot_witness::{
     RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
@@ -517,24 +517,45 @@ impl StartupGate {
     }
 
     fn current_continuity(&self, inventory: &Inventory, registrations: &[Registration]) -> bool {
+        self.current_continuity_at(inventory, registrations, None)
+    }
+
+    fn current_continuity_at(
+        &self,
+        inventory: &Inventory,
+        registrations: &[Registration],
+        held: Option<&HeldRoutineDiscovery<'_>>,
+    ) -> bool {
         let Some(anchor) = &inventory.anchor else {
             return false;
         };
+        let unchanged_prior = |markers: &[RoutineDiscoveryMarker]| {
+            markers
+                .iter()
+                .filter(|marker| self.is_prior(marker, registrations, inventory))
+                .eq(inventory.prior.iter())
+        };
+        if let Some(cut) = held {
+            return cut.matches_anchor(&self.owner, anchor) && unchanged_prior(cut.markers());
+        }
         // The transaction may belong to an in-flight current marked Work.
         // Refuse this new admission/retirement rather than wait under the
         // Lifecycle lock or convert a busy/unknown anchor into an empty set.
         self.owner
             .try_reobserve_routine_discovery_cut(&self.host, anchor)
-            .is_ok_and(|markers| {
-                let prior: Vec<_> = markers
-                    .into_iter()
-                    .filter(|marker| self.is_prior(marker, registrations, inventory))
-                    .collect();
-                prior == inventory.prior
-            })
+            .is_ok_and(|markers| unchanged_prior(&markers))
     }
 
     fn allows_locked(&self, inventory: &Inventory, address: &ProjectAddress) -> bool {
+        self.allows_locked_at(inventory, address, None)
+    }
+
+    fn allows_locked_at(
+        &self,
+        inventory: &Inventory,
+        address: &ProjectAddress,
+        held: Option<&HeldRoutineDiscovery<'_>>,
+    ) -> bool {
         let Some(registrations) = &inventory.registrations else {
             return false;
         };
@@ -543,7 +564,7 @@ impl StartupGate {
         };
         self.registrations()
             .is_ok_and(|current| &current == registrations)
-            && self.current_continuity(inventory, registrations)
+            && self.current_continuity_at(inventory, registrations, held)
             && !inventory
                 .prior
                 .iter()
@@ -553,6 +574,14 @@ impl StartupGate {
 
     pub(crate) fn allows_project(&self, address: &ProjectAddress) -> bool {
         self.allows_locked(&self.inventory.lock().unwrap(), address)
+    }
+
+    pub(crate) fn allows_project_at_discovery_cut(
+        &self,
+        address: &ProjectAddress,
+        held: &HeldRoutineDiscovery<'_>,
+    ) -> bool {
+        self.allows_locked_at(&self.inventory.lock().unwrap(), address, Some(held))
     }
 
     pub(crate) fn allows_work(&self, work: &Work, project: Option<&ProjectAddress>) -> bool {

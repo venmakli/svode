@@ -10,8 +10,9 @@ use crate::{
         boot_witness::PropertyOwnerBootWitness,
         model::{MissedRuns, RoutineTimeBasis},
         operational::clearance_pending::{
-            OtherRetainedRoutineWork, OtherRoutineClearanceEvidence, OtherRoutineMarker,
-            RoutineClearanceBlocker, RoutineClearanceSource, read_clearance_admission_blocker,
+            MarkedAdmissionClearance, OtherRetainedRoutineWork, OtherRoutineClearanceEvidence,
+            OtherRoutineMarker, RoutineClearanceBlocker, RoutineClearanceSource,
+            read_clearance_admission_blocker,
         },
         store_state::{DatabaseIncarnation, RoutineStoreScopeGuard, RoutineStoreState},
     },
@@ -108,18 +109,30 @@ impl Fixture {
         markers: &[OtherRoutineMarker<'_>],
         retained_work: &[OtherRetainedRoutineWork<'_>],
     ) -> Result<Option<RoutineClearanceBlocker>, RoutineStoreError> {
+        self.read_with_host_unknown(source, markers, retained_work, false)
+            .await
+    }
+
+    async fn read_with_host_unknown(
+        &self,
+        source: &RoutineClearanceSource<'_>,
+        markers: &[OtherRoutineMarker<'_>],
+        retained_work: &[OtherRetainedRoutineWork<'_>],
+        retained_unknown: bool,
+    ) -> Result<Option<RoutineClearanceBlocker>, RoutineStoreError> {
         let verified = self
             .store
             .hold_verified_discovery_store(&self.key, self.root.path())
             .await?;
         verified
-            .clearance_admission_blocker(
-                source,
-                &OtherRoutineClearanceEvidence {
+            .clearance_admission_blocker(&MarkedAdmissionClearance {
+                source: *source,
+                other: OtherRoutineClearanceEvidence {
                     markers,
                     retained_work,
                 },
-            )
+                retained_unknown,
+            })
             .await
     }
 
@@ -384,6 +397,50 @@ async fn wrong_physical_store_scope_or_immutable_row_are_never_absent_evidence()
 }
 
 #[tokio::test]
+async fn neutral_host_unknown_keeps_existing_sql_priority_without_false_clearance() {
+    let f = Fixture::new().await;
+    let mut admission = metadata();
+    let (old, scope_id, _) = f.released(&mut admission, "old").await;
+    let source = f.source(&admission);
+    let markers = [f.agent_marker(&old, scope_id)];
+    // The host can observe mismatch not represented by the selected
+    // Work/marker vectors. That is neither empty evidence nor clearance.
+    assert_eq!(
+        f.read_with_host_unknown(&source, &[], &[], true)
+            .await
+            .unwrap(),
+        Some(RoutineClearanceBlocker::Unknown)
+    );
+    assert_eq!(
+        f.read_with_host_unknown(&source, &markers, &[], true)
+            .await
+            .unwrap(),
+        Some(RoutineClearanceBlocker::Unknown)
+    );
+    seed_scoped_record(
+        &f.db,
+        &mut admission,
+        "active",
+        None,
+        BootPlatform::MacOs,
+        false,
+    )
+    .await;
+    let active = record(&f.db, "active").await;
+    let source = f.source(&admission);
+    // A known ordinary blocker must retain its precise reason; the
+    // neutral read never upgrades it to actual live Work by itself.
+    assert_eq!(
+        f.read_with_host_unknown(&source, &markers, &[], true)
+            .await
+            .unwrap(),
+        Some(RoutineClearanceBlocker::Existing(
+            RoutineAdmissionBlocker::Nonterminal(Box::new(active))
+        ))
+    );
+}
+
+#[tokio::test]
 async fn active_and_unreleased_typed_blockers_keep_precedence_inside_same_writer_snapshot() {
     let f = Fixture::new().await;
     let mut admission = metadata();
@@ -534,6 +591,14 @@ async fn pending_automatic_intent_keeps_original_typed_precedence() {
     ];
     assert_eq!(
         f.read(&source, &markers, &[]).await.unwrap(),
+        Some(RoutineClearanceBlocker::Existing(
+            RoutineAdmissionBlocker::PendingAutomaticIntent
+        ))
+    );
+    assert_eq!(
+        f.read_with_host_unknown(&source, &markers, &[], true)
+            .await
+            .unwrap(),
         Some(RoutineClearanceBlocker::Existing(
             RoutineAdmissionBlocker::PendingAutomaticIntent
         ))

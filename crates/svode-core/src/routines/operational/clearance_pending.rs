@@ -23,6 +23,7 @@ use super::{
 /// Current exact source previously observed by the accepting host in its
 /// existing physical claim, registration and verified store. These data
 /// are comparisons only; they convey no claim or marker authority.
+#[derive(Clone, Copy)]
 pub struct RoutineClearanceSource<'a> {
     pub project_id: &'a str,
     pub owner: &'a RoutineOwnerDescriptor,
@@ -393,6 +394,28 @@ pub struct MarkedAdmissionClearance<'a> {
 }
 
 impl MarkedAdmissionClearance<'_> {
+    /// Read the same SQL priority and exact retained evidence in a current
+    /// neutral snapshot or marked admission. Host uncertainty is not a
+    /// known-empty set, but cannot hide an existing ordinary blocker.
+    pub(in crate::routines) async fn read_blocker(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        database: DatabaseIncarnation,
+    ) -> Result<Option<RoutineClearanceBlocker>, RoutineStoreError> {
+        let blocker =
+            read_clearance_admission_blocker(transaction, &self.source, database, &self.other)
+                .await?;
+        Ok(
+            if self.retained_unknown
+                && !matches!(blocker, Some(RoutineClearanceBlocker::Existing(_)))
+            {
+                Some(RoutineClearanceBlocker::Unknown)
+            } else {
+                blocker
+            },
+        )
+    }
+
     pub(in crate::routines) fn matches_run(&self, run: &super::NewAdmittedRoutineRun<'_>) -> bool {
         let admission = run.admission;
         self.source.matches(
@@ -456,13 +479,7 @@ impl TransactionClearance<'_> {
             #[cfg(test)]
             Self::HostFreeFixture => return Ok(ClearanceCheck::Clear),
         };
-        let blocker = read_clearance_admission_blocker(
-            transaction,
-            &evidence.source,
-            *database,
-            &evidence.other,
-        )
-        .await?;
+        let blocker = evidence.read_blocker(transaction, *database).await?;
         if evidence.retained_unknown {
             return Ok(ClearanceCheck::Unknown);
         }

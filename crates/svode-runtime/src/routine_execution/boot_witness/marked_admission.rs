@@ -194,6 +194,93 @@ impl AdmittedPreparedRoutineExecution<'_> {
         (&self.start.marker, &self.start.protection)
     }
 
+    /// Shared isolated fixture: persist the facts after a terminal row
+    /// observation / release, not native process or cessation authority.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn seed_post_verified_terminal_for_test(
+        &self,
+        pool: &SqlitePool,
+        time: &str,
+        released: bool,
+    ) -> RoutineRunRecord {
+        use svode_core::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+        let scope_id = self
+            .record()
+            .admission
+            .as_ref()
+            .unwrap()
+            .execution_scope_id
+            .unwrap();
+        // Persisted fixture scope data only, never a process witness.
+        #[cfg(target_os = "macos")]
+        let kind = ExecutionScopeKind::UnixBootOnly;
+        #[cfg(target_os = "linux")]
+        let kind: ExecutionScopeKind = {
+            let unit = format!("svode-execution-{}.scope", scope_id.simple());
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_systemd",
+                "unit": unit,
+                "invocation": uuid::Uuid::new_v4().simple().to_string(),
+                "controlGroup": format!("/user.scope/{unit}"),
+            }))
+            .unwrap()
+        };
+        let observation = ExecutionScopeObservation { id: scope_id, kind };
+        assert!(observation.valid());
+        sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id=?")
+            .bind(serde_json::to_string(&observation).unwrap())
+            .bind(time).bind(time).bind(released.then_some(time))
+            .bind(&self.start.record.routine_run_id).execute(pool).await.unwrap();
+        let row = read_run_by_id(pool, &self.start.record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.scope_cessation_at.is_some(), released);
+        row
+    }
+
+    /// Isolated elected-server fixture: begin after the fixture has
+    /// persisted a released exact row, run the existing marker clearance
+    /// and interrupt the final Work handoff. No native proof is minted.
+    #[cfg(feature = "test-support")]
+    pub async fn interrupt_released_clearance_for_test(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        released: &RoutineRunRecord,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        let current = || {
+            self.start
+                .protection
+                .matches(lease, &self.prepared.scope, self.prepared.plan.id())
+                && recheck_prepared_source(
+                    host,
+                    owner,
+                    lease,
+                    runtime,
+                    &self.prepared.scope,
+                    &self.prepared.boot,
+                    &self.prepared.lease_generation,
+                    || observe_local_boot_session(host),
+                )
+                .is_ok()
+                && Arc::ptr_eq(&self.start.store, runtime.routines())
+        };
+        owner
+            .clear_live_released_scope_for_test(
+                host,
+                lease,
+                runtime,
+                &self.start.marker,
+                released,
+                current,
+                || Err(RoutineDiscoveryError::Unverified),
+            )
+            .await
+    }
+
     pub async fn start(
         self,
         host: &RuntimeHost,
@@ -246,6 +333,81 @@ impl VerifiedNeverStartedRoutine<'_> {
 }
 
 impl PreparedLocalRoutineExecution {
+    /// Isolated elected-server fixture: stop before or immediately after
+    /// the actual marker attempt. Reuse the existing original Work owner
+    /// and native namespace writer; no row, launch or clearance receipt.
+    #[cfg(feature = "test-support")]
+    pub async fn retain_marker_contender_for_test(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        intent: &RoutineDiscoveryIntent,
+        attempt_marker: bool,
+    ) -> Result<(), PreparedRoutineAdmissionError> {
+        let wrong = || RoutineBootRecoveryError::WrongScope;
+        if run.routine_run_id != self.scope.routine_run_id
+            || run.routine_id != self.scope.routine_id
+            || run.launch_id != Some(self.scope.launch_id.as_str())
+        {
+            return Err(wrong().into());
+        }
+        let mut admission = run.admission.clone();
+        self.bind_initial_admission(&mut admission)?;
+        let run = NewAdmittedRoutineRun {
+            admission: &admission,
+            ..run
+        };
+        validate_admission(&run)?;
+        let source = recheck_prepared_source(
+            host,
+            owner,
+            lease,
+            runtime,
+            &self.scope,
+            &self.boot,
+            &self.lease_generation,
+            || observe_local_boot_session(host),
+        )?;
+        let database = runtime
+            .routines()
+            .observe_verified_incarnation(&source.index_key, &source.space_path)
+            .await?;
+        let accepted = host
+            .observe_accepted_agent_work(lifecycle, owner, work, lease)
+            .map_err(|_| wrong())?;
+        let protection = lifecycle
+            .protect_marked_routine_work(
+                work,
+                accepted.project(),
+                accepted.work(),
+                lease,
+                &source.project_path,
+                &self.scope,
+                self.plan.id(),
+                intent.id(),
+            )
+            .ok_or_else(wrong)?;
+        if attempt_marker {
+            owner
+                .prepare_routine_discovery_at_incarnation(
+                    host,
+                    lease,
+                    runtime,
+                    intent,
+                    &run,
+                    database,
+                    &protection,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Consume an explicit already resolved manual intent. The boot and
     /// scope are bound here before the original accepted Work is protected,
     /// then the durable marker precedes the existing core admission.
