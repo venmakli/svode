@@ -2,7 +2,7 @@
 //! switches of its links and launchers.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +16,12 @@ pub(crate) const STANDALONE: &str = "standalone";
 pub(crate) const RUNTIMES: &str = "runtimes";
 pub(crate) const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
+
+mod stable_leaf;
+pub(crate) use stable_leaf::{
+    OrdinaryStableObserver, StableLeafContents, StableLeafObserver, StagedStableLeaf,
+    same_renamed_leaf,
+};
 
 /// One runtime directory under `runtimes/`.
 #[derive(Debug, Clone)]
@@ -287,18 +293,8 @@ impl Layout {
     /// Points `link` at `runtime` with one rename(2) over the old link, so a
     /// reader sees either the old or the new runtime.
     fn switch(&self, link: &str, runtime: &Runtime) -> Result<(), InstallError> {
-        let target = runtime
-            .dir
-            .strip_prefix(&self.root)
-            .unwrap_or(&runtime.dir)
-            .to_path_buf();
-        let path = self.root.join(link);
-        let temporary = self.root.join(format!(".{link}.{}", unique()));
-        symlink(&target, &temporary).map_err(|error| InstallError::io(&temporary, error))?;
-        fs::rename(&temporary, &path).map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            InstallError::io(&path, error)
-        })
+        let root = File::open(&self.root).map_err(|error| InstallError::io(&self.root, error))?;
+        self.switch_observed(&root, link, runtime, &mut OrdinaryStableObserver)
     }
 
     pub(crate) fn remove_standalone_link(&self) -> Result<(), InstallError> {
@@ -316,29 +312,13 @@ impl Layout {
         source: &Path,
         which: Launchers,
     ) -> Result<(), InstallError> {
-        let bin = self.root.join("bin");
-        create_dir(&bin)?;
-        let content = fs::read(source).map_err(|error| InstallError::io(source, error))?;
-        for name in LAUNCHERS {
-            let path = bin.join(name);
-            let current = fs::read(&path).ok();
-            let skip = match which {
-                Launchers::Missing => current.is_some(),
-                Launchers::Owner => current.as_deref() == Some(content.as_slice()),
-            };
-            if skip {
-                continue;
-            }
-            let temporary = bin.join(format!(".{name}.{}", unique()));
-            write(&temporary, &content)?;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))
-                .and_then(|()| fs::rename(&temporary, &path))
-                .map_err(|error| {
-                    let _ = fs::remove_file(&temporary);
-                    InstallError::io(&path, error)
-                })?;
-        }
-        Ok(())
+        let root = self.open_launcher_root()?;
+        self.install_launchers_observed(&root, source, which, &mut OrdinaryStableObserver)
+    }
+
+    pub(crate) fn open_launcher_root(&self) -> Result<File, InstallError> {
+        create_dir(&self.root.join("bin"))?;
+        File::open(&self.root).map_err(|error| InstallError::io(&self.root, error))
     }
 
     /// Removes runtime directories that neither link points to, including

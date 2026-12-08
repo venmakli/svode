@@ -469,27 +469,57 @@ impl Layout {
     fn publish(&self, pending: &Pending) -> Result<(), InstallError> {
         self.require_previous(pending)?;
         let candidate = self.pending_runtime(&pending.candidate)?;
-        validate_runtime(&candidate)?;
-        check_executable(&candidate.server_binary())?;
-        let launchers =
-            self.install_launchers(&candidate.binary(LAUNCHER_BINARY), Launchers::Owner);
-        if let Err(error) = launchers {
-            if candidate.image_sha256.is_some() {
-                self.restore_image_launchers(pending)?;
+        validate_publication_candidate(&candidate)?;
+        let result = self
+            .open_launcher_root()
+            .map_err(StablePublishError::Launchers)
+            .and_then(|root| {
+                self.publish_stable_candidate(
+                    &root,
+                    &candidate,
+                    &mut layout::OrdinaryStableObserver,
+                )
+            });
+        match result {
+            Ok(()) => Ok(()),
+            Err(StablePublishError::Launchers(error)) => {
+                if candidate.image_sha256.is_some() {
+                    self.restore_image_launchers(pending)?;
+                }
+                Err(error)
             }
-            return Err(error);
+            Err(StablePublishError::Standby(error)) => Err(error),
+            Err(StablePublishError::Current(error)) => {
+                self.restore_standalone(pending)?;
+                if candidate.image_sha256.is_some() {
+                    self.restore_image_launchers(pending)?;
+                }
+                Err(error)
+            }
         }
+    }
+
+    // One actual publisher ordering; ordinary recovery retains its prior
+    // error handling, prepared history retains unknown evidence instead.
+    fn publish_stable_candidate(
+        &self,
+        root: &File,
+        candidate: &Runtime,
+        observer: &mut impl layout::StableLeafObserver,
+    ) -> Result<(), StablePublishError> {
+        self.install_launchers_observed(
+            root,
+            &candidate.binary(LAUNCHER_BINARY),
+            Launchers::Owner,
+            observer,
+        )
+        .map_err(StablePublishError::Launchers)?;
         if candidate.record.kind == RuntimeKind::Standalone {
-            self.set_standalone(&candidate)?;
+            self.switch_observed(root, layout::STANDALONE, candidate, observer)
+                .map_err(StablePublishError::Standby)?;
         }
-        if let Err(error) = self.activate(&candidate) {
-            self.restore_standalone(pending)?;
-            if candidate.image_sha256.is_some() {
-                self.restore_image_launchers(pending)?;
-            }
-            return Err(error);
-        }
-        Ok(())
+        self.switch_observed(root, layout::CURRENT, candidate, observer)
+            .map_err(StablePublishError::Current)
     }
 
     fn restore_previous(&self, pending: &Pending) -> Result<(), InstallError> {
@@ -1843,20 +1873,30 @@ impl Layout {
         if let Some(journal) = self.read_pending_journal_at(&directory)? {
             journal.ordinary()?;
         }
+        self.remove_pending_at(&directory).map(|_| ())
+    }
+
+    // The same descriptor unlink and durability barrier for ordinary and
+    // exact prepared owner. The latter must require an actual removal.
+    fn remove_pending_at(&self, directory: &File) -> Result<bool, InstallError> {
         let path = self.root().join(PENDING);
         let name = CString::new(PENDING).expect("constant");
         // SAFETY: the constant name is a leaf within this open directory.
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let removed = if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != ErrorKind::NotFound {
                 return Err(InstallError::io(&path, error));
             }
-        }
+            false
+        } else {
+            true
+        };
         // Repeating a removal after a failed directory sync must still
         // make the recorded absence durable. Do not create an absent layout.
         directory
             .sync_all()
-            .map_err(|error| InstallError::io(self.root(), error))
+            .map_err(|error| InstallError::io(self.root(), error))?;
+        Ok(removed)
     }
 
     pub(crate) fn promote_standalone(&self, name: &str) -> Result<(), InstallError> {
@@ -2085,6 +2125,17 @@ fn interrupted_restart() -> InstallError {
         "INSTALL_RESTART_INTERRUPTED",
         "The replacement runtime stopped during startup",
     )
+}
+
+enum StablePublishError {
+    Launchers(InstallError),
+    Standby(InstallError),
+    Current(InstallError),
+}
+
+fn validate_publication_candidate(candidate: &Runtime) -> Result<(), InstallError> {
+    validate_runtime(candidate)?;
+    check_executable(&candidate.server_binary())
 }
 
 fn validate_runtime(runtime: &Runtime) -> Result<(), InstallError> {

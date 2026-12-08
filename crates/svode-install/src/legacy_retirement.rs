@@ -389,8 +389,10 @@ fn verify_new_pair(path: &Path, replacement: &LauncherReplacement) -> Result<(),
 pub(crate) fn verify_historical_namespace(
     layout: &Layout,
     plan: &StableRetirement,
+    root_descriptor: &File,
     launcher_sources: &[&crate::layout::Runtime],
-) -> Result<(String, String), InstallError> {
+    staged: Option<&crate::layout::StagedStableLeaf<'_>>,
+) -> Result<(String, HistoricalLauncherCut), InstallError> {
     plan.validate()?;
     let root = layout.root();
     let backup = root.join(BACKUP);
@@ -422,45 +424,103 @@ pub(crate) fn verify_historical_namespace(
     if !unchanged(&before, &metadata(&backup)?) {
         return Err(changed());
     }
-    let launcher_cut = verify_historical_launcher_pair(layout, launcher_sources)?;
+    let launcher_cut =
+        verify_historical_launcher_pair(layout, root_descriptor, launcher_sources, staged)?;
     if historical_tree_fingerprint(&backup)? != retired_cut {
         return Err(changed());
     }
     Ok((retired_cut, launcher_cut))
 }
 
+/// Exact stable launcher observation separates the containing directory and
+/// the two leaves, so the same owner can verify a one-leaf publication delta.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(PartialEq, Eq)]
+pub(crate) struct HistoricalLauncherCut {
+    pub(crate) directory: crate::ObservedIdentity,
+    pub(crate) leaves: std::collections::BTreeMap<String, (crate::ObservedIdentity, String)>,
+}
+
 /// Verify both stable launcher leaves against the exact allowed immutable
-/// image(s) using the same native namespace observer.
+/// image(s) using the same native namespace observer. A private staged leaf
+/// is accepted only when the actual writer holds and verifies its descriptor.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn verify_historical_launcher_pair(
     layout: &Layout,
+    root_descriptor: &File,
     launcher_sources: &[&crate::layout::Runtime],
-) -> Result<String, InstallError> {
+    staged: Option<&crate::layout::StagedStableLeaf<'_>>,
+) -> Result<HistoricalLauncherCut, InstallError> {
     let root = layout.root();
     let bin = root.join("bin");
-    let dir = open_directory(&bin)?;
-    let before = metadata(&bin)?;
-    if before.dev() != metadata(root)?.dev() {
+    let dir = crate::update::open_at(
+        root_descriptor,
+        c"bin",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    )
+    .map_err(|e| InstallError::io(&bin, e))?;
+    let before = crate::legacy_permissions::require_same_open(&bin, &dir)?;
+    if !before.is_dir() || !owned(&before) || before.dev() != metadata(root)?.dev() {
         return Err(changed());
     }
-    let fingerprint_before = historical_tree_fingerprint(&bin)?;
-    exact_children(&bin, &LAUNCHERS)?;
+    crate::require_plain_unix_descriptor_permissions(&bin, &dir)?;
+    let directory = crate::ObservedIdentity::from(&before);
+    let mut expected = LAUNCHERS
+        .into_iter()
+        .map(str::as_bytes)
+        .collect::<std::collections::HashSet<_>>();
+    if let Some(staged) = staged {
+        if !matches!(
+            staged.contents(),
+            crate::layout::StableLeafContents::Launcher(_)
+        ) || staged.directory_path() != bin
+            || crate::ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+                &bin,
+                staged.directory(),
+            )?) != directory
+            || !expected.insert(staged.temporary().to_bytes())
+        {
+            return Err(changed());
+        }
+        staged.observe_temporary()?;
+    }
+    crate::candidate_tree::visit_directory_names(&dir, expected.len(), |name| {
+        if !expected.remove(name.to_bytes()) {
+            return Err(changed());
+        }
+        Ok(())
+    })
+    .map_err(|_| changed())?;
+    if !expected.is_empty() {
+        return Err(changed());
+    }
     let launchers = launcher_sources
         .iter()
         .map(|runtime| read_launcher(&runtime.binary(LAUNCHER_BINARY)))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut leaves = std::collections::BTreeMap::new();
     for name in LAUNCHERS {
-        if !launchers.contains(&read_launcher(&bin.join(name))?) {
+        let path = bin.join(name);
+        let identity = crate::ObservedIdentity::from(&metadata(&path)?);
+        let physical = historical_tree_fingerprint(&path)?;
+        if !launchers.contains(&read_launcher(&path)?)
+            || crate::ObservedIdentity::from(&metadata(&path)?) != identity
+            || historical_tree_fingerprint(&path)? != physical
+        {
             return Err(changed());
         }
+        leaves.insert(name.to_owned(), (identity, physical));
     }
-    require_directory(&bin, &dir)?;
-    if !unchanged(&before, &metadata(&bin)?)
-        || historical_tree_fingerprint(&bin)? != fingerprint_before
+    if let Some(staged) = staged {
+        staged.observe_temporary()?;
+    }
+    if crate::ObservedIdentity::from(&crate::legacy_permissions::require_same_open(&bin, &dir)?)
+        != directory
     {
         return Err(changed());
     }
-    Ok(fingerprint_before)
+    Ok(HistoricalLauncherCut { directory, leaves })
 }
 
 /// Current private tree observation, not a comparison with the original

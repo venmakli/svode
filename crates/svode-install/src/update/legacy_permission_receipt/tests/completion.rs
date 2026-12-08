@@ -3211,3 +3211,557 @@ fn historical_pending_author_lost_readback_retains_actual_durable_waiting() {
         assert_denied(&fixture);
     }
 }
+
+fn desktop_publication_source(fixture: &Bootstrap, probe_succeeds: bool) -> PathBuf {
+    let log = fixture
+        .bin
+        .parent()
+        .unwrap()
+        .join("historical-version-probe");
+    // Actual ordinary --version checker, never starts a serving fixture.
+    // The probe log is outside the installation parent and immutable image.
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 91\nprintf x >> '{}'\nexit {}\n",
+        log.display(),
+        if probe_succeeds { 0 } else { 1 },
+    );
+    svode_testkit::write_executable(fixture.bin.join(crate::SERVER_BINARY), script).unwrap();
+    fs::write(fixture.bin.join(LAUNCHER_BINARY), b"later Desktop launcher").unwrap();
+    log
+}
+
+fn publish_historical_waiting(fixture: &Bootstrap) -> Result<bool, InstallError> {
+    let transaction = fixture.layout.installation_lock()?;
+    let root = File::open(fixture.layout.root()).unwrap();
+    fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)?
+        .publish_waiting_desktop(&fixture.layout)
+}
+
+fn publish_historical_interrupted(
+    fixture: &Bootstrap,
+    interrupt: impl FnMut(
+        crate::update::legacy_completion::PublicationCheckpoint,
+        &Path,
+    ) -> Result<(), InstallError>,
+) -> Result<bool, InstallError> {
+    let transaction = fixture.layout.installation_lock()?;
+    let root = File::open(fixture.layout.root()).unwrap();
+    fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)?
+        .publish_waiting_desktop_with_interruption(&fixture.layout, interrupt)
+}
+
+fn publication_pending(fixture: &Bootstrap) -> (Pending, PathBuf) {
+    let probe = desktop_publication_source(fixture, true);
+    let pending = stage_historical_waiting(
+        fixture,
+        &DesktopRuntime {
+            version: "0.0.13",
+            ..fixture.desktop()
+        },
+    );
+    (pending, probe)
+}
+
+fn assert_historical_published(fixture: &Bootstrap, pending: &Pending) {
+    let current = fixture.layout.active().unwrap();
+    assert_eq!(runtime_id(&current).unwrap(), pending.candidate);
+    assert!(current.verify_image().is_ok());
+    for name in crate::LAUNCHERS {
+        assert_eq!(
+            fs::read(fixture.layout.launcher(name)).unwrap(),
+            fs::read(current.binary(LAUNCHER_BINARY)).unwrap()
+        );
+    }
+    assert!(!fixture.journal().exists());
+    assert_eq!(
+        fixture
+            .layout
+            .standalone()
+            .as_ref()
+            .map(|standby| runtime_id(standby).unwrap().to_owned()),
+        pending.standalone
+    );
+    assert_prepared_ordinary(
+        fixture,
+        &current,
+        fixture.layout.standalone().as_ref(),
+        None,
+    );
+    assert_denied(fixture);
+}
+
+#[test]
+fn historical_waiting_publish_busy_then_actual_native_complete() {
+    if !isolated("historical_waiting_publish_busy_then_actual_native_complete") {
+        return;
+    }
+    for busy in [true, false] {
+        let fixture = historical_ordinary_fixture();
+        let standby = ordinary_image(&fixture, RuntimeKind::Standalone, "0.0.20", b"standby");
+        fixture.layout.set_standalone(&standby).unwrap();
+        if !busy {
+            // A historical Desktop candidate may replace a selected
+            // immutable standalone while retaining that exact standby.
+            fixture.layout.activate(&standby).unwrap();
+            install_fixture_launchers(&fixture, &standby);
+        }
+        let probe = desktop_publication_source(&fixture, true);
+        let live = busy.then(|| {
+            let file = File::open(fixture.layout.root()).unwrap();
+            file.lock_shared().unwrap();
+            file
+        });
+        let receipt = snapshot(&completed(&fixture));
+        let retirement = crate::legacy_retirement::historical_tree_fingerprint(
+            &fixture.layout.root().join(".legacy-retired"),
+        )
+        .unwrap();
+        let standby = identity(&fixture.layout.root().join(layout::STANDALONE));
+        let pending;
+        let all_runtimes;
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let root = File::open(fixture.layout.root()).unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            let authored = read
+                .author_desktop_candidate(
+                    &fixture.layout,
+                    &DesktopRuntime {
+                        version: "0.0.13",
+                        ..fixture.desktop()
+                    },
+                )
+                .unwrap();
+            let waiting = authored
+                .author_waiting_pending(&fixture.layout)
+                .unwrap()
+                .unwrap();
+            pending = waiting.pending().unwrap().clone();
+            all_runtimes = runtime_fingerprints(&fixture);
+            let before = installation_fingerprint(&fixture);
+            assert_eq!(
+                waiting.publish_waiting_desktop(&fixture.layout).unwrap(),
+                !busy
+            );
+            if busy {
+                assert_eq!(installation_fingerprint(&fixture), before);
+                assert!(!probe.exists());
+                assert!(fixture.layout.try_idle_installation().unwrap().is_none());
+            }
+        }
+        drop(live);
+        if busy {
+            assert!(publish_historical_waiting(&fixture).unwrap());
+        }
+        assert_eq!(fs::read(&probe).unwrap(), b"x");
+        assert_historical_published(&fixture, &pending);
+        let already_complete = installation_fingerprint(&fixture);
+        assert!(!publish_historical_waiting(&fixture).unwrap());
+        assert_eq!(installation_fingerprint(&fixture), already_complete);
+        assert_eq!(fs::read(&probe).unwrap(), b"x");
+        assert_eq!(runtime_fingerprints(&fixture), all_runtimes);
+        assert_eq!(
+            identity(&fixture.layout.root().join(layout::STANDALONE)),
+            standby
+        );
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(
+            crate::legacy_retirement::historical_tree_fingerprint(
+                &fixture.layout.root().join(".legacy-retired")
+            )
+            .unwrap(),
+            retirement
+        );
+    }
+}
+
+#[test]
+fn historical_waiting_publish_recovers_each_actual_durable_partial_without_rewriting() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated(
+        "historical_waiting_publish_recovers_each_actual_durable_partial_without_rewriting",
+    ) {
+        return;
+    }
+    for stop in ["svode", "svode-mcp", "current"] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let (pending, probe) = publication_pending(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        let pending_file = snapshot(&fixture.journal());
+        let all_runtimes = runtime_fingerprints(&fixture);
+        let stopped = if stop == "current" {
+            fixture.layout.root().join(layout::CURRENT)
+        } else {
+            fixture.layout.launcher(stop)
+        };
+        assert!(
+            publish_historical_interrupted(&fixture, |at, path| {
+                if at == At::AfterRename && path == stopped {
+                    return Err(interrupted());
+                }
+                Ok(())
+            })
+            .is_err(),
+            "{stop}"
+        );
+        assert_eq!(snapshot(&fixture.journal()), pending_file);
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(fs::read(&probe).unwrap(), b"x");
+        let first = snapshot(&fixture.layout.launcher("svode"));
+        let second = (stop != "svode").then(|| snapshot(&fixture.layout.launcher("svode-mcp")));
+        let selected = identity(&fixture.layout.root().join(layout::CURRENT));
+        if stop == "current" {
+            assert_eq!(
+                runtime_id(&fixture.layout.active().unwrap()).unwrap(),
+                pending.candidate
+            );
+        } else {
+            assert_eq!(fixture.layout.active().unwrap().dir, active.dir);
+        }
+        assert!(publish_historical_waiting(&fixture).unwrap(), "{stop}");
+        assert_historical_published(&fixture, &pending);
+        assert_eq!(snapshot(&fixture.layout.launcher("svode")), first);
+        if let Some(second) = second {
+            assert_eq!(snapshot(&fixture.layout.launcher("svode-mcp")), second);
+        }
+        if stop == "current" {
+            assert_eq!(
+                identity(&fixture.layout.root().join(layout::CURRENT)),
+                selected
+            );
+            assert_eq!(fs::read(&probe).unwrap(), b"x"); // no second version probe
+        } else {
+            assert_eq!(fs::read(&probe).unwrap(), b"xx");
+        }
+        assert_eq!(runtime_fingerprints(&fixture), all_runtimes);
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+    }
+}
+
+#[test]
+fn historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe() {
+    if !isolated("historical_waiting_publish_refuses_stale_read_nonwaiting_or_failed_probe") {
+        return;
+    }
+    for change in [
+        "pending",
+        "candidate",
+        "current",
+        "retiring",
+        "booting",
+        "failed",
+        "probe",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let probe = desktop_publication_source(&fixture, change != "probe");
+        let pending = stage_historical_waiting(
+            &fixture,
+            &DesktopRuntime {
+                version: "0.0.13",
+                ..fixture.desktop()
+            },
+        );
+        if matches!(change, "retiring" | "booting" | "failed") {
+            let mut altered = pending.clone();
+            altered.phase = match change {
+                "retiring" => Phase::Retiring,
+                "booting" => Phase::Booting,
+                _ => Phase::Failed,
+            };
+            altered.error = (altered.phase == Phase::Failed).then(|| "failed".into());
+            write_ordinary_fixture_pending(&fixture, &altered);
+        }
+        {
+            let transaction = fixture.layout.installation_lock().unwrap();
+            let root = File::open(fixture.layout.root()).unwrap();
+            let read = fixture
+                .layout
+                .prepare_historical_ordinary(&transaction, &root)
+                .unwrap();
+            match change {
+                "pending" => fixture
+                    .layout
+                    .write_pending_journal_at(&root, &PendingJournal::Ordinary(pending.clone()))
+                    .unwrap(),
+                "candidate" => fs::write(
+                    fixture
+                        .layout
+                        .runtime_dir(&pending.candidate)
+                        .join("bin")
+                        .join(crate::SERVER_BINARY),
+                    b"tampered candidate",
+                )
+                .unwrap(),
+                "current" => fixture.layout.activate(&active).unwrap(),
+                _ => {}
+            }
+            let before = installation_fingerprint(&fixture);
+            assert!(
+                read.publish_waiting_desktop(&fixture.layout).is_err(),
+                "{change}"
+            );
+            assert_eq!(installation_fingerprint(&fixture), before, "{change}");
+        }
+        if change == "probe" {
+            assert_eq!(fs::read(probe).unwrap(), b"x");
+        } else {
+            assert!(!probe.exists());
+        }
+        assert_denied(&fixture);
+    }
+    // Ordinary Standalone history is readable, but its publication belongs
+    // to the next existing-owner recovery leaf.
+    let fixture = historical_ordinary_fixture();
+    let previous = ordinary_image(
+        &fixture,
+        RuntimeKind::Standalone,
+        "0.0.13",
+        b"standalone prior",
+    );
+    fixture.layout.activate(&previous).unwrap();
+    fixture.layout.set_standalone(&previous).unwrap();
+    install_fixture_launchers(&fixture, &previous);
+    let candidate = ordinary_image(
+        &fixture,
+        RuntimeKind::Standalone,
+        "0.0.14",
+        b"standalone next",
+    );
+    write_ordinary_fixture_pending(
+        &fixture,
+        &waiting_pending(&candidate, Some(&previous), Some(&previous)).unwrap(),
+    );
+    let before = installation_fingerprint(&fixture);
+    assert!(publish_historical_waiting(&fixture).is_err());
+    assert_eq!(installation_fingerprint(&fixture), before);
+}
+
+#[test]
+fn historical_waiting_publish_refuses_torn_or_unknown_actual_staged_leaves() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated("historical_waiting_publish_refuses_torn_or_unknown_actual_staged_leaves") {
+        return;
+    }
+    for change in [
+        "before-stage",
+        "first-torn",
+        "second-replaced",
+        "selector-replaced",
+        "extra-root",
+        "pending-replaced",
+    ] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let (pending, _) = publication_pending(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        let current = identity(&fixture.layout.root().join(layout::CURRENT));
+        let mut unknown_temp = None;
+        let mut slot = None;
+        let mut interrupted_at_leaf = false;
+        assert!(
+            publish_historical_interrupted(&fixture, |at, path| {
+                if change == "before-stage"
+                    && at == At::BeforeStage
+                    && path == fixture.layout.launcher("svode")
+                {
+                    let directory = File::open(fixture.layout.root()).unwrap();
+                    fixture
+                        .layout
+                        .write_pending_journal_at(
+                            &directory,
+                            &PendingJournal::Ordinary(pending.clone()),
+                        )
+                        .unwrap();
+                    interrupted_at_leaf = true;
+                    slot = Some(snapshot(&fixture.journal()));
+                    return Ok(());
+                }
+                if at != At::BeforeRename {
+                    return Ok(());
+                }
+                let temp = path.file_name().unwrap().to_string_lossy();
+                let selected = match change {
+                    "first-torn" | "extra-root" | "pending-replaced" => temp.starts_with(".svode."),
+                    "second-replaced" => temp.starts_with(".svode-mcp."),
+                    "selector-replaced" => temp.starts_with(".current."),
+                    _ => unreachable!(),
+                };
+                if !selected {
+                    return Ok(());
+                }
+                interrupted_at_leaf = true;
+                assert!(fixture.layout.guard_ordinary_pending().is_err());
+                match change {
+                    "first-torn" => {
+                        fs::write(path, b"torn same inode").unwrap();
+                        unknown_temp = Some((path.to_owned(), identity(path)));
+                    }
+                    "second-replaced" => {
+                        fs::remove_file(path).unwrap();
+                        fs::write(path, b"unknown substituted launcher").unwrap();
+                        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+                        unknown_temp = Some((path.to_owned(), identity(path)));
+                    }
+                    "selector-replaced" => {
+                        let target = fs::read_link(path).unwrap();
+                        fs::remove_file(path).unwrap();
+                        symlink(target, path).unwrap(); // even same target is a different inode
+                        unknown_temp = Some((path.to_owned(), identity(path)));
+                    }
+                    "extra-root" => {
+                        let unknown = fixture.layout.root().join(".unknown-publication");
+                        fs::write(&unknown, b"foreign").unwrap();
+                        fs::set_permissions(&unknown, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    "pending-replaced" => {
+                        let directory = File::open(fixture.layout.root()).unwrap();
+                        fixture
+                            .layout
+                            .write_pending_journal_at(
+                                &directory,
+                                &PendingJournal::Ordinary(pending.clone()),
+                            )
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                slot = Some(snapshot(&fixture.journal()));
+                Ok(())
+            })
+            .is_err(),
+            "{change}"
+        );
+        assert!(interrupted_at_leaf);
+        assert_eq!(snapshot(&fixture.journal()), slot.unwrap());
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(
+            identity(&fixture.layout.root().join(layout::CURRENT)),
+            current
+        );
+        assert_eq!(fixture.layout.active().unwrap().dir, active.dir);
+        if change == "before-stage" {
+            let bin = fixture.layout.root().join("bin");
+            assert!(!fs::read_dir(bin).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+            }));
+        }
+        if let Some((path, exact)) = unknown_temp {
+            assert_eq!(identity(&path), exact); // unknown writer evidence not cleaned up
+        }
+        assert_denied(&fixture);
+    }
+}
+
+#[test]
+fn historical_waiting_publish_posteffect_changes_keep_protection_and_stop() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated("historical_waiting_publish_posteffect_changes_keep_protection_and_stop") {
+        return;
+    }
+    for change in ["svode", "svode-mcp", "current"] {
+        let fixture = historical_ordinary_fixture();
+        let active = fixture.layout.active().unwrap();
+        let (pending, _) = publication_pending(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        let slot = snapshot(&fixture.journal());
+        let target = if change == "current" {
+            fixture.layout.root().join(layout::CURRENT)
+        } else {
+            fixture.layout.launcher(change)
+        };
+        let mut altered = false;
+        assert!(
+            publish_historical_interrupted(&fixture, |at, path| {
+                if at == At::AfterRename && path == target {
+                    altered = true;
+                    // Same known content/selection but no longer that actual
+                    // native writer's exact installed leaf identity.
+                    if change == "current" {
+                        let current = fixture.layout.active().unwrap();
+                        fixture.layout.activate(&current).unwrap();
+                    } else {
+                        let bytes = fs::read(path).unwrap();
+                        fs::write(path, bytes).unwrap();
+                    }
+                }
+                Ok(())
+            })
+            .is_err(),
+            "{change}"
+        );
+        assert!(altered);
+        assert_eq!(snapshot(&fixture.journal()), slot);
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        if change == "current" {
+            assert_eq!(
+                runtime_id(&fixture.layout.active().unwrap()).unwrap(),
+                pending.candidate
+            );
+        } else {
+            assert_eq!(fixture.layout.active().unwrap().dir, active.dir);
+        }
+        assert_denied(&fixture);
+    }
+}
+
+#[test]
+fn historical_waiting_publish_exact_pending_removal_and_unknown_readback() {
+    use crate::update::legacy_completion::PublicationCheckpoint as At;
+    if !isolated("historical_waiting_publish_exact_pending_removal_and_unknown_readback") {
+        return;
+    }
+    for before in [true, false] {
+        let fixture = historical_ordinary_fixture();
+        let (pending, _) = publication_pending(&fixture);
+        let receipt = snapshot(&completed(&fixture));
+        let all_runtimes = runtime_fingerprints(&fixture);
+        let mut changed = false;
+        assert!(
+            publish_historical_interrupted(&fixture, |at, _| {
+                if before && at == At::BeforeRemovePending {
+                    let directory = File::open(fixture.layout.root()).unwrap();
+                    fixture
+                        .layout
+                        .write_pending_journal_at(
+                            &directory,
+                            &PendingJournal::Ordinary(pending.clone()),
+                        )
+                        .unwrap();
+                    changed = true;
+                } else if !before && at == At::AfterRemovePending {
+                    assert!(!fixture.journal().exists());
+                    let current = fixture.layout.active().unwrap();
+                    fixture.layout.activate(&current).unwrap();
+                    changed = true;
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(changed);
+        assert_eq!(fixture.journal().exists(), before);
+        if before {
+            assert!(actual_ordinary_pending(&fixture) == pending);
+        }
+        assert_eq!(
+            runtime_id(&fixture.layout.active().unwrap()).unwrap(),
+            pending.candidate
+        );
+        assert_eq!(snapshot(&completed(&fixture)), receipt);
+        assert_eq!(runtime_fingerprints(&fixture), all_runtimes);
+        assert_denied(&fixture);
+    }
+}

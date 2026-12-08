@@ -12,6 +12,16 @@ use std::os::unix::ffi::OsStrExt;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod historical_ordinary;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(in crate::update) use historical_ordinary::PublicationCheckpoint;
+
+/// The only transient allowance is a borrowed actual writer-created leaf.
+/// Ordinary callers never supply one.
+#[derive(Clone, Copy)]
+enum HistoricalStaged<'a, 'b> {
+    Journal(&'a StagedJournal<'b>),
+    Stable(&'a layout::StagedStableLeaf<'b>),
+}
 
 pub(crate) const COMPLETED_RECEIPT: &str = ".legacy-completed.json";
 
@@ -139,7 +149,7 @@ impl Layout {
         &self,
         directory: &File,
         _transaction: Option<&File>,
-        _staged: Option<&StagedJournal<'_>>,
+        _staged: Option<HistoricalStaged<'_, '_>>,
     ) -> Result<JournalClassification, InstallError> {
         if _staged.is_some() && _transaction.is_none() {
             return Err(unverified());

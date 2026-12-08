@@ -9,6 +9,10 @@ use crate::ownership::{create_desktop_runtime, desktop_matches, desktop_record};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod publication;
+#[cfg(test)]
+pub(in crate::update) use publication::PublicationCheckpoint;
+
 /// Verified data in the classifier, not admission: e.g. an unlocked launcher
 /// can classify this shape only to refuse it.
 pub(in crate::update) struct VerifiedHistorical {
@@ -286,8 +290,12 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
             // selected prior candidate, to the existing recovery owner.
             return Err(update_in_progress());
         }
-        if crate::legacy_retirement::verify_historical_launcher_pair(layout, &[before.current()])?
-            != before.verified.cut.namespace.1
+        if crate::legacy_retirement::verify_historical_launcher_pair(
+            layout,
+            before.root,
+            &[before.current()],
+            None,
+        )? != before.verified.cut.namespace.1
         {
             return Err(unverified());
         }
@@ -309,7 +317,7 @@ impl<'a> PreparedHistoricalDesktopCandidate<'a> {
                     .classify_journal_with_parent(
                         before.root,
                         Some(before.transaction),
-                        Some(staged),
+                        Some(HistoricalStaged::Journal(staged)),
                     )?
                 else {
                     return Err(unverified());
@@ -362,7 +370,7 @@ struct HistoricalCut {
     current: Selector,
     standalone: Option<Selector>,
     entries: BTreeMap<String, String>,
-    namespace: (String, String),
+    namespace: (String, crate::legacy_retirement::HistoricalLauncherCut),
 }
 
 impl HistoricalCut {
@@ -421,7 +429,88 @@ impl HistoricalCut {
                 .pending
                 .as_ref()
                 .is_some_and(|pending| &pending.identity == written)
-            && same_renamed_journal(staged, written)
+            && layout::same_renamed_leaf(staged, written)
+            && self.same_except_root_journal(after)
+    }
+
+    fn same_except_bin_leaf(&self, after: &Self) -> bool {
+        self.root == after.root
+            && self.parent == after.parent
+            && self.runtimes == after.runtimes
+            && self.receipt == after.receipt
+            && self.pending == after.pending
+            && self.current == after.current
+            && self.standalone == after.standalone
+            && self.entries == after.entries
+            && self.namespace.0 == after.namespace.0
+            && same_physical_owner_mode(&self.namespace.1.directory, &after.namespace.1.directory)
+    }
+
+    fn only_staged_stable(&self, after: &Self, leaf: &layout::StagedStableLeaf<'_>) -> bool {
+        self.staged.is_none()
+            && after.staged.as_ref() == Some(leaf.identity())
+            && match leaf.contents() {
+                layout::StableLeafContents::Launcher(_) => {
+                    self.same_except_bin_leaf(after)
+                        && self.namespace.1.leaves == after.namespace.1.leaves
+                }
+                layout::StableLeafContents::Selector(_) => {
+                    self.same_except_root_journal(after) && self.pending == after.pending
+                }
+            }
+    }
+
+    fn only_published_stable(
+        &self,
+        after: &Self,
+        leaf: &layout::StagedStableLeaf<'_>,
+        installed: &ObservedIdentity,
+        candidate: &str,
+    ) -> bool {
+        if self.staged.is_some()
+            || after.staged.is_some()
+            || !layout::same_renamed_leaf(leaf.identity(), installed)
+        {
+            return false;
+        }
+        match leaf.contents() {
+            layout::StableLeafContents::Launcher(_) => {
+                let Ok(name) = leaf.destination().to_str() else {
+                    return false;
+                };
+                self.same_except_bin_leaf(after)
+                    && self.namespace.1.leaves.len() == after.namespace.1.leaves.len()
+                    && after
+                        .namespace
+                        .1
+                        .leaves
+                        .get(name)
+                        .is_some_and(|(identity, _)| identity == installed)
+                    && self.namespace.1.leaves.iter().all(|(key, entry)| {
+                        key == name || after.namespace.1.leaves.get(key) == Some(entry)
+                    })
+            }
+            layout::StableLeafContents::Selector(_) => {
+                leaf.destination() == c"current"
+                    && same_physical_owner_mode(&self.root, &after.root)
+                    && self.parent == after.parent
+                    && self.runtimes == after.runtimes
+                    && self.receipt == after.receipt
+                    && self.pending == after.pending
+                    && self.standalone == after.standalone
+                    && self.entries == after.entries
+                    && self.namespace == after.namespace
+                    && after.current.id == candidate
+                    && &after.current.identity == installed
+            }
+        }
+    }
+
+    fn only_removed_pending(&self, after: &Self) -> bool {
+        self.staged.is_none()
+            && after.staged.is_none()
+            && self.pending.is_some()
+            && after.pending.is_none()
             && self.same_except_root_journal(after)
     }
 }
@@ -434,15 +523,6 @@ fn same_physical_owner_mode(before: &ObservedIdentity, after: &ObservedIdentity)
         before.gid,
         before.mode,
     ) == (after.device, after.inode, after.uid, after.gid, after.mode)
-}
-
-fn same_renamed_journal(before: &ObservedIdentity, after: &ObservedIdentity) -> bool {
-    // A native rename may change ctime, never the file's content identity,
-    // mode, inode, link count, or mtime.
-    same_physical_owner_mode(before, after)
-        && before.links == after.links
-        && before.size == after.size
-        && before.modified == after.modified
 }
 
 impl Layout {
@@ -471,7 +551,7 @@ impl Layout {
         transaction: Option<&File>,
         transition: &LegacyTransition,
         pending: Option<Pending>,
-        staged: Option<&StagedJournal<'_>>,
+        staged: Option<HistoricalStaged<'_, '_>>,
     ) -> Result<VerifiedHistorical, InstallError> {
         let parent_path = self.root().parent().ok_or_else(unverified)?;
         let opened;
@@ -510,7 +590,7 @@ impl Layout {
         parent: &File,
         transition: &LegacyTransition,
         pending: Option<&Pending>,
-        staged: Option<&StagedJournal<'_>>,
+        staged: Option<HistoricalStaged<'_, '_>>,
     ) -> Result<VerifiedHistorical, InstallError> {
         let root = self.root();
         let parent_path = root.parent().ok_or_else(unverified)?;
@@ -530,7 +610,7 @@ impl Layout {
         let receipt = self.verify_legacy_historical_record(directory, transition)?;
         let pending_cut = observe_ordinary_pending(root, directory, pending)?;
         let staged_cut = staged
-            .map(|staged| observe_staged_journal(root, directory, staged))
+            .map(|staged| observe_historical_stage(root, directory, staged))
             .transpose()?;
         let current = owned_selector(root, directory, c"current")?.ok_or_else(unverified)?;
         let standalone = owned_selector(root, directory, c"standalone")?;
@@ -547,8 +627,8 @@ impl Layout {
         if pending.is_some() {
             expected.insert(PENDING.as_bytes());
         }
-        if let Some(staged) = staged
-            && !expected.insert(staged.name.to_bytes())
+        if let Some(name) = staged.and_then(staged_root_name)
+            && !expected.insert(name.to_bytes())
         {
             return Err(unverified());
         }
@@ -684,15 +764,20 @@ impl Layout {
         // Reuse the original retained retirement/launcher proof. During an
         // ordinary publication or rollback the two stable leaves are copied
         // independently, each from a verified candidate or previous image.
-        let namespace =
-            crate::legacy_retirement::verify_historical_namespace(self, plan, &launcher_sources)?;
+        let namespace = crate::legacy_retirement::verify_historical_namespace(
+            self,
+            plan,
+            directory,
+            &launcher_sources,
+            staged.and_then(staged_launcher),
+        )?;
         require_layout()?;
         if owned_selector(root, directory, c"current")?.as_ref() != Some(&current)
             || owned_selector(root, directory, c"standalone")? != standalone
             || self.verify_legacy_historical_record(directory, transition)? != receipt
             || observe_ordinary_pending(root, directory, pending)? != pending_cut
             || staged
-                .map(|staged| observe_staged_journal(root, directory, staged))
+                .map(|staged| observe_historical_stage(root, directory, staged))
                 .transpose()?
                 != staged_cut
             || owned_directory(&path, &runtimes)? != runtimes_identity
@@ -764,6 +849,51 @@ fn require_absent_record(path: &Path, directory: &File) -> Result<(), InstallErr
         return Err(unverified());
     }
     Ok(())
+}
+
+fn staged_root_name<'a>(staged: HistoricalStaged<'a, '_>) -> Option<&'a CStr> {
+    match staged {
+        HistoricalStaged::Journal(staged) => Some(staged.name),
+        HistoricalStaged::Stable(staged) => match staged.contents() {
+            layout::StableLeafContents::Selector(_) => Some(staged.temporary()),
+            layout::StableLeafContents::Launcher(_) => None,
+        },
+    }
+}
+
+fn staged_launcher<'a, 'b>(
+    staged: HistoricalStaged<'a, 'b>,
+) -> Option<&'a layout::StagedStableLeaf<'b>> {
+    match staged {
+        HistoricalStaged::Stable(leaf)
+            if matches!(leaf.contents(), layout::StableLeafContents::Launcher(_)) =>
+        {
+            Some(leaf)
+        }
+        _ => None,
+    }
+}
+
+fn observe_historical_stage(
+    root: &Path,
+    directory: &File,
+    staged: HistoricalStaged<'_, '_>,
+) -> Result<ObservedIdentity, InstallError> {
+    match staged {
+        HistoricalStaged::Journal(staged) => observe_staged_journal(root, directory, staged),
+        HistoricalStaged::Stable(leaf) => {
+            match leaf.contents() {
+                layout::StableLeafContents::Launcher(_)
+                    if leaf.directory_path() == root.join("bin") => {}
+                layout::StableLeafContents::Selector(_)
+                    if leaf.directory_path() == root
+                        && owned_directory(root, leaf.directory())?
+                            == owned_directory(root, directory)? => {}
+                _ => return Err(unverified()),
+            }
+            leaf.observe_temporary()
+        }
+    }
 }
 
 fn observe_staged_journal(
