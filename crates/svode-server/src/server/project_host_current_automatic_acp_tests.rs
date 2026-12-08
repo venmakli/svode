@@ -44,14 +44,18 @@ enum AutomaticInput {
 
 impl AutomaticRoutineFixture {
     async fn new(event: bool) -> Self {
-        Self::new_action(event, false).await
+        Self::new_action(event, false, false).await
     }
 
     async fn new_property() -> Self {
-        Self::new_action(true, true).await
+        Self::new_action(true, true, false).await
     }
 
-    async fn new_action(event: bool, property: bool) -> Self {
+    async fn new_property_field_change() -> Self {
+        Self::new_action(true, true, true).await
+    }
+
+    async fn new_action(event: bool, property: bool, field_change: bool) -> Self {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
         let (mut definition, program, _) = seed_current_fixture(&f).await;
         definition.enabled = Some(true);
@@ -68,9 +72,20 @@ impl AutomaticRoutineFixture {
                 "---\ntitle: Item\nreviewed: false\n---\n",
             )
             .unwrap();
-            definition.trigger = RoutineTrigger::Event {
-                event: CollectionEvent::ItemCreated,
-                match_: None,
+            definition.trigger = if field_change {
+                RoutineTrigger::Event {
+                    event: CollectionEvent::FieldChanged,
+                    match_: Some(svode_core::routines::model::EventMatch {
+                        field: "reviewed".into(),
+                        from: None,
+                        to: None,
+                    }),
+                }
+            } else {
+                RoutineTrigger::Event {
+                    event: CollectionEvent::ItemCreated,
+                    match_: None,
+                }
             };
             (RoutineOwnerInputKind::CollectionDirectory, "tasks")
         } else {
@@ -123,11 +138,25 @@ impl AutomaticRoutineFixture {
                 updated: "2026-12-08T08:00:00Z".into(),
             };
             let mut tx = pool.begin().await.unwrap();
+            let prior = field_change.then(|| {
+                let mut prior = observed.clone();
+                prior.fields.insert("reviewed".into(), json!(true));
+                prior
+            });
+            if field_change {
+                svode_core::routines::observation::write_snapshot(
+                    &mut tx,
+                    &observed.item_path,
+                    Some(&observed),
+                )
+                .await
+                .unwrap();
+            }
             assert_eq!(
                 queue_collection_events(
                     &mut tx,
                     &f.project,
-                    None,
+                    prior.as_ref(),
                     Some(&observed),
                     true,
                     &CollectionEventOrigin::watcher(),

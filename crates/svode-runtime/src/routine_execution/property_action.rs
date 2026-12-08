@@ -46,6 +46,7 @@ use crate::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
     channel::RequestAddress,
+    git::service::GitService,
     lifecycle::{Lifecycle, PropertyRoutineIntent, RoutineWorkProtection, Work, WorkLease},
     local::{
         MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryError,
@@ -367,6 +368,75 @@ impl AdmittedPreparedPropertyExecution<'_> {
         Ok(())
     }
 
+    // The current elected handoff has exactly one actual accepting path;
+    // it uses its retained source and the existing service's Git effects.
+    pub(crate) async fn execute_current(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        runtime: &ProjectRuntime,
+        git: &GitService,
+        nonces: &WriteNonceRegistry,
+    ) -> Result<
+        (
+            RoutineRunTerminalStatus,
+            svode_core::routines::model::RoutineInvalidationPayload,
+        ),
+        PropertyActionError,
+    > {
+        use svode_core::git::{
+            host::GitHost,
+            version_context::{VersionWork, scope_project},
+        };
+        use svode_core::routines::model::RoutineInvalidationPayload;
+
+        let current = self
+            .retained
+            .current
+            .as_ref()
+            .ok_or(PropertyActionError::Unavailable)?;
+        let selection = &current.selection;
+        let project = selection.owner().project_path.clone();
+        let invalidation = RoutineInvalidationPayload::from_owner(selection.owner());
+        let source = AcceptingSource {
+            host,
+            owner,
+            runtime,
+            lease: selection.claim(),
+            address: selection.project(),
+            space_id: selection.space_id(),
+            retained: Some(&self.retained),
+            unmarked_run_id: None,
+            read_boot: &|| observe_local_boot_session(host),
+        };
+        let cli = git.runtime().cli()?;
+        // This is automatic local-owner work, not the most recently
+        // connected client (nor an ambient remotely authenticated request).
+        // The shared Git owner captures the existing local author at begin.
+        let execute = async {
+            let space = source
+                .verify_current_property_action(self.action.action())
+                .await?;
+            Box::pin(execute_property_action_on(
+                source,
+                space,
+                PropertyAdmission::Marked(Box::new(self.action)),
+                nonces,
+                Some(cli),
+                |paths| async move {
+                    git.authorize_paths(paths.clone()).await.map_err(|error| {
+                        crate::git::access::mutation_error(error, selection.repository())
+                    })?;
+                    Ok(paths)
+                },
+                Some(git),
+            ))
+            .await
+        };
+        let status = VersionWork::unscoped(scope_project(project, Box::pin(execute))).await?;
+        Ok((status, invalidation))
+    }
+
     pub async fn execute<E, F, Fut>(
         self,
         host: &RuntimeHost,
@@ -417,6 +487,11 @@ impl AdmittedPreparedPropertyExecution<'_> {
         F: Fn(Vec<PathBuf>) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
     {
+        // The original current selector must use the actual placement Git
+        // boundary above; the older isolated marked path cannot bypass it.
+        if self.retained.current.is_some() {
+            return Err(PropertyActionError::Unavailable);
+        }
         let source = AcceptingSource {
             host,
             owner,
@@ -441,6 +516,7 @@ impl AdmittedPreparedPropertyExecution<'_> {
             nonces,
             git_dates,
             authorize,
+            None,
         ))
         .await
     }
@@ -1393,6 +1469,8 @@ where
         nonces,
         git_dates,
         authorize,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        None,
     )
     .await
 }
@@ -1404,6 +1482,7 @@ async fn execute_property_action_on<E, F, Fut>(
     nonces: &WriteNonceRegistry,
     git_dates: Option<&E>,
     authorize: F,
+    #[cfg(any(target_os = "macos", target_os = "linux"))] git: Option<&GitService>,
 ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
 where
     E: GitDateExecutor,
@@ -1411,7 +1490,6 @@ where
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
 {
     let runtime = source.runtime;
-    let run_id = action.action().record().routine_run_id.clone();
     let live = match source.live_entry(&space, action.action()).await {
         Ok(live) => live,
         Err(error) => {
@@ -1457,6 +1535,74 @@ where
     source
         .verify_before_mutation(&space, &live, &permit)
         .await?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(git) = git {
+        let current = source
+            .retained
+            .and_then(|retained| retained.current.as_ref())
+            .ok_or(PropertyActionError::Unavailable)?;
+        // The exact action gate has committed. Only now prepare/begin its
+        // own ordinary Routine group; stale pre-permit handoffs cannot
+        // close unrelated versions just by requesting execution.
+        let (key, work) = match git.routine_began(current.selection.repository()).await {
+            Ok(turn) => turn,
+            Err(refusal) => {
+                // The Page owner was never entered. A definite refusal
+                // uses the existing permitted failure settlement, not a
+                // new action attempt or an invented execution scope.
+                source
+                    .verify_before_mutation(&space, &live, &permit)
+                    .await?;
+                return settle_property_execution(
+                    source,
+                    space,
+                    permit,
+                    RoutineRunTerminalStatus::Failed,
+                    Some(refusal.to_string()),
+                )
+                .await;
+            }
+        };
+        let claim = Arc::new(source.lease.clone());
+        let action = Box::pin(async {
+            // Git preparation may have awaited on the repository. Recheck
+            // the same source/DB/event/permit/access immediately afterwards.
+            source
+                .verify_before_mutation(&space, &live, &permit)
+                .await?;
+            execute_permitted_property(source, space, live, permit, nonces, git_dates, authorize)
+                .await
+        });
+        let result = crate::identity::scope_version_work(work, action).await;
+        // The synchronous Page effect future has returned. The same Git
+        // period may end even when exact settlement/clearance is unknown;
+        // that result never proves marker release. Retain the original
+        // physical claim through the asynchronous ordinary group close.
+        git.end_turn_later_holding(key, Some(claim));
+        return result;
+    }
+    Box::pin(execute_permitted_property(
+        source, space, live, permit, nonces, git_dates, authorize,
+    ))
+    .await
+}
+
+async fn execute_permitted_property<E, F, Fut>(
+    source: AcceptingSource<'_>,
+    space: PropertySpace,
+    live: LiveEntry,
+    permit: PermittedPropertyAction,
+    nonces: &WriteNonceRegistry,
+    git_dates: Option<&E>,
+    authorize: F,
+) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+where
+    E: GitDateExecutor,
+    F: Fn(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+{
+    let runtime = source.runtime;
+    let run_id = permit.action().record().routine_run_id.clone();
     let RoutineAction::UpdateProperties { set, .. } = &permit.action().definition().action else {
         return Err(PropertyActionError::Unavailable);
     };
@@ -1488,6 +1634,14 @@ where
                 (&source, &space, &live, &permit, &authorize);
             async move {
                 source.verify_before_mutation(space, live, permit).await?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if source
+                    .retained
+                    .and_then(|r| r.current.as_ref())
+                    .is_some_and(|current| !current.selection.matches_mutation_paths(&paths))
+                {
+                    return Err(PropertyActionError::Unavailable);
+                }
                 let authorized = authorize(paths)
                     .await
                     .map_err(PropertyActionError::Mutation)?;
@@ -1497,6 +1651,7 @@ where
                 Ok::<_, PropertyActionError>(authorized)
             }
         },
+        || Box::pin(source.verify_before_mutation(&space, &live, &permit)),
     )
     .await;
     let (status, failure) = match mutation {
@@ -1506,6 +1661,16 @@ where
         }
         Err(unknown) => return Err(unknown),
     };
+    settle_property_execution(source, space, permit, status, failure).await
+}
+
+async fn settle_property_execution(
+    source: AcceptingSource<'_>,
+    space: PropertySpace,
+    permit: PermittedPropertyAction,
+    status: RoutineRunTerminalStatus,
+    failure: Option<String>,
+) -> Result<RoutineRunTerminalStatus, PropertyActionError> {
     // Do not settle a replacement/unknown store on the strength of a
     // previous success or failure. No mutation is retried in either case.
     let pool = source.checked_pool(&space).await?;
@@ -1520,7 +1685,7 @@ where
             .settle_marked_property_action(
                 source.host,
                 source.lease,
-                runtime,
+                source.runtime,
                 &retained.marker,
                 MarkedPropertySettlement::Permitted {
                     permit: Box::new(permit),

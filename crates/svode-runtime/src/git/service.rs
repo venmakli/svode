@@ -124,6 +124,11 @@ impl GitService {
     pub(crate) fn runtime(&self) -> &Arc<GitRuntime> {
         &self.state.runtime
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn serves_project_runtime(&self, projects: &ProjectRuntime) -> bool {
+        std::ptr::eq(self.state.effects.project_runtime(), projects)
+    }
     pub(crate) fn identity_state(&self) -> &super::identity::IdentityState {
         &self.state.identity
     }

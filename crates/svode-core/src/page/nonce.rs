@@ -64,6 +64,13 @@ impl WriteNonceRegistry {
         })
     }
 
+    /// The existing publication guard for the Page source phase. A permitted
+    /// Routine rechecks its original action under this guard and the native
+    /// repository write guard before its synchronous source apply.
+    pub(crate) async fn lock_source_publication(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.source_publication.lock().await
+    }
+
     /// A Routine's direct derived observation must precede watcher echoes
     /// of *all* its affected paths. Retain this same async guard after the
     /// source phase, but only for that publication (not another write).
@@ -78,7 +85,7 @@ impl WriteNonceRegistry {
         T: 'a,
     {
         Box::pin(async move {
-            let guard = self.source_publication.lock().await;
+            let guard = self.lock_source_publication().await;
             let value = operation()?;
             Ok((value, retain.then_some(guard)))
         })

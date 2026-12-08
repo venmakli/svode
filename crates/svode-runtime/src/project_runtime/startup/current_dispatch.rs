@@ -785,6 +785,20 @@ impl<'a> CurrentPropertySelection<'a> {
         let id = &self.common.source.owner.descriptor.space_id;
         (id != "root").then_some(id.as_str())
     }
+    pub(crate) fn owner(&self) -> &ResolvedRoutineOwner {
+        &self.common.source.owner
+    }
+    pub(crate) fn matches_mutation_paths(&self, paths: &[PathBuf]) -> bool {
+        paths.iter().collect::<std::collections::BTreeSet<_>>()
+            == self
+                .mutation_paths
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+            && paths.iter().all(|path| {
+                svode_core::git::access::local_repository_root(path)
+                    .is_ok_and(|root| root == self.common.repository)
+            })
+    }
     pub(crate) fn matches_current_before_action(&self) -> bool {
         self.common
             .matches_automatic_intent(self.access_owner, &self.intent)
@@ -1305,6 +1319,31 @@ impl ProjectRuntime {
                 Ok(PreparedCurrentAutomaticAcpDispatch::StartUnconfirmed { record, refusal })
             }
         }
+    }
+
+    /// Consume the original admitted property handoff at this elected
+    /// placement. No caller-supplied lease, address, repository, author,
+    /// action plan, or callback may substitute for its accepting owner.
+    pub async fn execute_current_property_action(
+        &self,
+        execution: Box<AdmittedPreparedPropertyExecution<'_>>,
+        git: &crate::git::service::GitService,
+        nonces: &svode_core::page::nonce::WriteNonceRegistry,
+    ) -> Result<
+        (
+            svode_core::routines::model::RoutineRunTerminalStatus,
+            svode_core::routines::model::RoutineInvalidationPayload,
+        ),
+        PropertyActionError,
+    > {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(PropertyActionError::Unavailable)?;
+        if !git.serves_project_runtime(self) {
+            return Err(PropertyActionError::Unavailable);
+        }
+        Box::pin(execution.execute_current(&gate.host, &gate.owner, self, git, nonces)).await
     }
 
     /// Actual current automatic Collection property handoff. Consumes the

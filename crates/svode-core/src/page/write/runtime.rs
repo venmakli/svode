@@ -58,22 +58,26 @@ where
         runtime,
         CollectionEventOrigin::managed(),
         authorize,
+        || std::future::ready(Ok(())),
     )
     .await
 }
 
 /// The same Page mutation owner, with the admitted managed action's
 /// origin carried through source publication and the derived observation.
-pub(crate) async fn write_with_origin<E, F, Fut, Err>(
+pub(crate) async fn write_with_origin<E, F, Fut, C, Check, Err>(
     request: PageWrite<'_>,
     runtime: PageRuntime<'_, E>,
     origin: CollectionEventOrigin,
     authorize: F,
+    check_permitted_source: C,
 ) -> Result<PageWriteOutcome, Err>
 where
     E: GitDateExecutor,
     F: Fn(Vec<PathBuf>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    C: Fn() -> Check,
+    Check: std::future::Future<Output = Result<(), Err>>,
     Err: From<PageError> + RepositoryAccessRefusal,
 {
     ensure_path_in_space(request.space, request.path).map_err(Err::from)?;
@@ -115,70 +119,72 @@ where
     let (mut outcome, publication) = crate::git::access::scope_authorized_mutation_paths(
         authorized,
         async {
-            nonces
-                .with_source_publication_retained(origin.routine_run_id.is_some(), || {
-                    let (outcome, inverse_writes) =
-                        apply_sources(request, plan, origin.routine_run_id.is_some())?;
-                    let current = outcome
-                        .result
-                        .new_path
-                        .as_deref()
-                        .unwrap_or(&outcome.source_path);
-                    if let Some(version) = outcome.published_version.as_deref() {
-                        nonces.register_with_origin(
-                            scope,
-                            current,
-                            version,
-                            WriteOriginMetadata {
-                                nonce: outcome.result.write_nonce.clone(),
-                                routine_run_id: origin.routine_run_id.clone(),
-                                origin: origin.origin.clone().unwrap_or_else(|| "managed".into()),
-                            },
-                        );
-                    }
-                    // A Routine field batch cannot rename its source. Each
-                    // inverse carries bytes from its actual serialization,
-                    // not a readback that could misidentify a replacement.
-                    // Later writes to the same inverse replace earlier proof.
-                    let current_absolute = scope.join(current).canonicalize().ok();
-                    for written in inverse_writes {
-                        let target_space = Path::new(&written.space);
-                        let Ok(target) =
-                            crate::page::resolve_page_target(target_space, &written.path)
-                        else {
-                            continue;
-                        };
-                        if current_absolute.as_ref() == Some(&target.absolute)
-                            || !outcome.changed_paths.iter().any(|path| {
-                                path.canonicalize().ok().as_ref() == Some(&target.absolute)
-                            })
-                        {
-                            continue;
-                        }
-                        if let Some(version) = crate::page::source::published_source_version(
-                            target_space,
-                            &target.path,
-                            written.bytes.as_bytes(),
-                        ) {
-                            nonces.register_with_origin(
-                                target_space,
-                                &target.path,
-                                &version,
-                                WriteOriginMetadata {
-                                    nonce: ulid::Ulid::new().to_string().to_lowercase(),
-                                    routine_run_id: origin.routine_run_id.clone(),
-                                    origin: origin
-                                        .origin
-                                        .clone()
-                                        .unwrap_or_else(|| "managed".into()),
-                                },
-                            );
-                        }
-                    }
-                    Ok(outcome)
-                })
-                .await
-                .map_err(Err::from)
+            let publication = nonces.lock_source_publication().await;
+            // The Routine action's existing exact live owner is checked
+            // after both write/publication waits, not merely after the
+            // earlier repository authorization. Ordinary Page writes
+            // supply a ready no-op. No await occurs between this check
+            // and the same synchronous applying/rollback owner.
+            check_permitted_source().await?;
+            let (outcome, inverse_writes) =
+                apply_sources(request, plan, origin.routine_run_id.is_some()).map_err(Err::from)?;
+            let current = outcome
+                .result
+                .new_path
+                .as_deref()
+                .unwrap_or(&outcome.source_path);
+            if let Some(version) = outcome.published_version.as_deref() {
+                nonces.register_with_origin(
+                    scope,
+                    current,
+                    version,
+                    WriteOriginMetadata {
+                        nonce: outcome.result.write_nonce.clone(),
+                        routine_run_id: origin.routine_run_id.clone(),
+                        origin: origin.origin.clone().unwrap_or_else(|| "managed".into()),
+                    },
+                );
+            }
+            // A Routine field batch cannot rename its source. Each
+            // inverse carries bytes from its actual serialization,
+            // not a readback that could misidentify a replacement.
+            // Later writes to the same inverse replace earlier proof.
+            let current_absolute = scope.join(current).canonicalize().ok();
+            for written in inverse_writes {
+                let target_space = Path::new(&written.space);
+                let Ok(target) = crate::page::resolve_page_target(target_space, &written.path)
+                else {
+                    continue;
+                };
+                if current_absolute.as_ref() == Some(&target.absolute)
+                    || !outcome
+                        .changed_paths
+                        .iter()
+                        .any(|path| path.canonicalize().ok().as_ref() == Some(&target.absolute))
+                {
+                    continue;
+                }
+                if let Some(version) = crate::page::source::published_source_version(
+                    target_space,
+                    &target.path,
+                    written.bytes.as_bytes(),
+                ) {
+                    nonces.register_with_origin(
+                        target_space,
+                        &target.path,
+                        &version,
+                        WriteOriginMetadata {
+                            nonce: ulid::Ulid::new().to_string().to_lowercase(),
+                            routine_run_id: origin.routine_run_id.clone(),
+                            origin: origin.origin.clone().unwrap_or_else(|| "managed".into()),
+                        },
+                    );
+                }
+            }
+            Ok((
+                outcome,
+                origin.routine_run_id.is_some().then_some(publication),
+            ))
         },
         |error| {
             Err::from(match error {

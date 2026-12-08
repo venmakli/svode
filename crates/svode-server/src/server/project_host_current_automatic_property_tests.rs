@@ -608,3 +608,463 @@ async fn actual_prepared_server_property_local_repository_witness_survives_hando
     drop(handoff);
     assert_eq!(x.f.lifecycle.status().work.len(), 1);
 }
+
+// Actual elected placement consumes the exact opaque handoff; fixtures below
+// exercise the real Git, Page, index, journal, discovery and Work owners.
+impl AutomaticRoutineFixture {
+    async fn property_git(&self, args: &[&str]) -> String {
+        let cli = self.f.placement.git_runtime().require_cli().unwrap();
+        let result = cli.exec_redacted(&self.f.project, args).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{args:?}: {}", result.stderr);
+        result.stdout.trim().to_owned()
+    }
+
+    async fn prepare_property_versioning(&self) -> String {
+        self.property_git(&["add", "-A"]).await;
+        self.property_git(&["commit", "-m", "Fixture baseline"])
+            .await;
+        // Never put the fixture's operational DB/local policy into Git.
+        assert!(
+            self.property_git(&[
+                "ls-files",
+                ".svode/routines.db",
+                ".svode/index.db",
+                ".svode/local.json"
+            ])
+            .await
+            .is_empty()
+        );
+        svode_core::git::policy::write_user_policy(
+            &self.f.project,
+            &svode_core::git::policy::GitUserPolicy {
+                auto_commit_content: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        self.property_git(&["rev-parse", "HEAD"]).await
+    }
+
+    async fn actual_property_handoff(&self) -> Box<AdmittedPreparedPropertyExecution<'_>> {
+        let PropertyDispatch::Admitted(handoff) = self.property_dispatch().await.unwrap() else {
+            panic!("original marked property admission");
+        };
+        handoff
+    }
+
+    async fn assert_actual_property_terminal(
+        &self,
+        id: &str,
+        status: svode_core::routines::model::RoutineRunTerminalStatus,
+        cleared: bool,
+    ) {
+        let row = read_run_by_id(&self.pool, id).await.unwrap().unwrap();
+        assert_eq!(row.terminal_status, Some(status));
+        assert!(row.terminal_observed_at.is_some());
+        assert!(row.execution_scope.is_none());
+        assert!(row.first_prompt_at.is_none());
+        assert!(row.agent_session_id.is_empty());
+        assert!(row.source_session_id.is_none());
+        assert!(
+            row.admission
+                .as_ref()
+                .unwrap()
+                .property_owner_boot_witness
+                .is_some()
+        );
+        assert_eq!(self.marker_count(), usize::from(!cleared));
+        assert_eq!(self.f.lifecycle.status().work.len(), usize::from(!cleared));
+        assert_eq!(self.run_count().await, 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            "action_permitted"
+        );
+        assert!(!self.program.with_extension("started").exists());
+        assert!(!self.program.with_extension("prompted").exists());
+    }
+
+    async fn await_property_git_close(&self, original: &str, changed: bool) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let head = self.property_git(&["rev-parse", "HEAD"]).await;
+                if !svode_core::git::versions::turns::holds(&self.f.project)
+                    && ((head != original) == changed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if changed {
+            assert_eq!(self.property_git(&["rev-parse", "HEAD^"]).await, original);
+            assert_eq!(
+                self.property_git(&["show", "--pretty=format:", "--name-only", "HEAD"])
+                    .await,
+                "tasks/item.md"
+            );
+            assert_eq!(
+                self.property_git(&["log", "-1", "--format=%an <%ae>"])
+                    .await,
+                "Fixture <fixture@example.test>"
+            );
+        }
+    }
+
+    async fn assert_actual_property_readback(&self) {
+        let page = svode_core::page::store::read(self.f.project.to_str().unwrap(), "tasks/item.md")
+            .unwrap();
+        assert_eq!(
+            page.meta
+                .extra
+                .get("reviewed")
+                .and_then(|value| value.as_bool()),
+            Some(true)
+        );
+        let mut tx = self.pool.begin().await.unwrap();
+        let indexed = svode_core::routines::observation::read_snapshot(&mut tx, "tasks/item.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.fields.get("reviewed"), Some(&json!(true)));
+        tx.commit().await.unwrap();
+        // FieldChanged -> update same field. The actual managed origin
+        // must suppress its own recursion, not just rely on trigger type.
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_event_queue")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    async fn assert_retained_property_uncertainty(&self, id: &str, work: u64, phase: &str) {
+        let row = read_run_by_id(&self.pool, id).await.unwrap().unwrap();
+        assert!(row.terminal_status.is_none());
+        assert!(row.first_prompt_at.is_none());
+        assert!(row.execution_scope.is_none());
+        assert_eq!(self.event_state().await, ("active".into(), Some(id.into())));
+        assert_eq!(self.marker_count(), 1);
+        let status = self.f.lifecycle.status();
+        assert_eq!(status.work.len(), 1);
+        assert_eq!(status.work[0].id, work);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            phase
+        );
+        assert!(matches!(
+            self.property_dispatch().await,
+            Ok(PropertyDispatch::NotReady(_)) | Err(_)
+        ));
+        assert_eq!(self.run_count().await, 1);
+        assert_eq!(self.marker_count(), 1);
+        assert_eq!(self.f.lifecycle.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn actual_property_effect_local_readback_recursion_git_and_exact_signal() {
+    use svode_core::routines::model::RoutineRunTerminalStatus::Done;
+    use svode_core::{
+        git::version_context::AuthorSource,
+        runtime::identity::{ParticipantProfile, ProfileSnapshot},
+    };
+    use svode_runtime::signals::SignalScope;
+
+    let x = AutomaticRoutineFixture::new_property_field_change().await;
+    let head = x.prepare_property_versioning().await;
+    let handoff = x.actual_property_handoff().await;
+    let id = handoff.record().routine_run_id.clone();
+    let payload = svode_core::routines::model::RoutineInvalidationPayload::from_owner(&x.owner);
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let placement = &x.f.placement;
+    let (sub, _) = placement
+        .signals()
+        .connect(placement.executor(), "property-effect", {
+            let received = received.clone();
+            move |signal| {
+                if let Signal::Routine { payload, .. } = signal {
+                    received.lock().unwrap().push(payload.clone());
+                }
+            }
+        });
+    placement
+        .signals()
+        .subscriber("property-effect", sub)
+        .unwrap()
+        .set_signal_interest(
+            SignalScope::Space {
+                project: payload.project_path.clone(),
+                space: payload.space_path.clone(),
+            },
+            true,
+        )
+        .unwrap();
+    let caller = placement
+        .git_runtime()
+        .version_work(AuthorSource::Participant(ProfileSnapshot {
+            participant_id: placement.identity().identity().owner().participant_id,
+            profile: Some(ParticipantProfile {
+                name: "Remote caller".into(),
+                email: "remote@example.test".into(),
+            }),
+            revision: placement.identity().identity().owner().device_id,
+        }));
+    // Automatic local owner's version may not borrow a remote request's
+    // ambient version context, even if it belongs to the same participant.
+    assert_eq!(
+        caller
+            .scope(placement.execute_current_property_dispatch(handoff))
+            .await
+            .unwrap(),
+        Done
+    );
+    x.assert_actual_property_terminal(&id, Done, true).await;
+    assert_eq!(
+        x.event_state().await,
+        ("completed".into(), Some(id.clone()))
+    );
+    x.assert_actual_property_readback().await;
+    assert_eq!(received.lock().unwrap().as_slice(), &[payload]);
+    x.await_property_git_close(&head, true).await;
+    let committed = x.property_git(&["rev-parse", "HEAD"]).await;
+    assert!(matches!(
+        x.property_dispatch().await,
+        Ok(PropertyDispatch::NotReady(_)) | Err(_)
+    ));
+    assert_eq!(x.run_count().await, 1);
+    assert_eq!(x.property_git(&["rev-parse", "HEAD"]).await, committed);
+}
+
+#[tokio::test]
+async fn actual_property_effect_remote_winner_uses_original_claim_no_second_cas() {
+    use svode_core::routines::model::RoutineRunTerminalStatus::Done;
+    let x = AutomaticRoutineFixture::new_property_field_change().await;
+    let bare = disposable_remote(&x).await;
+    x.attach_remote(&bare, "HEAD:refs/heads/property").await;
+    let head = x.prepare_property_versioning().await;
+    let handoff = x.actual_property_handoff().await;
+    let id = handoff.record().routine_run_id.clone();
+    let refs = remote_refs(&x, &bare).await;
+    assert!(!refs.is_empty());
+    assert_eq!(
+        x.f.placement
+            .execute_current_property_dispatch(handoff)
+            .await
+            .unwrap(),
+        Done
+    );
+    x.assert_actual_property_terminal(&id, Done, true).await;
+    assert_eq!(x.event_state().await, ("completed".into(), Some(id)));
+    x.assert_actual_property_readback().await;
+    x.await_property_git_close(&head, true).await;
+    assert_eq!(remote_refs(&x, &bare).await, refs);
+    assert!(matches!(
+        x.property_dispatch().await,
+        Ok(PropertyDispatch::NotReady(_)) | Err(_)
+    ));
+    assert_eq!(remote_refs(&x, &bare).await, refs);
+    assert_eq!(x.run_count().await, 1);
+}
+
+#[tokio::test]
+async fn actual_property_effect_refuses_changed_handoff_before_git_or_page() {
+    for change in ["consent", "access", "event", "collection", "actor"] {
+        let x = AutomaticRoutineFixture::new_property_field_change().await;
+        let head = x.prepare_property_versioning().await;
+        let handoff = x.actual_property_handoff().await;
+        let id = handoff.record().routine_run_id.clone();
+        let work = handoff.work_id();
+        match change {
+            "consent" => authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap(),
+            "access" => {
+                let remote = disposable_remote(&x).await;
+                x.property_git(&["remote", "add", "origin", remote.to_str().unwrap()])
+                    .await;
+            }
+            "event" => {
+                sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.newItem.title','Changed event')").execute(&x.pool).await.unwrap();
+            }
+            "collection" => {
+                let tasks = x.f.project.join("tasks");
+                let moved = x.f.project.join("old-tasks");
+                fs::rename(&tasks, &moved).unwrap();
+                fs::create_dir_all(tasks.join(".routines")).unwrap();
+                for path in ["schema.yaml", "item.md", ".routines/review.md"] {
+                    fs::copy(moved.join(path), tasks.join(path)).unwrap();
+                }
+            }
+            "actor" => {
+                sqlx::query("UPDATE routine_runs SET admission_json=json_set(admission_json,'$.initiator.participantId',?)").bind(x.f.host.identity().machine.id.to_string()).execute(&x.pool).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            x.f.placement
+                .execute_current_property_dispatch(handoff)
+                .await
+                .is_err(),
+            "{change}"
+        );
+        x.assert_no_property_effect().await;
+        assert!(
+            !svode_core::git::versions::turns::holds(&x.f.project),
+            "{change}"
+        );
+        assert_eq!(
+            x.property_git(&["rev-parse", "HEAD"]).await,
+            head,
+            "{change}"
+        );
+        x.assert_retained_property_uncertainty(&id, work, "admitted")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn actual_property_effect_known_git_refusal_settles_without_second_turn() {
+    use svode_core::routines::model::RoutineRunTerminalStatus::Failed;
+    use svode_core::{
+        git::version_context::AuthorSource,
+        runtime::identity::{ParticipantProfile, ProfileSnapshot},
+    };
+    let x = AutomaticRoutineFixture::new_property_field_change().await;
+    let head = x.prepare_property_versioning().await;
+    let handoff = x.actual_property_handoff().await;
+    let id = handoff.record().routine_run_id.clone();
+    let git = x.f.placement.git_service();
+    let caller =
+        x.f.placement
+            .git_runtime()
+            .version_work(AuthorSource::Participant(ProfileSnapshot {
+                participant_id: x.f.host.identity().owner().participant_id,
+                profile: Some(ParticipantProfile {
+                    name: "Held author".into(),
+                    email: "held@example.test".into(),
+                }),
+                revision: x.f.host.identity().owner().device_id,
+            }));
+    let (other, held) = caller.scope(git.routine_began(&x.f.project)).await.unwrap();
+    assert_eq!(
+        x.f.placement
+            .execute_current_property_dispatch(handoff)
+            .await
+            .unwrap(),
+        Failed
+    );
+    x.assert_actual_property_terminal(&id, Failed, true).await;
+    assert_eq!(x.event_state().await, ("failed".into(), Some(id)));
+    x.assert_no_property_effect().await;
+    assert!(svode_core::git::versions::turns::work_for_turn(&other).is_some());
+    drop((held, caller));
+    git.end_turn_later_holding(other, None);
+    x.await_property_git_close(&head, false).await;
+}
+
+#[tokio::test]
+async fn actual_property_effect_unknown_settlement_retains_fence_but_ends_ordinary_git() {
+    let x = AutomaticRoutineFixture::new_property_field_change().await;
+    let head = x.prepare_property_versioning().await;
+    let handoff = x.actual_property_handoff().await;
+    let id = handoff.record().routine_run_id.clone();
+    let work = handoff.work_id();
+    sqlx::query("CREATE TRIGGER refuse_property_terminal BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture terminal unavailable'); END").execute(&x.pool).await.unwrap();
+    assert!(
+        x.f.placement
+            .execute_current_property_dispatch(handoff)
+            .await
+            .is_err()
+    );
+    x.assert_actual_property_readback().await;
+    x.await_property_git_close(&head, true).await;
+    x.assert_retained_property_uncertainty(&id, work, "action_permitted")
+        .await;
+}
+
+#[tokio::test]
+async fn actual_property_effect_rechecks_after_real_page_publication_wait() {
+    use std::{
+        fs::OpenOptions,
+        future::{Future, poll_fn},
+        sync::mpsc,
+        task::Poll,
+    };
+    for change in ["consent", "event"] {
+        let x = AutomaticRoutineFixture::new_property_field_change().await;
+        let head = x.prepare_property_versioning().await;
+        let handoff = x.actual_property_handoff().await;
+        let id = handoff.record().routine_run_id.clone();
+        let work = handoff.work_id();
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let placement = x.f.placement.clone();
+        let watcher = std::thread::spawn(move || {
+            placement
+                .write_nonces()
+                .with_source_publication(|| {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let execute = x.f.placement.execute_current_property_dispatch(handoff);
+        tokio::pin!(execute);
+        // Actual Page source lock is held *after* its original authorization.
+        // Drive the real accepting future while the existing nonce guard is
+        // held; a change occurs beyond the pre-authorization recheck.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                poll_fn(|cx| {
+                    assert!(execute.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                let locked = OpenOptions::new()
+                    .write(true)
+                    .open(
+                        x.f.project
+                            .join(svode_core::git::write_guard::WRITE_LOCK_FILE),
+                    )
+                    .ok()
+                    .is_some_and(|file| {
+                        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+                    });
+                if svode_core::git::versions::turns::holds(&x.f.project) && locked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&x.pool)
+                .await
+                .unwrap(),
+            "action_permitted"
+        );
+        if change == "consent" {
+            authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
+        } else {
+            sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.newItem.title','Changed while waiting')").execute(&x.pool).await.unwrap();
+        }
+        release_tx.send(()).unwrap();
+        watcher.join().unwrap();
+        assert!(execute.await.is_err(), "{change}");
+        x.assert_no_property_effect().await;
+        x.await_property_git_close(&head, false).await;
+        x.assert_retained_property_uncertainty(&id, work, "action_permitted")
+            .await;
+    }
+}

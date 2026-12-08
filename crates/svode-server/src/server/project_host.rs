@@ -241,6 +241,37 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Consume the actual original current property action through this
+    /// placement's existing nonce, index, Git and discovery owners.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "prepared property action; scheduler follows later"
+        )
+    )]
+    pub(super) async fn execute_current_property_dispatch(
+        &self,
+        handoff: Box<
+            svode_runtime::routine_execution::property_action::AdmittedPreparedPropertyExecution<
+                '_,
+            >,
+        >,
+    ) -> Result<
+        svode_core::routines::model::RoutineRunTerminalStatus,
+        svode_runtime::routine_execution::property_action::PropertyActionError,
+    > {
+        let (status, invalidation) = Box::pin(self.projects().execute_current_property_action(
+            handoff,
+            self.git_service(),
+            self.write_nonces(),
+        ))
+        .await?;
+        self.publish_signal(&Signal::routine(invalidation));
+        Ok(status)
+    }
+
     /// Prepared manual dispatch with this elected placement's actual
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.

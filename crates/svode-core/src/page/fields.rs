@@ -58,6 +58,7 @@ where
         runtime,
         crate::routines::model::CollectionEventOrigin::managed(),
         authorize,
+        || std::future::ready(Ok(())),
     )
     .await?;
     let current_path = result.new_path.as_deref().unwrap_or(&source_path);
@@ -76,16 +77,19 @@ where
 /// share its exact run origin; no post-write watcher-tagging race. Return
 /// the write outcome itself, since an unavailable Page readback after an
 /// applied source write must not be mistaken for a failed mutation.
-pub async fn update_for_routine<E, F, Fut, Err>(
+pub async fn update_for_routine<E, F, Fut, C, Check, Err>(
     request: PageFieldUpdate<'_>,
     runtime: PageRuntime<'_, E>,
     run_id: &str,
     authorize: F,
+    check_permitted_source: C,
 ) -> Result<PageWriteOutcome, Err>
 where
     E: GitDateExecutor,
     F: Fn(Vec<PathBuf>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    C: Fn() -> Check,
+    Check: std::future::Future<Output = Result<(), Err>>,
     Err: From<PageError> + crate::git::access::RepositoryAccessRefusal,
 {
     if !matches!(request.intent, ItemFieldBatchIntent::Routine) || run_id.is_empty() {
@@ -103,20 +107,24 @@ where
             routine_run_id: Some(run_id.into()),
         },
         authorize,
+        check_permitted_source,
     )
     .await
 }
 
-async fn apply_batch<E, F, Fut, Err>(
+async fn apply_batch<E, F, Fut, C, Check, Err>(
     request: PageFieldUpdate<'_>,
     runtime: PageRuntime<'_, E>,
     origin: crate::routines::model::CollectionEventOrigin,
     authorize: F,
+    check_permitted_source: C,
 ) -> Result<PageWriteOutcome, Err>
 where
     E: GitDateExecutor,
     F: Fn(Vec<PathBuf>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    C: Fn() -> Check,
+    Check: std::future::Future<Output = Result<(), Err>>,
     Err: From<PageError> + crate::git::access::RepositoryAccessRefusal,
 {
     ensure_path_in_space(request.space, request.path).map_err(Err::from)?;
@@ -134,6 +142,7 @@ where
         ))));
     }
     let authorize = &authorize;
+    let check_permitted_source = &check_permitted_source;
     let origin = &origin;
     super::write::on_current_source(path, || async move {
         let current = store::read(space, path)?;
@@ -159,6 +168,10 @@ where
             |paths| {
                 let authorized = authorize(paths);
                 async move { authorized.await.map_err(super::write::Attempt::Failed) }
+            },
+            || {
+                let checked = check_permitted_source();
+                async move { checked.await.map_err(super::write::Attempt::Failed) }
             },
         )
         .await
@@ -490,6 +503,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routine_property_final_source_check_refuses_without_effect_or_nonce() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("tasks")).unwrap();
+        fs::write(
+            root.join("tasks/schema.yaml"),
+            "columns:\n  - { name: note, type: text }\nviews: []\n",
+        )
+        .unwrap();
+        let path = root.join("tasks/item.md");
+        let before = "---\ntitle: Item\nnote: old\n---\nBody\n";
+        fs::write(&path, before).unwrap();
+        let nonces = WriteNonceRegistry::new();
+        let index = IndexRuntimeState::default();
+        let authorized = Cell::new(false);
+        let checked = Cell::new(false);
+        let result = update_for_routine(
+            PageFieldUpdate {
+                space: root.to_str().unwrap(),
+                path: "tasks/item.md",
+                project: None,
+                values: &BTreeMap::from([("note".into(), Value::String("changed".into()))]),
+                intent: ItemFieldBatchIntent::Routine,
+            },
+            runtime(&index, &nonces),
+            "permitted-test",
+            |paths| {
+                authorized.set(true);
+                std::future::ready(Ok::<_, PageError>(paths))
+            },
+            || {
+                assert!(authorized.get());
+                checked.set(true);
+                std::future::ready(Err(PageError::General("original action changed".into())))
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PageError::General(detail)) if detail == "original action changed")
+        );
+        assert!(checked.get());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(
+            nonces
+                .take_metadata(&path.canonicalize().unwrap())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn routine_property_batch_rejects_system_fields_and_keeps_sources() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -606,6 +671,7 @@ mod tests {
             runtime(&state, &nonces),
             "run",
             |paths| async move { Ok::<_, PageError>(paths) },
+            || std::future::ready(Ok(())),
         )
         .await;
         super::super::write::inject_failure(None, None);
@@ -664,6 +730,7 @@ mod tests {
             runtime(&state, &nonces),
             "run",
             |paths| async move { Ok::<_, PageError>(paths) },
+            || std::future::ready(Ok(())),
         )
         .await
         .unwrap();
@@ -698,6 +765,7 @@ mod tests {
             runtime(&state, &nonces),
             "run-second",
             |paths| async move { Ok::<_, PageError>(paths) },
+            || std::future::ready(Ok(())),
         )
         .await
         .unwrap();
