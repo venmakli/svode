@@ -219,6 +219,132 @@ async fn terminal_observers_share_one_turn_and_a_repeated_end_is_harmless() {
 }
 
 #[tokio::test]
+async fn routine_began_closes_prior_content_and_groups_until_last_outcome() {
+    use svode_core::git::version_context::VersionWork;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("project");
+    project(&root);
+    let (service, _) = service(temp.path());
+    edit(&root, "Page.md", "Before the Routine");
+    assert!(VersionWork::current().is_none());
+
+    let (first, first_work) = service.routine_began(&root).await.unwrap();
+    assert!(first_work.is_some());
+    assert!(turns::work_for_turn(&first).is_some());
+    let id = first.strip_prefix("routine:").unwrap();
+    assert_eq!(id, id.to_ascii_lowercase());
+    assert!(ulid::Ulid::from_string(id).is_ok());
+    assert!(VersionWork::current().is_none());
+    assert!(turns::holds(&root));
+    assert_eq!(commit_count(&root), 2);
+    assert!(git(&root, &["show", "HEAD:Page.md"]).contains("Before the Routine"));
+
+    edit(&root, "Page.md", "During the first Routine");
+    let (second, second_work) = service.routine_began(&root).await.unwrap();
+    assert_ne!(first, second);
+    assert!(second_work.is_some());
+    assert!(turns::work_for_turn(&second).is_some());
+    edit(&root, "Second.md", "During the second Routine");
+    service.close_versions(std::slice::from_ref(&root)).await;
+    assert_eq!(commit_count(&root), 2);
+
+    service.end_turn_later_holding(first.clone(), None);
+    service.await_turn_jobs().await;
+    assert!(turns::holds(&root));
+    assert!(turns::work_for_turn(&first).is_none());
+    assert!(turns::work_for_turn(&second).is_some());
+    assert_eq!(commit_count(&root), 2);
+
+    service.end_turn_later_holding(second.clone(), None);
+    service.await_turn_jobs().await;
+    assert!(!turns::holds(&root));
+    assert_eq!(commit_count(&root), 3);
+    assert_eq!(
+        git(&root, &["show", "--pretty=format:", "--name-only", "HEAD"]).trim(),
+        "Page.md\nSecond.md"
+    );
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Test <test@example.test>"
+    );
+
+    service.end_turn_later_holding(first, None);
+    service.end_turn_later_holding(second, None);
+    service.await_turn_jobs().await;
+    assert_eq!(commit_count(&root), 3);
+    service.close_on_quit().await;
+}
+
+#[tokio::test]
+async fn routine_began_retains_current_work_and_refuses_incompatible_fallback() {
+    use svode_core::git::version_context::{
+        AuthorSource, VersionWork, project_contains, scope_project,
+    };
+    use svode_core::runtime::identity::{ParticipantProfile, ProfileSnapshot};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("project");
+    project(&root);
+    let (service, _) = service(temp.path());
+    let original = service
+        .runtime()
+        .version_work(AuthorSource::Participant(ProfileSnapshot {
+            participant_id: uuid::Uuid::new_v4(),
+            profile: Some(ParticipantProfile {
+                name: "Routine Participant".into(),
+                email: "routine@example.test".into(),
+            }),
+            revision: uuid::Uuid::new_v4(),
+        }));
+    let (key, returned) = scope_project(
+        root.clone(),
+        original.scope(async {
+            original.admit([root.clone()]).await.unwrap();
+            service.routine_began(&root).await.unwrap()
+        }),
+    )
+    .await;
+    let returned = returned.unwrap();
+    let retained = turns::work_for_turn(&key).unwrap();
+    assert!(VersionWork::current().is_none());
+    assert!(project_contains(temp.path()), "scope must not leak");
+    // Both the returned context and the Git period preserve the admitted
+    // project boundary of the caller, even after its original scope ends.
+    for work in [&returned, &retained] {
+        work.scope(async {
+            assert!(project_contains(&root));
+            assert!(!project_contains(temp.path()));
+        })
+        .await;
+    }
+    drop(original);
+
+    // An unscoped Routine cannot annex the live participant-owned period
+    // as local GitConfig work. Preparation fails before joining a second turn.
+    let rejected = service.routine_began(&root).await;
+    assert!(matches!(rejected, Err(GitError::VersionAuthorConflict)));
+    assert_eq!(commit_count(&root), 1);
+    assert!(turns::holds(&root));
+    returned
+        .scope(async {
+            edit(&root, "Page.md", "Accepted participant Routine work");
+        })
+        .await;
+    drop(returned);
+    drop(retained);
+    service.end_turn_later_holding(key, None);
+    service.await_turn_jobs().await;
+    assert!(!turns::holds(&root));
+    assert_eq!(commit_count(&root), 2);
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Routine Participant <routine@example.test>"
+    );
+    service.close_on_quit().await;
+}
+
+#[tokio::test]
 async fn close_retires_only_unserved_repositories_and_quit_flushes_pending_versions() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("project");

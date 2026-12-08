@@ -111,6 +111,30 @@ impl GitService {
         VERSION_AUTHORITY_ACTIVE.then(|| self.state.runtime.version_work(AuthorSource::GitConfig))
     }
 
+    /// Prepare and begin the single repository Version group used by a
+    /// Routine. The caller scopes dispatch with the returned Work and closes
+    /// this same key on the existing ordinary outcome (or non-start).
+    pub async fn routine_began(
+        &self,
+        repository: &Path,
+    ) -> Result<(String, Option<VersionWork>), GitError> {
+        let key = format!(
+            "routine:{}",
+            ulid::Ulid::new().to_string().to_ascii_lowercase()
+        );
+        let work = VersionWork::current().or_else(|| self.local_turn_work());
+        let begin = async {
+            self.prepare_turn(repository, None).await?;
+            self.begin_turn(repository, &key, TurnWrap::Version).await;
+            Ok::<_, GitError>(())
+        };
+        match &work {
+            Some(work) => work.scope(begin).await?,
+            None => begin.await?,
+        }
+        Ok((key, work))
+    }
+
     pub async fn begin_turn(&self, cwd: &Path, key: &str, wrap: TurnWrap) {
         self.begin_bound_turn(cwd, key, wrap, VersionWork::current(), false)
             .await;

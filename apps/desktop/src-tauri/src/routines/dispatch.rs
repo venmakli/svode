@@ -153,7 +153,9 @@ pub(super) async fn dispatch_routine(
 ) -> Result<RoutineDispatchResult, AppError> {
     let claim = crate::project_runtime::claim_project(app, &owner.project_path).await?;
     let repository = host::mutation_repository(git_state, &owner).await?;
-    let (turn, work) = crate::git::turns::routine_began(app, &repository).await?;
+    let (turn, work) = crate::git::delivery::service(app)
+        .routine_began(&repository)
+        .await?;
     let dispatch = dispatch_in_turn(
         app,
         owner,
