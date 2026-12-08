@@ -238,7 +238,16 @@ mod first_prompt_producer {
     use std::collections::BTreeMap;
     use svode_core::runtime::session_origin::{SessionOrigin, SessionOriginStore};
 
-    struct Planner(AcpLaunch);
+    struct PlanGate {
+        entered: tokio::sync::Semaphore,
+        proceed: tokio::sync::Semaphore,
+    }
+
+    struct Planner {
+        launch: Arc<Mutex<AcpLaunch>>,
+        next_gate: Arc<Mutex<Option<Arc<PlanGate>>>>,
+        kept: Arc<AtomicU64>,
+    }
 
     impl LaunchPlanner for Planner {
         fn catalog_agents(&self) -> Vec<String> {
@@ -246,8 +255,14 @@ mod first_prompt_producer {
         }
         fn plan<'a>(&'a self, agent: &'a str) -> PlanFuture<'a> {
             Box::pin(async move {
-                if agent == self.0.agent {
-                    Ok(self.0.clone())
+                let gate = self.next_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.add_permits(1);
+                    gate.proceed.acquire().await.unwrap().forget();
+                }
+                let launch = self.launch.lock().unwrap();
+                if agent == launch.agent {
+                    Ok(launch.clone())
                 } else {
                     Err(LaunchUnavailable::NotSupported)
                 }
@@ -260,7 +275,9 @@ mod first_prompt_producer {
             Vec::new()
         }
         fn keep_declared<'a>(&'a self, _: &'a AcpLaunch, _: &'a AgentInfo) -> KeepFuture<'a> {
-            Box::pin(async {})
+            Box::pin(async {
+                self.kept.fetch_add(1, Ordering::Relaxed);
+            })
         }
     }
 
@@ -317,6 +334,10 @@ mod first_prompt_producer {
         host: Arc<AgentSessionHost>,
         effects: Arc<Effects>,
         origins: SessionOriginStore,
+        launch: Arc<Mutex<AcpLaunch>>,
+        next_gate: Arc<Mutex<Option<Arc<PlanGate>>>>,
+        refuse_new: PathBuf,
+        kept: Arc<AtomicU64>,
     }
 
     impl Fixture {
@@ -326,6 +347,7 @@ mod first_prompt_producer {
             std::fs::create_dir(&cwd).unwrap();
             let log = temp.path().join("calls");
             let gate = temp.path().join("reply");
+            let refuse_new = temp.path().join("refuse-new");
             let runtime = AgentRuntime::new(crate::RuntimeConfig {
                 request_timeout: Duration::from_secs(3),
                 ..Default::default()
@@ -341,8 +363,15 @@ mod first_prompt_producer {
   case "$line" in
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{},"delete":{}}},"agentInfo":{"name":"scripted","version":"1.0.0"}}}\n' "$id";;
     *'"method":"session/new"'*) n=$(grep -c '^session/new$' "$SVODE_CALLS")
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s%s","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"old","options":[{"value":"old","name":"Old"},{"value":"next","name":"Next"}]}]}}\n' "$id" "$n";;
-    *'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"next","options":[{"value":"old","name":"Old"},{"value":"next","name":"Next"}]}]}}\n' "$id";;
+      if [ -f "$SVODE_REFUSE_NEW" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"fixture refused new"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s%s","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"old","options":[{"value":"old","name":"Old"},{"value":"next","name":"Next"}]}]}}\n' "$id" "$n"
+      fi;;
+    *'"method":"session/set_config_option"'*)
+      session=${line#*'"sessionId":"'}; session=${session%%'"'*}
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review fixture","input":null}]}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"next","options":[{"value":"old","name":"Old"},{"value":"next","name":"Next"}]}]}}\n' "$id";;
     *'"method":"session/prompt"'*) n=$(grep -c '^session/prompt$' "$SVODE_CALLS")
       while [ ! -f "$SVODE_GATE.$n" ]; do sleep 0.01; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
@@ -357,6 +386,10 @@ done"#;
                 env: BTreeMap::from([
                     ("SVODE_CALLS".into(), log.to_string_lossy().into_owned()),
                     ("SVODE_GATE".into(), gate.to_string_lossy().into_owned()),
+                    (
+                        "SVODE_REFUSE_NEW".into(),
+                        refuse_new.to_string_lossy().into_owned(),
+                    ),
                 ]),
                 cwd: cwd.clone(),
                 acp_id_is_native: false,
@@ -368,9 +401,16 @@ done"#;
                 keeps_loaded_sessions: false,
                 draft_session: kind,
             };
+            let launch = Arc::new(Mutex::new(launch));
+            let next_gate = Arc::new(Mutex::new(None));
+            let kept = Arc::new(AtomicU64::new(0));
             let host = Arc::new(AgentSessionHost::new(
                 runtime,
-                Planner(launch),
+                Planner {
+                    launch: launch.clone(),
+                    next_gate: next_gate.clone(),
+                    kept: kept.clone(),
+                },
                 Handle::current(),
             ));
             let origins = SessionOriginStore::new(
@@ -386,6 +426,10 @@ done"#;
                 host,
                 effects,
                 origins,
+                launch,
+                next_gate,
+                refuse_new,
+                kept,
             }
         }
 
@@ -443,6 +487,85 @@ done"#;
                 .await
         }
 
+        async fn exclusive_draft(&self, client: AgentClientId) -> DraftAgent {
+            self.host
+                .hold_draft_exclusive_prepared(client, "scripted", &self.cwd)
+                .await
+        }
+
+        async fn exclusive_start(
+            &self,
+            client: AgentClientId,
+            hold: Option<u64>,
+            admission: Option<Arc<dyn PromptAdmission>>,
+        ) -> Result<SessionStart, AgentRuntimeError> {
+            self.exclusive_start_with(client, hold, admission, self.observer())
+                .await
+        }
+
+        async fn exclusive_start_with(
+            &self,
+            client: AgentClientId,
+            hold: Option<u64>,
+            admission: Option<Arc<dyn PromptAdmission>>,
+            observer: Arc<dyn FirstPromptObserver>,
+        ) -> Result<SessionStart, AgentRuntimeError> {
+            self.host
+                .start_session_exclusive_observed(
+                    client,
+                    "scripted",
+                    &self.cwd,
+                    &[SettingValue {
+                        setting: "model".into(),
+                        value: "next".into(),
+                    }],
+                    &[PromptPart::text("First exclusive")],
+                    hold,
+                    Some(TurnMark::AgentCommits),
+                    Some(self.pending_origin()),
+                    Some(Arc::new(())),
+                    admission,
+                    observer,
+                )
+                .await
+        }
+
+        fn draft_connection(&self, hold: u64) -> crate::ConnectionId {
+            self.host.resources.lock().unwrap().drafts[&hold]
+                .lease
+                .as_ref()
+                .unwrap()
+                .connection()
+        }
+
+        fn next_plan_gate(&self) -> Arc<PlanGate> {
+            let gate = Arc::new(PlanGate {
+                entered: tokio::sync::Semaphore::new(0),
+                proceed: tokio::sync::Semaphore::new(0),
+            });
+            *self.next_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        async fn ordinary_start(
+            &self,
+            client: AgentClientId,
+            hold: Option<u64>,
+        ) -> Result<SessionStart, AgentRuntimeError> {
+            self.host
+                .start_session_with(
+                    client,
+                    "scripted",
+                    &self.cwd,
+                    &[],
+                    &[PromptPart::text("ordinary")],
+                    hold,
+                    None,
+                    None,
+                )
+                .await
+        }
+
         fn calls(&self, method: &str) -> usize {
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
@@ -493,6 +616,616 @@ done"#;
             );
             session
         }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_early_deferred_and_fresh_share_one_actual_start() {
+        for (kind, hold_draft) in [
+            (DraftKind::Deleted, true),
+            (DraftKind::FixedValues, true),
+            (DraftKind::Unsupported, true),
+            (DraftKind::Unsupported, false),
+        ] {
+            let fixture = Fixture::new(kind);
+            let client = fixture.host.open_client();
+            let foreign = fixture.host.open_client();
+            let draft = if hold_draft {
+                Some(fixture.exclusive_draft(client).await)
+            } else {
+                None
+            };
+            let hold = draft.as_ref().map(|draft| draft.hold.unwrap());
+            let original = hold.map(|hold| fixture.draft_connection(hold));
+            let selected = draft.as_ref().and_then(|draft| draft.session.clone());
+            if let Some(draft) = &draft {
+                assert!(matches!(draft.check, AgentCheck::Ready { .. }));
+                assert_eq!(
+                    draft.keeps_values_until_send,
+                    kind == DraftKind::FixedValues
+                );
+                assert_eq!(draft.session.is_some(), kind.opens());
+                assert_eq!(fixture.calls("initialize"), 1);
+                assert_eq!(fixture.calls("session/new"), usize::from(kind.opens()));
+                assert_eq!(fixture.calls("session/prompt"), 0);
+            }
+            if let Some(key) = &selected {
+                let snapshot = fixture.runtime().watch(key).unwrap().snapshot;
+                assert_eq!(snapshot.settings[0].current_value, "old");
+                let value = SettingValue {
+                    setting: "model".into(),
+                    value: "next".into(),
+                };
+                if kind == DraftKind::FixedValues {
+                    assert!(matches!(
+                        fixture.runtime().set_setting(key, &value).await,
+                        Err(AgentRuntimeError::SettingRefused { .. })
+                    ));
+                    assert_eq!(fixture.calls("session/set_config_option"), 0);
+                } else {
+                    fixture.runtime().set_setting(key, &value).await.unwrap();
+                    fixture
+                        .until(|| {
+                            fixture
+                                .runtime()
+                                .watch(key)
+                                .unwrap()
+                                .snapshot
+                                .commands
+                                .iter()
+                                .any(|command| command.name == "review")
+                        })
+                        .await;
+                    assert_eq!(fixture.calls("session/set_config_option"), 1);
+                }
+            }
+            if hold_draft {
+                // A wrong-mode or wrong client hold cannot be downgraded
+                // into the ordinary fresh fallback or consume the selection.
+                assert!(fixture.ordinary_start(client, hold).await.is_err());
+                assert!(fixture.start(client, hold, None).await.is_err());
+                assert!(fixture.exclusive_start(foreign, hold, None).await.is_err());
+                assert!(
+                    fixture
+                        .host
+                        .start_session_exclusive_observed(
+                            client,
+                            "scripted",
+                            fixture._temp.path(),
+                            &[],
+                            &[PromptPart::text("wrong cwd")],
+                            hold,
+                            None,
+                            None,
+                            None,
+                            None,
+                            fixture.observer(),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    fixture
+                        .host
+                        .start_session_exclusive_observed(
+                            client,
+                            "other-agent",
+                            &fixture.cwd,
+                            &[],
+                            &[PromptPart::text("wrong agent")],
+                            hold,
+                            None,
+                            None,
+                            None,
+                            None,
+                            fixture.observer(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            let started = if hold_draft {
+                // Both early and no-session selections are reserved
+                // before the first settings/creation/planning await.
+                let (first, competing) = tokio::join!(
+                    fixture.exclusive_start(client, hold, Some(fixture.effects.clone())),
+                    fixture.exclusive_start(client, hold, None),
+                );
+                assert!(
+                    competing.is_err(),
+                    "one exact reservation cannot admit two starts"
+                );
+                first.unwrap()
+            } else {
+                fixture
+                    .exclusive_start(client, None, Some(fixture.effects.clone()))
+                    .await
+                    .unwrap()
+            };
+            let session = fixture.accepted(started, 0);
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_canonical_session_writer(&session)
+                    .is_none()
+            );
+            if let Some(original) = original {
+                assert!(
+                    fixture
+                        .runtime()
+                        .observe_session_writer(original, &session)
+                        .is_some()
+                );
+            }
+            if let Some(selected) = selected {
+                assert_eq!(session, selected);
+            }
+            fixture.until(|| fixture.calls("session/prompt") == 1).await;
+            assert_eq!(fixture.calls("initialize"), 1);
+            assert_eq!(fixture.calls("session/new"), 1);
+            assert_eq!(fixture.calls("session/set_config_option"), 1);
+            assert_eq!(fixture.calls("session/delete"), 0);
+            assert_eq!(
+                fixture.kept.load(Ordering::Relaxed),
+                if hold_draft && !kind.opens() { 2 } else { 1 }
+            );
+            let witness = fixture.effects.receipts.lock().unwrap()[0].clone();
+            assert_eq!(
+                fixture.effects.custody.lock().unwrap().as_slice(),
+                &[(session.clone(), witness.turn_id().to_owned())]
+            );
+            assert_eq!(
+                fixture.effects.began.lock().unwrap()[0].mark,
+                Some(TurnMark::AgentCommits)
+            );
+            if let Some(hold) = hold {
+                assert!(
+                    fixture
+                        .exclusive_start(client, Some(hold), None)
+                        .await
+                        .is_err()
+                );
+                assert!(fixture.ordinary_start(client, Some(hold)).await.is_err());
+                fixture.host.release_draft(client, hold);
+            }
+            fixture.terminal(&session, 1).await;
+            assert!(!fixture.runtime().is_current_session_turn(&witness));
+            assert!(fixture.effects.ended.lock().unwrap()[0].1);
+            assert_eq!(
+                fixture
+                    .runtime()
+                    .prompt(&session, &[PromptPart::text("later")]),
+                Err(AgentRuntimeError::WriterRequired)
+            );
+            assert_eq!(fixture.calls("session/prompt"), 1);
+            assert_eq!(fixture.calls("session/delete"), 0);
+            fixture.host.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_never_converts_ordinary_draft_or_deferred_hold() {
+        for kind in [DraftKind::Deleted, DraftKind::Unsupported] {
+            let fixture = Fixture::new(kind);
+            let client = fixture.host.open_client();
+            let ordinary = fixture
+                .host
+                .hold_draft(client, "scripted", &fixture.cwd)
+                .await;
+            let hold = ordinary.hold.unwrap();
+            let root = fixture.draft_connection(hold);
+            let early = ordinary.session;
+            assert!(
+                fixture
+                    .exclusive_start(client, Some(hold), None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.calls("initialize"), 1);
+            assert_eq!(fixture.calls("session/new"), usize::from(kind.opens()));
+            let session =
+                fixture.accepted(fixture.start(client, Some(hold), None).await.unwrap(), 0);
+            if let Some(early) = early {
+                assert_eq!(session, early);
+            }
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_session_writer(root, &session)
+                    .is_some()
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_canonical_session_writer(&session)
+                    .is_some()
+            );
+            fixture.until(|| fixture.calls("session/prompt") == 1).await;
+            fixture.terminal(&session, 1).await;
+            fixture
+                .runtime()
+                .prompt(&session, &[PromptPart::text("ordinary continuation")])
+                .unwrap();
+            fixture.until(|| fixture.calls("session/prompt") == 2).await;
+            fixture.terminal(&session, 2).await;
+            fixture.host.release_draft(client, hold);
+            fixture.host.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_closed_or_changed_deferred_lease_retires_before_fresh() {
+        for changed in [false, true] {
+            let fixture = Fixture::new(DraftKind::Unsupported);
+            let client = fixture.host.open_client();
+            let draft = fixture.exclusive_draft(client).await;
+            let hold = draft.hold.unwrap();
+            assert!(draft.session.is_none());
+            let original = fixture.draft_connection(hold);
+            if changed {
+                // The exact persisted plan is now different, even though
+                // the agent, source cwd and available fixture are the same.
+                fixture
+                    .launch
+                    .lock()
+                    .unwrap()
+                    .args
+                    .push("changed-plan".into());
+            } else {
+                fixture.runtime().close_connection(original).await.unwrap();
+            }
+            let (first, competing) = tokio::join!(
+                fixture.exclusive_start(client, Some(hold), None),
+                fixture.exclusive_start(client, Some(hold), None),
+            );
+            assert!(
+                competing.is_err(),
+                "one exact reservation cannot admit two starts"
+            );
+            let session = fixture.accepted(first.unwrap(), 0);
+            fixture.until(|| fixture.calls("session/prompt") == 1).await;
+            assert_eq!(
+                fixture.runtime().connection_status(original).unwrap().state,
+                ConnectionState::Closed
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_session_writer(original, &session)
+                    .is_none()
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_canonical_session_writer(&session)
+                    .is_none()
+            );
+            assert_eq!(fixture.calls("initialize"), 2);
+            assert_eq!(fixture.calls("session/new"), 1);
+            assert!(
+                fixture
+                    .exclusive_start(client, Some(hold), None)
+                    .await
+                    .is_err()
+            );
+            fixture.host.release_draft(client, hold);
+            fixture.terminal(&session, 1).await;
+            fixture.host.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_deferred_selection_reserves_before_plan_and_retires_once()
+     {
+        for cancel in [false, true] {
+            let fixture = Fixture::new(DraftKind::Unsupported);
+            let client = fixture.host.open_client();
+            let hold = fixture.exclusive_draft(client).await.hold.unwrap();
+            let gate = fixture.next_plan_gate();
+            let mut first = Box::pin(fixture.exclusive_start(client, Some(hold), None));
+            tokio::select! {
+                result = &mut first => panic!("plan gate not reached: {result:?}"),
+                entered = gate.entered.acquire() => entered.unwrap().forget(),
+            }
+            // No session exists; the original hold was nonetheless
+            // reserved before the awaited planner and its lease moved.
+            assert!(matches!(
+                fixture.exclusive_start(client, Some(hold), None).await,
+                Err(AgentRuntimeError::TurnActive)
+            ));
+            assert!(fixture.ordinary_start(client, Some(hold)).await.is_err());
+            assert!(fixture.start(client, Some(hold), None).await.is_err());
+            assert_eq!(fixture.calls("session/new"), 0);
+            {
+                let resources = fixture.host.resources.lock().unwrap();
+                assert_eq!(resources.drafts.len(), 1);
+                assert!(resources.drafts[&hold].lease.is_none());
+                assert!(resources.drafts[&hold].selection.selected());
+            }
+            if cancel {
+                drop(first);
+                // Abandoned exact attempt is spent; no second deferred
+                // send, and no stale ordinary conversion even before release.
+                assert!(
+                    fixture
+                        .exclusive_start(client, Some(hold), None)
+                        .await
+                        .is_err()
+                );
+                assert!(fixture.ordinary_start(client, Some(hold)).await.is_err());
+                fixture.host.release_draft(client, hold);
+            } else {
+                fixture.host.release_draft(client, hold);
+                gate.proceed.add_permits(1);
+                assert!(first.await.is_err());
+            }
+            assert_eq!(fixture.calls("initialize"), 1);
+            assert_eq!(fixture.calls("session/new"), 0);
+            assert_eq!(fixture.calls("session/prompt"), 0);
+            assert!(fixture.effects.receipts.lock().unwrap().is_empty());
+            fixture.host.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_early_closed_fallback_uses_same_reserved_attempt() {
+        let fixture = Fixture::new(DraftKind::Deleted);
+        let client = fixture.host.open_client();
+        let draft = fixture.exclusive_draft(client).await;
+        let hold = draft.hold.unwrap();
+        let selected = draft.session.unwrap();
+        let original = fixture.draft_connection(hold);
+        fixture.runtime().close_connection(original).await.unwrap();
+        assert_eq!(fixture.runtime().writers().writer(&selected), None);
+        let (first, competing) = tokio::join!(
+            fixture.exclusive_start(client, Some(hold), Some(fixture.effects.clone())),
+            fixture.exclusive_start(client, Some(hold), None),
+        );
+        assert!(
+            competing.is_err(),
+            "one exact reservation cannot admit two starts"
+        );
+        let session = fixture.accepted(first.unwrap(), 0);
+        assert_ne!(session, selected);
+        assert!(
+            fixture
+                .runtime()
+                .observe_canonical_session_writer(&session)
+                .is_none()
+        );
+        fixture.until(|| fixture.calls("session/prompt") == 1).await;
+        assert_eq!(fixture.calls("initialize"), 2);
+        assert_eq!(fixture.calls("session/new"), 2);
+        assert!(
+            fixture
+                .exclusive_start(client, Some(hold), None)
+                .await
+                .is_err()
+        );
+        fixture.host.release_draft(client, hold);
+        fixture.terminal(&session, 1).await;
+        fixture.host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_refusal_retires_draft_and_cleans_exactly_once() {
+        struct Refuse;
+        impl PromptAdmission for Refuse {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                Err(AgentRuntimeError::WriterRequired)
+            }
+        }
+        for kind in [DraftKind::Deleted, DraftKind::Unsupported] {
+            let fixture = Fixture::new(kind);
+            let client = fixture.host.open_client();
+            let draft = fixture.exclusive_draft(client).await;
+            let hold = draft.hold.unwrap();
+            assert!(
+                fixture
+                    .exclusive_start(client, Some(hold), Some(Arc::new(Refuse)))
+                    .await
+                    .is_err()
+            );
+            let key = draft
+                .session
+                .unwrap_or_else(|| SessionKey::from_acp("scripted", "s1", false));
+            fixture
+                .until(|| fixture.runtime().writers().writer(&key).is_none())
+                .await;
+            if kind == DraftKind::Deleted {
+                fixture.until(|| fixture.calls("session/delete") == 1).await;
+            }
+            assert_eq!(fixture.calls("session/close"), 1);
+            assert_eq!(
+                fixture.calls("session/delete"),
+                usize::from(kind == DraftKind::Deleted)
+            );
+            assert_eq!(fixture.calls("initialize"), 1);
+            assert_eq!(fixture.calls("session/new"), 1);
+            assert_eq!(fixture.calls("session/prompt"), 0);
+            assert!(fixture.effects.receipts.lock().unwrap().is_empty());
+            assert!(
+                fixture
+                    .exclusive_start(client, Some(hold), None)
+                    .await
+                    .is_err()
+            );
+            assert!(fixture.ordinary_start(client, Some(hold)).await.is_err());
+            fixture.host.release_draft(client, hold);
+            fixture.host.shutdown().await;
+            assert_eq!(fixture.calls("session/close"), 1);
+            assert_eq!(
+                fixture.calls("session/delete"),
+                usize::from(kind == DraftKind::Deleted)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_release_and_fresh_refusal_reuse_existing_cleanup() {
+        struct Refuse;
+        impl PromptAdmission for Refuse {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                Err(AgentRuntimeError::WriterRequired)
+            }
+        }
+        struct Retire {
+            host: Arc<AgentSessionHost>,
+            client: AgentClientId,
+            hold: u64,
+        }
+        impl PromptAdmission for Retire {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                self.host.release_draft(self.client, self.hold);
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::new(DraftKind::Deleted);
+        let client = fixture.host.open_client();
+        let draft = fixture.exclusive_draft(client).await;
+        let early = draft.session.unwrap();
+        fixture.host.release_draft(client, draft.hold.unwrap());
+        fixture
+            .until(|| {
+                fixture.runtime().writers().writer(&early).is_none()
+                    && fixture.calls("session/delete") == 1
+            })
+            .await;
+        assert_eq!(fixture.calls("session/close"), 1);
+        assert_eq!(fixture.calls("session/prompt"), 0);
+        // Genuinely fresh refusal cleans the other actual selected
+        // generation through the normal first-start cleanup.
+        assert!(
+            fixture
+                .exclusive_start(client, None, Some(Arc::new(Refuse)))
+                .await
+                .is_err()
+        );
+        let fresh = SessionKey::from_acp("scripted", "s2", false);
+        assert_eq!(fixture.runtime().writers().writer(&fresh), None);
+        assert_eq!(fixture.calls("session/close"), 2);
+        assert_eq!(fixture.calls("session/delete"), 2);
+        assert_eq!(fixture.calls("session/prompt"), 0);
+        assert!(fixture.effects.receipts.lock().unwrap().is_empty());
+        fixture.host.shutdown().await;
+
+        let fixture = Fixture::new(DraftKind::Unsupported);
+        let client = fixture.host.open_client();
+        let hold = fixture.exclusive_draft(client).await.hold.unwrap();
+        // Release of a deferred hold wins against its actual freshly
+        // created selection before acceptance, including during custody.
+        assert!(
+            fixture
+                .exclusive_start(
+                    client,
+                    Some(hold),
+                    Some(Arc::new(Retire {
+                        host: fixture.host.clone(),
+                        client,
+                        hold,
+                    }))
+                )
+                .await
+                .is_err()
+        );
+        let deferred = SessionKey::from_acp("scripted", "s1", false);
+        assert_eq!(fixture.runtime().writers().writer(&deferred), None);
+        assert_eq!(fixture.calls("initialize"), 1);
+        assert_eq!(fixture.calls("session/new"), 1);
+        assert_eq!(fixture.calls("session/close"), 1);
+        assert_eq!(fixture.calls("session/prompt"), 0);
+        assert!(
+            fixture
+                .exclusive_start(client, Some(hold), None)
+                .await
+                .is_err()
+        );
+        assert!(fixture.effects.receipts.lock().unwrap().is_empty());
+        fixture.host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_spent_attempt_never_falls_back_on_real_connection_loss()
+    {
+        struct CloseDuringVerify {
+            runtime: AgentRuntime,
+            original: crate::ConnectionId,
+        }
+        impl FirstPromptObserver for CloseDuringVerify {
+            fn verify_selected(&self, _: &SessionKey, _: &Path) -> Result<(), AgentRuntimeError> {
+                self.runtime.kill_process_trees();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while self.runtime.connection_status(self.original).unwrap().state
+                    != ConnectionState::Closed
+                {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // A positively closed connection, but its first prompt
+                // admission has already started; never fallback.
+                Err(AgentRuntimeError::ConnectionClosed)
+            }
+            fn accept(
+                &self,
+                _: SessionTurnWitness,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Result<(), AgentRuntimeError> {
+                panic!("lost generation accepted")
+            }
+        }
+        let fixture = Fixture::new(DraftKind::Deleted);
+        let client = fixture.host.open_client();
+        let draft = fixture.exclusive_draft(client).await;
+        let hold = draft.hold.unwrap();
+        let selected = draft.session.unwrap();
+        let original = fixture.draft_connection(hold);
+        let observer = Arc::new(CloseDuringVerify {
+            runtime: fixture.runtime().clone(),
+            original,
+        });
+        assert_eq!(
+            fixture
+                .exclusive_start_with(client, Some(hold), None, observer)
+                .await,
+            Err(AgentRuntimeError::ConnectionClosed)
+        );
+        fixture
+            .until(|| fixture.runtime().writers().writer(&selected).is_none())
+            .await;
+        assert_eq!(fixture.calls("initialize"), 1);
+        assert_eq!(fixture.calls("session/new"), 1);
+        assert_eq!(fixture.calls("session/prompt"), 0);
+        assert!(
+            fixture
+                .exclusive_start(client, Some(hold), None)
+                .await
+                .is_err()
+        );
+        fixture.host.release_draft(client, hold);
+        fixture.host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn exclusive_first_prompt_native_failed_early_creation_is_not_a_deferred_hold() {
+        let fixture = Fixture::new(DraftKind::Deleted);
+        let client = fixture.host.open_client();
+        std::fs::write(&fixture.refuse_new, b"").unwrap();
+        let refused = fixture.exclusive_draft(client).await;
+        assert!(matches!(refused.check, AgentCheck::FailedToStart { .. }));
+        assert!(refused.hold.is_none() && refused.session.is_none());
+        assert!(fixture.host.resources.lock().unwrap().drafts.is_empty());
+        assert_eq!(fixture.calls("initialize"), 1);
+        assert_eq!(fixture.calls("session/new"), 1);
+        assert_eq!(fixture.calls("session/prompt"), 0);
+        // Existing ordinary deferred/no-session refusal behavior is unchanged.
+        let ordinary = fixture
+            .host
+            .hold_draft(client, "scripted", &fixture.cwd)
+            .await;
+        assert!(matches!(ordinary.check, AgentCheck::Ready { .. }));
+        assert!(ordinary.hold.is_some() && ordinary.session.is_none());
+        fixture.host.release_draft(client, ordinary.hold.unwrap());
+        fixture.host.shutdown().await;
     }
 
     #[tokio::test]
@@ -695,7 +1428,9 @@ done"#;
         // Real transport/connection closes while the valid draft hold
         // remains. Only its original known-closed generation can fallback.
         let connection = fixture.host.resources.lock().unwrap().drafts[&hold]
-            ._lease
+            .lease
+            .as_ref()
+            .unwrap()
             .connection();
         fixture
             .runtime()

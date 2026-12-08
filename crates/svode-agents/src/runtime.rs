@@ -2119,6 +2119,23 @@ impl AgentRuntime {
         }
     }
 
+    /// A one-work draft cannot fall back after its exact first prompt
+    /// attempt was spent, even if the transport closes during refusal.
+    /// The old acquisition must still be the actual exclusive generation.
+    pub(crate) fn exclusive_selected_draft_closed(&self, selected: &FirstPromptSelection) -> bool {
+        selected
+            .writer
+            .connection
+            .upgrade()
+            .is_some_and(|connection| {
+                connection
+                    .exclusive_first_attempted
+                    .as_ref()
+                    .is_some_and(|attempted| !attempted.load(Ordering::Acquire))
+            })
+            && self.selected_draft_closed(selected)
+    }
+
     /// Retire just this actual created generation if it never became a
     /// user session. Never close a later object under the same key.
     pub(crate) async fn release_selected_first(

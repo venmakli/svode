@@ -122,14 +122,23 @@ struct Delivery {
     task: JoinHandle<()>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftMode {
+    Shared,
+    Exclusive,
+}
+
 struct DraftHold {
     client: AgentClientId,
     agent: String,
-    _lease: ConnectionLease,
+    /// The original hold owns the lease until release, or transfers it
+    /// once to its reserved deferred exclusive start.
+    lease: Option<ConnectionLease>,
     cwd: PathBuf,
-    /// The session the draft created before its first prompt. A consumed
-    /// entry retains only its metadata until the existing hold is released.
-    session: Option<Arc<DraftSession>>,
+    selection: Arc<DraftSelection>,
+    /// Only a deferred exclusive draft may reuse its acquired connection
+    /// for session/new, and only with the same still-current launch plan.
+    deferred_launch: Option<AcpLaunch>,
 }
 
 const DRAFT_READY: u8 = 0;
@@ -140,13 +149,19 @@ const DRAFT_RETIRED: u8 = 3;
 struct DraftSession {
     key: SessionKey,
     selected: Option<Arc<FirstPromptSelection>>,
-    // Part of this one existing draft entry, not another owner. The
-    // prompt owner need not acquire the host resources mutex under the
-    // writer/connection locks. Release or actual acceptance wins once.
+}
+
+struct DraftSelection {
+    mode: DraftMode,
+    /// An early session, if the agent's draft evidence allowed it.
+    session: Option<DraftSession>,
+    // The existing entry's one reservation covers deferred exclusive
+    // drafts too, before any session exists. No host resources mutex
+    // is needed under the runtime writer/connection admission locks.
     disposition: AtomicU8,
 }
 
-impl DraftSession {
+impl DraftSelection {
     fn ready(&self) -> bool {
         self.disposition.load(Ordering::Acquire) == DRAFT_READY
     }
@@ -189,12 +204,17 @@ impl DraftSession {
 /// awaited settings/origin/custody. Keep this metadata reservation with
 /// the already-running blocking admission too: dropping its async caller
 /// cannot let another attempt reuse the same selection while it runs.
-/// Cancellation/refusal returns it only if release/acceptance did not win.
-struct DraftAttempt(Arc<DraftSession>);
+/// Ordinary cancellation/refusal retains its prior ready behavior. An
+/// exclusive selection is spent even when the exact attempt is abandoned.
+struct DraftAttempt(Arc<DraftSelection>);
 
 impl Drop for DraftAttempt {
     fn drop(&mut self) {
-        self.0.transition(DRAFT_SELECTED, DRAFT_READY);
+        let target = match self.0.mode {
+            DraftMode::Shared => DRAFT_READY,
+            DraftMode::Exclusive => DRAFT_RETIRED,
+        };
+        self.0.transition(DRAFT_SELECTED, target);
     }
 }
 
@@ -403,32 +423,46 @@ impl AgentSessionHost {
     }
 
     async fn acquire(&self, agent: &str) -> Result<ConnectionLease, ConnectRefusal> {
-        Ok(self.acquire_launch(agent).await?.0)
+        Ok(self.acquire_launch(agent, DraftMode::Shared).await?.0)
     }
 
     /// The lease and the evidence of the launch plan it was acquired for.
     async fn acquire_launch(
         &self,
         agent: &str,
+        mode: DraftMode,
     ) -> Result<(ConnectionLease, AcpLaunch), ConnectRefusal> {
         let launch = self
             .planner
             .plan(agent)
             .await
             .map_err(ConnectRefusal::Unavailable)?;
-        let lease = self
-            .runtime
-            .acquire(launch.clone())
-            .await
-            .map_err(ConnectRefusal::Failed)?;
+        let lease = self.acquire_planned(&launch, mode).await?;
+        Ok((lease, launch))
+    }
+
+    async fn acquire_planned(
+        &self,
+        launch: &AcpLaunch,
+        mode: DraftMode,
+    ) -> Result<ConnectionLease, ConnectRefusal> {
+        let lease = match mode {
+            DraftMode::Shared => self.runtime.acquire(launch.clone()).await,
+            DraftMode::Exclusive => self.runtime.acquire_exclusive(launch.clone()).await,
+        }
+        .map_err(ConnectRefusal::Failed)?;
+        self.keep_launch_declared(launch, &lease).await;
+        Ok(lease)
+    }
+
+    async fn keep_launch_declared(&self, launch: &AcpLaunch, lease: &ConnectionLease) {
         if let Some(info) = self
             .runtime
             .connection_status(lease.connection())
             .and_then(|status| status.agent)
         {
-            self.planner.keep_declared(&launch, &info).await;
+            self.planner.keep_declared(launch, &info).await;
         }
-        Ok((lease, launch))
     }
 
     /// The user's explicit check: start, `initialize`, close unless the
@@ -453,6 +487,30 @@ impl AgentSessionHost {
     /// created in `cwd` now, so its settings and commands show in the
     /// draft; the catalogue lists it only after its first prompt.
     pub async fn hold_draft(&self, client: AgentClientId, agent: &str, cwd: &Path) -> DraftAgent {
+        self.hold_draft_inner(client, agent, cwd, DraftMode::Shared)
+            .await
+    }
+
+    /// In-process prepared draft of a one-work connection. The choice is
+    /// made here, before any early session/new; no wire caller or send
+    /// can convert an ordinary draft into an exclusive one.
+    pub async fn hold_draft_exclusive_prepared(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+    ) -> DraftAgent {
+        self.hold_draft_inner(client, agent, cwd, DraftMode::Exclusive)
+            .await
+    }
+
+    async fn hold_draft_inner(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        mode: DraftMode,
+    ) -> DraftAgent {
         let refused = |check| DraftAgent {
             hold: None,
             check,
@@ -467,7 +525,7 @@ impl AgentSessionHost {
         if !self.resources.lock().unwrap().clients.contains(&client) {
             return closed();
         }
-        let (lease, launch) = match self.acquire_launch(agent).await {
+        let (lease, launch) = match self.acquire_launch(agent, mode).await {
             Ok(acquired) => acquired,
             Err(ConnectRefusal::Unavailable(reason)) => {
                 return refused(AgentCheck::Unavailable { reason });
@@ -494,17 +552,28 @@ impl AgentSessionHost {
         if launch.draft_session.opens() {
             match self.runtime.new_draft_session_selected(&lease, cwd).await {
                 Ok((key, selected)) => {
-                    session = Some(Arc::new(DraftSession {
+                    session = Some(DraftSession {
                         key,
                         selected: selected.map(Arc::new),
-                        disposition: AtomicU8::new(DRAFT_READY),
-                    }))
+                    })
                 }
                 Err(AgentRuntimeError::AuthRequired { message }) => {
+                    if mode == DraftMode::Exclusive {
+                        let _ = self.runtime.close_connection(lease.connection()).await;
+                    }
                     return refused(AgentCheck::AuthRequired { message });
                 }
                 // The agent no longer declares the deletion its draft needs.
+                // No session/new was attempted; this can be deferred.
                 Err(AgentRuntimeError::DraftUnsupported) => {}
+                Err(error) if mode == DraftMode::Exclusive => {
+                    // An uncertain/failed actual session/new cannot be
+                    // reclassified as an eligible no-session draft.
+                    let _ = self.runtime.close_connection(lease.connection()).await;
+                    return refused(AgentCheck::FailedToStart {
+                        message: error.to_string(),
+                    });
+                }
                 // The settings then show from the last declarations or
                 // after the first send.
                 Err(error) => {
@@ -517,9 +586,15 @@ impl AgentSessionHost {
         let draft = DraftHold {
             client,
             agent: agent.to_string(),
-            _lease: lease,
+            lease: Some(lease),
             cwd: cwd.to_path_buf(),
-            session,
+            deferred_launch: (mode == DraftMode::Exclusive && session.is_none())
+                .then(|| launch.clone()),
+            selection: Arc::new(DraftSelection {
+                mode,
+                session,
+                disposition: AtomicU8::new(DRAFT_READY),
+            }),
         };
         let mut resources = self.resources.lock().unwrap();
         if !resources.clients.contains(&client) {
@@ -543,9 +618,7 @@ impl AgentSessionHost {
             && draft.client == client
             && let Some(draft) = resources.drafts.remove(&hold)
         {
-            if let Some(session) = &draft.session {
-                session.retire();
-            }
+            draft.selection.retire();
             drop(resources);
             self.close_draft(draft);
         }
@@ -555,19 +628,35 @@ impl AgentSessionHost {
     /// where the agent's evidence needs it; one that became the user's
     /// session is not the draft's any more.
     fn close_draft(&self, draft: DraftHold) {
-        let Some(session) = draft.session else {
+        draft.selection.retire();
+        self.close_draft_selection(draft.lease, draft.selection);
+    }
+
+    fn close_draft_selection(
+        &self,
+        lease: Option<ConnectionLease>,
+        selection: Arc<DraftSelection>,
+    ) {
+        // Taking the original lease takes the one cleanup ownership as
+        // well. A retired entry may remain as metadata until its release,
+        // but it cannot repeat provider close/delete.
+        let Some(lease) = lease else {
             return;
         };
-        session.retire();
-        if session.consumed() {
+        if selection.consumed() || selection.session.is_none() {
             return;
         }
         let runtime = self.runtime.clone();
         self.executor.spawn(async move {
-            let _lease = draft._lease;
+            let _lease = lease;
+            let session = selection.session.as_ref().expect("early draft");
             let closed = match &session.selected {
                 Some(selected) => runtime.release_selected_first(selected).await,
-                None => runtime.release_session(&session.key).await,
+                // Only the legacy shared path may use key-based fallback.
+                None if selection.mode == DraftMode::Shared => {
+                    runtime.release_session(&session.key).await
+                }
+                None => Err(AgentRuntimeError::WriterRequired),
             };
             if let Err(error) = closed {
                 tracing::warn!("a draft session was not closed: {error}");
@@ -634,7 +723,18 @@ impl AgentSessionHost {
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
     ) -> Result<SessionStart, AgentRuntimeError> {
         Box::pin(self.start_session_inner(
-            client, agent, cwd, settings, prompt, hold, mark, origin, turn_hold, admission, None,
+            client,
+            agent,
+            cwd,
+            settings,
+            prompt,
+            hold,
+            mark,
+            origin,
+            turn_hold,
+            admission,
+            None,
+            DraftMode::Shared,
         ))
         .await
     }
@@ -668,6 +768,42 @@ impl AgentSessionHost {
             turn_hold,
             admission,
             Some(accepted),
+            DraftMode::Shared,
+        ))
+        .await
+    }
+
+    /// In-process prepared first prompt on an actual non-reusable
+    /// connection. Only an originally exclusive draft or a fresh launch
+    /// can use this path; the accepting callback still belongs to the
+    /// same selected first prompt owner.
+    pub async fn start_session_exclusive_observed(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+        accepted: Arc<dyn FirstPromptObserver>,
+    ) -> Result<SessionStart, AgentRuntimeError> {
+        Box::pin(self.start_session_inner(
+            client,
+            agent,
+            cwd,
+            settings,
+            prompt,
+            hold,
+            mark,
+            origin,
+            turn_hold,
+            admission,
+            Some(accepted),
+            DraftMode::Exclusive,
         ))
         .await
     }
@@ -685,6 +821,7 @@ impl AgentSessionHost {
         turn_hold: Option<TurnHold>,
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
         accepted: Option<Arc<dyn FirstPromptObserver>>,
+        mode: DraftMode,
     ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
         let origin = origin.map(Arc::new);
@@ -692,8 +829,66 @@ impl AgentSessionHost {
         // draft generation before awaited values. A simultaneous exact
         // selection is the ordinary busy-turn refusal, never a second
         // fresh dispatch merely because the first holds the reservation.
-        let attempt = self.reserve_draft_for(client, hold, agent, cwd, accepted.is_some())?;
-        if let Some(draft) = attempt.as_ref().map(|attempt| attempt.0.clone()) {
+        let attempt = self.reserve_draft_for(client, hold, agent, cwd, accepted.is_some(), mode)?;
+        let result = self
+            .start_reserved_session(
+                client,
+                agent,
+                cwd,
+                settings,
+                prompt,
+                hold,
+                mark,
+                origin,
+                turn_hold,
+                admission,
+                accepted,
+                mode,
+                attempt.clone(),
+            )
+            .await;
+        if mode == DraftMode::Exclusive
+            && !matches!(result, Ok(SessionStart::Started { .. }))
+            && let (Some(hold), Some(attempt)) = (hold, &attempt)
+        {
+            // The exact failed reservation spends this entry, not a
+            // foreign or competing caller. Keep only its retired identity
+            // until ordinary release so even wrong-mode retries refuse.
+            self.retire_exclusive_attempt(hold, attempt);
+        }
+        result
+    }
+
+    async fn start_reserved_session(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<Arc<PendingSessionOrigin>>,
+        turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+        accepted: Option<Arc<dyn FirstPromptObserver>>,
+        mode: DraftMode,
+        attempt: Option<Arc<DraftAttempt>>,
+    ) -> Result<SessionStart, AgentRuntimeError> {
+        let mut deferred = None;
+        if let Some(attempt) = &attempt {
+            let draft = &attempt.0;
+            if draft.session.is_none() {
+                // Exclusive no-session holds reserve before any await.
+                // The same lease moves into this one start, never clones.
+                let (lease, plan) = self.take_exclusive_draft_lease(hold, attempt)?;
+                deferred = Some((lease, plan.ok_or_else(selection_refused)?));
+            }
+        }
+        if let Some(draft) = attempt
+            .as_ref()
+            .and_then(|attempt| attempt.0.session.as_ref())
+        {
             let session = draft.key.clone();
             let prepared = if let Some(accepted) = &accepted {
                 Some(PreparedFirstPrompt {
@@ -741,31 +936,54 @@ impl AgentSessionHost {
                     | AgentRuntimeError::SessionNotFound
                     | AgentRuntimeError::WriterRequired),
                 ) => {
-                    let closed = draft
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| self.runtime.selected_draft_closed(selected));
-                    if accepted.is_some() {
-                        if !closed || !draft.consume_selected() {
+                    let reservation = attempt.as_ref().expect("selected draft");
+                    if mode == DraftMode::Exclusive {
+                        if !draft.selected.as_ref().is_some_and(|selected| {
+                            self.runtime.exclusive_selected_draft_closed(selected)
+                        }) {
                             return Err(error);
                         }
-                    } else if closed {
-                        // Ordinary fallback remains available; a known
-                        // closed old selection cannot later be revived as
-                        // the prepared draft of another start.
-                        draft.consume_selected();
+                        // The old exact selected session is positively
+                        // closed before its first attempt. Retire that
+                        // original dedicated root before a fresh launch;
+                        // keep this same reservation through acceptance.
+                        let (lease, _) = self.take_exclusive_draft_lease(hold, reservation)?;
+                        self.runtime.close_connection(lease.connection()).await?;
+                    } else {
+                        let closed = draft
+                            .selected
+                            .as_ref()
+                            .is_some_and(|selected| self.runtime.selected_draft_closed(selected));
+                        if accepted.is_some() {
+                            if !closed || !reservation.0.consume_selected() {
+                                return Err(error);
+                            }
+                        } else if closed {
+                            // Ordinary fallback remains available; a known
+                            // closed old selection cannot later be revived
+                            // as the prepared draft of another start.
+                            reservation.0.consume_selected();
+                        }
                     }
                 }
                 Err(error) => return Err(error),
             }
         }
-        let lease = match self.acquire(agent).await {
+        // Only exclusive fallback/deferred starts carry the old
+        // reservation through this fresh selected session.
+        let fresh_attempt = attempt.filter(|_| mode == DraftMode::Exclusive);
+        self.require_exclusive_start_current(mode, client, fresh_attempt.as_deref())?;
+        let lease = match self
+            .acquire_first_session(agent, mode, client, fresh_attempt.as_deref(), deferred)
+            .await
+        {
             Ok(lease) => lease,
             Err(ConnectRefusal::Unavailable(reason)) => {
                 return Ok(SessionStart::Unavailable { reason });
             }
             Err(ConnectRefusal::Failed(error)) => return Err(error),
         };
+        self.require_exclusive_start_current(mode, client, fresh_attempt.as_deref())?;
         let prepared = if let Some(accepted) = accepted {
             Some(PreparedFirstPrompt {
                 selected: Arc::new(
@@ -790,19 +1008,24 @@ impl AgentSessionHost {
         // prompt is refused. Origin/settings are already applied to a
         // fresh session. Never close a replacement of a selected key.
         let selected = prepared.as_ref().map(|prepared| prepared.selected.clone());
-        match self
-            .prompt_first(
-                &session,
-                prompt,
-                mark,
-                None,
-                turn_hold.clone(),
-                admission,
-                prepared,
-                None,
-            )
-            .await
-        {
+        let current = self.require_exclusive_start_current(mode, client, fresh_attempt.as_deref());
+        let started = match current {
+            Ok(()) => {
+                self.prompt_first(
+                    &session,
+                    prompt,
+                    mark,
+                    None,
+                    turn_hold.clone(),
+                    admission,
+                    prepared,
+                    fresh_attempt,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match started {
             Ok(turn_id) => Ok(SessionStart::Started { session, turn_id }),
             Err(error) => {
                 match selected {
@@ -816,6 +1039,61 @@ impl AgentSessionHost {
                 Err(error)
             }
         }
+    }
+
+    async fn acquire_first_session(
+        &self,
+        agent: &str,
+        mode: DraftMode,
+        client: AgentClientId,
+        attempt: Option<&DraftAttempt>,
+        deferred: Option<(ConnectionLease, AcpLaunch)>,
+    ) -> Result<ConnectionLease, ConnectRefusal> {
+        let Some((lease, original)) = deferred else {
+            return Ok(self.acquire_launch(agent, mode).await?.0);
+        };
+        let current = self
+            .planner
+            .plan(agent)
+            .await
+            .map_err(ConnectRefusal::Unavailable)?;
+        self.require_exclusive_start_current(mode, client, attempt)
+            .map_err(ConnectRefusal::Failed)?;
+        if lease.is_open() && original == current {
+            // Reuse the actual deferred acquisition, never its ID or
+            // an ordinary launch-plan slot. Declarations still follow
+            // the same host planner boundary.
+            self.keep_launch_declared(&current, &lease).await;
+            if lease.is_open() {
+                return Ok(lease);
+            }
+        }
+        self.runtime
+            .close_connection(lease.connection())
+            .await
+            .map_err(ConnectRefusal::Failed)?;
+        drop(lease);
+        self.require_exclusive_start_current(mode, client, attempt)
+            .map_err(ConnectRefusal::Failed)?;
+        self.acquire_planned(&current, mode).await
+    }
+
+    fn require_exclusive_start_current(
+        &self,
+        mode: DraftMode,
+        client: AgentClientId,
+        attempt: Option<&DraftAttempt>,
+    ) -> Result<(), AgentRuntimeError> {
+        if mode == DraftMode::Exclusive {
+            if let Some(attempt) = attempt {
+                if !attempt.0.selected() {
+                    return Err(selection_refused());
+                }
+            } else if !self.resources.lock().unwrap().clients.contains(&client) {
+                return Err(AgentRuntimeError::ConnectionClosed);
+            }
+        }
+        Ok(())
     }
 
     async fn prompt_first(
@@ -932,12 +1210,15 @@ impl AgentSessionHost {
         hold: u64,
         agent: &str,
         cwd: &Path,
-    ) -> Option<Arc<DraftSession>> {
+    ) -> Option<SessionKey> {
         let resources = self.resources.lock().unwrap();
         let draft = resources.drafts.get(&hold)?;
-        let session = draft.session.as_ref()?;
-        (draft.client == client && draft.agent == agent && draft.cwd == cwd && session.ready())
-            .then(|| session.clone())
+        let session = draft.selection.session.as_ref()?;
+        (draft.client == client
+            && draft.agent == agent
+            && draft.cwd == cwd
+            && draft.selection.ready())
+        .then(|| session.key.clone())
     }
 
     fn reserve_draft_for(
@@ -947,6 +1228,7 @@ impl AgentSessionHost {
         agent: &str,
         cwd: &Path,
         prepared: bool,
+        mode: DraftMode,
     ) -> Result<Option<Arc<DraftAttempt>>, AgentRuntimeError> {
         let resources = self.resources.lock().unwrap();
         if prepared && !resources.clients.contains(&client) {
@@ -955,9 +1237,14 @@ impl AgentSessionHost {
         let Some(hold) = hold else {
             return Ok(None);
         };
-        let Some(draft) = resources
-            .drafts
-            .get(&hold)
+        // An existing hold's acquisition mode is fixed when it was
+        // created. Neither the ordinary nor prior shared prepared path
+        // may consume an exclusive hold or silently convert one.
+        let draft = resources.drafts.get(&hold);
+        if draft.is_some_and(|draft| draft.selection.mode != mode) {
+            return Err(selection_refused());
+        }
+        let Some(draft) = draft
             .filter(|draft| draft.client == client && draft.agent == agent && draft.cwd == cwd)
         else {
             return if prepared {
@@ -966,23 +1253,58 @@ impl AgentSessionHost {
                 Ok(None)
             };
         };
-        let Some(session) = &draft.session else {
+        let selection = &draft.selection;
+        if mode == DraftMode::Shared && selection.session.is_none() {
             return Ok(None);
-        };
-        if session.selected() {
+        }
+        if selection.selected() {
             return Err(AgentRuntimeError::TurnActive);
         }
-        if !session.ready() {
+        if !selection.ready() {
             return if prepared {
                 Err(selection_refused())
             } else {
                 Ok(None)
             };
         }
-        session
+        selection
             .reserve()
             .map(Some)
             .ok_or(AgentRuntimeError::TurnActive)
+    }
+
+    fn retire_exclusive_attempt(&self, hold: u64, attempt: &DraftAttempt) {
+        let mut resources = self.resources.lock().unwrap();
+        let Some(draft) = resources.drafts.get_mut(&hold).filter(|draft| {
+            draft.selection.mode == DraftMode::Exclusive
+                && Arc::ptr_eq(&draft.selection, &attempt.0)
+        }) else {
+            return;
+        };
+        draft.selection.retire();
+        let selection = draft.selection.clone();
+        let lease = draft.lease.take();
+        draft.deferred_launch = None;
+        drop(resources);
+        self.close_draft_selection(lease, selection);
+    }
+
+    fn take_exclusive_draft_lease(
+        &self,
+        hold: Option<u64>,
+        attempt: &DraftAttempt,
+    ) -> Result<(ConnectionLease, Option<AcpLaunch>), AgentRuntimeError> {
+        let mut resources = self.resources.lock().unwrap();
+        let draft = hold
+            .and_then(|id| resources.drafts.get_mut(&id))
+            .filter(|draft| {
+                draft.selection.mode == DraftMode::Exclusive
+                    && Arc::ptr_eq(&draft.selection, &attempt.0)
+                    && attempt.0.selected()
+            })
+            .ok_or_else(selection_refused)?;
+        let lease = draft.lease.take().ok_or_else(selection_refused)?;
+        Ok((lease, draft.deferred_launch.take()))
     }
 
     /// The session the draft `hold` created for `agent` in `cwd`.
@@ -994,7 +1316,6 @@ impl AgentSessionHost {
         cwd: &Path,
     ) -> Option<SessionKey> {
         self.draft_for(client, hold, agent, cwd)
-            .map(|draft| draft.key.clone())
     }
 
     /// Opens an existing session of `agent` in the chat, a C1 boundary: a
@@ -1194,9 +1515,7 @@ impl AgentSessionHost {
                 .into_iter()
                 .filter_map(|hold| {
                     let draft = drafts.remove(&hold)?;
-                    if let Some(session) = &draft.session {
-                        session.retire();
-                    }
+                    draft.selection.retire();
                     Some(draft)
                 })
                 .collect::<Vec<_>>()
