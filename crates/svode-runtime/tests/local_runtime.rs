@@ -485,6 +485,28 @@ async fn project_service_checks_the_claim_and_holds_it_through_lifecycle() {
 }
 
 #[tokio::test]
+async fn local_control_installed_start_refuses_noninstalled_configuration_before_effects() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("noninstalled-config");
+    let control = LocalControl::installed(&config, "test");
+    assert!(matches!(
+        control.join_only().await,
+        Err(ControlError::InvalidBootstrap)
+    ));
+    assert!(matches!(
+        control.start_or_join_installed().await,
+        Err(ControlError::InvalidBootstrap)
+    ));
+    assert!(matches!(
+        control
+            .start_or_join(&std::env::current_exe().unwrap())
+            .await,
+        Err(ControlError::InvalidBootstrap)
+    ));
+    assert!(!config.exists());
+}
+
+#[tokio::test]
 async fn local_control_refuses_unavailable_owner_until_its_lease_is_released() {
     let fixture = Fixture::new();
     let config = fixture.host.config_dir();

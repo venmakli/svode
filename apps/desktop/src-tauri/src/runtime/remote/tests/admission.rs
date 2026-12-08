@@ -174,6 +174,34 @@ async fn exercise_admission() {
 }
 
 #[tokio::test]
+async fn prepared_installed_route_refuses_fixture_config_without_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("noninstalled");
+    assert!(
+        RemoteRoutes::client_only(config.clone())
+            .local_start_intent()
+            .is_err()
+    );
+    let routes = RemoteRoutes::client_only_installed(config.clone());
+    let intent = routes.local_start_intent().unwrap();
+    assert!(matches!(
+        &intent,
+        local::LocalHostIntent::ExplicitInstalledStart
+    ));
+    assert!(matches!(
+        routes.local_host(intent).await,
+        Err(RuntimeError::RuntimeUnavailable)
+    ));
+    assert!(!config.exists());
+    let pinned = directory.path().join("pinned-fixture");
+    let routes = RemoteRoutes::client_only_with_executable(config, pinned.clone());
+    assert!(matches!(
+        routes.local_start_intent().unwrap(),
+        local::LocalHostIntent::ExplicitStart(path) if path == pinned
+    ));
+}
+
+#[tokio::test]
 async fn prepared_local_open_denies_missing_base_capability_without_requesting_open() {
     use Capability::{LocalProjectOpen, Pages, ProjectDetails};
 

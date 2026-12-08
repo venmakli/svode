@@ -1630,13 +1630,15 @@ fn prepare_image(
     binaries: &Path,
     payload: &Path,
 ) -> Result<Ownership, svode_install::InstallError> {
+    let desktop = DesktopRuntime {
+        binaries,
+        payload,
+        version: "1.0.0",
+    };
     svode_install::prepare_immutable_desktop_ownership(
         layout,
-        &DesktopRuntime {
-            binaries,
-            payload,
-            version: "1.0.0",
-        },
+        &desktop,
+        &desktop.immutable_image_sha256()?,
     )
 }
 
@@ -1678,6 +1680,87 @@ fn replace_package_at_same_path(bin: &Path, new_bin: &Path) {
     fs::rename(app, &retired).unwrap();
     fs::rename(next, app).unwrap();
     fs::remove_dir_all(retired).unwrap();
+}
+
+#[test]
+fn immutable_desktop_observed_image_must_match_before_any_installation_write() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    let desktop = DesktopRuntime {
+        binaries: &bin,
+        payload: &payload,
+        version: "1.0.0",
+    };
+    let verified = desktop.immutable_image_sha256().unwrap();
+    fs::write(payload.join("skills/svode/SKILL.md"), "new source bytes").unwrap();
+    assert_eq!(
+        svode_install::prepare_immutable_desktop_ownership(&layout, &desktop, &verified)
+            .unwrap_err()
+            .code,
+        "INSTALL_IMAGE_CHANGED"
+    );
+    assert!(!layout.root().exists());
+}
+
+#[test]
+fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pending() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let before = svode_install::select_installed_server(&layout).unwrap();
+    let selected = layout.active().unwrap();
+    assert_eq!(before, selected.server_binary().canonicalize().unwrap());
+    assert!(!before.starts_with(layout.root().join("current")));
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&before, None).unwrap() else {
+        panic!("selected installed generation must hold its own lease")
+    };
+    let (new_bin, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &new_bin);
+    let outcome = Ownership::Pending {
+        active: selected.record.clone(),
+    };
+    assert_eq!(prepare_image(&layout, &bin, &payload).unwrap(), outcome);
+    let pending = layout.install_status().unwrap().pending.unwrap();
+    layout
+        .confirm_update(&pending.id, "confirmed-work".to_owned())
+        .unwrap();
+    let journal = fs::read(layout.root().join("pending-install.json")).unwrap();
+    assert_eq!(prepare_image(&layout, &bin, &payload).unwrap(), outcome);
+    assert_eq!(
+        fs::read(layout.root().join("pending-install.json")).unwrap(),
+        journal
+    );
+    assert_eq!(runtime_dirs(&layout), 2);
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        before
+    );
+    drop(lease);
+    assert!(layout.apply_idle_update().unwrap());
+    let after = svode_install::select_installed_server(&layout).unwrap();
+    assert_ne!(before, after);
+    assert!(after.is_file());
+    // The previous physical path is never rebound to the new image.
+    assert!(!before.exists());
+}
+
+#[test]
+fn immutable_desktop_selection_refuses_unknown_or_linked_current_instead_of_fallback() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    assert!(svode_install::select_installed_server(&layout).is_err());
+    assert!(!layout.root().exists());
+    let (bin, payload) = machine.desktop("legacy");
+    take_desktop(&machine, &bin, &payload);
+    assert_eq!(
+        svode_install::select_installed_server(&layout)
+            .unwrap_err()
+            .code,
+        "INSTALL_LEGACY_DESKTOP"
+    );
+    assert!(layout.active().unwrap().server_binary().is_file());
 }
 
 #[test]

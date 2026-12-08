@@ -4,6 +4,8 @@ use std::{ffi::OsStr, fs, os::unix::fs::MetadataExt};
 const PRODUCT: &str = svode_core::runtime::device::PRODUCT_IDENTIFIER;
 const BUNDLE_NAME: &str = "Svode.app";
 const SYSTEM_APPS: &str = "/Applications";
+pub(super) const BINARIES: &str = "Contents/MacOS";
+pub(super) const RUNTIME_PAYLOAD: &str = "Contents/Resources/plugins/svode";
 
 fn ordinary_directory(
     path: &Path,
@@ -40,7 +42,7 @@ pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceEr
         &svode_install::effective_home().map_err(|_| error)?,
     )
     .ok_or(error)?;
-    check_binary_location("Contents/MacOS", root, executable)?;
+    check_binary_location(BINARIES, root, executable)?;
 
     let parent = root.parent().ok_or(error)?;
     // SAFETY: native current effective account.
@@ -120,9 +122,16 @@ pub(super) async fn verify_declared_package(
     root: &NativeRoot,
     version: &str,
 ) -> Result<(), InstalledSourceError> {
-    let bin = root.root.join("Contents/MacOS");
-    ordinary_directory(&root.root.join("Contents"), root.owner_uid, 0o7022)?;
-    ordinary_directory(&bin, root.owner_uid, 0o7022)?;
+    let bin = root.root.join(BINARIES);
+    for directory in [
+        "Contents",
+        BINARIES,
+        "Contents/Resources",
+        "Contents/Resources/plugins",
+        RUNTIME_PAYLOAD,
+    ] {
+        ordinary_directory(&root.root.join(directory), root.owner_uid, 0o7022)?;
+    }
     for name in svode_install::RUNTIME_BINARIES
         .into_iter()
         .chain(["svode-desktop", "svode-speech"])

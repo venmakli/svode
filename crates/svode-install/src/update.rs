@@ -234,6 +234,28 @@ impl Layout {
         Ok(())
     }
 
+    /// An explicit retry of an already prepared identical package must
+    /// retain the pending generation and any existing update consent.
+    pub(crate) fn reuse_waiting_desktop(
+        &self,
+        record: &RuntimeRecord,
+        image: &str,
+    ) -> Result<bool, InstallError> {
+        let Some(pending) = self
+            .read_pending()?
+            .filter(|pending| pending.phase == Phase::Waiting)
+        else {
+            return Ok(false);
+        };
+        let candidate = self.pending_runtime(&pending.candidate)?;
+        if !crate::ownership::desktop_matches(&candidate, record, Some(image)) {
+            return Ok(false);
+        }
+        self.require_previous(&pending)?;
+        validate_runtime(&candidate)?;
+        Ok(true)
+    }
+
     pub(crate) fn has_desktop_update(&self) -> Result<bool, InstallError> {
         self.read_pending()?
             .as_ref()

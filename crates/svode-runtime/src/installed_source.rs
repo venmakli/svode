@@ -55,13 +55,75 @@ impl NativeInstallation {
     }
 }
 
-/// Read-only verification seam for ordinary installed selection (7.5a.2b.2).
-/// This observes the native package and current loaded image, not serving admission.
-pub async fn observe_current_installed_source() -> Result<PathBuf, InstalledSourceError> {
+/// The exact native Desktop runtime image observed across the package
+/// check. This is source evidence, not legacy retirement or serving proof.
+pub(crate) struct VerifiedDesktopSource {
+    installation: NativeInstallation,
+    binaries: PathBuf,
+    payload: PathBuf,
+    image: String,
+}
+
+impl VerifiedDesktopSource {
+    pub(crate) fn prepare(
+        self,
+        layout: &svode_install::Layout,
+    ) -> Result<PathBuf, svode_install::InstallError> {
+        self.installation.require_current().map_err(|error| {
+            svode_install::InstallError::new("INSTALL_SOURCE_UNVERIFIED", error.to_string())
+        })?;
+        svode_install::prepare_immutable_desktop_ownership(
+            layout,
+            &svode_install::DesktopRuntime {
+                binaries: &self.binaries,
+                payload: &self.payload,
+                version: svode_install::VERSION,
+            },
+            &self.image,
+        )?;
+        svode_install::select_installed_server(layout)
+    }
+}
+
+/// Verify the actual installed Desktop source, not an arbitrary sidecar,
+/// resource path, or invocation build. The installer rechecks these exact
+/// image bytes under its existing transaction before preparing a generation.
+pub(crate) async fn observe_current_installed_desktop()
+-> Result<VerifiedDesktopSource, InstalledSourceError> {
     let installation = NativeInstallation::current()?;
+    if installation.current.path().file_name() != Some(OsStr::new("svode-desktop")) {
+        return Err(InstalledSourceError::UnverifiedSource);
+    }
+    let binaries = installation.root.root.join(platform::BINARIES);
+    let payload = installation.root.root.join(platform::RUNTIME_PAYLOAD);
+    let image = image_digest(&binaries, &payload).await?;
     platform::verify_declared_package(&installation.root, svode_install::VERSION).await?;
+    if image_digest(&binaries, &payload).await? != image {
+        return Err(InstalledSourceError::UnverifiedPackage);
+    }
     installation.require_current()?;
-    Ok(installation.root.root)
+    Ok(VerifiedDesktopSource {
+        installation,
+        binaries,
+        payload,
+        image,
+    })
+}
+
+async fn image_digest(binaries: &Path, payload: &Path) -> Result<String, InstalledSourceError> {
+    let binaries = binaries.to_owned();
+    let payload = payload.to_owned();
+    tokio::task::spawn_blocking(move || {
+        svode_install::DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: svode_install::VERSION,
+        }
+        .immutable_image_sha256()
+    })
+    .await
+    .map_err(|_| InstalledSourceError::UnverifiedPackage)?
+    .map_err(|_| InstalledSourceError::UnverifiedPackage)
 }
 
 fn current_source() -> Result<CurrentNativeSource, InstalledSourceError> {
@@ -143,6 +205,14 @@ async fn native_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn actual_development_binary_cannot_authorize_desktop_image_preparation() {
+        assert!(matches!(
+            observe_current_installed_desktop().await,
+            Err(InstalledSourceError::UnverifiedSource)
+        ));
+    }
 
     #[test]
     fn actual_development_binary_is_not_a_native_installed_source() {

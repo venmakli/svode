@@ -63,8 +63,8 @@ pub use layout::{Layout, Runtime};
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
     install_delivered, install_delivered_with_consent, install_standalone,
-    prepare_immutable_desktop_ownership, resolve_launch, take_desktop_ownership,
-    uninstall_standalone,
+    prepare_immutable_desktop_ownership, resolve_launch, select_installed_server,
+    take_desktop_ownership, uninstall_standalone,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use update::guard_effective_account_ingress;

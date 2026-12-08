@@ -179,7 +179,10 @@ fn native_peer_pid(stream: &UnixStream, uid: u32) -> Option<libc::pid_t> {
     Some(pid)
 }
 
-fn observe_native_peer(stream: &UnixStream, uid: u32) -> Option<NativeProcessObservation> {
+pub(super) fn observe_native_peer(
+    stream: &UnixStream,
+    uid: u32,
+) -> Option<NativeProcessObservation> {
     let pid = native_peer_pid(stream, uid)?;
     let observation = observe_same_account_process(pid)?;
     (native_peer_pid(stream, uid) == Some(pid) && observation.is_current()).then_some(observation)

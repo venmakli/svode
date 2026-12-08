@@ -4,12 +4,14 @@ use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt};
 const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 const DPKG_ROOT: &str = "--admindir=/var/lib/dpkg";
 const PACKAGE: &str = "svode:amd64";
+pub(super) const BINARIES: &str = "usr/bin";
+pub(super) const RUNTIME_PAYLOAD: &str = "usr/lib/Svode/plugins/svode";
 // Bound the package manager output independently of release metadata.
 const MAX_PACKAGE_LIST_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceError> {
     let root = PathBuf::from("/");
-    check_binary_location("usr/bin", &root, executable)?;
+    check_binary_location(BINARIES, &root, executable)?;
     Ok(NativeRoot {
         root,
         // The descriptor comparator requires root:root and safe
@@ -137,7 +139,12 @@ fn verify_owned_list<'a>(
             if !seen.insert(member) {
                 return Err(error);
             }
-            expected.remove(member);
+            // Outside this runtime payload we only require known package
+            // members. Inside it the manifest and actual tree must agree:
+            // a missing installed payload leaf would otherwise look clean.
+            if !expected.remove(member) && Path::new(member).starts_with(RUNTIME_PAYLOAD) {
+                return Err(error);
+            }
         }
     }
     if !expected.is_empty() {
@@ -156,7 +163,7 @@ pub(super) async fn verify_declared_package(
     }
     authority_identity(Path::new("/usr"), true)?;
     authority_identity(Path::new("/usr/bin"), true)?;
-    let expected = svode_install::RUNTIME_BINARIES
+    let mut expected = svode_install::RUNTIME_BINARIES
         .iter()
         .copied()
         .chain(["svode-desktop", "svode-speech"])
@@ -164,6 +171,42 @@ pub(super) async fn verify_declared_package(
         .collect::<Vec<_>>();
     for member in &expected {
         authority_identity(&Path::new("/").join(member), false)?;
+    }
+    // The complete existing plugin tree is part of the same runtime
+    // image. Do not import an unrelated or user-writable resource tree.
+    for parent in ["usr/lib", "usr/lib/Svode", "usr/lib/Svode/plugins"] {
+        authority_identity(&root.root.join(parent), true)?;
+    }
+    let mut entries = vec![root.root.join(RUNTIME_PAYLOAD)];
+    let mut count = 0;
+    while let Some(path) = entries.pop() {
+        count += 1;
+        if count > 256 {
+            return Err(InstalledSourceError::UnverifiedPackage);
+        }
+        let directory = fs::symlink_metadata(&path)
+            .map_err(|_| InstalledSourceError::UnverifiedPackage)?
+            .is_dir();
+        authority_identity(&path, directory)?;
+        expected.push(
+            path.strip_prefix(&root.root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or(InstalledSourceError::UnverifiedPackage)?
+                .to_owned(),
+        );
+        if directory {
+            for entry in fs::read_dir(&path).map_err(|_| InstalledSourceError::UnverifiedPackage)? {
+                if entries.len() + count >= 256 {
+                    return Err(InstalledSourceError::UnverifiedPackage);
+                }
+                entries.push(
+                    entry
+                        .map_err(|_| InstalledSourceError::UnverifiedPackage)?
+                        .path(),
+                );
+            }
+        }
     }
     verify_installed_record(version, expected.iter().map(String::as_str)).await
 }
@@ -248,6 +291,18 @@ mod tests {
         ] {
             assert!(verify_status(bad, "0.0.12").is_err());
         }
+    }
+
+    #[test]
+    fn owned_list_requires_the_complete_runtime_payload() {
+        let root = "usr/lib/Svode/plugins/svode";
+        let file = "usr/lib/Svode/plugins/svode/plugin.json";
+        let expected = [root, file];
+        let package = format!("/usr/share/unrelated\n/{root}\n/{file}\n");
+        assert!(verify_owned_list(package.as_bytes(), expected.into_iter()).is_ok());
+        assert!(verify_owned_list(package.as_bytes(), [root].into_iter()).is_err());
+        let missing = format!("/{root}\n");
+        assert!(verify_owned_list(missing.as_bytes(), expected.into_iter()).is_err());
     }
 
     #[test]

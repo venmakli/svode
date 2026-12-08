@@ -43,7 +43,7 @@ pub fn take_desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, false)
+    desktop_ownership(layout, desktop, None)
 }
 
 /// Prepare a copied, content-verified generation using the same installation
@@ -54,24 +54,47 @@ pub fn take_desktop_ownership(
 pub fn prepare_immutable_desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
+    verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, true)
+    desktop_ownership(layout, desktop, Some(verified_image))
+}
+
+/// Select the exact physical generation, not a mutable package companion
+/// or a PATH candidate. The ordinary server owns any later idle update,
+/// compatible join, serving lease and rollback.
+pub fn select_installed_server(layout: &Layout) -> Result<PathBuf, InstallError> {
+    let _transaction = layout.installation_lock()?;
+    layout.guard_ordinary_pending()?;
+    let runtime = prepared_previous(layout)?.ok_or_else(missing_active)?;
+    layout::check_installed(&runtime)?;
+    let binary = runtime.server_binary();
+    if !layout::is_owned_executable(&binary) {
+        return Err(missing_active());
+    }
+    binary
+        .canonicalize()
+        .map_err(|error| InstallError::io(&binary, error))
 }
 
 fn desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
-    immutable: bool,
+    image: Option<&str>,
 ) -> Result<Ownership, InstallError> {
+    let immutable = image.is_some();
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
-    let image = if immutable {
+    if let Some(expected) = image {
+        layout.guard_ordinary_pending()?;
         prepared_previous(layout)?;
-        Some(desktop.immutable_image_sha256()?)
-    } else {
-        None
-    };
+        if desktop.immutable_image_sha256()? != expected {
+            return Err(InstallError::new(
+                "INSTALL_IMAGE_CHANGED",
+                "The Desktop source changed since native package verification",
+            ));
+        }
+    }
     layout.prepare_update()?;
     let previous = if immutable {
         // An abandoned candidate may itself be damaged. Let the existing
@@ -85,8 +108,16 @@ fn desktop_ownership(
         layout.active()
     };
     let record = desktop_record(desktop);
+    if let Some(expected) = image
+        && let Some(active) = &previous
+        && layout.reuse_waiting_desktop(&record, expected)?
+    {
+        return Ok(Ownership::Pending {
+            active: active.record.clone(),
+        });
+    }
     if let Some(active) = &previous
-        && desktop_matches(active, &record, image.as_deref())
+        && desktop_matches(active, &record, image)
         && (!immutable || !layout.has_desktop_update()?)
     {
         let launcher = if immutable {
@@ -98,7 +129,7 @@ fn desktop_ownership(
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    let runtime = create_desktop_runtime(layout, desktop, &record, image.as_deref())?;
+    let runtime = create_desktop_runtime(layout, desktop, &record, image)?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
             previous: previous.map(|runtime| runtime.record),

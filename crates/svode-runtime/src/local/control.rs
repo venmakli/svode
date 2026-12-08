@@ -44,6 +44,12 @@ pub enum ControlError {
     Channel(#[from] ChannelError),
     #[error(transparent)]
     Identity(#[from] IdentityError),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error(transparent)]
+    InstalledSource(#[from] crate::installed_source::InstalledSourceError),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error(transparent)]
+    Installation(#[from] svode_install::InstallError),
     #[error("The runtime has an owner but no verified ready channel")]
     OwnerUnavailable,
     #[error("The local runtime did not authenticate the expected installation and instance")]
@@ -115,6 +121,8 @@ pub async fn request_stop(
 pub struct LocalControl {
     config: PathBuf,
     build: String,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    installed: bool,
 }
 
 impl LocalControl {
@@ -122,7 +130,22 @@ impl LocalControl {
         Self {
             config: config.into(),
             build: build.into(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            installed: false,
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn installed(config: impl Into<PathBuf>, build: impl Into<String>) -> Self {
+        Self {
+            installed: true,
+            ..Self::new(config, build)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn requires_installed_source(&self) -> bool {
+        self.installed
     }
 
     fn hello(&self) -> ClientHello {
@@ -159,6 +182,11 @@ impl LocalControl {
     /// Read-only admission: never launch, recover an installation or claim
     /// a server/project lease. None means no endpoint and no held server lease.
     pub async fn join_only(&self) -> Result<Option<ChannelClient>, ControlError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let installed_layout = self
+            .installed
+            .then(|| self.installed_layout())
+            .transpose()?;
         let Some(io) = timeout(CONNECT_TIMEOUT, connect_existing(&self.config)).await?? else {
             return if server_lease_held(&self.config).await? {
                 Err(ControlError::OwnerUnavailable)
@@ -166,8 +194,46 @@ impl LocalControl {
                 Ok(None)
             };
         };
+        // For an installed Desktop, bind this exact socket's native peer
+        // to the current immutable installed generation. The fixture and
+        // legacy clients retain their existing local identity handshake.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let installed = if let Some(layout) = installed_layout {
+            use svode_core::process::native_sources::NativeExecutableSource;
+            // SAFETY: geteuid has no pointer arguments; the stream already
+            // passed the same-account private endpoint check.
+            let peer = super::unix::observe_native_peer(&io, unsafe { libc::geteuid() })
+                .ok_or(ControlError::UnknownOwner)?;
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let executable = svode_install::select_installed_server(&layout)?;
+                    let source = NativeExecutableSource::observe(&executable)
+                        .filter(|source| source.matches_loaded(&peer))
+                        .ok_or(ControlError::UnknownOwner)?;
+                    Ok::<_, ControlError>((layout, executable, source, peer))
+                })
+                .await
+                .map_err(LocalError::Task)??,
+            )
+        } else {
+            None
+        };
+
         let client = timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
         self.verify(&client).await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some((layout, executable, source, peer)) = installed {
+            tokio::task::spawn_blocking(move || {
+                if svode_install::select_installed_server(&layout)? != executable
+                    || !source.matches_loaded(&peer)
+                {
+                    return Err(ControlError::UnknownOwner);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(LocalError::Task)??;
+        }
         Ok(Some(client))
     }
 
@@ -191,10 +257,68 @@ impl LocalControl {
         }
     }
 
-    /// Explicit, host-only startup using a known executable of the caller's
-    /// isolated same-revision bundle. Installed bundle selection and legacy
-    /// writer admission belong to the later migration gate.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn installed_layout(&self) -> Result<svode_install::Layout, ControlError> {
+        let home = svode_install::effective_home()?;
+        let layout = svode_install::Layout::user()?;
+        if !self.installed
+            || device::installed_config_dir(&home).as_ref() != Some(&self.config)
+            || device::config_dir().as_ref() != Some(&self.config)
+            || layout.root() != home.join(".svode")
+        {
+            return Err(ControlError::InvalidBootstrap);
+        }
+        Ok(layout)
+    }
+
+    /// Explicit installed Desktop startup for the prepared client route.
+    /// Native source selection is independent of the fixture executable
+    /// route and does not establish the one-time legacy transition.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn start_or_join_installed(&self) -> Result<ChannelClient, ControlError> {
+        let layout = self.installed_layout()?;
+        let source = crate::installed_source::observe_current_installed_desktop().await?;
+        tokio::task::spawn_blocking(svode_install::guard_effective_account_ingress)
+            .await
+            .map_err(LocalError::Task)??;
+        // An unreachable, incompatible or externally served owner cannot
+        // authorize changing the active installation. Hold a compatible
+        // proved serving channel while preparing its update.
+        let before = self.wait_existing().await?;
+        let startup = super::lock_startup(&self.config).await?;
+        let incumbent = self.wait_existing().await?;
+        drop(before);
+        let layout_after = self.installed_layout()?;
+        if layout_after.root() != layout.root() {
+            return Err(ControlError::InvalidBootstrap);
+        }
+        let executable = tokio::task::spawn_blocking(move || {
+            svode_install::guard_effective_account_ingress()?;
+            source.prepare(&layout).map_err(ControlError::from)
+        })
+        .await
+        .map_err(LocalError::Task)??;
+        // The server's existing bootstrap owns the startup lock itself.
+        drop(startup);
+        let result = self.start_or_join_selected(&executable).await;
+        drop(incumbent);
+        result
+    }
+
+    /// Explicit, host-only startup using a known pinned isolated same-revision
+    /// bundle. Installed clients cannot supply an arbitrary executable.
     pub async fn start_or_join(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.installed {
+            return Err(ControlError::InvalidBootstrap);
+        }
+        self.start_or_join_selected(executable).await
+    }
+
+    async fn start_or_join_selected(
+        &self,
+        executable: &Path,
+    ) -> Result<ChannelClient, ControlError> {
         if !executable.is_absolute() || device::config_dir().as_ref() != Some(&self.config) {
             return Err(ControlError::InvalidBootstrap);
         }
@@ -210,21 +334,24 @@ impl LocalControl {
             return Err(ControlError::InvalidBootstrap);
         }
 
+        if let Some(client) = self.wait_existing().await? {
+            return running(client).await;
+        }
+        self.bootstrap(executable).await
+    }
+
+    async fn wait_existing(&self) -> Result<Option<ChannelClient>, ControlError> {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
             match self.join_only().await {
-                Ok(Some(client)) => return running(client).await,
-                Ok(None) => break,
                 // A concurrent launch can own the endpoint lease before it
                 // has bound the socket. Wait without launching another owner.
                 Err(ControlError::OwnerUnavailable) if Instant::now() < deadline => {
                     sleep(Duration::from_millis(30)).await;
                 }
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
-
-        self.bootstrap(executable).await
     }
 
     #[cfg(unix)]

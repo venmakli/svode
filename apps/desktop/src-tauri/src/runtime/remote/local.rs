@@ -15,7 +15,7 @@ pub(crate) mod windows;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
 use svode_runtime::local::control::{ControlError, LocalControl};
@@ -28,8 +28,9 @@ use super::{RemoteProject, RemoteRoutes, channel_error, external_channel_open_er
 #[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) enum LocalHostIntent<'a> {
     JoinOnly,
+    /// The actual installed source is selected by the ordinary install owner.
+    ExplicitInstalledStart,
     /// The caller supplies the pinned executable of the isolated bundle.
-    /// Installed executable selection remains in 7.5.
     ExplicitStart(&'a Path),
 }
 
@@ -165,6 +166,16 @@ impl RemoteRoutes {
         }
     }
 
+    pub(crate) fn client_only_installed(config: PathBuf) -> Self {
+        Self {
+            local_control: Some(Arc::new(LocalControl::installed(
+                config,
+                env!("CARGO_PKG_VERSION"),
+            ))),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn client_only_with_executable(config: PathBuf, executable: PathBuf) -> Self {
         Self {
             local_executable: Some(executable),
@@ -178,6 +189,13 @@ impl RemoteRoutes {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(RuntimeError::RuntimeUnavailable);
+        }
+        if self
+            .local_control
+            .as_ref()
+            .is_some_and(|control| control.requires_installed_source())
+        {
+            return Ok(LocalHostIntent::ExplicitInstalledStart);
         }
         self.local_executable
             .as_deref()
@@ -256,6 +274,10 @@ impl RemoteRoutes {
                 .await
                 .map_err(control_error)?
                 .ok_or(RuntimeError::RuntimeUnavailable)?,
+            LocalHostIntent::ExplicitInstalledStart => control
+                .start_or_join_installed()
+                .await
+                .map_err(control_error)?,
             LocalHostIntent::ExplicitStart(executable) => control
                 .start_or_join(executable)
                 .await
@@ -711,6 +733,14 @@ pub(super) fn control_error(error: ControlError) -> RuntimeError {
         ControlError::Transport(svode_runtime::local::LocalError::WrongPeer) => {
             RuntimeError::AddressDenied
         }
+        ControlError::InstalledSource(error) => RuntimeError::Operation {
+            code: "INSTALL_SOURCE_UNVERIFIED".into(),
+            evidence: json!({ "message": error.to_string() }),
+        },
+        ControlError::Installation(error) => RuntimeError::Operation {
+            code: error.code.into(),
+            evidence: json!({ "message": error.message }),
+        },
         error => {
             tracing::debug!(%error, "local runtime unavailable");
             RuntimeError::RuntimeUnavailable
