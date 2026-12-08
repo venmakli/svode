@@ -6,6 +6,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_agents::SessionConnectionRootObservation;
 use svode_agents::activity::{DetailOutcome, MediaOutcome};
 use svode_agents::adapters::LaunchUnavailable;
 use svode_agents::drafts::AgentDeclaration;
@@ -263,6 +265,99 @@ pub enum AcceptedManagedStart {
     Unavailable { reason: LaunchUnavailable },
 }
 
+/// Accepted first send of the same host Work on a non-reusable
+/// connection. Native root evidence may be absent even when the turn
+/// was genuinely accepted. Both observations are weak: this result is
+/// not a hold, actual peer binding, cessation receipt or tool authority.
+pub struct AcceptedExclusiveTurn {
+    canonical: AcceptedCanonicalTurn,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_root: Option<SessionConnectionRootObservation>,
+}
+
+impl AcceptedExclusiveTurn {
+    /// Preserve the actual accepted canonical Work and turn, even with
+    /// unavailable native evidence or after terminal revocation.
+    pub fn canonical(&self) -> &AcceptedCanonicalTurn {
+        &self.canonical
+    }
+
+    /// The sampled evidence, if it existed at this first-send handoff.
+    /// It must never be used without revalidating the same source, Work,
+    /// turn and root. An absent sample cannot be reconstructed here.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn native_root(&self) -> Option<&SessionConnectionRootObservation> {
+        self.native_root.as_ref()
+    }
+
+    /// Only the same original physical Work/claim and exact current
+    /// exclusive turn can revalidate the retained root. Physical and
+    /// native observations occur outside the agent admission locks.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn validate_native_root(
+        &self,
+        host: &RuntimeHost,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        runtime: &AgentRuntime,
+    ) -> Result<&SessionConnectionRootObservation, RuntimeError> {
+        let root = self
+            .native_root
+            .as_ref()
+            .ok_or(RuntimeError::AddressDenied)?;
+        validate_exclusive_root(
+            &self.canonical,
+            root,
+            host,
+            lifecycle,
+            owner,
+            claim,
+            runtime,
+        )?;
+        Ok(root)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn validate_exclusive_root(
+    accepted: &AcceptedCanonicalTurn,
+    root: &SessionConnectionRootObservation,
+    host: &RuntimeHost,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    claim: &ProjectLease,
+    runtime: &AgentRuntime,
+) -> Result<(), RuntimeError> {
+    accepted.validate(host, lifecycle, owner, claim, runtime)?;
+    if !root.is_for_turn(&accepted.turn)
+        || !runtime.is_current_exclusive_session_connection_root(root)
+        || !accepted.work.is_current_work(lifecycle, claim)
+    {
+        return Err(RuntimeError::AddressDenied);
+    }
+    Ok(())
+}
+
+/// The exclusive prepared first send has the same ordinary outcomes,
+/// including successful acceptance with no native root evidence.
+pub enum AcceptedExclusiveManagedStart {
+    Started(Box<AcceptedExclusiveTurn>),
+    Unavailable { reason: LaunchUnavailable },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreparedFirstMode {
+    Shared,
+    Exclusive,
+}
+
+struct PreparedProvisionalStart {
+    result: AcceptedManagedStart,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_root: Option<SessionConnectionRootObservation>,
+}
+
 struct FirstPromptState {
     pending: Option<AcceptedHostWorkWitness>,
     accepted: Option<AcceptedCanonicalTurn>,
@@ -358,6 +453,83 @@ pub async fn start_provisional_managed(
     mark: Option<TurnMark>,
     admission: Option<Arc<dyn PromptAdmission>>,
 ) -> Result<AcceptedManagedStart, RuntimeError> {
+    Ok(start_provisional_managed_inner(
+        host,
+        identity,
+        lifecycle,
+        owner,
+        work,
+        claim,
+        settings,
+        prompt,
+        draft,
+        mark,
+        admission,
+        PreparedFirstMode::Shared,
+    )
+    .await?
+    .result)
+}
+
+/// The same prepared original Work owner, but exclusively on a draft
+/// originally held in the explicit exclusive mode, or a genuinely fresh
+/// one-work connection. No request/transport route invokes this mode.
+pub async fn start_provisional_managed_exclusive(
+    host: &impl AgentHost,
+    identity: Arc<RuntimeHost>,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    work: WorkLease,
+    claim: ProjectLease,
+    settings: &[SettingValue],
+    prompt: &[PromptPart],
+    draft: Option<u64>,
+    mark: Option<TurnMark>,
+    admission: Option<Arc<dyn PromptAdmission>>,
+) -> Result<AcceptedExclusiveManagedStart, RuntimeError> {
+    let prepared = start_provisional_managed_inner(
+        host,
+        identity,
+        lifecycle,
+        owner,
+        work,
+        claim,
+        settings,
+        prompt,
+        draft,
+        mark,
+        admission,
+        PreparedFirstMode::Exclusive,
+    )
+    .await?;
+    Ok(match prepared.result {
+        AcceptedManagedStart::Started(canonical) => {
+            AcceptedExclusiveManagedStart::Started(Box::new(AcceptedExclusiveTurn {
+                canonical: *canonical,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                native_root: prepared.native_root,
+            }))
+        }
+        AcceptedManagedStart::Unavailable { reason } => {
+            AcceptedExclusiveManagedStart::Unavailable { reason }
+        }
+    })
+}
+
+async fn start_provisional_managed_inner(
+    host: &impl AgentHost,
+    identity: Arc<RuntimeHost>,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    work: WorkLease,
+    claim: ProjectLease,
+    settings: &[SettingValue],
+    prompt: &[PromptPart],
+    draft: Option<u64>,
+    mark: Option<TurnMark>,
+    admission: Option<Arc<dyn PromptAdmission>>,
+    mode: PreparedFirstMode,
+) -> Result<PreparedProvisionalStart, RuntimeError> {
     if !std::ptr::eq(host.identity_host(), identity.as_ref()) {
         return Err(RuntimeError::AddressDenied);
     }
@@ -398,38 +570,93 @@ pub async fn start_provisional_managed(
             denied: false,
         }),
     });
-    let result = Box::pin(host.sessions().start_session_observed(
-        host.agent_client(),
-        &agent,
-        &cwd,
-        settings,
-        prompt,
-        draft,
-        mark,
-        Some(origin),
-        Some(producer.hold.clone()),
-        admission,
-        producer.clone(),
-    ))
-    .await;
-    let mut state = producer.state.lock().unwrap();
-    match result {
-        Ok(SessionStart::Started { session, turn_id }) => {
-            let accepted = state
-                .accepted
-                .take()
-                .ok_or(RuntimeError::OperationOutcomeUnknown)?;
-            if accepted.session() != &session || accepted.turn_id() != turn_id {
-                return Err(RuntimeError::OperationOutcomeUnknown);
+    let result = match mode {
+        PreparedFirstMode::Shared => {
+            Box::pin(host.sessions().start_session_observed(
+                host.agent_client(),
+                &agent,
+                &cwd,
+                settings,
+                prompt,
+                draft,
+                mark,
+                Some(origin),
+                Some(producer.hold.clone()),
+                admission,
+                producer.clone(),
+            ))
+            .await
+        }
+        PreparedFirstMode::Exclusive => {
+            Box::pin(host.sessions().start_session_exclusive_observed(
+                host.agent_client(),
+                &agent,
+                &cwd,
+                settings,
+                prompt,
+                draft,
+                mark,
+                Some(origin),
+                Some(producer.hold.clone()),
+                admission,
+                producer.clone(),
+            ))
+            .await
+        }
+    };
+    let accepted = {
+        let mut state = producer.state.lock().unwrap();
+        match result {
+            Ok(SessionStart::Started { session, turn_id }) => {
+                let accepted = state
+                    .accepted
+                    .take()
+                    .ok_or(RuntimeError::OperationOutcomeUnknown)?;
+                if accepted.session() != &session || accepted.turn_id() != turn_id {
+                    return Err(RuntimeError::OperationOutcomeUnknown);
+                }
+                accepted
             }
-            Ok(AcceptedManagedStart::Started(Box::new(accepted)))
+            Ok(SessionStart::Unavailable { reason }) => {
+                return Ok(PreparedProvisionalStart {
+                    result: AcceptedManagedStart::Unavailable { reason },
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    native_root: None,
+                });
+            }
+            Err(_) if state.denied => return Err(RuntimeError::AddressDenied),
+            Err(error) => return Err(AppError::from(error).into()),
         }
-        Ok(SessionStart::Unavailable { reason }) => {
-            Ok(AcceptedManagedStart::Unavailable { reason })
-        }
-        Err(_) if state.denied => Err(RuntimeError::AddressDenied),
-        Err(error) => Err(AppError::from(error).into()),
-    }
+    };
+    // The actual selection and Work promotion already committed. The
+    // observer/agent admission locks are all released; the original hold
+    // is still the one passed to the single prompt task. A missing or
+    // retired native sample is not a failed start or a retry permission.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let native_root = if mode == PreparedFirstMode::Exclusive {
+        let runtime = host.sessions().runtime();
+        runtime
+            .observe_exclusive_session_connection_root(&accepted.turn)
+            .filter(|root| {
+                validate_exclusive_root(
+                    &accepted,
+                    root,
+                    &producer.identity,
+                    lifecycle,
+                    owner,
+                    &producer.hold.0,
+                    runtime,
+                )
+                .is_ok()
+            })
+    } else {
+        None
+    };
+    Ok(PreparedProvisionalStart {
+        result: AcceptedManagedStart::Started(Box::new(accepted)),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        native_root,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1872,6 +1872,10 @@ mod canonical_managed {
         AcceptedCanonicalTurn, AcceptedManagedStart, AgentHost, prompt_canonical_managed,
         start_provisional_managed,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use crate::agent_sessions::operations_host::{
+        AcceptedExclusiveManagedStart, AcceptedExclusiveTurn, start_provisional_managed_exclusive,
+    };
     use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, catalog::AgentSession};
     use crate::error::AppError;
     use crate::identity::{ProjectAddress, RuntimeHost};
@@ -2025,6 +2029,67 @@ mod canonical_managed {
 
     impl Fixture {
         fn new() -> Self {
+            Self::new_with_launch(|_, _| {})
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn new_native(change_root: bool) -> Self {
+            Self::new_with_launch(|launch, temp| {
+                let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/exclusive_first_host.c");
+                let program = temp.join("peer");
+                let replacement = temp.join("replacement");
+                #[cfg(target_os = "macos")]
+                let compiler = "/usr/bin/clang";
+                #[cfg(target_os = "linux")]
+                let compiler = "/usr/bin/cc";
+                for (executable, define) in
+                    [(&program, None), (&replacement, Some("-DROOT_REPLACEMENT"))]
+                {
+                    let mut command = std::process::Command::new(compiler);
+                    command.arg("-O2");
+                    if let Some(define) = define {
+                        command.arg(define);
+                    }
+                    assert!(
+                        command
+                            .arg(&source)
+                            .arg("-o")
+                            .arg(executable)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    #[cfg(target_os = "macos")]
+                    assert!(
+                        std::process::Command::new("/usr/bin/codesign")
+                            .args([
+                                "--force",
+                                "--sign",
+                                "-",
+                                "--timestamp=none",
+                                "--identifier",
+                                "app.svode.qa.exclusive-first"
+                            ])
+                            .arg(executable)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+                let change = temp.join("change-root");
+                if change_root {
+                    std::fs::write(&change, b"change").unwrap();
+                }
+                launch.program = program;
+                launch.args = [temp.join("calls"), temp.join("reply"), change, replacement]
+                    .into_iter()
+                    .map(|path| path.to_str().unwrap().to_owned())
+                    .collect();
+            })
+        }
+
+        fn new_with_launch(configure: impl FnOnce(&mut AcpLaunch, &Path)) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("project");
             write_config(&root, PROJECT);
@@ -2079,6 +2144,7 @@ done"#;
                 .insert("SVODE_GATE".into(), gate.to_string_lossy().into_owned());
             launch.cwd = cwd.clone();
             launch.draft_session = svode_agents::drafts::DraftSession::Deleted;
+            configure(&mut launch, temp.path());
             let (sessions, _) = super::owner(&runtime, vec![("codex", Ok(launch))]);
             let client = sessions.open_client();
             Self {
@@ -2225,6 +2291,53 @@ done"#;
             .await
         }
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn start_exclusive(
+            &self,
+            work: WorkLease,
+            claim: ProjectLease,
+            draft: Option<u64>,
+            custody: Option<Arc<dyn PromptAdmission>>,
+        ) -> Result<AcceptedExclusiveManagedStart, RuntimeError> {
+            start_provisional_managed_exclusive(
+                &self.host,
+                self.host.identity.clone(),
+                &self.lifecycle,
+                &self.owner,
+                work,
+                claim,
+                &[],
+                &[PromptPart::text("First exclusive")],
+                draft,
+                Some(TurnMark::AgentCommits),
+                custody,
+            )
+            .await
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn exclusive_draft(&self, client: AgentClientId) -> (u64, SessionKey) {
+            let draft = self
+                .host
+                .sessions
+                .hold_draft_exclusive_prepared(client, "codex", &self.cwd)
+                .await;
+            (draft.hold.unwrap(), draft.session.unwrap())
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn validate_exclusive(&self, witness: &AcceptedExclusiveTurn) -> Result<(), RuntimeError> {
+            witness
+                .validate_native_root(
+                    &self.host.identity,
+                    &self.lifecycle,
+                    &self.owner,
+                    &self.claim,
+                    self.runtime(),
+                )
+                .map(|_| ())
+        }
+
         async fn draft(&self, client: AgentClientId) -> (u64, SessionKey) {
             let draft = self
                 .host
@@ -2240,6 +2353,531 @@ done"#;
             panic!("actual first prompt was not started")
         };
         *turn
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn started_exclusive(
+        result: Result<AcceptedExclusiveManagedStart, RuntimeError>,
+    ) -> AcceptedExclusiveTurn {
+        let Ok(AcceptedExclusiveManagedStart::Started(turn)) = result else {
+            panic!("actual exclusive first prompt was not started")
+        };
+        *turn
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn provisional_exclusive_native_promotes_exact_original_work_and_root_for_fresh_and_draft()
+     {
+        struct FirstCustody {
+            lifecycle: Lifecycle,
+            id: u64,
+            accepted: Mutex<Vec<(SessionKey, String)>>,
+        }
+        impl PromptAdmission for FirstCustody {
+            fn claim(&self, session: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
+                let status = self.lifecycle.status();
+                assert_eq!(status.work.len(), 1);
+                assert_eq!(status.work[0].id, self.id);
+                assert!(matches!(
+                    status.work[0].work,
+                    Work::AgentTurn { session: None, .. }
+                ));
+                self.accepted
+                    .lock()
+                    .unwrap()
+                    .push((session.clone(), turn.to_string()));
+                Ok(())
+            }
+        }
+
+        for use_draft in [false, true] {
+            let fixture = Fixture::new_native(false);
+            let draft = if use_draft {
+                Some(fixture.exclusive_draft(fixture.host.client).await)
+            } else {
+                None
+            };
+            let work = fixture.work(None, &fixture.cwd);
+            let provisional = fixture
+                .host
+                .identity
+                .observe_accepted_agent_work(
+                    &fixture.lifecycle,
+                    &fixture.owner,
+                    &work,
+                    &fixture.claim,
+                )
+                .unwrap();
+            let id = provisional.work_id();
+            *fixture.observer.promoted_at_begin.lock().unwrap() =
+                Some((fixture.lifecycle.clone(), id));
+            let custody = Arc::new(FirstCustody {
+                lifecycle: fixture.lifecycle.clone(),
+                id,
+                accepted: Mutex::default(),
+            });
+            assert_eq!(fixture.prompt_count(), 0);
+            let accepted = started_exclusive(
+                fixture
+                    .start_exclusive(
+                        work,
+                        fixture.claim.clone(),
+                        draft.as_ref().map(|(hold, _)| *hold),
+                        Some(custody.clone()),
+                    )
+                    .await,
+            );
+            let canonical = accepted.canonical();
+            assert_eq!(canonical.work_id(), id);
+            assert_eq!(canonical.work().space_id(), Some("child"));
+            assert_eq!(fixture.lifecycle.status().work[0].id, id);
+            assert_eq!(fixture.lifecycle.status().work.len(), 1);
+            assert!(matches!(fixture.lifecycle.status().work[0].work,
+                Work::AgentTurn { session: Some(ref key), .. } if key == canonical.session()));
+            assert_eq!(
+                custody.accepted.lock().unwrap().as_slice(),
+                &[(canonical.session().clone(), canonical.turn_id().to_owned())]
+            );
+            let root = accepted
+                .native_root()
+                .expect("same live actual native root");
+            let checked = accepted
+                .validate_native_root(
+                    &fixture.host.identity,
+                    &fixture.lifecycle,
+                    &fixture.owner,
+                    &fixture.claim,
+                    fixture.runtime(),
+                )
+                .unwrap();
+            assert!(std::ptr::eq(root, checked));
+            assert!(
+                fixture
+                    .runtime()
+                    .is_current_exclusive_session_connection_root(root)
+            );
+            assert!(fixture.validate(canonical).is_ok());
+            assert!(
+                fixture
+                    .host
+                    .identity
+                    .validate_accepted_agent_work(
+                        &fixture.lifecycle,
+                        &fixture.owner,
+                        &fixture.claim,
+                        &provisional
+                    )
+                    .is_err()
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .observe_canonical_session_writer(canonical.session())
+                    .is_none()
+            );
+            let origin =
+                crate::agent_sessions::origins::SessionOrigins::for_host(&fixture.host.identity)
+                    .lookup(canonical.session())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(origin.project_id, fixture.address.project_id);
+            assert_eq!(origin.space_id.as_deref(), Some("child"));
+            fixture.until(|| fixture.prompt_count() == 1).await;
+            assert_eq!(
+                calls(&fixture.log)
+                    .iter()
+                    .filter(|call| *call == "session/new")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                fixture.observer.started.lock().unwrap()[0].turn_id,
+                canonical.turn_id()
+            );
+            if let Some((hold, key)) = draft {
+                assert_eq!(canonical.session(), &key);
+                assert!(
+                    fixture
+                        .start_exclusive(
+                            fixture.work(None, &fixture.cwd),
+                            fixture.claim.clone(),
+                            Some(hold),
+                            None
+                        )
+                        .await
+                        .is_err()
+                );
+                fixture
+                    .host
+                    .sessions
+                    .release_draft(fixture.host.client, hold);
+            }
+
+            // Foreign runtime, host, lifecycle and physical claim cannot
+            // use this otherwise still live native sample.
+            let foreign = Fixture::new();
+            let foreign_runtime = AgentRuntime::default();
+            assert!(
+                accepted
+                    .validate_native_root(
+                        &fixture.host.identity,
+                        &fixture.lifecycle,
+                        &fixture.owner,
+                        &fixture.claim,
+                        &foreign_runtime
+                    )
+                    .is_err()
+            );
+            assert!(
+                accepted
+                    .validate_native_root(
+                        &foreign.host.identity,
+                        &foreign.lifecycle,
+                        &foreign.owner,
+                        &foreign.claim,
+                        fixture.runtime()
+                    )
+                    .is_err()
+            );
+            assert!(
+                accepted
+                    .validate_native_root(
+                        &fixture.host.identity,
+                        &fixture.lifecycle,
+                        &fixture.owner,
+                        &foreign.claim,
+                        fixture.runtime()
+                    )
+                    .is_err()
+            );
+
+            // Native currentness alone cannot replace the same physical
+            // source/Work. Retargeting the actual registered Space denies.
+            write_config(
+                &fixture.root,
+                r#"{"name":"Root","spaces":[{"id":"child","path":"Other"}]}"#,
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .is_current_exclusive_session_connection_root(root)
+            );
+            assert!(fixture.validate_exclusive(&accepted).is_err());
+            write_config(&fixture.root, PROJECT);
+            fixture.terminal(canonical, 1).await;
+            assert!(fixture.validate_exclusive(&accepted).is_err());
+            assert!(
+                !fixture
+                    .runtime()
+                    .is_current_exclusive_session_connection_root(root)
+            );
+            assert_eq!(fixture.lifecycle.status().work[0].id, id);
+            assert!(fixture.observer.ended.lock().unwrap()[0].1.is_some());
+            fixture.observer.ended.lock().unwrap()[0].1.take();
+            assert!(
+                fixture.lifecycle.status().work.is_empty(),
+                "proof retains no Work"
+            );
+            assert!(
+                fixture
+                    .runtime()
+                    .prompt(canonical.session(), &[PromptPart::text("replay")])
+                    .is_err()
+            );
+            assert_eq!(fixture.prompt_count(), 1);
+            fixture.runtime().shutdown().await;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn provisional_exclusive_native_changed_root_preserves_accepted_turn_and_original_hold() {
+        let fixture = Fixture::new_native(true);
+        let work = fixture.work(None, &fixture.cwd);
+        let provisional = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap();
+        let id = provisional.work_id();
+        *fixture.observer.promoted_at_begin.lock().unwrap() = Some((fixture.lifecycle.clone(), id));
+        // Actual connection root execs another native image on session/new,
+        // after initialize and before admission. It still answers the
+        // original request and receives the one ordinary provider turn.
+        let accepted = started_exclusive(
+            fixture
+                .start_exclusive(work, fixture.claim.clone(), None, None)
+                .await,
+        );
+        let canonical = accepted.canonical();
+        assert_eq!(canonical.work_id(), id);
+        assert!(accepted.native_root().is_none());
+        assert!(fixture.validate_exclusive(&accepted).is_err());
+        assert!(
+            fixture.validate(canonical).is_ok(),
+            "lack of native proof is not failed work"
+        );
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        let wire = calls(&fixture.log);
+        assert_eq!(
+            wire.iter()
+                .filter(|call| *call == "fixture/root-changed")
+                .count(),
+            1
+        );
+        assert_eq!(wire.iter().filter(|call| *call == "initialize").count(), 1);
+        assert_eq!(wire.iter().filter(|call| *call == "session/new").count(), 1);
+        assert_eq!(fixture.lifecycle.status().work[0].id, id);
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        assert!(matches!(fixture.lifecycle.status().work[0].work,
+            Work::AgentTurn { session: Some(ref key), .. } if key == canonical.session()));
+        fixture.terminal(canonical, 1).await;
+        assert!(accepted.native_root().is_none());
+        assert!(fixture.validate_exclusive(&accepted).is_err());
+        assert!(fixture.validate(canonical).is_err());
+        assert_eq!(fixture.lifecycle.status().work[0].id, id);
+        assert!(fixture.observer.ended.lock().unwrap()[0].1.is_some());
+        fixture.observer.ended.lock().unwrap()[0].1.take();
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert_eq!(fixture.prompt_count(), 1);
+        fixture.runtime().shutdown().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn provisional_exclusive_native_refuses_foreign_shared_and_retargeted_selection_without_retry()
+     {
+        struct Retarget(PathBuf);
+        impl PromptAdmission for Retarget {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                write_config(
+                    &self.0,
+                    r#"{"name":"Root","spaces":[{"id":"child","path":"Other"}]}"#,
+                );
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new_native(false);
+        // The shared original Work/source owner also refuses a canonical
+        // (rather than provisional) Work and a foreign physical claim.
+        let wrong = Fixture::new();
+        assert!(matches!(
+            fixture
+                .start_exclusive(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert!(matches!(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    wrong.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert!(matches!(
+            start_provisional_managed_exclusive(
+                &fixture.host,
+                wrong.host.identity.clone(),
+                &fixture.lifecycle,
+                &fixture.owner,
+                fixture.work(None, &fixture.cwd),
+                fixture.claim.clone(),
+                &[],
+                &[PromptPart::text("foreign host")],
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        let unavailable = fixture
+            .lifecycle
+            .admit_in_project(
+                Work::AgentTurn {
+                    agent: "pi".into(),
+                    session: None,
+                    cwd: fixture.cwd.clone(),
+                },
+                Some(fixture.address.clone()),
+            )
+            .unwrap();
+        assert!(matches!(
+            fixture
+                .start_exclusive(unavailable, fixture.claim.clone(), None, None)
+                .await,
+            Ok(AcceptedExclusiveManagedStart::Unavailable {
+                reason: LaunchUnavailable::NotSupported
+            })
+        ));
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(calls(&fixture.log).is_empty());
+        let foreign = fixture.host.sessions.open_client();
+        let (foreign_hold, _) = fixture.exclusive_draft(foreign).await;
+        assert!(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(foreign_hold),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        fixture.host.sessions.release_draft(foreign, foreign_hold);
+
+        let (shared_hold, shared_key) = fixture.draft(fixture.host.client).await;
+        assert!(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(shared_hold),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture.host.sessions.draft_session_for(
+                fixture.host.client,
+                shared_hold,
+                "codex",
+                &fixture.cwd
+            ),
+            Some(shared_key)
+        );
+        fixture
+            .host
+            .sessions
+            .release_draft(fixture.host.client, shared_hold);
+
+        let (hold, key) = fixture.exclusive_draft(fixture.host.client).await;
+        assert!(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture.host.sessions.draft_session_for(
+                fixture.host.client,
+                hold,
+                "codex",
+                &fixture.cwd
+            ),
+            Some(key.clone())
+        );
+        assert!(matches!(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    Some(Arc::new(Retarget(fixture.root.clone())))
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        fixture
+            .until(|| fixture.runtime().writers().writer(&key).is_none())
+            .await;
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.observer.started.lock().unwrap().is_empty());
+
+        // Restoration is not a second attempt on the spent original
+        // exclusive acquisition. Even another accepted Work cannot revive it.
+        write_config(&fixture.root, PROJECT);
+        assert!(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert_eq!(fixture.prompt_count(), 0);
+        fixture
+            .host
+            .sessions
+            .release_draft(fixture.host.client, hold);
+        fixture.runtime().shutdown().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn provisional_exclusive_native_stop_invalidates_root_not_the_retained_work() {
+        let fixture = Fixture::new_native(false);
+        let accepted = started_exclusive(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+        );
+        let canonical = accepted.canonical();
+        let root = accepted.native_root().unwrap();
+        assert!(fixture.validate_exclusive(&accepted).is_ok());
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        let current = fixture.lifecycle.status();
+        assert_eq!(current.work[0].id, canonical.work_id());
+        assert!(
+            fixture
+                .lifecycle
+                .stop_for_update(Some(&current.confirmation))
+        );
+        assert!(fixture.validate_exclusive(&accepted).is_err());
+        assert!(
+            fixture
+                .runtime()
+                .is_current_exclusive_session_connection_root(root)
+        );
+        assert_eq!(fixture.lifecycle.status().work[0].id, canonical.work_id());
+        fixture.terminal(canonical, 1).await;
+        assert!(fixture.validate_exclusive(&accepted).is_err());
+        assert_eq!(fixture.lifecycle.status().work[0].id, canonical.work_id());
+        fixture.observer.ended.lock().unwrap()[0].1.take();
+        assert!(fixture.lifecycle.status().work.is_empty());
+        fixture.runtime().shutdown().await;
     }
 
     #[tokio::test]

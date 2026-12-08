@@ -464,6 +464,26 @@ pub struct SessionConnectionRootObservation {
     root: ProcessTreeRootObservation,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl SessionConnectionRootObservation {
+    /// Compare the complete exact weak turn binding, not a caller's key
+    /// or turn ID. Current native/turn evidence must still be rechecked
+    /// by the runtime of the actual connection.
+    pub fn is_for_turn(&self, turn: &SessionTurnWitness) -> bool {
+        let observed = &self.turn.writer;
+        let supplied = &turn.writer;
+        self.turn.turn_id == turn.turn_id
+            && self.turn.scope == turn.scope
+            && observed.runtime.ptr_eq(&supplied.runtime)
+            && observed.connection_id == supplied.connection_id
+            && observed.key == supplied.key
+            && observed.session.ptr_eq(&supplied.session)
+            && observed.connection.ptr_eq(&supplied.connection)
+            && observed.claim.same_claim_generation(&supplied.claim)
+            && observed.cwd == supplied.cwd
+    }
+}
+
 /// An accepted scoped prompt, not another owner of its task. The task
 /// continues normally if the host abandons this one-shot receipt.
 pub struct ScopedPrompt {

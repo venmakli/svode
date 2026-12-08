@@ -8229,6 +8229,12 @@ mod native_connection_root {
             .unwrap();
         assert!(runtime.is_current_exclusive_session_connection_root(&first_root));
         assert!(runtime.is_current_exclusive_session_connection_root(&second_root));
+        assert!(first_root.is_for_turn(&first_turn));
+        assert!(second_root.is_for_turn(&second_turn));
+        assert!(!first_root.is_for_turn(&second_turn));
+        assert!(!second_root.is_for_turn(&first_turn));
+        assert!(!first_root.is_for_turn(&ordinary_turn));
+        assert!(!neutral_root.is_for_turn(&first_turn));
         assert!(first_root.root.same_root_generation(&same_root.root));
         assert!(!first_root.root.same_root_generation(&second_root.root));
         assert!(!first_root.root.same_root_generation(&neutral_root.root));
@@ -8583,6 +8589,9 @@ mod native_connection_root {
             .observe_session_connection_root(&foreign_turn)
             .unwrap();
         assert!(!foreign_root.root.same_root_generation(&first_root.root));
+        assert!(foreign_root.is_for_turn(&foreign_turn));
+        assert!(!first_root.is_for_turn(&foreign_turn));
+        assert!(!foreign_root.is_for_turn(&first_turn));
         assert!(!foreign.is_current_session_connection_root(&first_root));
         assert!(
             foreign
@@ -8622,6 +8631,9 @@ mod native_connection_root {
         .await;
         let later_root = runtime.observe_session_connection_root(&later).unwrap();
         assert!(later_root.root.same_root_generation(&first_root.root));
+        assert!(later_root.is_for_turn(&later));
+        assert!(!first_root.is_for_turn(&later));
+        assert!(!later_root.is_for_turn(&first_turn));
         assert!(!runtime.is_current_session_connection_root(&first_root));
         assert!(runtime.is_current_session_connection_root(&later_root));
         stop(&runtime, &first).await;
