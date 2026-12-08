@@ -16,6 +16,76 @@ use crate::routines::storage;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn admit_marked_manual_fixture(
+    pool: &SqlitePool,
+    run: NewAdmittedRoutineRun<'_>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(RoutineRunAdmitResult, bool), RoutineStoreError> {
+    use operational::clearance_pending::TransactionClearance;
+    let (result, no_effect) =
+        operational::admit_marked_manual(pool, run, TransactionClearance::HostFreeFixture, recheck)
+            .await?;
+    Ok((result.fixture_ordinary(), no_effect))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn admit_marked_local_fixture(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
+    use operational::clearance_pending::TransactionClearance;
+    let (result, no_effect, property) = admit_marked_local_automatic(
+        pool,
+        request,
+        expires_at,
+        TransactionClearance::HostFreeFixture,
+        recheck,
+    )
+    .await?;
+    Ok((result.fixture_ordinary(), no_effect, property))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn prepare_marked_remote_fixture(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    candidate: &RoutineClaimAttempt,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(PrepareRemoteResult, bool), RoutineStoreError> {
+    use operational::clearance_pending::TransactionClearance;
+    let (result, no_effect) = remote_marked::prepare_marked_remote(
+        pool,
+        request,
+        candidate,
+        TransactionClearance::HostFreeFixture,
+        recheck,
+    )
+    .await?;
+    Ok((result.fixture_ordinary(), no_effect))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fixture_clearance<'a>(
+    request: &'a AutomaticAdmission,
+    physical: &'a RoutinePhysicalBootBinding,
+) -> operational::clearance_pending::MarkedAdmissionClearance<'a> {
+    use operational::clearance_pending::{MarkedAdmissionClearance, RoutineClearanceSource};
+    MarkedAdmissionClearance {
+        source: RoutineClearanceSource {
+            project_id: &request.admission.project_id,
+            owner: &request.admission.owner,
+            routine_id: request.routine_id(),
+            runtime: request.admission.runtime,
+            physical,
+        },
+        other: Default::default(),
+        retained_unknown: false,
+    }
+}
+
 const BEFORE: &str = "2026-12-05T08:45:00Z";
 const DUE: &str = "2026-12-05T09:00:00Z";
 const CLAIM: &str = "2026-12-05T09:00:01Z";
@@ -1821,7 +1891,7 @@ async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmis
     }
     let first = admitted_metadata("original");
     assert!(
-        operational::admit_marked_manual(
+        admit_marked_manual_fixture(
             &db,
             manual("original", &first, &template.definition, key),
             || Err(invalid(
@@ -1832,7 +1902,7 @@ async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmis
         .is_err()
     );
     assert_eq!(run_count(&db).await, 0);
-    let (result, no_effect) = operational::admit_marked_manual(
+    let (result, no_effect) = admit_marked_manual_fixture(
         &db,
         manual("original", &first, &template.definition, key),
         || Ok(()),
@@ -1843,7 +1913,7 @@ async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmis
     assert!(!no_effect);
 
     let retry = admitted_metadata("retry");
-    let (result, no_effect) = operational::admit_marked_manual(
+    let (result, no_effect) = admit_marked_manual_fixture(
         &db,
         manual("retry", &retry, &template.definition, key),
         || Ok(()),
@@ -1881,7 +1951,7 @@ async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmis
             .bind(pending.run_key()).bind(pending.owner_path()).bind(pending.routine_id())
             .bind(encode(&attempt).unwrap()).bind(encode(&pending).unwrap())
             .execute(&db).await.unwrap();
-        let (result, no_effect) = operational::admit_marked_manual(
+        let (result, no_effect) = admit_marked_manual_fixture(
             &db,
             manual("retry", &retry, &template.definition, key),
             || Ok(()),
@@ -1941,7 +2011,7 @@ async fn admit_marked_local_acp_fixture(
     recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
     let (result, no_effect, property) =
-        admit_marked_local_automatic(pool, request, expires_at, recheck).await?;
+        admit_marked_local_fixture(pool, request, expires_at, recheck).await?;
     assert!(property.is_none());
     Ok((result, no_effect))
 }
@@ -2185,7 +2255,7 @@ async fn marked_local_property_captures_actual_event_before_separate_permission(
         .unwrap();
     let expires = date(NEXT).unwrap();
     assert!(
-        admit_marked_local_automatic(&db, &request, expires, || Err(invalid(
+        admit_marked_local_fixture(&db, &request, expires, || Err(invalid(
             "host changed after acquiring writer"
         )))
         .await
@@ -2194,7 +2264,7 @@ async fn marked_local_property_captures_actual_event_before_separate_permission(
     assert_eq!(run_count(&db).await, 0);
     assert_eq!(local_claim_count(&db).await, 0);
     let (AutomaticAdmitResult::Admitted(record), false, Some(action)) =
-        admit_marked_local_automatic(&db, &request, expires, || Ok(()))
+        admit_marked_local_fixture(&db, &request, expires, || Ok(()))
             .await
             .unwrap()
     else {
@@ -2307,21 +2377,19 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
     let ca = candidate(true, &a).await;
     let cb = candidate(false, &b).await;
     assert!(
-        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Err(invalid(
-            "changed host"
-        )))
-        .await
-        .is_err()
+        prepare_marked_remote_fixture(&first, &a, &ca, async || Err(invalid("changed host")))
+            .await
+            .is_err()
     );
     assert!(pending_remote_claims(&first).await.unwrap().is_empty());
     assert!(matches!(
-        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Ok(()))
+        prepare_marked_remote_fixture(&first, &a, &ca, async || Ok(()))
             .await
             .unwrap(),
         (PrepareRemoteResult::Prepared, false)
     ));
     assert!(matches!(
-        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Ok(()))
+        prepare_marked_remote_fixture(&first, &a, &ca, async || Ok(()))
             .await
             .unwrap(),
         (PrepareRemoteResult::Pending, false)
@@ -2436,7 +2504,7 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
     );
 
     assert!(matches!(
-        remote_marked::prepare_marked_remote(&second, &b, &cb, async || Ok(()))
+        prepare_marked_remote_fixture(&second, &b, &cb, async || Ok(()))
             .await
             .unwrap(),
         (PrepareRemoteResult::Prepared, false)
@@ -2485,7 +2553,7 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
     let retry = prepared_schedule(&repo_id, "later", b.admission.runtime);
     let retry_candidate = candidate(false, &retry).await;
     assert!(matches!(
-        remote_marked::prepare_marked_remote(&second, &retry, &retry_candidate, async || Ok(()))
+        prepare_marked_remote_fixture(&second, &retry, &retry_candidate, async || Ok(()))
             .await
             .unwrap(),
         (PrepareRemoteResult::Consumed, false)
@@ -2570,6 +2638,7 @@ async fn marked_remote_core_submission_requires_original_repository_witness() {
             &request,
             &candidate,
             &original,
+            &fixture_clearance(&request, &physical_binding()),
             async || Ok(()),
         )
         .await
@@ -2689,7 +2758,14 @@ async fn marked_remote_property_core_captures_exact_snapshot_before_one_permissi
         .await
         .unwrap();
     let MarkedRemotePrepareStoreResult::Submit(submission) = verified
-        .prepare_marked_remote(intent, &request, &candidate, &original, async || Ok(()))
+        .prepare_marked_remote(
+            intent,
+            &request,
+            &candidate,
+            &original,
+            &fixture_clearance(&request, &physical_binding()),
+            async || Ok(()),
+        )
         .await
         .unwrap()
     else {
@@ -2847,7 +2923,7 @@ async fn property_owner_boot_core_exact_immutable_metadata_and_legacy_ordinary()
     )
     .unwrap();
     assert!(
-        admit_marked_local_automatic(&db, &unbound, date(NEXT).unwrap(), || Ok(()))
+        admit_marked_local_fixture(&db, &unbound, date(NEXT).unwrap(), || Ok(()))
             .await
             .is_err()
     );
@@ -2981,7 +3057,7 @@ async fn property_owner_boot_core_exact_immutable_metadata_and_legacy_ordinary()
         .is_none()
     );
     let (AutomaticAdmitResult::Admitted(record), false, Some(action)) =
-        admit_marked_local_automatic(&db, &bound, date(NEXT).unwrap(), || Ok(()))
+        admit_marked_local_fixture(&db, &bound, date(NEXT).unwrap(), || Ok(()))
             .await
             .unwrap()
     else {

@@ -543,25 +543,70 @@ fn validate_local_request(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum AutomaticReadRefusal {
+    PendingKey,
+    Consumed,
+    Blocked,
+    Stale,
+}
+
+impl AutomaticReadRefusal {
+    fn local(self) -> AutomaticAdmitResult {
+        match self {
+            Self::PendingKey | Self::Blocked => AutomaticAdmitResult::Blocked,
+            Self::Consumed => AutomaticAdmitResult::Consumed,
+            Self::Stale => AutomaticAdmitResult::Stale,
+        }
+    }
+
+    fn remote(self) -> PrepareRemoteResult {
+        match self {
+            Self::PendingKey => PrepareRemoteResult::Pending,
+            Self::Consumed => PrepareRemoteResult::Consumed,
+            Self::Blocked => PrepareRemoteResult::Blocked,
+            Self::Stale => PrepareRemoteResult::Stale,
+        }
+    }
+}
+
+async fn read_automatic_refusal(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+) -> Result<Option<AutomaticReadRefusal>, RoutineStoreError> {
+    if let Some(row) = journal_by_key(transaction, request.run_key()).await? {
+        verify_scope(&row, request)?;
+        return Ok(Some(if row.intent.is_some() {
+            AutomaticReadRefusal::PendingKey
+        } else {
+            AutomaticReadRefusal::Consumed
+        }));
+    }
+    if blocked(transaction, request).await? {
+        return Ok(Some(AutomaticReadRefusal::Blocked));
+    }
+    if !coordination_is_current(transaction, request).await? {
+        return Ok(Some(AutomaticReadRefusal::Stale));
+    }
+    Ok(None)
+}
+
 async fn admit_local_automatic_on(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
 ) -> Result<AutomaticAdmitResult, RoutineStoreError> {
-    if let Some(row) = journal_by_key(transaction, request.run_key()).await? {
-        verify_scope(&row, request)?;
-        return Ok(if row.intent.is_some() {
-            AutomaticAdmitResult::Blocked
-        } else {
-            AutomaticAdmitResult::Consumed
-        });
+    if let Some(refusal) = read_automatic_refusal(transaction, request).await? {
+        return Ok(refusal.local());
     }
-    if blocked(transaction, request).await? {
-        return Ok(AutomaticAdmitResult::Blocked);
-    }
-    if !coordination_is_current(transaction, request).await? {
-        return Ok(AutomaticAdmitResult::Stale);
-    }
+    admit_local_automatic_effect(transaction, request, expires_at).await
+}
+
+async fn admit_local_automatic_effect(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+) -> Result<AutomaticAdmitResult, RoutineStoreError> {
     let claimed = operational::claim_local_run_on(
         transaction,
         request.run_key(),
@@ -643,30 +688,67 @@ pub(super) async fn admit_marked_local_automatic(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
+    clearance: operational::clearance_pending::TransactionClearance<'_>,
     recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
+) -> Result<
+    (
+        operational::clearance_pending::MarkedWriteResult<AutomaticAdmitResult>,
+        bool,
+        Option<AdmittedPropertyAction>,
+    ),
+    RoutineStoreError,
+> {
+    use operational::clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
     validate_marked_local_request(request, expires_at)?;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck()?;
-    let result = admit_local_automatic_on(&mut transaction, request, expires_at).await?;
-    let no_effect = !matches!(&result, AutomaticAdmitResult::Admitted(_))
-        && operational::marked_candidate_absent(
-            &mut transaction,
-            request.owner_path(),
-            request.routine_id(),
-            &request.routine_run_id,
-            Some(
-                request
-                    .launch_id
-                    .as_deref()
-                    .unwrap_or(&request.routine_run_id),
+    let refusal = read_automatic_refusal(&mut transaction, request).await?;
+    let barrier = clearance.read(&mut transaction).await?;
+    let known = !matches!(barrier, ClearanceCheck::Unknown);
+    let result = if let Some(refusal) = refusal {
+        MarkedWriteResult::Ordinary(refusal.local())
+    } else {
+        match barrier {
+            ClearanceCheck::Clear => MarkedWriteResult::Ordinary(
+                admit_local_automatic_effect(&mut transaction, request, expires_at).await?,
             ),
+            blocked => {
+                // Existing legacy consumed keys keep their typed result, but
+                // never advance coordination while the additional fence holds.
+                match legacy_lease_observation(&mut transaction, request).await? {
+                    LegacyLease::Exact => {
+                        MarkedWriteResult::Ordinary(AutomaticAdmitResult::Consumed)
+                    }
+                    LegacyLease::Unknown => return Err(unknown_clearance()),
+                    LegacyLease::Absent => match blocked {
+                        ClearanceCheck::Pending(record) => {
+                            MarkedWriteResult::ClearancePending(record)
+                        }
+                        _ => return Err(unknown_clearance()),
+                    },
+                }
+            }
+        }
+    };
+    let candidate_absent = known
+        && !matches!(
+            &result,
+            MarkedWriteResult::Ordinary(AutomaticAdmitResult::Admitted(_))
         )
-        .await?
-        && marked_nonadmission_is_known(&mut transaction, request, &result, false).await?;
+        && marked_attempt_absent(&mut transaction, request).await?;
+    let no_effect = candidate_absent
+        && match &result {
+            MarkedWriteResult::Ordinary(result) => {
+                !matches!(result, AutomaticAdmitResult::Admitted(_))
+                    && marked_nonadmission_is_known(&mut transaction, request, result, false)
+                        .await?
+            }
+            MarkedWriteResult::ClearancePending(_) => true,
+        };
     // Capture the *actual* committed event snapshot, not a later row read
     // that could substitute another payload between admission and execution.
-    let property = if let AutomaticAdmitResult::Admitted(record) = &result
+    let property = if let MarkedWriteResult::Ordinary(AutomaticAdmitResult::Admitted(record)) =
+        &result
         && request.admission.executor == RoutineExecutionAgent::Runtime
     {
         let journal = journal_by_run(&mut transaction, &record.routine_run_id)
@@ -688,6 +770,55 @@ pub(super) async fn admit_marked_local_automatic(
     };
     transaction.commit().await?;
     Ok((result, no_effect, property))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum LegacyLease {
+    Absent,
+    Exact,
+    Unknown,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn legacy_lease_observation(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+) -> Result<LegacyLease, RoutineStoreError> {
+    let lease = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
+    )
+    .bind(request.run_key())
+    .fetch_optional(connection)
+    .await?;
+    Ok(match lease {
+        None => LegacyLease::Absent,
+        Some((routine_id, leased_at, expires_at))
+            if routine_id == request.routine_id() && date(&expires_at)? >= date(&leased_at)? =>
+        {
+            LegacyLease::Exact
+        }
+        _ => LegacyLease::Unknown,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn marked_attempt_absent(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+) -> Result<bool, RoutineStoreError> {
+    operational::marked_candidate_absent(
+        connection,
+        request.owner_path(),
+        request.routine_id(),
+        &request.routine_run_id,
+        Some(
+            request
+                .launch_id
+                .as_deref()
+                .unwrap_or(&request.routine_run_id),
+        ),
+    )
+    .await
 }
 
 /// A consumed key cannot be cleared merely because no new run appeared:
@@ -726,18 +857,10 @@ async fn marked_nonadmission_is_known(
     }
     match result {
         AutomaticAdmitResult::Admitted(_) => Ok(false),
-        AutomaticAdmitResult::Consumed => {
-            let lease = sqlx::query_as::<_, (String, String, String)>(
-                "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
-            )
-            .bind(request.run_key())
-            .fetch_optional(connection)
-            .await?;
-            let Some((routine_id, leased_at, expires_at)) = lease else {
-                return Ok(false);
-            };
-            Ok(routine_id == request.routine_id() && date(&expires_at)? >= date(&leased_at)?)
-        }
+        AutomaticAdmitResult::Consumed => Ok(matches!(
+            legacy_lease_observation(connection, request).await?,
+            LegacyLease::Exact
+        )),
         AutomaticAdmitResult::Blocked => {
             let Some(record) =
                 operational::blocking_run(connection, request.owner_path(), request.routine_id())
@@ -855,20 +978,17 @@ async fn prepare_remote_on(
     request: &AutomaticAdmission,
     attempt: &RoutineClaimAttempt,
 ) -> Result<PrepareRemoteResult, RoutineStoreError> {
-    if let Some(row) = journal_by_key(transaction, request.run_key()).await? {
-        verify_scope(&row, request)?;
-        return Ok(if row.intent.is_some() {
-            PrepareRemoteResult::Pending
-        } else {
-            PrepareRemoteResult::Consumed
-        });
+    if let Some(refusal) = read_automatic_refusal(transaction, request).await? {
+        return Ok(refusal.remote());
     }
-    if blocked(transaction, request).await? {
-        return Ok(PrepareRemoteResult::Blocked);
-    }
-    if !coordination_is_current(transaction, request).await? {
-        return Ok(PrepareRemoteResult::Stale);
-    }
+    prepare_remote_effect(transaction, request, attempt).await
+}
+
+async fn prepare_remote_effect(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+    attempt: &RoutineClaimAttempt,
+) -> Result<PrepareRemoteResult, RoutineStoreError> {
     sqlx::query(
         "INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, attempt_json, intent_json, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, ?, 'prepared')",
     ).bind(request.run_key()).bind(request.owner_path()).bind(&request.routine_id)

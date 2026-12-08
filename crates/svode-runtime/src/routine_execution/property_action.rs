@@ -64,7 +64,7 @@ use svode_core::routines::{
         MarkedAdmittedPropertyAction,
     },
     boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
-    model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator},
+    model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator, RoutineRunRecord},
     operational::{NewAdmittedRoutineRun, validate_admission},
     store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreState},
 };
@@ -221,6 +221,10 @@ impl RetainedProperty<'_> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub enum PreparedPropertyAdmissionResult {
+    ClearancePending {
+        record: Box<RoutineRunRecord>,
+        never_started_cleared: bool,
+    },
     Admitted(Box<AdmittedPreparedPropertyExecution<'static>>),
     Refused {
         result: AutomaticAdmitResult,
@@ -252,6 +256,7 @@ enum PreparedPropertyKind<'a> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 enum PreparedPropertyRefusal {
+    ClearancePending(Box<RoutineRunRecord>),
     Local(AutomaticAdmitResult),
     Remote(PreparedRemoteRefusal),
 }
@@ -346,14 +351,17 @@ impl AdmittedPreparedPropertyExecution<'_> {
         if !source.belongs(&space, self.action.action()) {
             return Err(PropertyActionError::Unavailable);
         }
-        execute_property_action_on(
+        // The same marked executor retains the original owner and action,
+        // but its nested retained-store/Page futures are large. Do not
+        // inline that entire async state into every accepting caller.
+        Box::pin(execute_property_action_on(
             source,
             space,
             PropertyAdmission::Marked(Box::new(self.action)),
             nonces,
             git_dates,
             authorize,
-        )
+        ))
         .await
     }
 }
@@ -403,6 +411,13 @@ pub async fn admit_prepared_local_property_action(
             never_started_cleared,
         } => Ok(PreparedPropertyAdmissionResult::Refused {
             result,
+            never_started_cleared,
+        }),
+        PreparedPropertyResult::Refused {
+            result: PreparedPropertyRefusal::ClearancePending(record),
+            never_started_cleared,
+        } => Ok(PreparedPropertyAdmissionResult::ClearancePending {
+            record,
             never_started_cleared,
         }),
         _ => Err(PropertyActionError::Unavailable),
@@ -636,7 +651,8 @@ async fn admit_prepared_property_action<'a>(
             runtime,
             &discovery,
             &run,
-            Some(database),
+            database,
+            &protection,
         )
         .await?;
     if marker.database_incarnation() != database || !is_current() {
@@ -645,11 +661,21 @@ async fn admit_prepared_property_action<'a>(
     let (admitted, cleared) = if let Some(repository) = repository.as_deref() {
         let (result, cleared) = owner
             .admit_marked_remote_routine(
-                host, lease, runtime, &marker, &request, repository, is_current,
+                host,
+                lease,
+                runtime,
+                &marker,
+                &request,
+                repository,
+                &protection,
+                is_current,
             )
             .await?;
         let admitted = match result {
             MarkedRemoteResolution::PropertyAdmitted(action) if !cleared => Ok(action),
+            MarkedRemoteResolution::ClearancePending(record) => Err(
+                PreparedPropertyRefusal::Remote(PreparedRemoteRefusal::ClearancePending(record)),
+            ),
             MarkedRemoteResolution::Refused(result) => Err(PreparedPropertyRefusal::Remote(
                 PreparedRemoteRefusal::Prepare(result),
             )),
@@ -673,11 +699,15 @@ async fn admit_prepared_property_action<'a>(
                     request: &request,
                     expires_at: expires_at.ok_or(PropertyActionError::Unavailable)?,
                 },
+                &protection,
                 is_current,
             )
             .await?;
         let admitted = match result {
             MarkedRoutineAdmitResult::LocalPropertyAdmitted(action) if !cleared => Ok(action),
+            MarkedRoutineAdmitResult::ClearancePending(record) => {
+                Err(PreparedPropertyRefusal::ClearancePending(record))
+            }
             MarkedRoutineAdmitResult::LocalAutomatic(result)
                 if !matches!(result, AutomaticAdmitResult::Admitted(_)) =>
             {
@@ -4080,5 +4110,203 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     mod startup_property_recovery {
         include!("property_action/property_startup_recovery_tests.rs");
+    }
+
+    // A persisted post-verified released ACP fixture, not native positive
+    // process cessation. The exact real marked Work remains retained while
+    // the Routine definition changes to a property action.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn seed_released_agent_for_property(
+        f: &Fixture,
+        lifecycle: &Lifecycle,
+        seed: &SeededAction,
+    ) -> RoutineRunRecord {
+        use crate::routine_execution::boot_witness::{
+            PreparedLocalRoutineExecution, PreparedManualAdmissionResult,
+        };
+        use svode_core::{
+            process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation},
+            routines::boot_witness::RoutineBootScope,
+        };
+        let scope = RoutineBootScope {
+            project_id: seed.admission.project_id.clone(),
+            owner: seed.admission.owner.clone(),
+            runtime: seed.admission.runtime,
+            routine_id: "executing".into(),
+            routine_run_id: "old-acp".into(),
+            launch_id: "old-acp-launch".into(),
+        };
+        let definition = RoutineDefinition {
+            trigger: RoutineTrigger::Manual,
+            action: RoutineAction::RunAgent {
+                executor: "actor".into(),
+            },
+            ..seed.definition.clone()
+        };
+        let admission = RoutineRunAdmission {
+            trigger: RoutineExecutionTrigger::Manual,
+            initiator: RoutineRunInitiator::Explicit {
+                caller: f.host.identity().owner(),
+            },
+            executor: RoutineExecutionAgent::Agent {
+                actor_id: "actor".into(),
+                agent: Some("fixture".into()),
+            },
+            ..seed.admission.clone()
+        };
+        let work = lifecycle
+            .admit_in_project(
+                Work::AgentTurn {
+                    agent: "fixture".into(),
+                    session: None,
+                    cwd: f.project.clone(),
+                },
+                Some(f.address.clone()),
+            )
+            .unwrap();
+        let PreparedManualAdmissionResult::Admitted(old) =
+            PreparedLocalRoutineExecution::prepare(&f.host, &f.owner, &f.claim, scope.clone())
+                .unwrap()
+                .admit_manual(
+                    &f.host,
+                    &f.owner,
+                    &f.claim,
+                    &f.runtime,
+                    lifecycle,
+                    &work,
+                    NewAdmittedRoutineRun {
+                        routine_run_id: &scope.routine_run_id,
+                        routine_id: &scope.routine_id,
+                        definition_fingerprint: "previous-agent-definition",
+                        definition: &definition,
+                        admission: &admission,
+                        operation_key: None,
+                        launch_id: Some(&scope.launch_id),
+                        accepted_at: seed.now,
+                    },
+                )
+                .await
+                .unwrap()
+        else {
+            panic!("actual old marked admission");
+        };
+        let id = old
+            .record()
+            .admission
+            .as_ref()
+            .unwrap()
+            .execution_scope_id
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let kind = ExecutionScopeKind::UnixBootOnly;
+        #[cfg(target_os = "linux")]
+        let kind: ExecutionScopeKind = {
+            let unit = format!("svode-execution-{}.scope", id.simple());
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_systemd",
+                "unit": unit,
+                "invocation": uuid::Uuid::new_v4().simple().to_string(),
+                "controlGroup": format!("/user.scope/{unit}"),
+            }))
+            .unwrap()
+        };
+        let observation = ExecutionScopeObservation { id, kind };
+        assert!(observation.valid());
+        let time = (seed.now + chrono::Duration::seconds(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id='old-acp'")
+            .bind(serde_json::to_string(&observation).unwrap())
+            .bind(&time).bind(&time).bind(&time).execute(&f.pool).await.unwrap();
+        drop((work, old));
+        read_run_by_id(&f.pool, "old-acp").await.unwrap().unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn clearance_pending_native_local_property_refuses_after_agent_definition_change() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let old = seed_released_agent_for_property(&f, &lifecycle, &seed).await;
+        let before = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let work = f.work(&lifecycle);
+        let PreparedPropertyAdmissionResult::ClearancePending {
+            record,
+            never_started_cleared: true,
+        } = f
+            .prepared(&lifecycle, &work, &seed, "next-property", "fixture-repo")
+            .await
+            .unwrap()
+        else {
+            panic!("local property cannot bypass retained ACP");
+        };
+        assert_eq!(*record, old);
+        assert_eq!(
+            RemotePropertyFixture::queue(&f).await,
+            ("pending".into(), None)
+        );
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), before);
+        assert_eq!(f.markers().len(), 1);
+        assert_eq!(f.markers()[0].routine_run_id(), "old-acp");
+        assert!(
+            read_run_by_id(&f.pool, "next-property")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_admissions")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(work);
+        assert_eq!(lifecycle.status().work.len(), 1);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn clearance_pending_native_remote_property_refuses_after_agent_definition_change() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let old = seed_released_agent_for_property(f, &lifecycle, &seed).await;
+        let before = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let work = f.work(&lifecycle);
+        let PreparedRemotePropertyAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::ClearancePending(record),
+            never_started_cleared: true,
+        } = remote
+            .admit(true, &lifecycle, &work, &seed, "next-property")
+            .await
+            .unwrap()
+        else {
+            panic!("remote property cannot bypass retained ACP");
+        };
+        assert_eq!(*record, old);
+        assert_eq!(
+            RemotePropertyFixture::queue(f).await,
+            ("pending".into(), None)
+        );
+        assert!(remote.claims().await.is_empty());
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), before);
+        assert_eq!(f.markers().len(), 1);
+        assert!(
+            read_run_by_id(&f.pool, "next-property")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_admissions")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(work);
+        assert_eq!(lifecycle.status().work.len(), 1);
     }
 }

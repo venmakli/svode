@@ -200,15 +200,24 @@ impl VerifiedDiscoveryStore<'_> {
         &self,
         intent_id: uuid::Uuid,
         request: &MarkedRoutineAdmission<'_>,
+        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
     {
         self.require_ordinary()?;
         use super::{automatic_admission, operational};
+        use operational::clearance_pending::{MarkedWriteResult, TransactionClearance};
         if intent_id.is_nil() {
             return Err(unavailable_file());
         }
         let run = request.run()?;
+        if !evidence.matches_run(&run) {
+            return Err(unavailable_file());
+        }
+        let clearance = TransactionClearance::Verified {
+            evidence,
+            database: self.identity,
+        };
         verify_marked_property_intent(run.admission, intent_id)?;
         self.recheck_incarnation()?;
         let proof = MarkedAdmissionNoEffect {
@@ -231,9 +240,17 @@ impl VerifiedDiscoveryStore<'_> {
         let (result, no_effect) = match request {
             MarkedRoutineAdmission::Manual(_) => {
                 let (result, no_effect) =
-                    operational::admit_marked_manual(&self.entry.pool, run, &check).await?;
+                    operational::admit_marked_manual(&self.entry.pool, run, clearance, &check)
+                        .await?;
                 (
-                    MarkedRoutineAdmitResult::Manual(Box::new(result)),
+                    match result {
+                        MarkedWriteResult::Ordinary(result) => {
+                            MarkedRoutineAdmitResult::Manual(Box::new(result))
+                        }
+                        MarkedWriteResult::ClearancePending(record) => {
+                            MarkedRoutineAdmitResult::ClearancePending(record)
+                        }
+                    },
                     no_effect,
                 )
             }
@@ -246,6 +263,7 @@ impl VerifiedDiscoveryStore<'_> {
                         &self.entry.pool,
                         request,
                         *expires_at,
+                        clearance,
                         &check,
                     )
                     .await?;
@@ -266,7 +284,10 @@ impl VerifiedDiscoveryStore<'_> {
                         None,
                     ));
                 }
-                if let automatic_admission::AutomaticAdmitResult::Admitted(record) = &result {
+                if let MarkedWriteResult::Ordinary(
+                    automatic_admission::AutomaticAdmitResult::Admitted(record),
+                ) = &result
+                {
                     // The admission transaction has committed. The existing
                     // separate automatic action-permission transaction must
                     // positively commit too, under the same marker/Work.
@@ -285,7 +306,17 @@ impl VerifiedDiscoveryStore<'_> {
                         return Err(unavailable_file());
                     }
                 }
-                (MarkedRoutineAdmitResult::LocalAutomatic(result), no_effect)
+                (
+                    match result {
+                        MarkedWriteResult::Ordinary(result) => {
+                            MarkedRoutineAdmitResult::LocalAutomatic(result)
+                        }
+                        MarkedWriteResult::ClearancePending(record) => {
+                            MarkedRoutineAdmitResult::ClearancePending(record)
+                        }
+                    },
+                    no_effect,
+                )
             }
         };
         self.recheck_incarnation()?;
@@ -300,16 +331,22 @@ impl VerifiedDiscoveryStore<'_> {
         request: &super::automatic_admission::AutomaticAdmission,
         attempt: &crate::git::access::RoutineClaimAttempt,
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
         recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
     ) -> Result<MarkedRemotePrepareStoreResult, RoutineStoreError> {
         self.require_ordinary()?;
         use super::automatic_admission::{
             MarkedRemoteSubmission, PrepareRemoteResult, remote_marked::prepare_marked_remote,
         };
-        if intent_id.is_nil() {
+        use super::operational::clearance_pending::{MarkedWriteResult, TransactionClearance};
+        if intent_id.is_nil() || !evidence.matches_run(&request.run()?) {
             return Err(unavailable_file());
         }
         verify_marked_property_intent(request.run()?.admission, intent_id)?;
+        let clearance = TransactionClearance::Verified {
+            evidence,
+            database: self.identity,
+        };
         let check = async || {
             self.recheck_incarnation()?;
             recheck().await?;
@@ -317,8 +354,11 @@ impl VerifiedDiscoveryStore<'_> {
         };
         check().await?;
         let (result, no_effect) =
-            prepare_marked_remote(&self.entry.pool, request, attempt, &check).await?;
-        if matches!(result, PrepareRemoteResult::Prepared) {
+            prepare_marked_remote(&self.entry.pool, request, attempt, clearance, &check).await?;
+        if matches!(
+            &result,
+            MarkedWriteResult::Ordinary(PrepareRemoteResult::Prepared)
+        ) {
             // No stored-row replay: only this positively committed new
             // preparation may enter the separate actual permit transition.
             check().await?;
@@ -337,16 +377,21 @@ impl VerifiedDiscoveryStore<'_> {
             return Ok(MarkedRemotePrepareStoreResult::Submit(Box::new(submission)));
         }
         check().await?;
-        Ok(MarkedRemotePrepareStoreResult::Refused {
-            result,
-            no_effect: no_effect.then(|| {
-                Box::new(MarkedRemoteNoEffect {
-                    database: self.identity,
-                    intent_id,
-                    request: request.clone(),
-                    attempt: attempt.clone(),
-                })
-            }),
+        let no_effect = no_effect.then(|| {
+            Box::new(MarkedRemoteNoEffect {
+                database: self.identity,
+                intent_id,
+                request: request.clone(),
+                attempt: attempt.clone(),
+            })
+        });
+        Ok(match result {
+            MarkedWriteResult::Ordinary(result) => {
+                MarkedRemotePrepareStoreResult::Refused { result, no_effect }
+            }
+            MarkedWriteResult::ClearancePending(record) => {
+                MarkedRemotePrepareStoreResult::ClearancePending { record, no_effect }
+            }
         })
     }
 
@@ -659,6 +704,10 @@ impl VerifiedDiscoveryStore<'_> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub enum MarkedRemotePrepareStoreResult {
+    ClearancePending {
+        record: Box<super::model::RoutineRunRecord>,
+        no_effect: Option<Box<MarkedRemoteNoEffect>>,
+    },
     Submit(Box<super::automatic_admission::MarkedRemoteSubmission>),
     Refused {
         result: super::automatic_admission::PrepareRemoteResult,
@@ -736,6 +785,7 @@ impl MarkedRoutineAdmission<'_> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub enum MarkedRoutineAdmitResult {
+    ClearancePending(Box<super::model::RoutineRunRecord>),
     Manual(Box<super::operational::RoutineRunAdmitResult>),
     LocalAutomatic(super::automatic_admission::AutomaticAdmitResult),
     LocalPropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),

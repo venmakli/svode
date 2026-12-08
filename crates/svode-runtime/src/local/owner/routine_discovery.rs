@@ -33,7 +33,12 @@ use svode_core::routines::{
         RoutineOwnerKind, RoutineRunRecord,
     },
     operational::{
-        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult, validate_admission,
+        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult,
+        clearance_pending::{
+            MarkedAdmissionClearance, OtherRoutineClearanceEvidence, OtherRoutineMarker,
+            RoutineClearanceSource,
+        },
+        validate_admission,
     },
     store_state::{
         DatabaseIncarnation, MarkedRemotePrepareStoreResult, MarkedRemoteResolveStoreResult,
@@ -49,6 +54,7 @@ use super::{
 };
 use crate::{
     identity::RuntimeHost,
+    lifecycle::RoutineWorkProtection,
     local::LocalError,
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{
@@ -597,11 +603,13 @@ fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError
 }
 
 enum MarkedRemotePrepareResult {
+    ClearancePending(Box<RoutineRunRecord>),
     Submit(Box<MarkedRemoteSubmission>),
     Refused(PrepareRemoteResult),
 }
 
 pub(crate) enum MarkedRemoteResolution {
+    ClearancePending(Box<RoutineRunRecord>),
     Admitted(Box<MarkedRemoteAction>),
     PropertyAdmitted(Box<MarkedAdmittedPropertyAction>),
     Lost,
@@ -621,6 +629,24 @@ pub(crate) enum MarkedPropertySettlement<'a> {
 }
 
 impl MarkerBinding {
+    fn clearance_source(&self) -> RoutineClearanceSource<'_> {
+        RoutineClearanceSource {
+            project_id: &self.project_id,
+            owner: &self.owner,
+            routine_id: &self.routine_id,
+            runtime: self.runtime,
+            physical: &self.physical,
+        }
+    }
+
+    fn related_routine(&self, other: &Self) -> bool {
+        self.routine_id == other.routine_id
+            && self.owner.owner_path == other.owner.owner_path
+            && (self.physical == other.physical
+                || (self.project_id == other.project_id
+                    && self.owner.space_id == other.owner.space_id))
+    }
+
     fn discovery_identity(&self) -> DiscoveryRunIdentity<'_> {
         let binding = self;
         DiscoveryRunIdentity {
@@ -773,7 +799,7 @@ impl LocalOwner {
         intent: &RoutineDiscoveryIntent,
         run: &NewAdmittedRoutineRun<'_>,
     ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
-        self.prepare_routine_discovery_at_incarnation(host, lease, runtime, intent, run, None)
+        self.prepare_discovery_marker(host, lease, runtime, intent, run, None)
             .await
     }
 
@@ -784,7 +810,28 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         intent: &RoutineDiscoveryIntent,
         run: &NewAdmittedRoutineRun<'_>,
-        expected_database: Option<DatabaseIncarnation>,
+        expected_database: DatabaseIncarnation,
+        protection: &RoutineWorkProtection,
+    ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
+        self.prepare_discovery_marker(
+            host,
+            lease,
+            runtime,
+            intent,
+            run,
+            Some((expected_database, protection)),
+        )
+        .await
+    }
+
+    async fn prepare_discovery_marker(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        intent: &RoutineDiscoveryIntent,
+        run: &NewAdmittedRoutineRun<'_>,
+        retained: Option<(DatabaseIncarnation, &RoutineWorkProtection)>,
     ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
         validate_admission(run)?;
         let admission = run.admission;
@@ -836,7 +883,7 @@ impl LocalOwner {
         let database = store
             .observe_verified_incarnation(&source.index_key, &source.space_path)
             .await?;
-        if expected_database.is_some_and(|expected| expected != database) {
+        if retained.is_some_and(|(expected, _)| expected != database) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let recheck_source = || -> Result<(), RoutineDiscoveryError> {
@@ -866,6 +913,14 @@ impl LocalOwner {
             let transaction = self.discovery_transaction(host)?;
             let namespace = self.checked_discovery_namespace(host, &transaction)?;
             recheck_source()?;
+            // Retained protection crosses its monotonic marker-attempt
+            // boundary under this same namespace owner, before persistence.
+            // Unknown/failed persistence never restores BeforeAttempt.
+            if retained.is_some_and(|(_, protection)| {
+                !protection.begin_marker_attempt(lease, run, intent.id(), &physical, database)
+            }) {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
             let (marker, anchor) = namespace.persist(validated_binding)?;
             recheck_source()?;
             self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)?;
@@ -1026,20 +1081,23 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
         request: &MarkedRoutineAdmission<'_>,
+        protection: &RoutineWorkProtection,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<(MarkedRoutineAdmitResult, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
         let run = request.run()?;
         self.verify_marked_admission_binding(host, marker, &run)?;
-        self.with_current_marked_store(
+        self.with_marked_admission(
             host,
             lease,
             runtime,
             marker,
+            &run,
+            protection,
             current_work,
-            async |verified, check| {
+            async |verified, evidence, check| {
                 let (result, no_effect) = verified
-                    .admit_marked_routine(binding.intent_id, request, check)
+                    .admit_marked_routine(binding.intent_id, request, evidence, check)
                     .await?;
                 let clear = if let Some(proof) = no_effect {
                     if !proof.matches(binding.database, binding.intent_id, request) {
@@ -1090,6 +1148,7 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
         request: &AutomaticAdmission,
         repository: &PreparedRoutineRepository<'_>,
+        protection: &RoutineWorkProtection,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<(MarkedRemoteResolution, bool), RoutineDiscoveryError> {
         let candidate = repository
@@ -1122,10 +1181,14 @@ impl LocalOwner {
                 request,
                 &candidate,
                 repository,
+                protection,
                 &current_work,
             )
             .await?;
         match prepared {
+            MarkedRemotePrepareResult::ClearancePending(record) => {
+                Ok((MarkedRemoteResolution::ClearancePending(record), cleared))
+            }
             MarkedRemotePrepareResult::Refused(result) => {
                 Ok((MarkedRemoteResolution::Refused(result), cleared))
             }
@@ -1166,17 +1229,21 @@ impl LocalOwner {
         request: &AutomaticAdmission,
         candidate: &RoutineClaimAttempt,
         repository: &PreparedRoutineRepository<'_>,
+        protection: &RoutineWorkProtection,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<(MarkedRemotePrepareResult, bool), RoutineDiscoveryError> {
-        self.verify_marked_admission_binding(host, marker, &request.run()?)?;
+        let run = request.run()?;
+        self.verify_marked_admission_binding(host, marker, &run)?;
         let binding = &marker.0.binding;
-        self.with_current_marked_store(
+        self.with_marked_admission(
             host,
             lease,
             runtime,
             marker,
+            &run,
+            protection,
             current_work,
-            async |verified, check| {
+            async |verified, evidence, check| {
                 let current = async || {
                     check()?;
                     if !repository
@@ -1198,12 +1265,29 @@ impl LocalOwner {
                         request,
                         candidate,
                         repository,
+                        evidence,
                         &current,
                     )
                     .await?;
                 let (result, clear) = match result {
                     MarkedRemotePrepareStoreResult::Submit(submission) => {
                         (MarkedRemotePrepareResult::Submit(submission), false)
+                    }
+                    MarkedRemotePrepareStoreResult::ClearancePending { record, no_effect } => {
+                        let clear = if let Some(proof) = no_effect {
+                            if !proof.matches(
+                                binding.database,
+                                binding.intent_id,
+                                request,
+                                candidate,
+                            ) {
+                                return Err(RoutineDiscoveryError::Unverified);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        (MarkedRemotePrepareResult::ClearancePending(record), clear)
                     }
                     MarkedRemotePrepareStoreResult::Refused { result, no_effect } => {
                         let clear = if let Some(proof) = no_effect {
@@ -1248,7 +1332,7 @@ impl LocalOwner {
             runtime,
             marker,
             current_work,
-            async |verified, check| {
+            async |verified, _markers, check| {
                 let current = async || {
                     check()?;
                     if !repository
@@ -1286,6 +1370,97 @@ impl LocalOwner {
         .await
     }
 
+    /// Observe other relevant markers and retained Work from the same
+    /// transaction that will enter the existing core admission writer.
+    /// The original candidate's opaque Work generation is required, not
+    /// a caller's bool or a reconstructed run ID.
+    async fn with_marked_admission<T>(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        run: &NewAdmittedRoutineRun<'_>,
+        protection: &RoutineWorkProtection,
+        current_work: impl Fn() -> bool + Sync,
+        operation: impl AsyncFnOnce(
+            &VerifiedDiscoveryStore<'_>,
+            &MarkedAdmissionClearance<'_>,
+            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        ) -> Result<(T, bool), RoutineDiscoveryError>,
+    ) -> Result<(T, bool), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        // Keep the existing owner transaction's relatively large async
+        // state on the heap at this new admission boundary. Do not grow
+        // every nested action/remote caller's stack by another copy.
+        Box::pin(self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, markers, check| {
+                let observe = || {
+                    protection
+                        .observe_other_routine_protections(
+                            lease,
+                            &binding.clearance_source(),
+                            binding.database,
+                            run,
+                            binding.intent_id,
+                        )
+                        .ok_or(RoutineDiscoveryError::Unverified)
+                };
+                let retained = observe()?;
+                let works = retained.evidence();
+                let other_markers = markers
+                    .iter()
+                    .filter(|other| {
+                        let other = &other.0.binding;
+                        other.intent_id != binding.intent_id && binding.related_routine(other)
+                    })
+                    .map(|other| OtherRoutineMarker {
+                        intent_id: other.0.binding.intent_id,
+                        database: other.0.binding.database,
+                        identity: other.0.binding.discovery_identity(),
+                    })
+                    .collect::<Vec<_>>();
+                let retained_unknown = retained.is_unknown()
+                    || !retained.observed_marker_attempts_match(&other_markers)
+                    || other_markers.iter().any(|other| {
+                        let id = &other.identity;
+                        other.database != binding.database
+                            || id.physical != &binding.physical
+                            || id.project_id != binding.project_id
+                            || id.owner != &binding.owner
+                            || id.runtime != binding.runtime
+                    });
+                let evidence = MarkedAdmissionClearance {
+                    source: binding.clearance_source(),
+                    other: OtherRoutineClearanceEvidence {
+                        markers: &other_markers,
+                        retained_work: &works,
+                    },
+                    retained_unknown,
+                };
+                let recheck = || {
+                    check()?;
+                    if observe().is_ok_and(|after| retained.same_as(&after)) {
+                        Ok(())
+                    } else {
+                        Err(RoutineStoreError::General(
+                            "retained Routine clearance evidence changed".into(),
+                        ))
+                    }
+                };
+                let result = operation(verified, &evidence, &recheck).await?;
+                recheck()?;
+                Ok(result)
+            },
+        ))
+        .await
+    }
+
     /// Use the *same* marked store/namespace owner for admission, permit
     /// and exact property settlement. Only its specific operations derive
     /// clearance; no arbitrary marker deletion is exposed.
@@ -1298,6 +1473,7 @@ impl LocalOwner {
         current_work: impl Fn() -> bool + Sync,
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
+            &[RoutineDiscoveryMarker],
             &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
@@ -1317,6 +1493,7 @@ impl LocalOwner {
         current_work: impl Fn() -> bool + Sync,
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
+            &[RoutineDiscoveryMarker],
             &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
@@ -1346,6 +1523,7 @@ impl LocalOwner {
         current_work: impl Fn() -> bool + Sync,
         operation: impl AsyncFnOnce(
             &VerifiedDiscoveryStore<'_>,
+            &[RoutineDiscoveryMarker],
             &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
         ) -> Result<(T, bool), RoutineDiscoveryError>,
         after_clear: impl FnOnce() -> Result<(), RoutineDiscoveryError> + Send,
@@ -1479,7 +1657,7 @@ impl LocalOwner {
                 )
             })
         };
-        let (result, clear) = operation(&verified, &check).await?;
+        let (result, clear) = operation(&verified, &inventory.markers, &check).await?;
         recheck()?;
         recheck_prior_owner()?;
         self.recheck_verified_discovery_namespace(
@@ -1620,7 +1798,7 @@ impl LocalOwner {
                 marker,
                 None,
                 current_work,
-                async |verified, check| {
+                async |verified, _markers, check| {
                     let result = write_release(verified, check).await?;
                     let released = match result {
                         RoutineRunChangeResult::Applied => {
@@ -1773,7 +1951,7 @@ impl LocalOwner {
                     on_inventory_unknown,
                 }),
                 current_startup,
-                async |verified, check| {
+                async |verified, _markers, check| {
                     let result = verified
                         .recover_marked_acp_after_boot(
                             &exact,
@@ -1860,7 +2038,7 @@ impl LocalOwner {
                     on_inventory_unknown,
                 }),
                 current_startup,
-                async |verified, check| {
+                async |verified, _markers, check| {
                     let result = verified
                         .recover_marked_property_after_boot(
                             &exact,
@@ -1924,7 +2102,7 @@ impl LocalOwner {
                 runtime,
                 marker,
                 current_work,
-                async |verified, check| {
+                async |verified, _markers, check| {
                     Ok((
                         verified
                             .permit_marked_property_action(
@@ -1965,7 +2143,7 @@ impl LocalOwner {
                 runtime,
                 marker,
                 current_work,
-                async |verified, check| {
+                async |verified, _markers, check| {
                     let result = match settlement {
                         MarkedPropertySettlement::BeforeAction { action, detail } => {
                             verified

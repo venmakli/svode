@@ -614,8 +614,16 @@ pub async fn admit_run(
 pub(super) async fn admit_marked_manual(
     pool: &SqlitePool,
     run: NewAdmittedRoutineRun<'_>,
+    clearance: clearance_pending::TransactionClearance<'_>,
     recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<(RoutineRunAdmitResult, bool), RoutineStoreError> {
+) -> Result<
+    (
+        clearance_pending::MarkedWriteResult<RoutineRunAdmitResult>,
+        bool,
+    ),
+    RoutineStoreError,
+> {
+    use clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
     validate_admission(&run)?;
     let admission = run.admission;
     let run_id = run.routine_run_id;
@@ -635,11 +643,23 @@ pub(super) async fn admit_marked_manual(
         ));
     }
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    // Acquiring SQLite's writer transaction may have waited. The host's
-    // exact physical/source/marker/Work observation must still hold here.
     recheck()?;
-    let result = admit_run_in_transaction(&mut transaction, run).await?;
-    let no_effect = !matches!(&result, RoutineRunAdmitResult::Admitted(_))
+    let refusal = read_run_admission_refusal(&mut transaction, &run).await?;
+    let barrier = clearance.read(&mut transaction).await?;
+    let known = !matches!(barrier, ClearanceCheck::Unknown);
+    let result = match (refusal, barrier) {
+        (Some(refusal), _) => MarkedWriteResult::Ordinary(refusal),
+        (None, ClearanceCheck::Pending(record)) => MarkedWriteResult::ClearancePending(record),
+        (None, ClearanceCheck::Unknown) => return Err(unknown_clearance()),
+        (None, ClearanceCheck::Clear) => {
+            MarkedWriteResult::Ordinary(insert_admitted_run(&mut transaction, run).await?)
+        }
+    };
+    let no_effect = known
+        && !matches!(
+            &result,
+            MarkedWriteResult::Ordinary(RoutineRunAdmitResult::Admitted(_))
+        )
         && marked_candidate_absent(
             &mut transaction,
             &admission.owner.owner_path,
@@ -707,6 +727,16 @@ pub async fn admit_run_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     run: NewAdmittedRoutineRun<'_>,
 ) -> Result<RoutineRunAdmitResult, RoutineStoreError> {
+    if let Some(refusal) = read_run_admission_refusal(transaction, &run).await? {
+        return Ok(refusal);
+    }
+    insert_admitted_run(transaction, run).await
+}
+
+async fn read_run_admission_refusal(
+    transaction: &mut Transaction<'_, Sqlite>,
+    run: &NewAdmittedRoutineRun<'_>,
+) -> Result<Option<RoutineRunAdmitResult>, RoutineStoreError> {
     use RoutineRunAdmitResult::*;
     let owner_path = &run.admission.owner.owner_path;
     if let Some(key) = run.operation_key {
@@ -722,14 +752,14 @@ pub async fn admit_run_in_transaction(
                     && metadata.trigger == run.admission.trigger
                     && previous.definition_fingerprint == run.definition_fingerprint
             });
-            return Ok(if same_request {
+            return Ok(Some(if same_request {
                 Existing(previous)
             } else {
                 KeyMismatch
-            });
+            }));
         }
     }
-    validate_admission(&run)?;
+    validate_admission(run)?;
 
     if super::automatic_admission::has_pending_intent(transaction, owner_path, run.routine_id)
         .await?
@@ -749,13 +779,21 @@ pub async fn admit_run_in_transaction(
                 "blocking Routine run belongs to a different execution scope".into(),
             ));
         }
-        return Ok(if previous.terminal_status.is_some() {
+        return Ok(Some(if previous.terminal_status.is_some() {
             Fenced(previous)
         } else {
             Unsettled(previous)
-        });
+        }));
     }
 
+    Ok(None)
+}
+
+async fn insert_admitted_run(
+    transaction: &mut Transaction<'_, Sqlite>,
+    run: NewAdmittedRoutineRun<'_>,
+) -> Result<RoutineRunAdmitResult, RoutineStoreError> {
+    let owner_path = &run.admission.owner.owner_path;
     let definition_json = encode_json(run.definition)?;
     let accepted_at = timestamp(run.accepted_at);
     let (launch, source, technical_session_id) = match &run.admission.executor {
@@ -796,7 +834,7 @@ pub async fn admit_run_in_transaction(
     let admitted = run_by_id(transaction, run.routine_run_id)
         .await?
         .ok_or_else(|| RoutineStoreError::General("accepted Routine run missing".into()))?;
-    Ok(Admitted(admitted))
+    Ok(RoutineRunAdmitResult::Admitted(admitted))
 }
 
 pub(super) async fn blocking_run(

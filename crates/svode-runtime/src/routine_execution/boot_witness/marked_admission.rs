@@ -43,6 +43,10 @@ pub enum PreparedRoutineAdmissionError {
 /// This is an internal prepared admission result, not a new product
 /// outcome. A refusal still carries the existing core result.
 pub enum PreparedManualAdmissionResult {
+    ClearancePending {
+        record: Box<RoutineRunRecord>,
+        never_started_cleared: bool,
+    },
     Admitted(Box<AdmittedPreparedRoutineExecution<'static>>),
     Refused {
         result: Box<RoutineRunAdmitResult>,
@@ -52,6 +56,10 @@ pub enum PreparedManualAdmissionResult {
 
 /// Automatic outcomes keep the existing local claim/coordination result.
 pub enum PreparedAutomaticAdmissionResult {
+    ClearancePending {
+        record: Box<RoutineRunRecord>,
+        never_started_cleared: bool,
+    },
     Admitted(Box<AdmittedPreparedRoutineExecution<'static>>),
     Refused {
         result: AutomaticAdmitResult,
@@ -63,6 +71,7 @@ pub enum PreparedAutomaticAdmissionResult {
 /// CAS. Only the latter has an actual resolved-loss clearance receipt.
 #[derive(Debug)]
 pub enum PreparedRemoteRefusal {
+    ClearancePending(Box<RoutineRunRecord>),
     Prepare(PrepareRemoteResult),
     ResolvedLoss,
     Unresolved(RepositoryAccessReason),
@@ -273,13 +282,21 @@ impl PreparedLocalRoutineExecution {
                 let PreparedRefusal::Ordinary(result) = result else {
                     return Err(RoutineBootRecoveryError::WrongScope.into());
                 };
-                let MarkedRoutineAdmitResult::Manual(result) = *result else {
-                    return Err(RoutineBootRecoveryError::WrongScope.into());
-                };
-                Ok(PreparedManualAdmissionResult::Refused {
-                    result,
-                    never_started_cleared,
-                })
+                match *result {
+                    MarkedRoutineAdmitResult::Manual(result) => {
+                        Ok(PreparedManualAdmissionResult::Refused {
+                            result,
+                            never_started_cleared,
+                        })
+                    }
+                    MarkedRoutineAdmitResult::ClearancePending(record) => {
+                        Ok(PreparedManualAdmissionResult::ClearancePending {
+                            record,
+                            never_started_cleared,
+                        })
+                    }
+                    _ => Err(RoutineBootRecoveryError::WrongScope.into()),
+                }
             }
         }
     }
@@ -327,13 +344,21 @@ impl PreparedLocalRoutineExecution {
                 let PreparedRefusal::Ordinary(result) = result else {
                     return Err(RoutineBootRecoveryError::WrongScope.into());
                 };
-                let MarkedRoutineAdmitResult::LocalAutomatic(result) = *result else {
-                    return Err(RoutineBootRecoveryError::WrongScope.into());
-                };
-                Ok(PreparedAutomaticAdmissionResult::Refused {
-                    result,
-                    never_started_cleared,
-                })
+                match *result {
+                    MarkedRoutineAdmitResult::LocalAutomatic(result) => {
+                        Ok(PreparedAutomaticAdmissionResult::Refused {
+                            result,
+                            never_started_cleared,
+                        })
+                    }
+                    MarkedRoutineAdmitResult::ClearancePending(record) => {
+                        Ok(PreparedAutomaticAdmissionResult::ClearancePending {
+                            record,
+                            never_started_cleared,
+                        })
+                    }
+                    _ => Err(RoutineBootRecoveryError::WrongScope.into()),
+                }
             }
         }
     }
@@ -525,8 +550,9 @@ impl PreparedLocalRoutineExecution {
         {
             return Err(wrong().into());
         }
+        let intent = RoutineDiscoveryIntent::generate();
         let protection = lifecycle
-            .protect_routine_work(
+            .protect_marked_routine_work(
                 work,
                 accepted.project(),
                 accepted.work(),
@@ -534,6 +560,7 @@ impl PreparedLocalRoutineExecution {
                 &source.project_path,
                 &self.scope,
                 self.plan.id(),
+                intent.id(),
             )
             .ok_or_else(wrong)?;
 
@@ -551,7 +578,6 @@ impl PreparedLocalRoutineExecution {
         if !is_current() {
             return Err(wrong().into());
         }
-        let intent = RoutineDiscoveryIntent::generate();
         let marker = owner
             .prepare_routine_discovery_at_incarnation(
                 host,
@@ -559,7 +585,8 @@ impl PreparedLocalRoutineExecution {
                 runtime,
                 &intent,
                 &run,
-                Some(database),
+                database,
+                &protection,
             )
             .await?;
         if marker.database_incarnation() != database || !is_current() {
@@ -578,6 +605,7 @@ impl PreparedLocalRoutineExecution {
                         runtime,
                         &marker,
                         &MarkedRoutineAdmission::Manual(run.clone()),
+                        &protection,
                         is_current,
                     )
                     .await?;
@@ -588,6 +616,9 @@ impl PreparedLocalRoutineExecution {
                             MarkedRoutineAdmitResult::Manual(Box::new(refused)),
                         ))),
                     },
+                    refused @ MarkedRoutineAdmitResult::ClearancePending(_) => {
+                        Err(PreparedRefusal::Ordinary(Box::new(refused)))
+                    }
                     _ => return Err(wrong().into()),
                 };
                 (admitted, cleared, None)
@@ -603,6 +634,7 @@ impl PreparedLocalRoutineExecution {
                             request: &automatic.0,
                             expires_at: automatic.1,
                         },
+                        &protection,
                         is_current,
                     )
                     .await?;
@@ -630,6 +662,7 @@ impl PreparedLocalRoutineExecution {
                         &marker,
                         &request,
                         &repository,
+                        &protection,
                         is_current,
                     )
                     .await
@@ -640,6 +673,13 @@ impl PreparedLocalRoutineExecution {
                         other => PreparedRoutineAdmissionError::Discovery(other),
                     })?;
                 match result {
+                    MarkedRemoteResolution::ClearancePending(record) => (
+                        Err(PreparedRefusal::Remote(
+                            PreparedRemoteRefusal::ClearancePending(record),
+                        )),
+                        cleared,
+                        None,
+                    ),
                     MarkedRemoteResolution::Refused(result) => (
                         Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Prepare(
                             result,

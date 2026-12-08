@@ -380,3 +380,102 @@ pub(in crate::routines) async fn read_clearance_admission_blocker(
 
     Ok(clearance_pending.map(|record| ClearancePending(Box::new(record))))
 }
+
+/// Exact host observation borrowed from the already-held namespace/claim.
+/// The verified store supplies the database identity, never the caller.
+pub struct MarkedAdmissionClearance<'a> {
+    pub source: RoutineClearanceSource<'a>,
+    pub other: OtherRoutineClearanceEvidence<'a>,
+    /// The actual held host inventory contains a relevant but mismatched
+    /// retained generation/marker attempt. Keep ordinary refusal priority,
+    /// but never turn this observation into a new action or no-effect proof.
+    pub retained_unknown: bool,
+}
+
+impl MarkedAdmissionClearance<'_> {
+    pub(in crate::routines) fn matches_run(&self, run: &super::NewAdmittedRoutineRun<'_>) -> bool {
+        let admission = run.admission;
+        self.source.matches(
+            &admission.project_id,
+            &admission.owner,
+            run.routine_id,
+            admission.runtime,
+        ) && match &admission.executor {
+            RoutineExecutionAgent::Agent { .. } => admission
+                .boot_witness
+                .as_ref()
+                .is_some_and(|witness| witness.matches_physical(self.source.physical)),
+            RoutineExecutionAgent::Runtime => admission
+                .property_owner_boot_witness
+                .as_ref()
+                .is_some_and(|witness| witness.matches_physical(self.source.physical)),
+        }
+    }
+}
+
+/// This is evaluated in the existing action admission writer after the
+/// source recheck. Ordinary SQL precedence is handled by the existing
+/// admission reader; only the additional clearance fence reaches this seam.
+pub(in crate::routines) enum TransactionClearance<'a> {
+    Verified {
+        evidence: &'a MarkedAdmissionClearance<'a>,
+        database: DatabaseIncarnation,
+    },
+    #[cfg(test)]
+    HostFreeFixture,
+}
+
+pub(in crate::routines) enum ClearanceCheck {
+    Clear,
+    Pending(Box<RoutineRunRecord>),
+    Unknown,
+}
+
+pub(in crate::routines) enum MarkedWriteResult<T> {
+    Ordinary(T),
+    ClearancePending(Box<RoutineRunRecord>),
+}
+
+impl<T> MarkedWriteResult<T> {
+    #[cfg(test)]
+    pub(in crate::routines) fn fixture_ordinary(self) -> T {
+        match self {
+            Self::Ordinary(value) => value,
+            Self::ClearancePending(_) => panic!("host-free fixture has no retained evidence"),
+        }
+    }
+}
+
+impl TransactionClearance<'_> {
+    pub(in crate::routines) async fn read(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> Result<ClearanceCheck, RoutineStoreError> {
+        let (evidence, database) = match self {
+            Self::Verified { evidence, database } => (evidence, database),
+            #[cfg(test)]
+            Self::HostFreeFixture => return Ok(ClearanceCheck::Clear),
+        };
+        let blocker = read_clearance_admission_blocker(
+            transaction,
+            &evidence.source,
+            *database,
+            &evidence.other,
+        )
+        .await?;
+        if evidence.retained_unknown {
+            return Ok(ClearanceCheck::Unknown);
+        }
+        Ok(match blocker {
+            None | Some(RoutineClearanceBlocker::Existing(_)) => ClearanceCheck::Clear,
+            Some(RoutineClearanceBlocker::ClearancePending(record)) => {
+                ClearanceCheck::Pending(record)
+            }
+            Some(RoutineClearanceBlocker::Unknown) => ClearanceCheck::Unknown,
+        })
+    }
+}
+
+pub(in crate::routines) fn unknown_clearance() -> RoutineStoreError {
+    RoutineStoreError::General("Cannot verify retained Routine clearance evidence".into())
+}

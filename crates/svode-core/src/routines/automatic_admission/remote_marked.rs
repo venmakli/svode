@@ -25,44 +25,62 @@ pub(in crate::routines) async fn prepare_marked_remote(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     attempt: &RoutineClaimAttempt,
+    clearance: operational::clearance_pending::TransactionClearance<'_>,
     recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<(PrepareRemoteResult, bool), RoutineStoreError> {
+) -> Result<
+    (
+        operational::clearance_pending::MarkedWriteResult<PrepareRemoteResult>,
+        bool,
+    ),
+    RoutineStoreError,
+> {
+    use operational::clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
     validate_prepared_remote(request, attempt)?;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
-    let result = prepare_remote_on(&mut transaction, request, attempt).await?;
-    let nonadmission = match result {
-        PrepareRemoteResult::Consumed => Some(AutomaticAdmitResult::Consumed),
-        PrepareRemoteResult::Blocked => Some(AutomaticAdmitResult::Blocked),
-        PrepareRemoteResult::Stale => Some(AutomaticAdmitResult::Stale),
+    let refusal = read_automatic_refusal(&mut transaction, request).await?;
+    let barrier = clearance.read(&mut transaction).await?;
+    let known = !matches!(barrier, ClearanceCheck::Unknown);
+    let result = match (refusal, barrier) {
+        (Some(refusal), _) => MarkedWriteResult::Ordinary(refusal.remote()),
+        (None, ClearanceCheck::Clear) => MarkedWriteResult::Ordinary(
+            prepare_remote_effect(&mut transaction, request, attempt).await?,
+        ),
+        (None, ClearanceCheck::Pending(record)) => MarkedWriteResult::ClearancePending(record),
+        (None, ClearanceCheck::Unknown) => return Err(unknown_clearance()),
+    };
+    let nonadmission = match &result {
+        MarkedWriteResult::Ordinary(PrepareRemoteResult::Consumed) => {
+            Some(AutomaticAdmitResult::Consumed)
+        }
+        MarkedWriteResult::Ordinary(PrepareRemoteResult::Blocked) => {
+            Some(AutomaticAdmitResult::Blocked)
+        }
+        MarkedWriteResult::Ordinary(PrepareRemoteResult::Stale) => {
+            Some(AutomaticAdmitResult::Stale)
+        }
         _ => None,
     };
-    let no_effect = if let Some(nonadmission) = nonadmission {
-        operational::marked_candidate_absent(
-            &mut transaction,
-            request.owner_path(),
-            request.routine_id(),
-            &request.routine_run_id,
-            Some(
-                request
-                    .launch_id
-                    .as_deref()
-                    .unwrap_or(&request.routine_run_id),
-            ),
-        )
-        .await?
+    let no_effect = if !known {
+        false
+    } else if let Some(nonadmission) = nonadmission {
+        marked_attempt_absent(&mut transaction, request).await?
             && marked_nonadmission_is_known(&mut transaction, request, &nonadmission, true).await?
+    } else if matches!(&result, MarkedWriteResult::ClearancePending(_)) {
+        marked_attempt_absent(&mut transaction, request).await?
     } else {
         false
     };
-    if matches!(result, PrepareRemoteResult::Prepared)
-        && !journal_by_key(&mut transaction, request.run_key())
-            .await?
-            .is_some_and(|row| {
-                row.phase == "prepared"
-                    && row.attempt.as_ref() == Some(attempt)
-                    && row.intent.as_ref() == Some(request)
-            })
+    if matches!(
+        &result,
+        MarkedWriteResult::Ordinary(PrepareRemoteResult::Prepared)
+    ) && !journal_by_key(&mut transaction, request.run_key())
+        .await?
+        .is_some_and(|row| {
+            row.phase == "prepared"
+                && row.attempt.as_ref() == Some(attempt)
+                && row.intent.as_ref() == Some(request)
+        })
     {
         return Err(invalid("exact remote prepared intent not confirmed"));
     }

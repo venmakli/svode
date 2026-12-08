@@ -2320,54 +2320,67 @@ struct ReleasedMarkedScopeFixture {
     claim: ProjectLeaseWitness,
 }
 
-impl ReleasedMarkedScopeFixture {
-    async fn new(released: bool) -> Self {
-        use svode_core::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+async fn seed_released_marked_fixture(
+    x: &AdmissionFixture,
+    scope: &RoutineBootScope,
+    released: bool,
+) -> (
+    Box<AdmittedPreparedRoutineExecution<'static>>,
+    RoutineRunRecord,
+    Uuid,
+) {
+    use svode_core::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
 
-        let x = AdmissionFixture::new().await;
-        let scope = x.scope("released-marked");
-        let work = x.work(&scope);
-        let PreparedManualAdmissionResult::Admitted(admitted) =
-            x.admit(&scope, &work, None, "fixture").await.unwrap()
-        else {
-            panic!("fixture admission")
-        };
-        let scope_id = admitted
-            .record()
-            .admission
-            .as_ref()
-            .unwrap()
-            .execution_scope_id
-            .unwrap();
-        // Persisted fixture scope data only, never a process witness.
-        #[cfg(target_os = "macos")]
-        let kind = ExecutionScopeKind::UnixBootOnly;
-        #[cfg(target_os = "linux")]
-        let kind: ExecutionScopeKind = {
-            let unit = format!("svode-execution-{}.scope", scope_id.simple());
-            serde_json::from_value(serde_json::json!({
-                "kind": "linux_systemd",
-                "unit": unit,
-                "invocation": Uuid::new_v4().simple().to_string(),
-                "controlGroup": format!("/user.scope/{unit}"),
-            }))
-            .unwrap()
-        };
-        let observation = ExecutionScopeObservation { id: scope_id, kind };
-        assert!(observation.valid());
-        let time = (accepted_at() + chrono::Duration::seconds(2))
-            .to_rfc3339_opts(SecondsFormat::Secs, true);
-        sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id=?")
+    let work = x.work(scope);
+    let PreparedManualAdmissionResult::Admitted(admitted) =
+        x.admit(scope, &work, None, "fixture").await.unwrap()
+    else {
+        panic!("fixture admission")
+    };
+    let scope_id = admitted
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    // Persisted fixture scope data only, never a process witness.
+    #[cfg(target_os = "macos")]
+    let kind = ExecutionScopeKind::UnixBootOnly;
+    #[cfg(target_os = "linux")]
+    let kind: ExecutionScopeKind = {
+        let unit = format!("svode-execution-{}.scope", scope_id.simple());
+        serde_json::from_value(serde_json::json!({
+            "kind": "linux_systemd",
+            "unit": unit,
+            "invocation": Uuid::new_v4().simple().to_string(),
+            "controlGroup": format!("/user.scope/{unit}"),
+        }))
+        .unwrap()
+    };
+    let observation = ExecutionScopeObservation { id: scope_id, kind };
+    assert!(observation.valid());
+    let time =
+        (accepted_at() + chrono::Duration::seconds(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    sqlx::query("UPDATE routine_runs SET execution_scope_json=?,terminal_status='done',terminal_reason='original receipt',terminal_observed_at=?,updated_at=?,session_status=NULL,scope_cessation_at=? WHERE routine_run_id=?")
             .bind(serde_json::to_string(&observation).unwrap())
             .bind(&time).bind(&time).bind(released.then_some(&time))
             .bind(&scope.routine_run_id).execute(&x.pool).await.unwrap();
-        let row = read_run_by_id(&x.pool, &scope.routine_run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.scope_cessation_at.is_some(), released);
+    let row = read_run_by_id(&x.pool, &scope.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.scope_cessation_at.is_some(), released);
+    drop(work);
+    (admitted, row, scope_id)
+}
+
+impl ReleasedMarkedScopeFixture {
+    async fn new(released: bool) -> Self {
+        let x = AdmissionFixture::new().await;
+        let scope = x.scope("released-marked");
+        let (admitted, row, scope_id) = seed_released_marked_fixture(&x, &scope, released).await;
         let claim = x.lease.observe_generation();
-        drop(work); // dropping the consumer does not release retained Work
         Self {
             x,
             scope,
@@ -2676,5 +2689,394 @@ async fn live_marked_scope_post_verified_failed_final_handoff_cannot_reconstruct
             .is_err()
     );
     assert_eq!(f.read_row().await, f.row);
+    f.assert_retained().await;
+}
+
+#[tokio::test]
+async fn clearance_pending_native_manual_exact_marker_and_work_only_refusal() {
+    for work_only in [false, true] {
+        let f = ReleasedMarkedScopeFixture::new(true).await;
+        if work_only {
+            // The actual post-verified owner clears the marker, but the
+            // interrupted final handoff must retain the original Work.
+            assert!(
+                f.finish(f.marker(), &f.row, || {
+                    Err(crate::local::RoutineDiscoveryError::Unverified)
+                })
+                .await
+                .is_err()
+            );
+            assert!(!f.marker_path().exists());
+        }
+        let before = f.x.marker_ids();
+        let own = f.x.scope("next-manual");
+        let work = f.x.work(&own);
+        let PreparedManualAdmissionResult::ClearancePending {
+            record,
+            never_started_cleared: true,
+        } =
+            f.x.admit(&own, &work, None, "new-definition")
+                .await
+                .unwrap()
+        else {
+            panic!("exact old released-but-protected row must refuse new admission");
+        };
+        assert_eq!(*record, f.row);
+        assert_eq!(f.x.marker_ids(), before);
+        assert_eq!(f.read_row().await, f.row);
+        assert!(
+            read_run_by_id(&f.x.pool, &own.routine_run_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(work);
+        f.assert_retained().await;
+
+        let mut unrelated = f.x.scope("unrelated");
+        unrelated.routine_id = "other".into();
+        let work = f.x.work(&unrelated);
+        assert!(matches!(
+            f.x.admit(&unrelated, &work, None, "fp").await.unwrap(),
+            PreparedManualAdmissionResult::Admitted(_)
+        ));
+        drop(work);
+        if !work_only {
+            assert_eq!(
+                f.finish(f.marker(), &f.row, || Ok(())).await.unwrap(),
+                RoutineRunChangeResult::Settled
+            );
+            let work = f.x.work(&own);
+            assert!(matches!(
+                f.x.admit(&own, &work, None, "fp").await.unwrap(),
+                PreparedManualAdmissionResult::Admitted(_)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn clearance_pending_native_local_automatic_never_claims_or_advances() {
+    let f = ReleasedMarkedScopeFixture::new(true).await;
+    f.x.seed_automatic(false).await;
+    let scope = f.x.automatic_scope("next-local", false);
+    let work = f.x.work(&scope);
+    let PreparedAutomaticAdmissionResult::ClearancePending {
+        record,
+        never_started_cleared: true,
+    } =
+        f.x.automatic_admit(&scope, &work, "repo", false)
+            .await
+            .unwrap()
+    else {
+        panic!("local clearance-pending refusal");
+    };
+    assert_eq!(*record, f.row);
+    assert_eq!(f.x.marker_ids(), vec!["released-marked"]);
+    assert_eq!(
+        schedule_state(&f.x.pool, ".", "routine").await.unwrap(),
+        Some(automatic_schedule_state(AUTO_BEFORE, AUTO_DUE))
+    );
+    for table in ["routine_automatic_leases", "routine_automatic_admissions"] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&f.x.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert!(
+        read_run_by_id(&f.x.pool, "next-local")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(work);
+    f.assert_retained().await;
+}
+
+#[tokio::test]
+async fn clearance_pending_native_remote_never_prepares_or_submits() {
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    let old = x.scope("released-remote");
+    let (admitted, row, _) = seed_released_marked_fixture(x, &old, true).await;
+    let scope = x.automatic_scope("next-remote", false);
+    let work = x.work(&scope);
+    let PreparedRemoteAdmissionResult::Refused {
+        result: PreparedRemoteRefusal::ClearancePending(record),
+        never_started_cleared: true,
+    } = remote.admit(true, &scope, &work).await.unwrap()
+    else {
+        panic!("remote clearance-pending refusal");
+    };
+    assert_eq!(*record, row);
+    assert!(remote.claims().await.is_empty());
+    assert_eq!(x.marker_ids(), vec!["released-remote"]);
+    assert!(
+        read_run_by_id(&x.pool, "next-remote")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_admissions")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        schedule_state(&x.pool, ".", "routine").await.unwrap(),
+        Some(automatic_schedule_state(AUTO_BEFORE, AUTO_DUE))
+    );
+    drop((work, admitted));
+    assert_eq!(x.lifecycle.status().work.len(), 1);
+}
+
+fn bind_contender(x: &AdmissionFixture, scope: &RoutineBootScope) -> RoutineRunAdmission {
+    let mut admission = x.admission(scope);
+    x.prepared(scope.clone())
+        .bind_initial_admission(&mut admission)
+        .unwrap();
+    admission
+}
+
+fn contender_run<'a>(
+    x: &'a AdmissionFixture,
+    scope: &'a RoutineBootScope,
+    admission: &'a RoutineRunAdmission,
+) -> NewAdmittedRoutineRun<'a> {
+    NewAdmittedRoutineRun {
+        routine_run_id: &scope.routine_run_id,
+        routine_id: &scope.routine_id,
+        definition_fingerprint: "fp",
+        definition: &x.definition,
+        admission,
+        operation_key: None,
+        launch_id: Some(&scope.launch_id),
+        accepted_at: accepted_at(),
+    }
+}
+
+#[tokio::test]
+async fn clearance_pending_native_pre_marker_and_pre_row_are_not_a_blanket_latch() {
+    use crate::local::RoutineDiscoveryIntent;
+    for persist in [false, true] {
+        let x = AdmissionFixture::new().await;
+        let old = x.scope("other-contender");
+        let work = x.work(&old);
+        let intent = RoutineDiscoveryIntent::generate();
+        let admission = bind_contender(&x, &old);
+        let witness = x
+            .host
+            .observe_accepted_agent_work(&x.lifecycle, &x.owner, &work, &x.lease)
+            .unwrap();
+        let (source, _) = resolve_physical_source(&x.host, &x.owner, &x.lease, &old).unwrap();
+        let protection = x
+            .lifecycle
+            .protect_marked_routine_work(
+                &work,
+                witness.project(),
+                witness.work(),
+                &x.lease,
+                &source.project_path,
+                &old,
+                admission.execution_scope_id.unwrap(),
+                intent.id(),
+            )
+            .unwrap();
+        let database = x
+            .runtime
+            .routines()
+            .observe_verified_incarnation(&source.index_key, &source.space_path)
+            .await
+            .unwrap();
+        if persist {
+            x.owner
+                .prepare_routine_discovery_at_incarnation(
+                    &x.host,
+                    &x.lease,
+                    &x.runtime,
+                    &intent,
+                    &contender_run(&x, &old, &admission),
+                    database,
+                    &protection,
+                )
+                .await
+                .unwrap();
+        }
+        let next = x.scope("next");
+        let next_work = x.work(&next);
+        assert!(matches!(
+            x.admit(&next, &next_work, None, "fp").await.unwrap(),
+            PreparedManualAdmissionResult::Admitted(_)
+        ));
+        assert!(
+            read_run_by_id(&x.pool, "other-contender")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(x.marker_ids().len(), if persist { 2 } else { 1 });
+        assert_eq!(x.lifecycle.status().work.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn clearance_pending_native_interrupted_marker_attempt_without_own_row_is_unknown() {
+    use crate::local::RoutineDiscoveryIntent;
+    let x = AdmissionFixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    // Force the actual marker writer's exact binding refusal: a legitimate
+    // unrelated pre-row marker already owns this fixture intent ID.
+    let mut unrelated = x.scope("unrelated-marker");
+    unrelated.routine_id = "other".into();
+    let metadata = bind_contender(&x, &unrelated);
+    x.owner
+        .prepare_routine_discovery(
+            &x.host,
+            &x.lease,
+            &x.runtime,
+            &intent,
+            &contender_run(&x, &unrelated, &metadata),
+        )
+        .await
+        .unwrap();
+    let old = x.scope("interrupted");
+    let work = x.work(&old);
+    let metadata = bind_contender(&x, &old);
+    let witness = x
+        .host
+        .observe_accepted_agent_work(&x.lifecycle, &x.owner, &work, &x.lease)
+        .unwrap();
+    let (source, _) = resolve_physical_source(&x.host, &x.owner, &x.lease, &old).unwrap();
+    let protection = x
+        .lifecycle
+        .protect_marked_routine_work(
+            &work,
+            witness.project(),
+            witness.work(),
+            &x.lease,
+            &source.project_path,
+            &old,
+            metadata.execution_scope_id.unwrap(),
+            intent.id(),
+        )
+        .unwrap();
+    let db = x
+        .runtime
+        .routines()
+        .observe_verified_incarnation(&source.index_key, &source.space_path)
+        .await
+        .unwrap();
+    assert!(
+        x.owner
+            .prepare_routine_discovery_at_incarnation(
+                &x.host,
+                &x.lease,
+                &x.runtime,
+                &intent,
+                &contender_run(&x, &old, &metadata),
+                db,
+                &protection,
+            )
+            .await
+            .is_err()
+    );
+    // Preserve the ordinary stale result, but unknown retained
+    // evidence never yields a positive no-effect/marker release.
+    let stale = x.automatic_scope("stale-unknown", false);
+    let stale_work = x.work(&stale);
+    assert!(matches!(
+        x.automatic_admit(&stale, &stale_work, "repo", false)
+            .await
+            .unwrap(),
+        PreparedAutomaticAdmissionResult::Refused {
+            result: AutomaticAdmitResult::Stale,
+            never_started_cleared: false,
+        }
+    ));
+    let next = x.scope("new-candidate");
+    let next_work = x.work(&next);
+    assert!(x.admit(&next, &next_work, None, "fp").await.is_err());
+    assert!(
+        read_run_by_id(&x.pool, "interrupted")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_run_by_id(&x.pool, "new-candidate")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let markers = x.marker_ids();
+    assert_eq!(markers.len(), 3);
+    assert!(markers.contains(&"unrelated-marker".to_owned()));
+    assert!(markers.contains(&"new-candidate".to_owned()));
+    assert!(markers.contains(&"stale-unknown".to_owned()));
+    drop((work, next_work, stale_work));
+    assert_eq!(x.lifecycle.status().work.len(), 3);
+}
+
+#[tokio::test]
+async fn clearance_pending_native_exact_legacy_consumed_precedes_fence_without_new_coordination() {
+    let f = ReleasedMarkedScopeFixture::new(true).await;
+    f.x.seed_automatic(false).await;
+    let scope = f.x.automatic_scope("legacy-consumed", false);
+    let definition = f.x.automatic_definition(false);
+    let admission = f.x.automatic_metadata(&scope, false);
+    let request = AutomaticAdmission::new(
+        "repo",
+        AdmissionFixture::automatic_coordination(false),
+        NewAdmittedRoutineRun {
+            routine_run_id: &scope.routine_run_id,
+            routine_id: &scope.routine_id,
+            definition_fingerprint: "fp",
+            definition: &definition,
+            admission: &admission,
+            operation_key: None,
+            launch_id: Some(&scope.launch_id),
+            accepted_at: accepted_at(),
+        },
+    )
+    .unwrap();
+    assert!(
+        svode_core::routines::operational::claim_local_run(
+            &f.x.pool,
+            request.run_key(),
+            request.routine_id(),
+            AUTO_CLAIM,
+            AUTO_NEXT,
+        )
+        .await
+        .unwrap()
+    );
+    let work = f.x.work(&scope);
+    assert!(matches!(
+        f.x.automatic_admit(&scope, &work, "repo", false)
+            .await
+            .unwrap(),
+        PreparedAutomaticAdmissionResult::Refused {
+            result: AutomaticAdmitResult::Consumed,
+            never_started_cleared: true
+        }
+    ));
+    assert_eq!(
+        schedule_state(&f.x.pool, ".", "routine").await.unwrap(),
+        Some(automatic_schedule_state(AUTO_BEFORE, AUTO_DUE)),
+        "do not run mutating legacy-consumed coordination branch while clearance is pending"
+    );
+    assert_eq!(f.x.marker_ids(), vec!["released-marked"]);
+    assert!(
+        read_run_by_id(&f.x.pool, "legacy-consumed")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(work);
     f.assert_retained().await;
 }
