@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -424,6 +424,23 @@ impl FirstPromptSelection {
     }
 }
 
+/// The actual canonical writer selected by an explicit fresh exclusive
+/// load/resume. This selection retains neither the connection nor its
+/// writer, and cannot be obtained from a key or catalogue observation.
+pub struct ExclusiveContinuedSelection {
+    writer: SessionWriterWitness,
+}
+
+impl ExclusiveContinuedSelection {
+    pub fn session(&self) -> &SessionKey {
+        self.writer.session()
+    }
+
+    pub fn workdir(&self) -> &Path {
+        self.writer.workdir()
+    }
+}
+
 /// A weak observation produced only by the actual canonical prompt owner
 /// at fresh turn admission. The projection, not a catalogue row or the
 /// session's last turn ID, determines whether it remains current. It does
@@ -569,9 +586,30 @@ struct ScopedPromptRequest<'a> {
     accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanonicalPromptMode {
+    First,
+    SharedContinuation,
+    ExclusiveContinuation,
+}
+
+impl CanonicalPromptMode {
+    fn first(self) -> bool {
+        self == Self::First
+    }
+
+    fn exclusive_kind(self) -> Option<ExclusiveSessionKind> {
+        match self {
+            Self::First => Some(ExclusiveSessionKind::First),
+            Self::SharedContinuation => None,
+            Self::ExclusiveContinuation => Some(ExclusiveSessionKind::Continued),
+        }
+    }
+}
+
 struct CanonicalPromptRequest<'a> {
     writer: &'a SessionWriterWitness,
-    first: bool,
+    mode: CanonicalPromptMode,
     current: Box<dyn Fn() -> bool + 'a>,
     verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + 'a>>,
     accepted: Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>,
@@ -683,6 +721,47 @@ struct Inner {
 
 type Slot = Arc<tokio::sync::Mutex<Option<ConnectionId>>>;
 
+#[derive(Clone, Copy)]
+enum ExclusiveSessionKind {
+    First,
+    Continued,
+}
+
+const EXCLUSIVE_FRESH: u8 = 0;
+const EXCLUSIVE_FIRST_SELECTED: u8 = 1;
+const EXCLUSIVE_FIRST_SPENT: u8 = 2;
+const EXCLUSIVE_CONTINUED_SELECTED: u8 = 3;
+const EXCLUSIVE_CONTINUED_SPENT: u8 = 4;
+const EXCLUSIVE_CONTINUED_RETIRING: u8 = 5;
+const EXCLUSIVE_CONTINUED_RETIRED: u8 = 6;
+
+impl ExclusiveSessionKind {
+    fn selected(self) -> u8 {
+        match self {
+            Self::First => EXCLUSIVE_FIRST_SELECTED,
+            Self::Continued => EXCLUSIVE_CONTINUED_SELECTED,
+        }
+    }
+
+    fn spent(self) -> u8 {
+        match self {
+            Self::First => EXCLUSIVE_FIRST_SPENT,
+            Self::Continued => EXCLUSIVE_CONTINUED_SPENT,
+        }
+    }
+}
+
+/// One explicit cleanup owns provider close. Dropping an unfinished
+/// cleanup leaves the exact acquisition retired, never promptable again;
+/// its same original selection may finish cleanup if the writer survives.
+struct ContinuedRetirement<'a>(&'a AtomicU8);
+
+impl Drop for ContinuedRetirement<'_> {
+    fn drop(&mut self) {
+        self.0.store(EXCLUSIVE_CONTINUED_RETIRED, Ordering::Release);
+    }
+}
+
 struct Connection {
     runtime: Weak<Inner>,
     agent: String,
@@ -693,13 +772,13 @@ struct Connection {
     writer_refusal: Option<String>,
     session_per_connection: bool,
     draft_session: DraftSession,
-    /// A single-session or exclusive connection that has reserved its
-    /// session, including a refused creation.
+    /// A reusable single-session connection that has reserved its session,
+    /// including a refused creation.
     taken: AtomicBool,
-    /// Some only for an explicit native one-work acquisition. The existing
-    /// taken flag reserves its one session; this latch spends its one first
-    /// prompt attempt, including a refusal before provider dispatch.
-    exclusive_first_attempted: Option<AtomicBool>,
+    /// The explicit one-work connection's one reservation and attempt,
+    /// whether a selected new/draft session or an actual canonical
+    /// load/resume. Neither a refusal nor a terminal turn resets it.
+    exclusive: Option<AtomicU8>,
     rpc: Arc<RpcClient>,
     state: Mutex<ConnectionState>,
     info: Mutex<Option<AgentInfo>>,
@@ -791,7 +870,7 @@ impl AgentRuntime {
     }
 
     /// Prepare a fresh native connection for one selected session and
-    /// one first prompt attempt. It is never a catalogue or pooled
+    /// one first or continued prompt attempt. It is never a catalogue or pooled
     /// connection, even before the session starts. The same normal
     /// lease, session and turn owners govern its lifetime.
     pub async fn acquire_exclusive(
@@ -949,7 +1028,7 @@ impl AgentRuntime {
             session_per_connection: launch.session_per_connection || launch.keeps_loaded_sessions,
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
-            exclusive_first_attempted: exclusive.then(|| AtomicBool::new(false)),
+            exclusive: exclusive.then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
             rpc,
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
@@ -1077,8 +1156,12 @@ impl AgentRuntime {
         &self,
         id: ConnectionId,
         connection: &Connection,
+        exclusive_kind: ExclusiveSessionKind,
     ) -> Result<(), AgentRuntimeError> {
-        if !connection.session_per_connection && !connection.is_exclusive() {
+        if connection.is_exclusive() {
+            return connection.reserve_exclusive(exclusive_kind);
+        }
+        if !connection.session_per_connection {
             return Ok(());
         }
         if connection.taken.swap(true, Ordering::Relaxed) {
@@ -1890,7 +1973,8 @@ impl AgentRuntime {
         if connection.info.lock().unwrap().is_none() {
             self.initialize(&connection).await?;
         }
-        self.take_for_session(id, &connection).await?;
+        self.take_for_session(id, &connection, ExclusiveSessionKind::First)
+            .await?;
         let response = connection
             .call(
                 acp::SESSION_NEW,
@@ -2099,11 +2183,10 @@ impl AgentRuntime {
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            if session
-                .connection
-                .exclusive_first_attempted
-                .as_ref()
-                .is_some_and(|attempted| attempted.load(Ordering::Acquire))
+            if session.connection.is_exclusive()
+                && !session
+                    .connection
+                    .is_exclusive_selected(ExclusiveSessionKind::First)
             {
                 return Err(AgentRuntimeError::ConnectionTaken);
             }
@@ -2147,12 +2230,7 @@ impl AgentRuntime {
             .writer
             .connection
             .upgrade()
-            .is_some_and(|connection| {
-                connection
-                    .exclusive_first_attempted
-                    .as_ref()
-                    .is_some_and(|attempted| !attempted.load(Ordering::Acquire))
-            })
+            .is_some_and(|connection| connection.is_exclusive_selected(ExclusiveSessionKind::First))
             && self.selected_draft_closed(selected)
     }
 
@@ -2494,6 +2572,69 @@ impl AgentRuntime {
         let connection = self.connection(id)?;
         connection.require_open()?;
         connection.require_reusable()?;
+        self.open_session_entry(id, &connection, key, directory, liveness, unknown, settings)
+            .await
+            .map(|_| ())
+    }
+
+    /// Select an already released/unowned canonical session on the actual
+    /// fresh exclusive lease. The existing writer claim, load/resume,
+    /// replay and settings owners are used, never session/new or a late
+    /// transfer of an existing writer. A refused selection spends the
+    /// dedicated acquisition, even when no provider request was sent.
+    pub async fn open_exclusive_session<'a>(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        directory: impl Into<ExistingSessionDirectory<'a>>,
+        liveness: ExternalLiveness,
+        unknown: UnknownLiveness,
+        settings: &[SettingValue],
+    ) -> Result<ExclusiveContinuedSelection, AgentRuntimeError> {
+        let (id, connection) = self.session_acquisition(&SessionAcquisition::Selected(lease))?;
+        connection.reserve_exclusive(ExclusiveSessionKind::Continued)?;
+        let session = self
+            .open_session_entry(
+                id,
+                &connection,
+                key,
+                directory.into(),
+                liveness,
+                unknown,
+                settings,
+            )
+            .await?;
+        let selected = self.with_session_writer(id, key, |current, connection, claim| {
+            if !Arc::ptr_eq(current, &session)
+                || !connection.is_exclusive_selected(ExclusiveSessionKind::Continued)
+            {
+                return None;
+            }
+            let writer = self.session_writer_witness(id, key, current, connection, claim)?;
+            connection
+                .rpc
+                .while_open(|| ExclusiveContinuedSelection { writer })
+        });
+        if let Some(selected) = selected {
+            Ok(selected)
+        } else {
+            // Only this actual dedicated session was opened. No selected
+            // prompt could start without its exact returned handoff.
+            self.close_session(&session).await;
+            Err(AgentRuntimeError::WriterRequired)
+        }
+    }
+
+    async fn open_session_entry(
+        &self,
+        id: ConnectionId,
+        connection: &Arc<Connection>,
+        key: &SessionKey,
+        directory: ExistingSessionDirectory<'_>,
+        liveness: ExternalLiveness,
+        unknown: UnknownLiveness,
+        settings: &[SettingValue],
+    ) -> Result<Arc<Session>, AgentRuntimeError> {
         if *key
             != SessionKey::from_acp(
                 &connection.agent,
@@ -2503,18 +2644,26 @@ impl AgentRuntime {
         {
             return Err(AgentRuntimeError::SessionNotFound);
         }
-        if let Ok(open) = self.session(key)
-            && Arc::ptr_eq(&open.connection, &connection)
-            && open.writer.lock().unwrap().is_some()
-        {
-            open.opened.store(self.next_open(), Ordering::Relaxed);
-            for value in settings {
-                self.apply_setting(&open, value).await?;
+        if let Ok(open) = self.session(key) {
+            if connection.is_exclusive() {
+                // Never attach over an actual active projection, even
+                // if its writer is concurrently retiring. The registry's
+                // claim below still decides ownership when it is idle.
+                if open.projection.lock().unwrap().turn_active() {
+                    return Err(AgentRuntimeError::TurnActive);
+                }
+            } else if Arc::ptr_eq(&open.connection, connection)
+                && open.writer.lock().unwrap().is_some()
+            {
+                open.opened.store(self.next_open(), Ordering::Relaxed);
+                for value in settings {
+                    self.apply_setting(&open, value).await?;
+                }
+                return Ok(open);
             }
-            return Ok(());
         }
         if connection.info.lock().unwrap().is_none() {
-            self.initialize(&connection).await?;
+            self.initialize(connection).await?;
         }
         let capabilities = connection
             .info
@@ -2546,16 +2695,20 @@ impl AgentRuntime {
         } else {
             return Err(AgentRuntimeError::OpenUnsupported);
         };
-        // A refused claim leaves the connection to the next session.
+        // A refused claim leaves an ordinary connection to the next
+        // session. The exclusive acquisition already spent its selection.
         let claim = self
             .inner
             .writers
             .claim(key, Writer::Acp, liveness, unknown)
             .map_err(|refusal| AgentRuntimeError::WriterRefused { refusal })?;
-        self.take_for_session(id, &connection).await?;
+        if !connection.is_exclusive() {
+            self.take_for_session(id, connection, ExclusiveSessionKind::Continued)
+                .await?;
+        }
         let acp_id = key.session_id.clone();
         let session = self.session_entry(
-            &connection,
+            connection,
             &acp_id,
             key.clone(),
             directory.checked,
@@ -2589,8 +2742,8 @@ impl AgentRuntime {
                         return Err(error);
                     }
                 }
-                self.inner.register(key.clone(), session);
-                Ok(())
+                self.inner.register(key.clone(), session.clone());
+                Ok(session)
             }
             Err(error) => {
                 connection.forget(&acp_id, &session);
@@ -2657,7 +2810,8 @@ impl AgentRuntime {
         if !loads {
             return Err(AgentRuntimeError::ReadOnlyUnsupported);
         }
-        self.take_for_session(id, &connection).await?;
+        self.take_for_session(id, &connection, ExclusiveSessionKind::Continued)
+            .await?;
         let acp_id = key.session_id.clone();
         let session = self.session_entry(
             &connection,
@@ -2774,11 +2928,64 @@ impl AgentRuntime {
         if session.writer.lock().unwrap().is_none() {
             return Ok(());
         }
+        if session.connection.is_exclusive_continued() {
+            // Newly selected continued acquisitions have an exact
+            // generation retirement boundary, never key-only cleanup.
+            return Err(AgentRuntimeError::ConnectionTaken);
+        }
         if session.projection.lock().unwrap().turn_active() {
             return Err(AgentRuntimeError::TurnActive);
         }
         self.close_session(&session).await;
         self.delete_unprompted(&session).await;
+        self.inner.catalog.changed(&session.connection.agent);
+        Ok(())
+    }
+
+    /// Release only the actual selected reopened writer, while idle.
+    /// Retire its admission under the same projection lock before awaiting
+    /// provider close, so cleanup and a competing selected prompt cannot
+    /// both win. No arbitrary canonical key can retire this new selection.
+    pub async fn release_exclusive_continued(
+        &self,
+        selected: &ExclusiveContinuedSelection,
+    ) -> Result<(), AgentRuntimeError> {
+        let writer = &selected.writer;
+        if !writer.runtime.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return Err(AgentRuntimeError::WriterRequired);
+        }
+        let Some(session) = writer.session.upgrade() else {
+            return Ok(());
+        };
+        let retirement = {
+            let projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            let claim = session.writer.lock().unwrap();
+            if !claim.as_ref().is_some_and(|claim| {
+                self.matches_session_writer(writer, &session, &session.connection, claim)
+            }) {
+                return Ok(());
+            }
+            session.connection.begin_continued_retirement()?
+        };
+        // Never address a replacement on another route. As for an exact
+        // selected draft, an unknown old route retires only its local claim.
+        let exact_route = self.session(&writer.key).ok().is_some_and(|current| {
+            Arc::ptr_eq(&current, &session)
+                && session
+                    .connection
+                    .session(&session.acp_id)
+                    .is_some_and(|routed| Arc::ptr_eq(&routed, &session))
+        });
+        if exact_route {
+            self.close_session(&session).await;
+        } else {
+            session.end();
+            session.connection.forget(&session.acp_id, &session);
+        }
+        drop(retirement);
         self.inner.catalog.changed(&session.connection.agent);
         Ok(())
     }
@@ -2943,6 +3150,54 @@ impl AgentRuntime {
         current: impl Fn() -> bool,
         accepted: impl FnOnce(SessionTurnWitness),
     ) -> Result<String, AgentRuntimeError> {
+        self.prompt_continuation_observed(
+            writer,
+            CanonicalPromptMode::SharedContinuation,
+            parts,
+            mark,
+            hold,
+            admission,
+            current,
+            accepted,
+        )
+    }
+
+    /// One actual continued turn from the selected canonical writer of
+    /// this exclusive load/resume, using the same prompt task/observer.
+    /// Even a refused exact attempt spends this selection.
+    pub fn prompt_exclusive_continued_observed(
+        &self,
+        selected: &ExclusiveContinuedSelection,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        current: impl Fn() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_continuation_observed(
+            &selected.writer,
+            CanonicalPromptMode::ExclusiveContinuation,
+            parts,
+            mark,
+            hold,
+            admission,
+            current,
+            accepted,
+        )
+    }
+
+    fn prompt_continuation_observed(
+        &self,
+        writer: &SessionWriterWitness,
+        mode: CanonicalPromptMode,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        current: impl Fn() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<String, AgentRuntimeError> {
         self.prompt_inner(
             &writer.key,
             parts,
@@ -2954,7 +3209,7 @@ impl AgentRuntime {
             None,
             Some(CanonicalPromptRequest {
                 writer,
-                first: false,
+                mode,
                 current: Box::new(current),
                 verify_selected: None,
                 accepted: Box::new(|witness| {
@@ -2997,7 +3252,7 @@ impl AgentRuntime {
             None,
             Some(CanonicalPromptRequest {
                 writer: &selected.writer,
-                first: true,
+                mode: CanonicalPromptMode::First,
                 current: Box::new(current),
                 verify_selected: Some(Box::new(verify_selected)),
                 accepted: Box::new(|witness| {
@@ -3061,25 +3316,33 @@ impl AgentRuntime {
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
-        if let Some(attempted) = &session.connection.exclusive_first_attempted {
-            // Spend only the exact selected first handoff. A neutral,
-            // scoped, continuation, foreign or guessed-key call cannot
-            // consume it or get as far as custody/provider admission.
-            let Some(request) = canonical.as_ref().filter(|request| request.first) else {
+        if session.connection.is_exclusive() {
+            // Spend only the exact selected first or reopened handoff.
+            // Neutral, shared canonical, scoped, foreign or guessed-key
+            // calls cannot consume it or reach custody/provider admission.
+            let Some((request, kind)) = canonical
+                .as_ref()
+                .and_then(|request| request.mode.exclusive_kind().map(|kind| (request, kind)))
+            else {
                 return Err(AgentRuntimeError::WriterRequired);
             };
             let projection = session.projection.lock().unwrap();
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            self.with_current_prompt_writer(request.writer, &session, true, None, || {
-                if attempted.swap(true, Ordering::AcqRel) {
-                    Err(AgentRuntimeError::ConnectionTaken)
-                } else {
-                    Ok(())
-                }
-            })
+            self.with_current_prompt_writer(
+                request.writer,
+                &session,
+                request.mode.first(),
+                None,
+                || session.connection.spend_exclusive(kind),
+            )
             .ok_or(AgentRuntimeError::WriterRequired)??;
+        } else if canonical
+            .as_ref()
+            .is_some_and(|request| request.mode == CanonicalPromptMode::ExclusiveContinuation)
+        {
+            return Err(AgentRuntimeError::WriterRequired);
         }
         if session.writer.lock().unwrap().is_none() {
             return Err(AgentRuntimeError::WriterRequired);
@@ -3156,7 +3419,12 @@ impl AgentRuntime {
             } else if let Some(canonical) = canonical {
                 let writer = canonical.writer;
                 let check_work = || {
-                    if (canonical.current)() {
+                    let selected_current = !session.connection.is_exclusive()
+                        || canonical
+                            .mode
+                            .exclusive_kind()
+                            .is_some_and(|kind| session.connection.is_exclusive_spent(kind));
+                    if selected_current && (canonical.current)() {
                         Ok(())
                     } else {
                         Err(AgentRuntimeError::SessionOrigin {
@@ -3172,7 +3440,7 @@ impl AgentRuntime {
                     self.with_current_prompt_writer(
                         writer,
                         &session,
-                        canonical.first,
+                        canonical.mode.first(),
                         None,
                         &check_work,
                     )
@@ -3183,7 +3451,7 @@ impl AgentRuntime {
                 }
                 if let Some(admission) = admission {
                     admission.claim(key, &turn_id).map_err(|error| {
-                        if canonical.first
+                        if canonical.mode.first()
                             && matches!(
                                 error,
                                 AgentRuntimeError::ConnectionClosed
@@ -3203,7 +3471,7 @@ impl AgentRuntime {
                         }
                     })?;
                 }
-                let first = canonical.first;
+                let first = canonical.mode.first();
                 let fenced = origin.is_some() || admission.is_some();
                 if fenced && let Some(verify) = &canonical.verify_selected {
                     // Origin/custody used only the projection lock. Check
@@ -3947,16 +4215,88 @@ impl Session {
 
 impl Connection {
     fn is_exclusive(&self) -> bool {
-        self.exclusive_first_attempted.is_some()
+        self.exclusive.is_some()
+    }
+
+    fn is_exclusive_selected(&self, kind: ExclusiveSessionKind) -> bool {
+        self.exclusive
+            .as_ref()
+            .is_some_and(|state| state.load(Ordering::Acquire) == kind.selected())
+    }
+
+    fn is_exclusive_spent(&self, kind: ExclusiveSessionKind) -> bool {
+        self.exclusive
+            .as_ref()
+            .is_some_and(|state| state.load(Ordering::Acquire) == kind.spent())
+    }
+
+    fn is_exclusive_continued(&self) -> bool {
+        self.exclusive.as_ref().is_some_and(|state| {
+            matches!(
+                state.load(Ordering::Acquire),
+                EXCLUSIVE_CONTINUED_SELECTED
+                    | EXCLUSIVE_CONTINUED_SPENT
+                    | EXCLUSIVE_CONTINUED_RETIRING
+                    | EXCLUSIVE_CONTINUED_RETIRED
+            )
+        })
+    }
+
+    fn reserve_exclusive(&self, kind: ExclusiveSessionKind) -> Result<(), AgentRuntimeError> {
+        self.exclusive
+            .as_ref()
+            .ok_or(AgentRuntimeError::ConnectionTaken)?
+            .compare_exchange(
+                EXCLUSIVE_FRESH,
+                kind.selected(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| AgentRuntimeError::ConnectionTaken)
+    }
+
+    fn spend_exclusive(&self, kind: ExclusiveSessionKind) -> Result<(), AgentRuntimeError> {
+        self.exclusive
+            .as_ref()
+            .ok_or(AgentRuntimeError::WriterRequired)?
+            .compare_exchange(
+                kind.selected(),
+                kind.spent(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| AgentRuntimeError::ConnectionTaken)
+    }
+
+    fn begin_continued_retirement(&self) -> Result<ContinuedRetirement<'_>, AgentRuntimeError> {
+        let state = self
+            .exclusive
+            .as_ref()
+            .ok_or(AgentRuntimeError::WriterRequired)?;
+        state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                matches!(
+                    current,
+                    EXCLUSIVE_CONTINUED_SELECTED
+                        | EXCLUSIVE_CONTINUED_SPENT
+                        | EXCLUSIVE_CONTINUED_RETIRED
+                )
+                .then_some(EXCLUSIVE_CONTINUED_RETIRING)
+            })
+            .map_err(|_| AgentRuntimeError::ConnectionTaken)?;
+        Ok(ContinuedRetirement(state))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn has_exclusive_attempt(&self) -> bool {
-        self.taken.load(Ordering::Acquire)
-            && self
-                .exclusive_first_attempted
-                .as_ref()
-                .is_some_and(|attempted| attempted.load(Ordering::Acquire))
+        self.exclusive.as_ref().is_some_and(|state| {
+            matches!(
+                state.load(Ordering::Acquire),
+                EXCLUSIVE_FIRST_SPENT | EXCLUSIVE_CONTINUED_SPENT
+            )
+        })
     }
 
     fn require_reusable(&self) -> Result<(), AgentRuntimeError> {

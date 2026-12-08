@@ -21,9 +21,14 @@ int main(int argc, char **argv) {
 #else
     int session_count = 0;
     unsigned long long pending[3] = {0};
-    int exclusive_fixture = argc == 3 && strcmp(argv[2], "unique-sessions") == 0;
+    int continued_load = argc == 3 && strcmp(argv[2], "continued-load") == 0;
+    int continued_resume = argc == 3 && strcmp(argv[2], "continued-resume") == 0;
+    int continued = continued_load || continued_resume;
+    int exclusive_fixture = continued || (argc == 3 && strcmp(argv[2], "unique-sessions") == 0);
     if (argc != 2 && !exclusive_fixture)
         return 91;
+    const char *settings_old = "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"old\",\"options\":[{\"value\":\"old\",\"name\":\"Old\"},{\"value\":\"next\",\"name\":\"Next\"}]}]}";
+    const char *settings_next = "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"next\",\"options\":[{\"value\":\"old\",\"name\":\"Old\"},{\"value\":\"next\",\"name\":\"Next\"}]}]}";
     char sessions[3][64], paths[3][128], trace_name[64];
     snprintf(trace_name, sizeof(trace_name), "wire-%ld", (long)getpid());
     for (int i = 1; i <= 2; i++) {
@@ -46,6 +51,7 @@ int main(int argc, char **argv) {
         int session = strstr(line, paths[1]) ? 1 : strstr(line, paths[2]) ? 2 : 0;
         if (strstr(line, "\"method\":\"initialize\"")) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":%s,\"agentInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n", id,
+                   continued_resume ? "{\"sessionCapabilities\":{\"resume\":{},\"list\":{},\"close\":{},\"delete\":{}}}" :
                    exclusive_fixture ? "{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{},\"delete\":{}}}" : "{}");
         } else if (strstr(line, "\"method\":\"session/new\"")) {
             ++session_count;
@@ -57,6 +63,35 @@ int main(int argc, char **argv) {
             }
         } else if (exclusive_fixture && strstr(line, "\"method\":\"session/list\"")) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"sessions\":[]}}\n", id);
+        } else if (continued &&
+                   (strstr(line, "\"method\":\"session/load\"") ||
+                    strstr(line, "\"method\":\"session/resume\""))) {
+            // The actual reopened ID belongs to the selected existing
+            // source, not this native root's newly generated session IDs.
+            char *key = strstr(line, "\"sessionId\":\"");
+            if (!key) return 98;
+            key += strlen("\"sessionId\":\"");
+            char *end = strchr(key, '"');
+            if (!end || end == key || (size_t)(end - key) >= sizeof(sessions[1])) return 98;
+            if ((size_t)(end - key) == strlen("refuse-wire") &&
+                strncmp(key, "refuse-wire", strlen("refuse-wire")) == 0) {
+                printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"error\":{\"code\":-32001,\"message\":\"fixture refused open\"}}\n", id);
+            } else {
+                memcpy(sessions[1], key, (size_t)(end - key));
+                sessions[1][end - key] = '\0';
+                snprintf(paths[1], sizeof(paths[1]), "\"sessionId\":\"%s\"", sessions[1]);
+                if (continued_load && strstr(line, "\"method\":\"session/load\"")) {
+                    printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Earlier history\"}}}}\n", sessions[1]);
+                }
+                printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, settings_old);
+            }
+        } else if (continued && strstr(line, "\"method\":\"session/set_config_option\"")) {
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":%s}\n", id, settings_next);
+        } else if (continued && strstr(line, "\"method\":\"session/close\"") &&
+                   access("pause-close", F_OK) == 0) {
+            while (access("allow-close", F_OK) != 0)
+                usleep(10000);
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{}}\n", id);
         } else if (exclusive_fixture &&
                    (strstr(line, "\"method\":\"session/close\"") ||
                     strstr(line, "\"method\":\"session/delete\"") ||

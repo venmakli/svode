@@ -8017,6 +8017,1153 @@ mod native_connection_root {
         );
     }
 
+    fn continued_peer(dir: &Path, load: bool) -> AcpLaunch {
+        let mut plan = peer(dir);
+        plan.args.push(
+            if load {
+                "continued-load"
+            } else {
+                "continued-resume"
+            }
+            .into(),
+        );
+        plan.lists_catalog = true;
+        plan.read_only_open = true;
+        plan.draft_session = DraftSession::Deleted;
+        plan
+    }
+
+    async fn trace_pid(runtime: &AgentRuntime, lease: &ConnectionLease) -> u32 {
+        // The actual test-owned process, only to read its wire fixture
+        // file. Native root evidence still comes from the runtime owner.
+        let connection = runtime.connection(lease.connection()).unwrap();
+        let mut process = connection.process.lock().await;
+        process.as_mut().unwrap().child().id().unwrap()
+    }
+
+    fn wire_requests(dir: &Path, pid: u32, method: &str) -> Vec<Value> {
+        std::fs::read_to_string(dir.join(format!("wire-{pid}")))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|request| request["method"] == method)
+            .collect()
+    }
+
+    fn began_continued(
+        runtime: &AgentRuntime,
+        selected: &ExclusiveContinuedSelection,
+        admission: Option<&dyn prompt::PromptAdmission>,
+    ) -> SessionTurnWitness {
+        let mut accepted = None;
+        let turn = runtime
+            .prompt_exclusive_continued_observed(
+                selected,
+                &[PromptPart::text("hold")],
+                None,
+                None,
+                admission,
+                || true,
+                |witness| accepted = Some(witness),
+            )
+            .unwrap();
+        let witness = accepted.unwrap();
+        assert_eq!(witness.turn_id(), turn);
+        assert_eq!(witness.session(), selected.session());
+        assert!(runtime.is_current_session_turn(&witness));
+        witness
+    }
+
+    fn reject_continued_replay(runtime: &AgentRuntime, selected: &ExclusiveContinuedSelection) {
+        assert!(
+            runtime
+                .prompt_exclusive_continued_observed(
+                    selected,
+                    &[PromptPart::text("replay")],
+                    None,
+                    None,
+                    None,
+                    || panic!("replayed selection checked host Work"),
+                    |_| panic!("replayed selection accepted"),
+                )
+                .is_err()
+        );
+    }
+
+    fn refused_open(
+        result: Result<ExclusiveContinuedSelection, AgentRuntimeError>,
+    ) -> AgentRuntimeError {
+        result.err().expect("exclusive opening refused")
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_load_and_resume_keep_canonical_key_and_one_exact_turn() {
+        struct Custody(Mutex<Vec<(SessionKey, String)>>);
+        impl crate::prompt::PromptAdmission for Custody {
+            fn claim(&self, key: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
+                self.0.lock().unwrap().push((key.clone(), turn.to_owned()));
+                Ok(())
+            }
+        }
+        for load in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = AgentRuntime::default();
+            let plan = continued_peer(dir.path(), load);
+            let method = if load {
+                "session/load"
+            } else {
+                "session/resume"
+            };
+            let key = SessionKey::from_acp(&plan.agent, "canonical-history", plan.acp_id_is_native);
+            // Actual ordinary writer of this existing source, then an
+            // explicit release. No implicit release or writer migration.
+            let ordinary = runtime.acquire(plan.clone()).await.unwrap();
+            let ordinary_id = ordinary.connection();
+            let ordinary_pid = trace_pid(&runtime, &ordinary).await;
+            runtime
+                .open_session(
+                    ordinary_id,
+                    &key,
+                    dir.path(),
+                    ExternalLiveness::Free,
+                    UnknownLiveness::NotConfirmed,
+                    &[],
+                )
+                .await
+                .unwrap();
+            let old_turn = begin(&runtime, &key, "hold");
+            until(|| wire_requests(dir.path(), ordinary_pid, "session/prompt").len() == 1).await;
+            let old_root = runtime.observe_session_connection_root(&old_turn).unwrap();
+            stop(&runtime, &key).await;
+            runtime.release_session(&key).await.unwrap();
+            assert!(runtime.writers().writer(&key).is_none());
+            if load {
+                runtime
+                    .read_session(ordinary_id, &key, dir.path(), ExternalLiveness::Free, false)
+                    .await
+                    .unwrap();
+                assert!(runtime.writers().writer(&key).is_none());
+                assert_eq!(
+                    runtime.watch(&key).unwrap().snapshot.writer,
+                    WriterState::None
+                );
+            }
+
+            let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+            let id = lease.connection();
+            let pid = trace_pid(&runtime, &lease).await;
+            assert_ne!(id, ordinary_id);
+            assert_ne!(pid, ordinary_pid);
+            // ID-only APIs neither use nor spend this actual selection.
+            assert_eq!(
+                runtime
+                    .open_session(
+                        id,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await,
+                Err(AgentRuntimeError::ConnectionTaken)
+            );
+            assert_eq!(
+                runtime
+                    .read_session(id, &key, dir.path(), ExternalLiveness::Free, false)
+                    .await,
+                Err(AgentRuntimeError::ConnectionTaken)
+            );
+            assert_eq!(
+                runtime.list_sessions(id).await.unwrap_err(),
+                AgentRuntimeError::ConnectionTaken
+            );
+            assert_eq!(
+                runtime.new_session(id, dir.path(), &[]).await.unwrap_err(),
+                AgentRuntimeError::ConnectionTaken
+            );
+            let values = [SettingValue {
+                setting: "model".into(),
+                value: "next".into(),
+            }];
+            let selected = runtime
+                .open_exclusive_session(
+                    &lease,
+                    &key,
+                    dir.path(),
+                    ExternalLiveness::Free,
+                    UnknownLiveness::NotConfirmed,
+                    &values,
+                )
+                .await
+                .unwrap();
+            assert_eq!(selected.session(), &key);
+            assert_eq!(selected.workdir(), dir.path());
+            assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+            assert!(runtime.observe_canonical_session_writer(&key).is_none());
+            let snapshot = runtime.watch(&key).unwrap().snapshot;
+            assert_eq!(
+                snapshot.history.source,
+                if load {
+                    HistorySource::Replay
+                } else {
+                    HistorySource::None
+                }
+            );
+            assert_eq!(snapshot.history.available, load);
+            assert_eq!(
+                snapshot
+                    .items
+                    .iter()
+                    .any(|item| item.summary.contains("Earlier history")),
+                load
+            );
+            assert_eq!(snapshot.settings[0].current_value, "next");
+            assert_eq!(snapshot.turn.phase, TurnPhase::None);
+            let opened = wire_requests(dir.path(), pid, method);
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0]["params"]["sessionId"], key.session_id);
+            assert_eq!(opened[0]["params"]["cwd"], dir.path().to_str().unwrap());
+            assert_eq!(
+                wire_requests(dir.path(), pid, "session/set_config_option").len(),
+                1
+            );
+            assert!(wire_requests(dir.path(), pid, "session/new").is_empty());
+            assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
+            assert!(wire_requests(dir.path(), pid, "session/list").is_empty());
+
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            &lease,
+                            &key,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+            let other = SessionKey::from_acp(&plan.agent, "another", plan.acp_id_is_native);
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            &lease,
+                            &other,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+            assert!(matches!(
+                runtime
+                    .create_selected_session(&lease, dir.path(), &[], None)
+                    .await,
+                Err(AgentRuntimeError::ConnectionTaken)
+            ));
+            let ordinary_witness = runtime.observe_session_writer(id, &key).unwrap();
+            assert_eq!(
+                runtime.prompt(&key, &[PromptPart::text("neutral")]),
+                Err(AgentRuntimeError::WriterRequired)
+            );
+            assert_eq!(
+                runtime.prompt_canonical_observed(
+                    &ordinary_witness,
+                    &[PromptPart::text("neutral canonical")],
+                    None,
+                    None,
+                    None,
+                    || panic!("ordinary continuation checked Work"),
+                    |_| panic!("ordinary accepted")
+                ),
+                Err(AgentRuntimeError::WriterRequired)
+            );
+            assert!(matches!(
+                runtime.prompt_scoped(&lease, &key, &[PromptPart::text("scoped")], None, None),
+                Err(AgentRuntimeError::WriterRequired)
+            ));
+
+            let custody = Custody(Mutex::new(Vec::new()));
+            let turn = began_continued(&runtime, &selected, Some(&custody));
+            until(|| wire_requests(dir.path(), pid, "session/prompt").len() == 1).await;
+            assert_eq!(
+                custody.0.lock().unwrap().as_slice(),
+                &[(key.clone(), turn.turn_id().to_owned())]
+            );
+            let connection = runtime.connection(id).unwrap();
+            let session = runtime.session(&key).unwrap();
+            let counts = || {
+                (
+                    connection.holds.load(Ordering::Acquire),
+                    Arc::strong_count(&runtime.inner),
+                    Arc::strong_count(&connection),
+                    Arc::strong_count(&session),
+                )
+            };
+            let before = counts();
+            let root = runtime
+                .observe_exclusive_session_connection_root(&turn)
+                .unwrap();
+            let same_root = runtime.observe_session_connection_root(&turn).unwrap();
+            assert!(root.root.same_root_generation(&same_root.root));
+            assert!(!root.root.same_root_generation(&old_root.root));
+            assert!(root.is_for_turn(&turn));
+            assert!(!root.is_for_turn(&old_turn));
+            assert!(runtime.is_current_exclusive_session_connection_root(&root));
+            assert!(!runtime.is_current_session_connection_root(&old_root));
+            assert_eq!(
+                counts(),
+                before,
+                "selection and root retain no additional owner"
+            );
+            assert_eq!(before.0, 1);
+            assert_eq!(
+                runtime.release_exclusive_continued(&selected).await,
+                Err(AgentRuntimeError::TurnActive)
+            );
+            assert_eq!(
+                runtime.release_session(&key).await,
+                Err(AgentRuntimeError::ConnectionTaken)
+            );
+            reject_continued_replay(&runtime, &selected);
+            assert!(runtime.is_current_exclusive_session_connection_root(&root));
+            stop(&runtime, &key).await;
+            assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+            reject_continued_replay(&runtime, &selected);
+            assert_eq!(wire_requests(dir.path(), pid, "session/prompt").len(), 1);
+            runtime
+                .release_exclusive_continued(&selected)
+                .await
+                .unwrap();
+            assert!(runtime.writers().writer(&key).is_none());
+            assert_eq!(wire_requests(dir.path(), pid, "session/close").len(), 1);
+            assert!(wire_requests(dir.path(), pid, "session/delete").is_empty());
+
+            // A new actual acquisition of the same key is distinct; an
+            // old selection cannot prompt or close its replacement.
+            let replacement = runtime.acquire_exclusive(plan).await.unwrap();
+            let replacement_pid = trace_pid(&runtime, &replacement).await;
+            let next = runtime
+                .open_exclusive_session(
+                    &replacement,
+                    &key,
+                    dir.path(),
+                    ExternalLiveness::Free,
+                    UnknownLiveness::NotConfirmed,
+                    &[],
+                )
+                .await
+                .unwrap();
+            reject_continued_replay(&runtime, &selected);
+            runtime
+                .release_exclusive_continued(&selected)
+                .await
+                .unwrap();
+            assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+            assert!(wire_requests(dir.path(), replacement_pid, "session/close").is_empty());
+            let later = began_continued(&runtime, &next, None);
+            until(|| wire_requests(dir.path(), replacement_pid, "session/prompt").len() == 1).await;
+            let later_root = runtime
+                .observe_exclusive_session_connection_root(&later)
+                .unwrap();
+            assert!(!later_root.root.same_root_generation(&root.root));
+            assert!(!later_root.is_for_turn(&turn));
+            assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+            stop(&runtime, &key).await;
+            runtime.release_exclusive_continued(&next).await.unwrap();
+            runtime.shutdown().await;
+        }
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_refuses_live_or_idle_shared_and_exclusive_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = continued_peer(dir.path(), true);
+        let key = SessionKey::from_acp(&plan.agent, "shared-canonical", plan.acp_id_is_native);
+        let ordinary = runtime.acquire(plan.clone()).await.unwrap();
+        runtime
+            .open_session(
+                ordinary.connection(),
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        let refused_idle = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let idle_pid = trace_pid(&runtime, &refused_idle).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &refused_idle,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive {
+                    writer: Writer::Acp
+                }
+            }
+        );
+        assert!(wire_requests(dir.path(), idle_pid, "session/load").is_empty());
+        let shared_turn = begin(&runtime, &key, "hold");
+        let refused_active = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let active_pid = trace_pid(&runtime, &refused_active).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &refused_active,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::TurnActive
+        );
+        assert!(runtime.is_current_session_turn(&shared_turn));
+        assert!(wire_requests(dir.path(), active_pid, "session/load").is_empty());
+        stop(&runtime, &key).await;
+        runtime.release_session(&key).await.unwrap();
+        for denied in [&refused_idle, &refused_active] {
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            denied,
+                            &key,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+        }
+
+        let first = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let first_selection = runtime
+            .create_selected_session(&first, dir.path(), &[], None)
+            .await
+            .unwrap();
+        let first_key = first_selection.session().clone();
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &first,
+                        &first_key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[],
+                    )
+                    .await
+            ),
+            AgentRuntimeError::ConnectionTaken
+        );
+        let first_turn = begin_selected(&runtime, &first_selection, "hold");
+        let active = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let active_pid = trace_pid(&runtime, &active).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &active,
+                        &first_key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::TurnActive
+        );
+        assert!(runtime.is_current_session_turn(&first_turn));
+        assert!(wire_requests(dir.path(), active_pid, "session/load").is_empty());
+        stop(&runtime, &first_key).await;
+        let idle = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let idle_pid = trace_pid(&runtime, &idle).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &idle,
+                        &first_key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive {
+                    writer: Writer::Acp
+                }
+            }
+        );
+        assert_eq!(runtime.writers().writer(&first_key), Some(Writer::Acp));
+        assert!(wire_requests(dir.path(), idle_pid, "session/load").is_empty());
+        // A deliberate ordinary release of the already terminal first
+        // generation is a fixture precondition, never automatic takeover.
+        runtime.release_session(&first_key).await.unwrap();
+        let continued = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let selected = runtime
+            .open_exclusive_session(
+                &continued,
+                &first_key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        let competing = runtime.acquire_exclusive(plan).await.unwrap();
+        let competing_pid = trace_pid(&runtime, &competing).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &competing,
+                        &first_key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive {
+                    writer: Writer::Acp
+                }
+            }
+        );
+        assert!(wire_requests(dir.path(), competing_pid, "session/load").is_empty());
+        // The old first-selection witness cannot consume the newly
+        // reopened actual canonical generation, even under the same key.
+        reject_selected_replay(&runtime, &first_selection);
+        let continued_turn = began_continued(&runtime, &selected, None);
+        assert!(runtime.is_current_session_turn(&continued_turn));
+        stop(&runtime, &first_key).await;
+        runtime
+            .release_exclusive_continued(&selected)
+            .await
+            .unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_refuses_foreign_lease_wrong_key_and_unknown_writer_policy()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let foreign = AgentRuntime::default();
+        let plan = continued_peer(dir.path(), true);
+        let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let foreign_lease = foreign.acquire_exclusive(plan.clone()).await.unwrap();
+        assert_eq!(lease.connection(), foreign_lease.connection());
+        let key = SessionKey::from_acp(&plan.agent, "known-session", plan.acp_id_is_native);
+        let pid = trace_pid(&runtime, &lease).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &foreign_lease,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::ConnectionNotFound
+        );
+        assert!(wire_requests(dir.path(), pid, "session/load").is_empty());
+        let foreign_selected = foreign
+            .open_exclusive_session(
+                &foreign_lease,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        let selected = runtime
+            .open_exclusive_session(
+                &lease,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        reject_continued_replay(&runtime, &foreign_selected);
+        assert_eq!(
+            runtime.release_exclusive_continued(&foreign_selected).await,
+            Err(AgentRuntimeError::WriterRequired)
+        );
+        assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
+        let current = began_continued(&runtime, &selected, None);
+        assert!(runtime.is_current_session_turn(&current));
+        stop(&runtime, &key).await;
+        runtime
+            .release_exclusive_continued(&selected)
+            .await
+            .unwrap();
+        foreign
+            .release_exclusive_continued(&foreign_selected)
+            .await
+            .unwrap();
+        foreign.shutdown().await;
+
+        for (liveness, unknown, refusal) in [
+            (
+                ExternalLiveness::Unknown,
+                UnknownLiveness::NotConfirmed,
+                WriterRefusal::ConfirmationRequired,
+            ),
+            (
+                ExternalLiveness::ExternalActive,
+                UnknownLiveness::Confirmed,
+                WriterRefusal::ExternalActive,
+            ),
+        ] {
+            let refused = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+            let pid = trace_pid(&runtime, &refused).await;
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(&refused, &key, dir.path(), liveness, unknown, &[])
+                        .await
+                ),
+                AgentRuntimeError::WriterRefused { refusal }
+            );
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            &refused,
+                            &key,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+            assert!(wire_requests(dir.path(), pid, "session/load").is_empty());
+        }
+        let tty = runtime
+            .writers()
+            .claim(
+                &key,
+                Writer::Pty,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+            )
+            .unwrap();
+        let refused = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let pid = trace_pid(&runtime, &refused).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &refused,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::WriterRefused {
+                refusal: WriterRefusal::WriterActive {
+                    writer: Writer::Pty
+                }
+            }
+        );
+        assert!(wire_requests(dir.path(), pid, "session/load").is_empty());
+        assert_eq!(runtime.writers().writer(&key), Some(Writer::Pty));
+        drop(tty);
+        let wrong = SessionKey::from_acp("foreign-agent", "wrong", plan.acp_id_is_native);
+        let refused = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let pid = trace_pid(&runtime, &refused).await;
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &refused,
+                        &wrong,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::SessionNotFound
+        );
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &refused,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::ConnectionTaken
+        );
+        assert!(wire_requests(dir.path(), pid, "session/load").is_empty());
+
+        // Existing explicit unknown-liveness confirmation remains an
+        // opening policy, not native root/turn or provider authority.
+        let confirmed = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let accepted = runtime
+            .open_exclusive_session(
+                &confirmed,
+                &key,
+                dir.path(),
+                ExternalLiveness::Unknown,
+                UnknownLiveness::Confirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(runtime.observe_canonical_session_writer(&key).is_none());
+        runtime
+            .release_exclusive_continued(&accepted)
+            .await
+            .unwrap();
+        let ordinary = runtime.acquire(plan).await.unwrap();
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &ordinary,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::ConnectionTaken
+        );
+        runtime
+            .open_session(
+                ordinary.connection(),
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(runtime.observe_canonical_session_writer(&key).is_some());
+        reject_continued_replay(&runtime, &selected);
+        runtime
+            .release_exclusive_continued(&selected)
+            .await
+            .unwrap();
+        assert!(runtime.observe_canonical_session_writer(&key).is_some());
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_actual_open_setting_and_prompt_refusals_spend_selection_and_clean_up()
+     {
+        struct Refuse;
+        impl crate::prompt::PromptAdmission for Refuse {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                Err(AgentRuntimeError::SessionOrigin {
+                    message: "fixture custody refused".into(),
+                })
+            }
+        }
+        for load in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = AgentRuntime::default();
+            let plan = continued_peer(dir.path(), load);
+            let method = if load {
+                "session/load"
+            } else {
+                "session/resume"
+            };
+            let failed_key =
+                SessionKey::from_acp(&plan.agent, "refuse-wire", plan.acp_id_is_native);
+            let key = SessionKey::from_acp(&plan.agent, "known", plan.acp_id_is_native);
+            let refused = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+            let pid = trace_pid(&runtime, &refused).await;
+            assert!(matches!(
+                runtime
+                    .open_exclusive_session(
+                        &refused,
+                        &failed_key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await,
+                Err(AgentRuntimeError::Agent { .. })
+            ));
+            assert!(runtime.writers().writer(&failed_key).is_none());
+            assert_eq!(wire_requests(dir.path(), pid, method).len(), 1);
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            &refused,
+                            &key,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+
+            let refused = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+            let pid = trace_pid(&runtime, &refused).await;
+            let setting = [SettingValue {
+                setting: "model".into(),
+                value: "missing".into(),
+            }];
+            assert!(matches!(
+                runtime
+                    .open_exclusive_session(
+                        &refused,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &setting
+                    )
+                    .await,
+                Err(AgentRuntimeError::SettingRefused {
+                    reason: SettingRefusal::NotDeclared,
+                    ..
+                })
+            ));
+            assert!(runtime.writers().writer(&key).is_none());
+            assert_eq!(wire_requests(dir.path(), pid, method).len(), 1);
+            assert_eq!(wire_requests(dir.path(), pid, "session/close").len(), 1);
+            assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
+            assert!(wire_requests(dir.path(), pid, "session/delete").is_empty());
+            assert_eq!(
+                refused_open(
+                    runtime
+                        .open_exclusive_session(
+                            &refused,
+                            &key,
+                            dir.path(),
+                            ExternalLiveness::Free,
+                            UnknownLiveness::NotConfirmed,
+                            &[]
+                        )
+                        .await
+                ),
+                AgentRuntimeError::ConnectionTaken
+            );
+            for custody in [false, true] {
+                let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+                let pid = trace_pid(&runtime, &lease).await;
+                let selected = runtime
+                    .open_exclusive_session(
+                        &lease,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    runtime
+                        .prompt_exclusive_continued_observed(
+                            &selected,
+                            &[PromptPart::text("refused")],
+                            None,
+                            None,
+                            custody.then_some(&Refuse as &dyn crate::prompt::PromptAdmission),
+                            || custody,
+                            |_| panic!("refused selection accepted")
+                        )
+                        .is_err()
+                );
+                assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
+                reject_continued_replay(&runtime, &selected);
+                assert_eq!(
+                    runtime.watch(&key).unwrap().snapshot.turn.phase,
+                    TurnPhase::None
+                );
+                runtime
+                    .release_exclusive_continued(&selected)
+                    .await
+                    .unwrap();
+                assert!(runtime.writers().writer(&key).is_none());
+                assert_eq!(wire_requests(dir.path(), pid, "session/close").len(), 1);
+                assert!(wire_requests(dir.path(), pid, "session/delete").is_empty());
+                assert!(wire_requests(dir.path(), pid, "session/new").is_empty());
+            }
+            runtime.shutdown().await;
+        }
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_exact_idle_retirement_wins_before_provider_close_await() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = continued_peer(dir.path(), true);
+        let lease = runtime.acquire_exclusive(plan).await.unwrap();
+        let pid = trace_pid(&runtime, &lease).await;
+        let key = SessionKey::from_acp("scripted", "canonical-idle", false);
+        let selected = runtime
+            .open_exclusive_session(
+                &lease,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("pause-close"), b"").unwrap();
+        let mut release = Box::pin(runtime.release_exclusive_continued(&selected));
+        tokio::select! {
+            result = &mut release => panic!("close gate not reached: {result:?}"),
+            _ = until(|| wire_requests(dir.path(), pid, "session/close").len() == 1) => {}
+        }
+        assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+        reject_continued_replay(&runtime, &selected);
+        assert_eq!(
+            runtime.release_exclusive_continued(&selected).await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        assert_eq!(
+            runtime.release_session(&key).await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        );
+        assert!(wire_requests(dir.path(), pid, "session/prompt").is_empty());
+        std::fs::write(dir.path().join("allow-close"), b"").unwrap();
+        release.await.unwrap();
+        assert!(runtime.writers().writer(&key).is_none());
+        runtime
+            .release_exclusive_continued(&selected)
+            .await
+            .unwrap();
+        assert_eq!(wire_requests(dir.path(), pid, "session/close").len(), 1);
+        assert!(wire_requests(dir.path(), pid, "session/delete").is_empty());
+        assert!(wire_requests(dir.path(), pid, "session/new").is_empty());
+        runtime.shutdown().await;
+    }
+
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn native_exclusive_continued_closed_root_or_unsupported_open_never_retries_acquisition()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::default();
+        let plan = continued_peer(dir.path(), true);
+        let key = SessionKey::from_acp(&plan.agent, "retired-canonical", plan.acp_id_is_native);
+        let closed = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let closed_pid = trace_pid(&runtime, &closed).await;
+        let stale = runtime
+            .open_exclusive_session(
+                &closed,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        runtime.close_connection(closed.connection()).await.unwrap();
+        assert!(runtime.writers().writer(&key).is_none());
+        reject_continued_replay(&runtime, &stale);
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &closed,
+                        &key,
+                        dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::ConnectionClosed
+        );
+        assert!(wire_requests(dir.path(), closed_pid, "session/prompt").is_empty());
+        assert!(wire_requests(dir.path(), closed_pid, "session/new").is_empty());
+
+        let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
+        let pid = trace_pid(&runtime, &lease).await;
+        let selected = runtime
+            .open_exclusive_session(
+                &lease,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        reject_continued_replay(&runtime, &stale);
+        runtime.release_exclusive_continued(&stale).await.unwrap();
+        let mut witness = None;
+        runtime
+            .prompt_exclusive_continued_observed(
+                &selected,
+                &[PromptPart::text("exit-root")],
+                None,
+                None,
+                None,
+                || true,
+                |turn| witness = Some(turn),
+            )
+            .unwrap();
+        let witness = witness.unwrap();
+        until(|| dir.path().join("ready").exists()).await;
+        let root = runtime
+            .observe_exclusive_session_connection_root(&witness)
+            .unwrap();
+        let connection = runtime.connection(lease.connection()).unwrap();
+        let root_exit = connection
+            .process
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .root_exit();
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), root_exit)
+            .await
+            .unwrap();
+        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+        assert!(
+            runtime
+                .observe_exclusive_session_connection_root(&witness)
+                .is_none()
+        );
+        until(|| {
+            runtime.connection_status(lease.connection()).unwrap().state == ConnectionState::Closed
+                && runtime.writers().writer(&key).is_none()
+        })
+        .await;
+        assert_eq!(wire_requests(dir.path(), pid, "session/prompt").len(), 1);
+        assert!(wire_requests(dir.path(), pid, "session/new").is_empty());
+        reject_continued_replay(&runtime, &selected);
+
+        let fresh = runtime.acquire_exclusive(plan).await.unwrap();
+        let fresh_pid = trace_pid(&runtime, &fresh).await;
+        let reopened = runtime
+            .open_exclusive_session(
+                &fresh,
+                &key,
+                dir.path(),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[],
+            )
+            .await
+            .unwrap();
+        runtime
+            .release_exclusive_continued(&selected)
+            .await
+            .unwrap();
+        reject_continued_replay(&runtime, &selected);
+        assert!(wire_requests(dir.path(), fresh_pid, "session/prompt").is_empty());
+        assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+        runtime
+            .release_exclusive_continued(&reopened)
+            .await
+            .unwrap();
+
+        let unsupported_dir = tempfile::tempdir().unwrap();
+        let unsupported = runtime
+            .acquire_exclusive(peer(unsupported_dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            refused_open(
+                runtime
+                    .open_exclusive_session(
+                        &unsupported,
+                        &key,
+                        unsupported_dir.path(),
+                        ExternalLiveness::Free,
+                        UnknownLiveness::NotConfirmed,
+                        &[]
+                    )
+                    .await
+            ),
+            AgentRuntimeError::OpenUnsupported
+        );
+        assert!(matches!(
+            runtime
+                .create_selected_session(&unsupported, unsupported_dir.path(), &[], None)
+                .await,
+            Err(AgentRuntimeError::ConnectionTaken)
+        ));
+        assert!(runtime.writers().writer(&key).is_none());
+        runtime.shutdown().await;
+    }
+
     #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
     #[tokio::test]
     async fn native_exclusive_acquisition_separates_identical_launches_and_admits_one_selected_turn()
