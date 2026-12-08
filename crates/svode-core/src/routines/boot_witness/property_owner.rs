@@ -125,6 +125,33 @@ impl PropertyOwnerBootWitness {
         account: CallerIdentity,
         physical: &RoutinePhysicalBootBinding,
     ) -> bool {
+        self.account == account
+            && self.matches_discovery_identity(
+                intent_id,
+                project_id,
+                owner,
+                runtime,
+                routine_id,
+                routine_run_id,
+                action,
+                physical,
+            )
+    }
+
+    /// Immutable marker comparison without authorizing the current
+    /// account or a later boot. The actual namespace owner checks those
+    /// separately before supplying retained evidence.
+    pub(in crate::routines) fn matches_discovery_identity(
+        &self,
+        intent_id: Uuid,
+        project_id: &str,
+        owner: &RoutineOwnerDescriptor,
+        runtime: RoutineExecutionOwner,
+        routine_id: &str,
+        routine_run_id: &str,
+        action: RoutineActionType,
+        physical: &RoutinePhysicalBootBinding,
+    ) -> bool {
         self.matches_intent(intent_id)
             && self.project_id == project_id
             && &self.owner == owner
@@ -132,8 +159,15 @@ impl PropertyOwnerBootWitness {
             && self.routine_id == routine_id
             && self.routine_run_id == routine_run_id
             && self.action == action
-            && self.account == account
             && &self.physical == physical
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::routines) fn matches_physical(
+        &self,
+        physical: &RoutinePhysicalBootBinding,
+    ) -> bool {
+        self.valid() && &self.physical == physical
     }
 
     /// A matching historic property owner's generation has ended across a

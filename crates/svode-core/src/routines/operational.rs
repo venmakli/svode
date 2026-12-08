@@ -14,6 +14,9 @@ use super::model::{
     RoutineRunTerminalStatus, RoutineTrigger,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod clearance_pending;
+
 pub struct DefinitionRow {
     pub routine_id: String,
     pub fingerprint: String,

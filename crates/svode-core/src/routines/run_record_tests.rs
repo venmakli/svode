@@ -2566,3 +2566,7 @@ async fn recovery_inventory_refuses_damaged_admission_even_when_sql_blocker_look
     }
     assert!(read_recovery_blockers(&db).await.unwrap().is_empty());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "clearance_pending_tests.rs"]
+mod clearance_pending_tests;

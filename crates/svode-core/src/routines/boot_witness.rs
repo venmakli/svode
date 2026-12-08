@@ -28,7 +28,7 @@ pub struct RoutineBootScope {
 }
 
 impl RoutineBootScope {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         !self.project_id.is_empty()
             && !self.owner.space_id.is_empty()
             && !self.owner.owner_path.is_empty()
@@ -40,7 +40,7 @@ impl RoutineBootScope {
             && !self.launch_id.is_empty()
     }
 
-    fn matches(
+    pub(super) fn matches(
         &self,
         admission: &RoutineRunAdmission,
         routine_id: &str,
@@ -176,7 +176,7 @@ impl RoutinePhysicalBootBinding {
         self.valid() && self.space == space
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         // Folder::lock_name supplies p-<device>-<file id>. Bound both
         // components, reject noncanonical numbers and the empty identity.
         [

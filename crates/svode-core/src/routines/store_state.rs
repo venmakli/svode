@@ -153,6 +153,35 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(blocker)
     }
 
+    /// A neutral current-source observation of the same admission
+    /// blockers plus other exact retained marker/Work evidence. The
+    /// actual host owns that evidence and its complete selection; this
+    /// read snapshot is never an action, no-effect or admission permit.
+    pub async fn clearance_admission_blocker(
+        &self,
+        source: &super::operational::clearance_pending::RoutineClearanceSource<'_>,
+        other: &super::operational::clearance_pending::OtherRoutineClearanceEvidence<'_>,
+    ) -> Result<
+        Option<super::operational::clearance_pending::RoutineClearanceBlocker>,
+        RoutineStoreError,
+    > {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        let mut transaction = self.entry.pool.begin().await?;
+        let blocker = super::operational::clearance_pending::read_clearance_admission_blocker(
+            &mut transaction,
+            source,
+            self.identity,
+            other,
+        )
+        .await?;
+        transaction.commit().await?;
+        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.recheck_incarnation()?;
+        Ok(blocker)
+    }
+
     /// Read both existing recovery inventories under this same verified
     /// cache/source hold. An invalid inventory is not an empty one.
     pub async fn has_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {
