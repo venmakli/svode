@@ -31,9 +31,12 @@ use crate::routine_execution::boot_witness::{
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
 mod driver;
+mod ephemeral;
 pub use driver::{
     StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
+pub(super) use ephemeral::EphemeralClaimEntry;
+pub use ephemeral::PreparedLocalMcpClaim;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Registration {
@@ -62,6 +65,35 @@ struct SpaceRegistration {
     path: String,
     repo: Option<String>,
     readiness: SpaceReadiness,
+}
+
+fn observe_space_registrations(
+    root: &Path,
+) -> Result<Vec<SpaceRegistration>, RoutineDiscoveryError> {
+    let unverified = || RoutineDiscoveryError::Unverified;
+    let mut spaces = Vec::new();
+    let mut ids = HashSet::from(["root".to_owned()]);
+    let mut paths = HashSet::new();
+    for reference in registered_spaces(root).map_err(|_| unverified())? {
+        if reference.id.is_empty()
+            || !ids.insert(reference.id.clone())
+            || reference.path.is_empty()
+            || matches!(reference.path.as_str(), "." | "..")
+            || reference.path.contains(['/', '\\'])
+            || !paths.insert(reference.path.clone())
+        {
+            return Err(unverified());
+        }
+        let readiness = space_reference_status(root, &reference.path, reference.repo.as_deref());
+        spaces.push(SpaceRegistration {
+            id: reference.id,
+            path: reference.path,
+            repo: reference.repo,
+            readiness,
+        });
+    }
+    spaces.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(spaces)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -122,6 +154,9 @@ struct CleanProject {
 struct Inventory {
     // None is an unknown complete inventory, never a clean empty list.
     registrations: Option<Vec<Registration>>,
+    // Claim-only local ephemeral addressing requires the actual complete
+    // driver's final publication, not a single registered-source cut.
+    complete_driver: bool,
     anchor: Option<Arc<RoutineDiscoveryCut>>,
     prior: Vec<RoutineDiscoveryMarker>,
     clean: HashMap<ProjectAddress, CleanProject>,
@@ -213,36 +248,14 @@ impl StartupGate {
             .find(|entry| entry.id == address.project_id)
             .cloned()
             .ok_or_else(unverified)?;
-        let mut spaces = Vec::new();
+        let spaces = observe_space_registrations(&registration.root)?;
         let mut store_ids = vec!["root".to_owned()];
-        let mut ids = HashSet::from(["root".to_owned()]);
-        let mut paths = HashSet::new();
-        for reference in registered_spaces(&registration.root).map_err(|_| unverified())? {
-            if reference.id.is_empty()
-                || !ids.insert(reference.id.clone())
-                || reference.path.is_empty()
-                || matches!(reference.path.as_str(), "." | "..")
-                || reference.path.contains(['/', '\\'])
-                || !paths.insert(reference.path.clone())
-            {
-                return Err(unverified());
-            }
-            let readiness = space_reference_status(
-                &registration.root,
-                &reference.path,
-                reference.repo.as_deref(),
-            );
-            if readiness == SpaceReadiness::Ready {
-                store_ids.push(reference.id.clone());
-            }
-            spaces.push(SpaceRegistration {
-                id: reference.id,
-                path: reference.path,
-                repo: reference.repo,
-                readiness,
-            });
-        }
-        spaces.sort_by(|left, right| left.id.cmp(&right.id));
+        store_ids.extend(
+            spaces
+                .iter()
+                .filter(|space| space.readiness == SpaceReadiness::Ready)
+                .map(|space| space.id.clone()),
+        );
         store_ids.sort();
         let mut stores = Vec::new();
         let mut source_keys = HashSet::new();
@@ -330,6 +343,9 @@ impl StartupGate {
                         .startup_registration
                         .as_ref()
                         .is_some_and(|bound| bound.conflicts_with(&registration))
+                    || entry.ephemeral.as_ref().is_some_and(|ephemeral| {
+                        ephemeral.contains_physical(&registration.physical)
+                    })
                     || same_generation;
                 !conflicts
                     || (root == &registration.root
@@ -370,6 +386,7 @@ impl StartupGate {
             .or_insert(ProjectClaim {
                 lease,
                 startup_registration: Some(registration),
+                ephemeral: None,
             });
         Ok(())
     }
@@ -594,7 +611,9 @@ impl StartupGate {
     }
 
     fn unknown(&self) {
-        self.inventory.lock().unwrap().registrations = None;
+        let mut inventory = self.inventory.lock().unwrap();
+        inventory.registrations = None;
+        inventory.complete_driver = false;
     }
 
     async fn observe(
@@ -869,6 +888,7 @@ impl StartupGate {
                 // the final global readback, not a partial successful source.
                 if complete_cut.is_none() {
                     inventory.registrations = Some(registrations.to_vec());
+                    inventory.complete_driver = false;
                 }
                 if clean {
                     inventory.clean.insert(

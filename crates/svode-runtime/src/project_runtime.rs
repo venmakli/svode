@@ -37,7 +37,8 @@ mod startup;
 pub(crate) use startup::StartupGate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use startup::{
-    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
+    PreparedLocalMcpClaim, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
+    StartupRecoveryState,
 };
 
 const REINDEX_PARALLELISM: usize = 4;
@@ -92,6 +93,8 @@ struct ProjectClaim {
     // a second owner or logical-project registry.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     startup_registration: Option<startup::Registration>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ephemeral: Option<startup::EphemeralClaimEntry>,
 }
 
 impl ProjectClaim {
@@ -100,6 +103,8 @@ impl ProjectClaim {
             lease,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             startup_registration: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ephemeral: None,
         }
     }
 }

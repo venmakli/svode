@@ -170,6 +170,12 @@ impl RoutinePhysicalBootBinding {
         self.valid() && self.project == project
     }
 
+    /// Compare the original physical Space independently of its old parent.
+    /// A renamed or formerly registered child must not lose a prior fence.
+    pub fn matches_space_key(&self, space: &str) -> bool {
+        self.valid() && self.space == space
+    }
+
     fn valid(&self) -> bool {
         // Folder::lock_name supplies p-<device>-<file id>. Bound both
         // components, reject noncanonical numbers and the empty identity.

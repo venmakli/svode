@@ -380,6 +380,7 @@ impl StartupGate {
                 inventory.prior = prior;
                 inventory.anchor = Some(before.clone());
                 inventory.registrations = Some(registrations.to_vec());
+                inventory.complete_driver = true;
                 Ok(())
             })
     }

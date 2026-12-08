@@ -715,3 +715,220 @@ async fn complete_startup_native_matching_anchor_with_unexpected_prior_loss_fenc
     );
     startup.assert_no_ordinary_open().await;
 }
+
+#[tokio::test]
+async fn ephemeral_native_prior_orphan_matches_original_project_and_moved_space_but_not_distinct_source()
+ {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+
+    let f = Fixture::new().await;
+    let original = f.project.clone();
+    let old_space = original.join("child");
+    let reparented = original.with_file_name("reparented");
+    let moved_space = reparented.join("moved");
+    let distinct = original.with_file_name("distinct");
+    let intent = RoutineDiscoveryIntent::generate();
+    admit_marker_acp_with_state(
+        &f,
+        &intent,
+        "orphan",
+        true,
+        true,
+        true,
+        fixture_boot(f.host.identity().machine.id),
+    )
+    .await;
+    let marker = f.path(&intent);
+    let marker_bytes = fs::read(&marker).unwrap();
+    registry::remove(&f.config, &f.project_id).unwrap();
+    let (startup, ()) = GlobalFixture::restart_with(f, |_| {
+        fs::create_dir_all(reparented.join(".svode")).unwrap();
+        fs::write(
+            reparented.join(".svode/config.json"),
+            r#"{"name":"Different root","spaces":[{"id":"moved","path":"moved"}]}"#,
+        )
+        .unwrap();
+        // The same native child directory leaves its original parent and
+        // gets a new ready Space reference. Its old marker still applies.
+        fs::rename(&old_space, &moved_space).unwrap();
+        fs::create_dir_all(distinct.join(".svode")).unwrap();
+        fs::write(
+            distinct.join(".svode/config.json"),
+            r#"{"name":"Distinct"}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let report = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            panic!("a known orphan must not select historical store recovery")
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Blocked);
+    let prior = report.prior.unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].intent_id, intent.id());
+    assert!(prior[0].affected_projects.is_empty());
+
+    let target = |path: &Path| {
+        resolve_context(
+            Some(startup.host.config_dir()),
+            CallerPaths {
+                project_path: Some(path),
+                caller_cwd: None,
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    for denied in [&original, &reparented, &moved_space] {
+        assert!(
+            startup
+                .runtime
+                .prepare_local_mcp_claim(&target(denied))
+                .await
+                .is_err()
+        );
+        assert!(!startup.runtime.owns_project(denied));
+        assert!(startup.owner.project_owner(denied).unwrap().is_none());
+    }
+    let bytes = fs::read(registry::file(startup.host.config_dir())).unwrap();
+    let admitted = startup
+        .runtime
+        .prepare_local_mcp_claim(&target(&distinct))
+        .await
+        .unwrap();
+    assert!(admitted.is_ephemeral());
+    assert_eq!(admitted.owner_project(), distinct);
+    startup.runtime.recheck_local_mcp_claim(&admitted).unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+    assert_eq!(
+        fs::read(registry::file(startup.host.config_dir())).unwrap(),
+        bytes
+    );
+    assert!(!database_path(&distinct).exists());
+    assert!(!distinct.join(".svode/index.db").exists());
+    assert!(startup.lifecycle.has_pending_work()); // unrelated orphan remains global Stop fence
+    startup.assert_no_ordinary_open().await;
+    drop(admitted);
+    assert!(startup.owner.project_owner(&distinct).unwrap().is_none());
+    assert!(startup.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn ephemeral_native_individual_startup_cut_is_not_complete_driver_publication() {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let outside = f.project.with_file_name("outside");
+    let startup = GlobalFixture::restart(f).await;
+    fs::create_dir_all(outside.join(".svode")).unwrap();
+    fs::write(outside.join(".svode/config.json"), r#"{"name":"Outside"}"#).unwrap();
+    let candidate = resolve_context(
+        Some(startup.host.config_dir()),
+        CallerPaths {
+            project_path: Some(&outside),
+            caller_cwd: None,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let address = startup.host.local_project_address(id.clone());
+    startup
+        .runtime
+        .claim_startup_project(&address)
+        .await
+        .unwrap();
+    assert!(
+        startup
+            .runtime
+            .observe_startup_project(&address)
+            .await
+            .unwrap()
+    );
+    // The previous ordinary registered path remains admissible, but
+    // a single-source report cannot authorize new ephemeral claims.
+    drop(startup.lifecycle.admit(startup.work(&id)).unwrap());
+    assert!(
+        startup
+            .runtime
+            .prepare_local_mcp_claim(&candidate)
+            .await
+            .is_err()
+    );
+    assert!(startup.owner.project_owner(&outside).unwrap().is_none());
+    let complete = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| panic!("no prior marker"))
+        .await
+        .unwrap();
+    assert_eq!(complete.state, StartupRecoveryState::Clean);
+    let claim = startup
+        .runtime
+        .prepare_local_mcp_claim(&candidate)
+        .await
+        .unwrap();
+    startup.runtime.recheck_local_mcp_claim(&claim).unwrap();
+    drop(claim);
+    assert!(startup.owner.project_owner(&outside).unwrap().is_none());
+    assert!(!database_path(&outside).exists());
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
+async fn ephemeral_native_lost_anchor_after_complete_publication_revokes_prepared_claim() {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+
+    let f = Fixture::new().await;
+    let outside = f.project.with_file_name("outside");
+    registry::remove(&f.config, &f.project_id).unwrap();
+    let startup = GlobalFixture::restart(f).await;
+    fs::create_dir_all(outside.join(".svode")).unwrap();
+    fs::write(outside.join(".svode/config.json"), r#"{"name":"Outside"}"#).unwrap();
+    let target = resolve_context(
+        Some(startup.host.config_dir()),
+        CallerPaths {
+            project_path: Some(&outside),
+            caller_cwd: None,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let report = startup
+        .runtime
+        .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+        .await
+        .unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    let claim = startup
+        .runtime
+        .prepare_local_mcp_claim(&target)
+        .await
+        .unwrap();
+    let anchor = integrity_anchor(startup.host.config_dir());
+    fs::remove_file(&anchor).unwrap();
+    assert!(startup.runtime.recheck_local_mcp_claim(&claim).is_err());
+    assert!(
+        startup
+            .runtime
+            .prepare_local_mcp_claim(&target)
+            .await
+            .is_err()
+    );
+    assert!(startup.lifecycle.has_pending_work());
+    assert!(!anchor.exists());
+    assert_eq!(
+        startup.owner.project_owner(&outside).unwrap(),
+        Some(startup.owner.identity())
+    );
+    drop(claim);
+    assert!(startup.owner.project_owner(&outside).unwrap().is_none());
+    assert!(!database_path(&outside).exists());
+    startup.assert_no_ordinary_open().await;
+}

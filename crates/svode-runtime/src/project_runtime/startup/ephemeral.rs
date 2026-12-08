@@ -1,0 +1,489 @@
+//! Claim-only admission of a frozen local MCP target under the actual startup
+//! owner. No registration, operational source, request session or Work is
+//! created here; ordinary startup admission remains unchanged.
+
+use super::*;
+use crate::mcp::context::ActiveProjectContext;
+use svode_core::{page::resolve_space_target, system_path};
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReadySource {
+    id: Option<String>,
+    path: PathBuf,
+    physical: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SourceTree {
+    registrations: Vec<SpaceRegistration>,
+    sources: Vec<ReadySource>,
+}
+
+impl SourceTree {
+    fn observe(root: &Path) -> Result<Self, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let registrations = observe_space_registrations(root)?;
+        let mut sources = Vec::new();
+        let mut keys = HashSet::new();
+        let ids = std::iter::once(None).chain(
+            registrations
+                .iter()
+                .filter(|space| space.readiness == SpaceReadiness::Ready)
+                .map(|space| Some(space.id.as_str())),
+        );
+        for id in ids {
+            let target = resolve_space_target(root, id).map_err(|_| unverified())?;
+            let physical = LocalOwner::physical_directory_key(&target.space_path)?;
+            if target.project_path != root || !keys.insert(physical.clone()) {
+                return Err(unverified());
+            }
+            sources.push(ReadySource {
+                id: target.space_id,
+                path: target.space_path,
+                physical,
+            });
+        }
+        Ok(Self {
+            registrations,
+            sources,
+        })
+    }
+
+    fn root(&self) -> &ReadySource {
+        &self.sources[0]
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.sources.iter().any(|source| source.physical == key)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        other
+            .sources
+            .iter()
+            .any(|source| self.contains(&source.physical))
+    }
+
+    fn matches_marker(&self, marker: &RoutineDiscoveryMarker) -> bool {
+        let binding = marker.physical_binding();
+        self.sources.iter().any(|source| {
+            binding.matches_project_key(&source.physical)
+                || binding.matches_space_key(&source.physical)
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RegisteredTree {
+    registration: Registration,
+    tree: SourceTree,
+}
+
+struct ClaimSnapshot {
+    anchor: Arc<RoutineDiscoveryCut>,
+    registered: Vec<RegisteredTree>,
+    candidate: SourceTree,
+    owner: Option<usize>,
+}
+
+impl ClaimSnapshot {
+    fn registered_owner(&self) -> Option<&RegisteredTree> {
+        self.owner.map(|index| &self.registered[index])
+    }
+
+    fn owner_root(&self) -> &ReadySource {
+        self.registered_owner()
+            .map_or_else(|| self.candidate.root(), |owner| owner.tree.root())
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.anchor, &other.anchor)
+            && self.registered == other.registered
+            && self.candidate == other.candidate
+            && self.owner == other.owner
+    }
+}
+
+/// The sole native generation is also retained in ProjectRuntime.claims.
+/// The map holds a Weak reference to this lifetime; the last prepared
+/// observation releases only this exact ephemeral entry, never a registered
+/// or replaced claim. No other registry or lock is introduced.
+#[derive(Clone)]
+pub(in crate::project_runtime) struct EphemeralClaimEntry {
+    source: SourceTree,
+    hold: Weak<EphemeralClaimHold>,
+}
+
+impl EphemeralClaimEntry {
+    pub(super) fn contains_physical(&self, key: &str) -> bool {
+        self.source.contains(key)
+    }
+}
+
+struct EphemeralClaimHold {
+    claims: Weak<Claims>,
+    root: PathBuf,
+    lease: ProjectLease,
+}
+
+impl Drop for EphemeralClaimHold {
+    fn drop(&mut self) {
+        let Some(claims) = self.claims.upgrade() else {
+            return;
+        };
+        let mut claims = claims.lock().unwrap();
+        let root = &self.root;
+        if claims.get(root).is_some_and(|claim| {
+            claim.startup_registration.is_none()
+                && claim
+                    .ephemeral
+                    .as_ref()
+                    .is_some_and(|hold| std::ptr::eq(hold.hold.as_ptr(), self))
+                && claim
+                    .lease
+                    .matches_generation(&self.lease.observe_generation())
+        }) {
+            claims.remove(root);
+        }
+    }
+}
+
+/// An opaque prepared, installation-local observation. It is not a saved
+/// ProjectAddress, ordinary open, operational store or Work credential.
+pub struct PreparedLocalMcpClaim {
+    gate: Weak<StartupGate>,
+    target: ActiveProjectContext,
+    snapshot: ClaimSnapshot,
+    lease: ProjectLease,
+    ephemeral: Option<Arc<EphemeralClaimHold>>,
+}
+
+impl PreparedLocalMcpClaim {
+    /// The original addressed target, even when the actual physical lease
+    /// belongs to a registered parent of its root.
+    pub fn target(&self) -> &ActiveProjectContext {
+        &self.target
+    }
+
+    /// Native physical claim owner, not a replacement MCP target.
+    pub fn owner_project(&self) -> &Path {
+        &self.snapshot.owner_root().path
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral.is_some()
+    }
+}
+
+impl StartupGate {
+    fn snapshot_local_mcp_candidate(
+        &self,
+        target: &ActiveProjectContext,
+    ) -> Result<ClaimSnapshot, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let candidate_path = Path::new(&target.project_path);
+        let root = candidate_path.canonicalize()?;
+        // The common resolver froze canonical, user-facing paths. Do not
+        // accept a substituted spelling or rebuild a different selection.
+        if system_path::user_facing_path(&root) != target.project_path {
+            return Err(unverified());
+        }
+        let candidate = SourceTree::observe(&root)?;
+        if !candidate.sources.iter().any(|source| {
+            source.id == target.active_space_id
+                && system_path::user_facing_path(&source.path) == target.active_space_path
+        }) {
+            return Err(unverified());
+        }
+        let registrations = self.registrations()?;
+        let mut registered = Vec::with_capacity(registrations.len());
+        for registration in &registrations {
+            let tree = SourceTree::observe(&registration.root)?;
+            if tree.root().physical != registration.physical {
+                return Err(unverified());
+            }
+            registered.push(RegisteredTree {
+                registration: registration.clone(),
+                tree,
+            });
+        }
+        let mut owner = None;
+        for (index, entry) in registered.iter().enumerate() {
+            if entry.tree.overlaps(&candidate) {
+                // A registered Project/Space physically equal to the
+                // candidate root can own it. An overlapping descendant or
+                // several possible owners cannot prove a unique root hold.
+                if !entry.tree.contains(&candidate.root().physical)
+                    || owner.replace(index).is_some()
+                {
+                    return Err(unverified());
+                }
+            }
+        }
+
+        // Use the published complete inventory and its exact live anchor.
+        // Existing clean registrations must also still be current; absence
+        // of an inventory or its continuity is never a fresh local source.
+        let inventory = self.inventory.lock().unwrap();
+        let anchor = inventory.anchor.as_ref().ok_or_else(unverified)?;
+        if !inventory.complete_driver
+            || inventory.registrations.as_ref() != Some(&registrations)
+            || self.registrations()? != registrations
+            || !inventory
+                .clean
+                .iter()
+                .all(|(address, clean)| self.is_current(address, &registrations, clean))
+            || !self.current_continuity(&inventory, &registrations)
+            || inventory.prior.iter().any(|marker| {
+                candidate.matches_marker(marker)
+                    || owner.is_some_and(|index| {
+                        let entry = &registered[index];
+                        Self::matches_prior(marker, &entry.registration)
+                            || entry.tree.matches_marker(marker)
+                    })
+            })
+        {
+            return Err(unverified());
+        }
+        Ok(ClaimSnapshot {
+            anchor: anchor.clone(),
+            registered,
+            candidate,
+            owner,
+        })
+    }
+
+    fn verify_local_mcp_lease(
+        &self,
+        snapshot: &ClaimSnapshot,
+        lease: &ProjectLease,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let root = snapshot.owner_root();
+        // Existing native owner verification binds installation/election,
+        // actual lock generation, owner root and every relevant source.
+        let sources = snapshot.candidate.sources.iter().chain(
+            snapshot
+                .registered_owner()
+                .into_iter()
+                .flat_map(|entry| &entry.tree.sources),
+        );
+        for source in sources {
+            let [_, _, project, space] =
+                self.owner
+                    .physical_project_keys(&self.host, lease, &root.path, &source.path)?;
+            if project != root.physical || space != source.physical {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+        }
+        Ok(())
+    }
+
+    fn conflicts_with_other_claim(
+        path: &Path,
+        claim: &ProjectClaim,
+        snapshot: &ClaimSnapshot,
+    ) -> bool {
+        path != snapshot.owner_root().path
+            && (claim
+                .startup_registration
+                .as_ref()
+                .is_some_and(|registration| snapshot.candidate.contains(&registration.physical))
+                || claim
+                    .ephemeral
+                    .as_ref()
+                    .is_some_and(|entry| entry.source.overlaps(&snapshot.candidate)))
+    }
+
+    // Reuse an existing exact map generation before attempting native
+    // ownership. Another retained source sharing any addressed ready
+    // directory is not eligible for an extra claim.
+    fn existing_local_mcp_lease(
+        &self,
+        snapshot: &ClaimSnapshot,
+    ) -> Result<Option<ProjectLease>, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let claims = self.claims.upgrade().ok_or_else(unverified)?;
+        let root = &snapshot.owner_root().path;
+        let current = claims.lock().unwrap();
+        if current
+            .iter()
+            .any(|(path, claim)| Self::conflicts_with_other_claim(path, claim, snapshot))
+        {
+            return Err(unverified());
+        }
+        if let Some(owner) = snapshot.registered_owner() {
+            return current
+                .get(root)
+                .filter(|claim| {
+                    claim.startup_registration.as_ref() == Some(&owner.registration)
+                        && claim.ephemeral.is_none()
+                })
+                .map(|claim| Some(claim.lease.clone()))
+                .ok_or_else(unverified);
+        }
+        match current.get(root) {
+            None => Ok(None),
+            Some(claim)
+                if claim.startup_registration.is_none()
+                    && claim.ephemeral.as_ref().is_some_and(|entry| {
+                        entry.source == snapshot.candidate && entry.hold.strong_count() != 0
+                    }) =>
+            {
+                claim.lease.validate(root)?;
+                Ok(Some(claim.lease.clone()))
+            }
+            Some(_) => Err(unverified()),
+        }
+    }
+
+    fn retain_local_mcp_lease(
+        &self,
+        snapshot: &ClaimSnapshot,
+        lease: &ProjectLease,
+    ) -> Result<Option<Arc<EphemeralClaimHold>>, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let claims = self.claims.upgrade().ok_or_else(unverified)?;
+        let root = &snapshot.owner_root().path;
+        let mut current = claims.lock().unwrap();
+        let generation = lease.observe_generation();
+        if current.iter().any(|(path, claim)| {
+            Self::conflicts_with_other_claim(path, claim, snapshot)
+                || (path != root && claim.lease.matches_generation(&generation))
+        }) {
+            return Err(unverified());
+        }
+        if let Some(owner) = snapshot.registered_owner() {
+            let claim = current.get(root).ok_or_else(unverified)?;
+            if claim.startup_registration.as_ref() != Some(&owner.registration)
+                || claim.ephemeral.is_some()
+                || !claim.lease.matches_generation(&generation)
+            {
+                return Err(unverified());
+            }
+            return Ok(None);
+        }
+
+        if let Some(claim) = current.get(root) {
+            if claim.startup_registration.is_some() || !claim.lease.matches_generation(&generation)
+            {
+                return Err(unverified());
+            }
+            let entry = claim.ephemeral.as_ref().ok_or_else(unverified)?;
+            if entry.source != snapshot.candidate {
+                return Err(unverified());
+            }
+            return entry.hold.upgrade().map(Some).ok_or_else(unverified);
+        }
+        let hold = Arc::new(EphemeralClaimHold {
+            claims: Arc::downgrade(&claims),
+            root: root.clone(),
+            lease: lease.clone(),
+        });
+        current.insert(
+            root.clone(),
+            ProjectClaim {
+                lease: lease.clone(),
+                startup_registration: None,
+                ephemeral: Some(EphemeralClaimEntry {
+                    source: snapshot.candidate.clone(),
+                    hold: Arc::downgrade(&hold),
+                }),
+            },
+        );
+        Ok(Some(hold))
+    }
+}
+
+impl ProjectRuntime {
+    /// Prepared in-process claim only, from the shared frozen resolver
+    /// candidate and this exact elected startup owner. No external identity,
+    /// registration, Work, source-store or operational capability is accepted.
+    pub async fn prepare_local_mcp_claim(
+        &self,
+        target: &ActiveProjectContext,
+    ) -> Result<PreparedLocalMcpClaim, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let gate = self.startup.as_ref().ok_or_else(unverified)?;
+        let before = gate.snapshot_local_mcp_candidate(target)?;
+        let _project = self
+            .lifecycle_gate(&before.owner_root().path)
+            .lock_owned()
+            .await;
+        let _scan = gate.scan.lock().await;
+        if !before.same(&gate.snapshot_local_mcp_candidate(target)?) {
+            return Err(unverified());
+        }
+
+        let lease = if let Some(lease) = gate.existing_local_mcp_lease(&before)? {
+            lease
+        } else {
+            let owner = gate.owner.clone();
+            let root = before.owner_root().path.clone();
+            tokio::task::spawn_blocking(move || owner.claim_project(&root))
+                .await
+                .map_err(crate::local::LocalError::from)??
+        };
+        if !before.same(&gate.snapshot_local_mcp_candidate(target)?) {
+            return Err(unverified());
+        }
+        gate.verify_local_mcp_lease(&before, &lease)?;
+        let ephemeral = gate.retain_local_mcp_lease(&before, &lease)?;
+        let admitted = PreparedLocalMcpClaim {
+            gate: Arc::downgrade(gate),
+            target: target.clone(),
+            snapshot: before,
+            lease,
+            ephemeral,
+        };
+        self.recheck_local_mcp_claim(&admitted)?;
+        Ok(admitted)
+    }
+
+    /// Recheck the exact weak startup/runtime owner and current native
+    /// generation. This remains claim-only, not permission to use a pool,
+    /// Store, Work or ordinary route.
+    pub fn recheck_local_mcp_claim(
+        &self,
+        claim: &PreparedLocalMcpClaim,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let gate = self.startup.as_ref().ok_or_else(unverified)?;
+        if !claim.gate.ptr_eq(&Arc::downgrade(gate))
+            || !claim
+                .snapshot
+                .same(&gate.snapshot_local_mcp_candidate(&claim.target)?)
+        {
+            return Err(unverified());
+        }
+        gate.verify_local_mcp_lease(&claim.snapshot, &claim.lease)?;
+        let current = self.claims.lock().unwrap();
+        let entry = current.get(claim.owner_project()).ok_or_else(unverified)?;
+        if !entry
+            .lease
+            .matches_generation(&claim.lease.observe_generation())
+            || match &claim.ephemeral {
+                Some(hold) => {
+                    entry.startup_registration.is_some()
+                        || !entry
+                            .ephemeral
+                            .as_ref()
+                            .is_some_and(|weak| weak.hold.ptr_eq(&Arc::downgrade(hold)))
+                }
+                None => {
+                    entry.ephemeral.is_some()
+                        || entry.startup_registration.as_ref()
+                            != claim
+                                .snapshot
+                                .registered_owner()
+                                .map(|owner| &owner.registration)
+                }
+            }
+        {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
