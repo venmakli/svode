@@ -209,6 +209,38 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Actual automatic property handoff at this elected placement,
+    /// before the existing one-use Page action permit or any mutation.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "actual property mutation/settlement and scheduler follow later"
+        )
+    )]
+    pub(super) async fn prepare_current_automatic_property_dispatch<'a>(
+        &'a self,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
+    ) -> Result<
+        svode_runtime::project_runtime::PreparedCurrentAutomaticPropertyDispatch<'a>,
+        svode_runtime::project_runtime::CurrentAutomaticDispatchError,
+    > {
+        self.projects()
+            .prepare_current_automatic_property_dispatch(
+                &self.0.lifecycle,
+                self.git_runtime(),
+                self.actor_access(),
+                self.setup(),
+                address,
+                descriptor,
+                request,
+            )
+            .await
+    }
+
     /// Prepared manual dispatch with this elected placement's actual
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.

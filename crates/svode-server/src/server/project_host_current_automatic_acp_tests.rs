@@ -26,7 +26,7 @@ use svode_runtime::{
     routine_execution::boot_witness::PreparedRemoteRefusal,
 };
 
-struct AutomaticAcpFixture {
+struct AutomaticRoutineFixture {
     f: RecoveryClaimFixture,
     program: PathBuf,
     definition: RoutineDefinition,
@@ -42,8 +42,16 @@ enum AutomaticInput {
     Event(QueuedRoutineEvent),
 }
 
-impl AutomaticAcpFixture {
+impl AutomaticRoutineFixture {
     async fn new(event: bool) -> Self {
+        Self::new_action(event, false).await
+    }
+
+    async fn new_property() -> Self {
+        Self::new_action(true, true).await
+    }
+
+    async fn new_action(event: bool, property: bool) -> Self {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
         let (mut definition, program, _) = seed_current_fixture(&f).await;
         definition.enabled = Some(true);
@@ -75,6 +83,14 @@ impl AutomaticAcpFixture {
             };
             (RoutineOwnerInputKind::RegisteredSpace, ".")
         };
+        if property {
+            assert!(event);
+            definition.action = RoutineAction::UpdateProperties {
+                target: svode_core::routines::model::RoutineActionTarget::TriggerItem,
+                set: [("reviewed".into(), json!(true))].into(),
+            };
+            definition.body.clear();
+        }
         fs::write(
             f.project.join(owner_path).join(".routines/review.md"),
             parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
@@ -425,7 +441,7 @@ impl AutomaticAcpFixture {
     }
 }
 
-async fn disposable_remote(f: &AutomaticAcpFixture) -> PathBuf {
+async fn disposable_remote(f: &AutomaticRoutineFixture) -> PathBuf {
     let cli = f.f.placement.git_runtime().require_cli().unwrap();
     let bare = f.f.config.join("automatic-remote.git");
     fs::create_dir(&bare).unwrap();
@@ -439,7 +455,7 @@ async fn disposable_remote(f: &AutomaticAcpFixture) -> PathBuf {
     bare
 }
 
-async fn remote_refs(f: &AutomaticAcpFixture, bare: &Path) -> String {
+async fn remote_refs(f: &AutomaticRoutineFixture, bare: &Path) -> String {
     let cli = f.f.placement.git_runtime().require_cli().unwrap();
     let result = cli
         .exec_redacted(bare, &["for-each-ref", "refs/svode/routines/"])
@@ -456,7 +472,7 @@ async fn remote_refs(f: &AutomaticAcpFixture, bare: &Path) -> String {
 )]
 async fn actual_prepared_server_automatic_acp_local_due_and_event_one_original_start() {
     for event in [false, true] {
-        let x = AutomaticAcpFixture::new(event).await;
+        let x = AutomaticRoutineFixture::new(event).await;
         let neutral = x.neutral().await;
         assert_eq!(neutral.ready().access.status, RepositoryAccessStatus::Local);
         let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
@@ -484,8 +500,8 @@ async fn actual_prepared_server_automatic_acp_local_due_and_event_one_original_s
 )]
 async fn actual_prepared_server_automatic_acp_remote_due_and_event_winner_and_loss() {
     for event in [false, true] {
-        let winner = AutomaticAcpFixture::new(event).await;
-        let loser = AutomaticAcpFixture::new(event).await;
+        let winner = AutomaticRoutineFixture::new(event).await;
+        let loser = AutomaticRoutineFixture::new(event).await;
         let bare = disposable_remote(&winner).await;
         winner
             .attach_remote(&bare, "HEAD:refs/heads/fixture-one")
@@ -571,7 +587,7 @@ async fn actual_prepared_server_automatic_acp_remote_due_and_event_winner_and_lo
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_remote_unknown_retains_without_fallback() {
     for event in [false, true] {
-        let x = AutomaticAcpFixture::new(event).await;
+        let x = AutomaticRoutineFixture::new(event).await;
         let bare = disposable_remote(&x).await;
         x.attach_remote(&bare, "HEAD:refs/heads/fixture").await;
         let hook = bare.join("hooks/pre-receive");
@@ -642,7 +658,7 @@ done
 
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_pre_row_consent_loss_blocks_same_key_replay() {
-    let x = AutomaticAcpFixture::new(false).await;
+    let x = AutomaticRoutineFixture::new(false).await;
     authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
     assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));
     assert!(!x.f.lifecycle.has_pending_work());
@@ -721,7 +737,7 @@ async fn actual_prepared_server_automatic_acp_pre_row_consent_loss_blocks_same_k
 
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_event_payload_changed_after_selection_no_effect() {
-    let x = AutomaticAcpFixture::new(true).await;
+    let x = AutomaticRoutineFixture::new(true).await;
     let mut writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
         x.await_marker().await;
@@ -758,7 +774,7 @@ async fn actual_prepared_server_automatic_acp_event_payload_changed_after_select
 
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_source_changed_after_marker_retains_unknown() {
-    let x = AutomaticAcpFixture::new(false).await;
+    let x = AutomaticRoutineFixture::new(false).await;
     let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
         x.await_marker().await;
@@ -788,7 +804,7 @@ async fn actual_prepared_server_automatic_acp_source_changed_after_marker_retain
 
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_local_repository_changes_during_actual_writer_wait() {
-    let x = AutomaticAcpFixture::new(false).await;
+    let x = AutomaticRoutineFixture::new(false).await;
     let bare = disposable_remote(&x).await;
     let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
@@ -844,7 +860,7 @@ async fn actual_prepared_server_automatic_acp_local_repository_changes_during_ac
 
 #[tokio::test]
 async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_retains_prepared() {
-    let x = AutomaticAcpFixture::new(false).await;
+    let x = AutomaticRoutineFixture::new(false).await;
     let bare = disposable_remote(&x).await;
     x.attach_remote(&bare, "HEAD:refs/heads/fixture").await;
     // Failure after the actual durable candidate, before committing the
@@ -888,3 +904,6 @@ async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_reta
     );
     assert_eq!(x.f.lifecycle.status().work.len(), 1);
 }
+
+#[path = "project_host_current_automatic_property_tests.rs"]
+mod property;

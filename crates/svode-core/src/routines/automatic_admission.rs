@@ -199,6 +199,38 @@ impl AutomaticAdmission {
         self.selected_event.as_ref()
     }
 
+    /// The current dispatcher selected an unbound automatic intent.
+    /// Its actual action owner binds only the native boot/scope/property
+    /// ownership evidence. No new run, actor, occurrence, definition,
+    /// repository, event head or payload may be substituted.
+    pub fn bind_prepared_run(
+        &self,
+        repository_id: &str,
+        coordination: AutomaticCoordination,
+        run: NewAdmittedRoutineRun<'_>,
+    ) -> Result<Self, RoutineStoreError> {
+        let mut unbound = run.admission.clone();
+        unbound.boot_witness = None;
+        unbound.execution_scope_id = None;
+        unbound.property_owner_boot_witness = None;
+        if Self::new(
+            repository_id,
+            coordination.clone(),
+            NewAdmittedRoutineRun {
+                admission: &unbound,
+                ..run.clone()
+            },
+        )?
+        .with_selected_event(self.selected_event())?
+            != *self
+        {
+            return Err(invalid(
+                "bound automatic run differs from current selection",
+            ));
+        }
+        Self::new(repository_id, coordination, run)?.with_selected_event(self.selected_event())
+    }
+
     fn coordination_key(
         repository_id: &str,
         coordination: &AutomaticCoordination,
@@ -1523,7 +1555,7 @@ fn exact_expected_record(
 }
 
 impl ExpectedLocalAutomatic<'_> {
-    async fn matches(
+    async fn matches_identity(
         &self,
         connection: &mut SqliteConnection,
         row: &JournalRow,
@@ -1532,6 +1564,27 @@ impl ExpectedLocalAutomatic<'_> {
         validate_local_request(self.request, self.expires_at)?;
         if row.attempt.is_some() || !exact_expected_record(self.request, self.record, row, record)?
         {
+            return Ok(false);
+        }
+        let run = self.request.run()?;
+        let expires_at = operational::timestamp(self.expires_at);
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM routine_automatic_leases WHERE run_key = ? AND routine_id = ? AND leased_at = ? AND expires_at = ?)",
+        )
+        .bind(self.request.run_key())
+        .bind(run.routine_id)
+        .bind(&self.request.accepted_at)
+        .bind(expires_at)
+        .fetch_one(connection)
+        .await?)
+    }
+    async fn matches(
+        &self,
+        connection: &mut SqliteConnection,
+        row: &JournalRow,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        if !self.matches_identity(connection, row, record).await? {
             return Ok(false);
         }
         if let Some(event) = self.request.selected_event() {
@@ -1552,17 +1605,7 @@ impl ExpectedLocalAutomatic<'_> {
                 return Ok(false);
             }
         }
-        let run = self.request.run()?;
-        let expires_at = operational::timestamp(self.expires_at);
-        Ok(sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM routine_automatic_leases WHERE run_key = ? AND routine_id = ? AND leased_at = ? AND expires_at = ?)",
-        )
-        .bind(self.request.run_key())
-        .bind(run.routine_id)
-        .bind(&self.request.accepted_at)
-        .bind(expires_at)
-        .fetch_one(connection)
-        .await?)
+        Ok(true)
     }
 }
 
@@ -1738,7 +1781,11 @@ enum MarkedPropertyClaim {
     // The ordinary receipt also exists on hosts where the prepared marked
     // constructor is not enabled yet.
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-    Local(DateTime<Utc>),
+    Local {
+        expires_at: DateTime<Utc>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        repository_witness: Option<uuid::Uuid>,
+    },
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Remote {
         proof: Box<RoutineClaimProof>,
@@ -1757,7 +1804,7 @@ struct MarkedPropertyIdentity {
 impl MarkedPropertyIdentity {
     fn expect<'a>(&'a self, action: &'a AdmittedPropertyAction) -> ExpectedMarkedAutomatic<'a> {
         match &self.claim {
-            MarkedPropertyClaim::Local(expires_at) => {
+            MarkedPropertyClaim::Local { expires_at, .. } => {
                 ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
                     request: &self.request,
                     expires_at: *expires_at,
@@ -1788,7 +1835,7 @@ impl MarkedPropertyIdentity {
     ) -> Result<bool, RoutineStoreError> {
         match self.expect(action) {
             ExpectedMarkedAutomatic::Local(expected) => {
-                expected.matches(connection, row, record).await
+                expected.matches_identity(connection, row, record).await
             }
             ExpectedMarkedAutomatic::Remote(expected) => {
                 expected.matches_identity(connection, row, record).await
@@ -1802,7 +1849,25 @@ impl MarkedPropertyIdentity {
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
     ) -> Result<Option<RoutineClaimAttempt>, RoutineStoreError> {
         match (&self.claim, repository) {
-            (MarkedPropertyClaim::Local(_), None) => Ok(None),
+            (
+                MarkedPropertyClaim::Local {
+                    repository_witness: None,
+                    ..
+                },
+                None,
+            ) => Ok(None),
+            (
+                MarkedPropertyClaim::Local {
+                    repository_witness: Some(witness),
+                    ..
+                },
+                Some(repository),
+            ) if *witness == repository.witness_id()
+                && repository.is_local()
+                && repository.repository_id() == self.request.repository_id() =>
+            {
+                Ok(None)
+            }
             (
                 MarkedPropertyClaim::Remote {
                     proof,
@@ -1830,12 +1895,16 @@ impl MarkedAdmittedPropertyAction {
         expires_at: DateTime<Utc>,
         database: super::store_state::DatabaseIncarnation,
         intent_id: uuid::Uuid,
+        repository_witness: Option<uuid::Uuid>,
     ) -> Self {
         Self(
             action,
             MarkedPropertyIdentity {
                 request,
-                claim: MarkedPropertyClaim::Local(expires_at),
+                claim: MarkedPropertyClaim::Local {
+                    expires_at,
+                    repository_witness,
+                },
                 database,
                 intent_id,
             },
@@ -1874,7 +1943,7 @@ impl MarkedAdmittedPropertyAction {
     pub fn remote_candidate(&self) -> Option<&RoutineClaimAttempt> {
         match &self.1.claim {
             MarkedPropertyClaim::Remote { proof, .. } => Some(proof.candidate()),
-            MarkedPropertyClaim::Local(_) => None,
+            MarkedPropertyClaim::Local { .. } => None,
         }
     }
 

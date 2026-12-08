@@ -3309,3 +3309,218 @@ async fn exact_selected_event_payload_survives_activation_and_refuses_changed_ac
         );
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn exact_selected_property_retains_local_repository_witness_and_terminal_event_readback() {
+    use super::super::store_state::{
+        MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreScopeGuard, RoutineStoreState,
+    };
+    use crate::git::access::PreparedRoutineRepository;
+    use crate::index::IndexKey;
+    use std::{future::Future, pin::Pin, sync::Arc};
+    struct Scope;
+    impl RoutineStoreScopeGuard for Scope {
+        fn hold<'a>(
+            &'a self,
+            key: &'a IndexKey,
+            space: &'a Path,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if key.project() != space {
+                    return Err(invalid("wrong scope"));
+                }
+                Ok(Box::new(()) as Box<dyn Send + Sync>)
+            })
+        }
+    }
+    for repository_changed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let cli = GitCli::detect().unwrap();
+        git(&cli, &path, &["init"]).await;
+        std::fs::create_dir(path.join(".svode")).unwrap();
+        let access = RepositoryAccessState::new();
+        let access_store = path.join("access.json");
+        let snapshot = access.snapshot(&cli, &path, &access_store).await.unwrap();
+        let repository = PreparedRoutineRepository::observe_local(
+            &access,
+            &cli,
+            &path,
+            &access_store,
+            &snapshot,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Reopening the same repository is not the original one-use
+        // witness. Property permission retains its exact issuer.
+        let different_witness = PreparedRoutineRepository::observe_local(
+            &access,
+            &cli,
+            &path,
+            &access_store,
+            &snapshot,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let key = IndexKey::Root(path.clone());
+        let store = RoutineStoreState::protected_initial_open(Arc::new(Scope));
+        let db = store.prepare_verified_initial(&key, &path).await.unwrap();
+        seed_event(&db).await;
+        let template = event_request(repository.repository_id(), "property", runtime());
+        let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
+        sqlx::query("UPDATE routine_event_queue SET definition_fingerprint=?")
+            .bind(&fingerprint)
+            .execute(&db)
+            .await
+            .unwrap();
+        let event = operational::next_pending_event(&db, "tasks")
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = AutomaticAdmission::new(
+            repository.repository_id(),
+            template.coordination.clone(),
+            NewAdmittedRoutineRun {
+                definition_fingerprint: &fingerprint,
+                ..template.run().unwrap()
+            },
+        )
+        .unwrap()
+        .with_selected_event(Some(&event))
+        .unwrap();
+        let intent = Uuid::new_v4();
+        let admission = property_test_witness(&selected, intent);
+        let bound_run = NewAdmittedRoutineRun {
+            admission: &admission,
+            ..selected.run().unwrap()
+        };
+        assert!(
+            selected
+                .bind_prepared_run(
+                    "another-repository",
+                    selected.coordination().clone(),
+                    bound_run.clone()
+                )
+                .is_err()
+        );
+        let request = selected
+            .bind_prepared_run(
+                repository.repository_id(),
+                selected.coordination().clone(),
+                bound_run,
+            )
+            .unwrap();
+        assert_eq!(request.selected_event(), Some(&event));
+        assert_eq!(request.run_key(), selected.run_key());
+        let verified = store
+            .hold_verified_discovery_store(&key, &path)
+            .await
+            .unwrap();
+        let (MarkedRoutineAdmitResult::LocalPropertyAdmitted(action), None) = verified
+            .admit_marked_routine(
+                intent,
+                &MarkedRoutineAdmission::LocalAutomatic {
+                    request: &request,
+                    expires_at: date(NEXT).unwrap(),
+                },
+                &fixture_clearance(&request, &physical_binding()),
+                Some(&repository),
+                || Ok(()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("original exact local property handoff")
+        };
+        assert!(action.repository_candidate(None).is_err());
+        assert!(
+            action
+                .repository_candidate(Some(&different_witness))
+                .is_err()
+        );
+        assert!(
+            action
+                .repository_candidate(Some(&repository))
+                .unwrap()
+                .is_none()
+        );
+        assert!(action.remote_candidate().is_none());
+        assert_eq!(
+            event_state(&db).await,
+            ("active".into(), Some("property".into()))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            "admitted"
+        );
+        if repository_changed {
+            git(
+                &cli,
+                &path,
+                &["remote", "add", "origin", "/isolated-fixture-no-remote"],
+            )
+            .await;
+            assert!(
+                verified
+                    .permit_marked_property_action(intent, *action, Some(&repository), || Ok(()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                "admitted"
+            );
+            assert_eq!(
+                event_state(&db).await,
+                ("active".into(), Some("property".into()))
+            );
+        } else {
+            let permit = verified
+                .permit_marked_property_action(intent, *action, Some(&repository), || Ok(()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                verify_permitted_property_action(&db, &permit, request.admission.runtime)
+                    .await
+                    .unwrap()
+            );
+            // Exercise the existing core terminal transaction with an
+            // isolated fixture outcome, not an actual Page mutation.
+            assert_eq!(
+                verified
+                    .settle_marked_property_action(
+                        intent,
+                        permit,
+                        request.admission.runtime,
+                        Ok(()),
+                        Some(&repository),
+                        || Ok(()),
+                    )
+                    .await
+                    .unwrap(),
+                RoutineRunChangeResult::Applied
+            );
+            assert_eq!(
+                event_state(&db).await,
+                ("completed".into(), Some("property".into()))
+            );
+            let record = operational::read_run_by_id(&db, "property")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.terminal_status, Some(RoutineRunTerminalStatus::Done));
+        }
+    }
+}

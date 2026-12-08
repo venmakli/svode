@@ -51,6 +51,7 @@ use crate::{
         MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryError,
         RoutineDiscoveryIntent, RoutineDiscoveryMarker,
     },
+    project_runtime::CurrentPropertySelection,
     routine_execution::boot_witness::{
         BootSessionReadError, PreparedRemoteRefusal, observe_local_boot_session,
     },
@@ -61,7 +62,7 @@ use std::sync::Arc;
 use svode_core::routines::{
     automatic_admission::{
         AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination,
-        MarkedAdmittedPropertyAction,
+        MarkedAdmittedPropertyAction, local_automatic_lease_expiry,
     },
     boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
     model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator, RoutineRunRecord},
@@ -74,7 +75,7 @@ use svode_core::git::{
     GitError,
     access::{
         ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessSnapshot,
-        RepositoryAccessState, RoutineClaimAttempt,
+        RepositoryAccessState, RepositoryAccessStatus, RoutineClaimAttempt,
     },
     cli::GitCli,
 };
@@ -170,13 +171,42 @@ struct RetainedProperty<'a> {
     space: PropertySpace,
     collection_key: String,
     store: Arc<RoutineStoreState>,
-    remote: Option<RemotePropertyBinding<'a>>,
+    repository: Option<PropertyRepositoryBinding<'a>>,
+    current: Option<Box<CurrentPropertyHold<'a>>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-struct RemotePropertyBinding<'a> {
-    repository: Box<PreparedRoutineRepository<'a>>,
-    candidate: RoutineClaimAttempt,
+enum PropertyRepositoryBinding<'a> {
+    Local(Box<PreparedRoutineRepository<'a>>),
+    Remote {
+        repository: Box<PreparedRoutineRepository<'a>>,
+        candidate: RoutineClaimAttempt,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct CurrentPropertyHold<'a> {
+    selection: CurrentPropertySelection<'a>,
+    // Dropping the original WorkLease would retain but make the existing
+    // property protection non-actionable. The original handoff owns it.
+    _work: WorkLease,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PropertyRepositoryBinding<'_> {
+    fn repository(&self) -> &PreparedRoutineRepository<'_> {
+        match self {
+            Self::Local(repository) | Self::Remote { repository, .. } => repository,
+        }
+    }
+
+    async fn verify_current(&self) -> Result<bool, GitError> {
+        let candidate = match self {
+            Self::Local(_) => None,
+            Self::Remote { candidate, .. } => Some(candidate),
+        };
+        self.repository().verify_current(candidate).await
+    }
 }
 
 /// Created only after descriptor-bound clearance by the exact accepting
@@ -200,9 +230,9 @@ impl VerifiedPropertyRoutineClearance<'_> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl RetainedProperty<'_> {
     fn repository(&self) -> Option<&PreparedRoutineRepository<'_>> {
-        self.remote
+        self.repository
             .as_ref()
-            .map(|remote| remote.repository.as_ref())
+            .map(PropertyRepositoryBinding::repository)
     }
 
     fn release(&self) -> Result<(), PropertyActionError> {
@@ -246,6 +276,7 @@ enum PreparedPropertyKind<'a> {
     Local {
         repository_id: String,
         expires_at: chrono::DateTime<Utc>,
+        current_repository: Option<SelectedLocalPropertyRepository<'a>>,
     },
     Remote {
         access: &'a RepositoryAccessState,
@@ -255,14 +286,21 @@ enum PreparedPropertyKind<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-enum PreparedPropertyRefusal {
+struct SelectedLocalPropertyRepository<'a> {
+    access: &'a RepositoryAccessState,
+    cli: &'a GitCli,
+    snapshot: Box<RepositoryAccessSnapshot>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) enum PreparedPropertyRefusal {
     ClearancePending(Box<RoutineRunRecord>),
     Local(AutomaticAdmitResult),
     Remote(PreparedRemoteRefusal),
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-enum PreparedPropertyResult<'a> {
+pub(crate) enum PreparedPropertyResult<'a> {
     Admitted(Box<AdmittedPreparedPropertyExecution<'a>>),
     Refused {
         result: PreparedPropertyRefusal,
@@ -283,6 +321,50 @@ pub struct AdmittedPreparedPropertyExecution<'a> {
 impl AdmittedPreparedPropertyExecution<'_> {
     pub fn record(&self) -> &svode_core::routines::model::RoutineRunRecord {
         self.action.action().record()
+    }
+
+    pub fn definition(&self) -> &svode_core::routines::model::RoutineDefinition {
+        self.action.action().definition()
+    }
+
+    pub fn event(&self) -> &svode_core::routines::observation::CollectionEventPayload {
+        self.action.action().event()
+    }
+
+    pub fn work_id(&self) -> u64 {
+        self.retained.protection.original_work_id()
+    }
+
+    /// Isolated acceptance only: positively observe the original current
+    /// property handoff's still-actionable Work, physical source, repository
+    /// and selected consent/definition without consuming its action gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn verify_current_handoff_for_test(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        runtime: &ProjectRuntime,
+    ) -> Result<(), PropertyActionError> {
+        let current = self
+            .retained
+            .current
+            .as_ref()
+            .ok_or(PropertyActionError::Unavailable)?;
+        let source = AcceptingSource {
+            host,
+            owner,
+            runtime,
+            lease: current.selection.claim(),
+            address: current.selection.project(),
+            space_id: current.selection.space_id(),
+            retained: Some(&self.retained),
+            unmarked_run_id: None,
+            read_boot: &|| observe_local_boot_session(host),
+        };
+        source
+            .verify_current_property_action(self.action.action())
+            .await?;
+        Ok(())
     }
 
     pub async fn execute<E, F, Fut>(
@@ -346,11 +428,9 @@ impl AdmittedPreparedPropertyExecution<'_> {
             unmarked_run_id: None,
             read_boot,
         };
-        let space = source.observe_space()?;
-        source.verify_retained().await?;
-        if !source.belongs(&space, self.action.action()) {
-            return Err(PropertyActionError::Unavailable);
-        }
+        let space = source
+            .verify_current_property_action(self.action.action())
+            .await?;
         // The same marked executor retains the original owner and action,
         // but its nested retained-store/Page futures are large. Do not
         // inline that entire async state into every accepting caller.
@@ -398,7 +478,9 @@ pub async fn admit_prepared_local_property_action(
         PreparedPropertyKind::Local {
             repository_id: repository_id.to_owned(),
             expires_at,
+            current_repository: None,
         },
+        None,
         &|| observe_local_boot_session(host),
     )
     .await?
@@ -458,6 +540,7 @@ pub async fn admit_prepared_remote_property_action<'a>(
             cli,
             snapshot: Box::new(snapshot.clone()),
         },
+        None,
         &|| observe_local_boot_session(host),
     )
     .await?
@@ -476,6 +559,65 @@ pub async fn admit_prepared_remote_property_action<'a>(
     }
 }
 
+/// The elected current dispatcher brings its original locked selection
+/// and accepted addressed Work. Both local and remote use the same
+/// existing marked property admission, not a separate action owner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn admit_current_property_action<'a>(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    runtime: &ProjectRuntime,
+    lifecycle: &Lifecycle,
+    work: WorkLease,
+    selection: CurrentPropertySelection<'a>,
+    cli: &'a GitCli,
+) -> Result<PreparedPropertyResult<'a>, PropertyActionError> {
+    let run = selection.intent().run()?;
+    let kind = match selection.access_snapshot().status {
+        RepositoryAccessStatus::Local => PreparedPropertyKind::Local {
+            repository_id: selection.intent().repository_id().into(),
+            expires_at: local_automatic_lease_expiry(run.accepted_at),
+            current_repository: Some(SelectedLocalPropertyRepository {
+                access: selection.access_owner(),
+                cli,
+                snapshot: Box::new(selection.access_snapshot().clone()),
+            }),
+        },
+        RepositoryAccessStatus::Writable => PreparedPropertyKind::Remote {
+            access: selection.access_owner(),
+            cli,
+            snapshot: Box::new(selection.access_snapshot().clone()),
+        },
+        _ => return Err(PropertyActionError::Unavailable),
+    };
+    let result = Box::pin(admit_prepared_property_action(
+        host,
+        owner,
+        selection.claim(),
+        runtime,
+        lifecycle,
+        &work,
+        selection.project(),
+        selection.space_id(),
+        run,
+        selection.intent().coordination().clone(),
+        kind,
+        Some(&selection),
+        &|| observe_local_boot_session(host),
+    ))
+    .await?;
+    Ok(match result {
+        PreparedPropertyResult::Admitted(mut admitted) => {
+            admitted.retained.current = Some(Box::new(CurrentPropertyHold {
+                selection,
+                _work: work,
+            }));
+            PreparedPropertyResult::Admitted(admitted)
+        }
+        refusal => refusal,
+    })
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn admit_prepared_property_action<'a>(
     host: &RuntimeHost,
@@ -489,6 +631,7 @@ async fn admit_prepared_property_action<'a>(
     run: NewAdmittedRoutineRun<'_>,
     coordination: AutomaticCoordination,
     kind: PreparedPropertyKind<'a>,
+    current: Option<&CurrentPropertySelection<'a>>,
     read_boot: PropertyBootObserver<'_>,
 ) -> Result<PreparedPropertyResult<'a>, PropertyActionError> {
     validate_admission(&run)?;
@@ -558,15 +701,43 @@ async fn admit_prepared_property_action<'a>(
                         .is_ok_and(|key| key == collection_key)
             })
     };
+    let selected_is_current =
+        || current.is_none_or(CurrentPropertySelection::matches_current_before_action);
+    if !selected_is_current() {
+        return Err(PropertyActionError::Unavailable);
+    }
     let (repository_id, expires_at, repository) = match kind {
         PreparedPropertyKind::Local {
             repository_id,
             expires_at,
+            current_repository,
         } => {
             if expires_at < run.accepted_at {
                 return Err(PropertyActionError::Unavailable);
             }
-            (repository_id, Some(expires_at), None)
+            let repository = if let Some(expected) = current_repository {
+                let selected = current.ok_or(PropertyActionError::Unavailable)?;
+                let repository = PreparedRoutineRepository::observe_local(
+                    expected.access,
+                    expected.cli,
+                    &space.space,
+                    &host.config_dir().join(ACCESS_STORE_FILE),
+                    &expected.snapshot,
+                )
+                .await?
+                .ok_or(PropertyActionError::Unavailable)?;
+                if repository.repository_path() != selected.repository()
+                    || repository.repository_id() != repository_id
+                    || !repository.repository_path().starts_with(&space.project)
+                    || !space.space.starts_with(repository.repository_path())
+                {
+                    return Err(PropertyActionError::Unavailable);
+                }
+                Some(Box::new(repository))
+            } else {
+                None
+            };
+            (repository_id, Some(expires_at), repository)
         }
         PreparedPropertyKind::Remote {
             access,
@@ -580,7 +751,7 @@ async fn admit_prepared_property_action<'a>(
                 &space.space,
                 &host.config_dir().join(ACCESS_STORE_FILE),
                 &snapshot,
-                None,
+                current.map(|selected| (selected.repository(), selected.intent().repository_id())),
                 &original_source_is_current,
             )
             .await?
@@ -619,7 +790,13 @@ async fn admit_prepared_property_action<'a>(
     };
     validate_admission(&run)?;
     let admission = run.admission;
-    let request = AutomaticAdmission::new(&repository_id, coordination, run.clone())?;
+    let request = if let Some(selected) = current {
+        selected
+            .intent()
+            .bind_prepared_run(&repository_id, coordination, run.clone())?
+    } else {
+        AutomaticAdmission::new(&repository_id, coordination, run.clone())?
+    };
     let exact_source = || {
         source.observe_space().is_ok_and(|current| current == space)
             && source.matches_property_boot(admission, &space)
@@ -641,7 +818,10 @@ async fn admit_prepared_property_action<'a>(
         .routines()
         .observe_verified_incarnation(&space.key, &space.space)
         .await?;
-    if !exact_source() {
+    if !exact_source()
+        || !selected_is_current()
+        || current.is_some_and(|selected| selected.database() != database)
+    {
         return Err(PropertyActionError::Unavailable);
     }
     let intent = PropertyRoutineIntent {
@@ -660,7 +840,8 @@ async fn admit_prepared_property_action<'a>(
             &intent,
         )
         .ok_or(PropertyActionError::Unavailable)?;
-    let is_current = || protection.matches_property(lease, &intent) && exact_source();
+    let is_current =
+        || protection.matches_property(lease, &intent) && exact_source() && selected_is_current();
     if !is_current() {
         return Err(PropertyActionError::Unavailable);
     }
@@ -678,7 +859,10 @@ async fn admit_prepared_property_action<'a>(
     if marker.database_incarnation() != database || !is_current() {
         return Err(PropertyActionError::Unavailable);
     }
-    let (admitted, cleared) = if let Some(repository) = repository.as_deref() {
+    let (admitted, cleared) = if expires_at.is_none() {
+        let repository = repository
+            .as_deref()
+            .ok_or(PropertyActionError::Unavailable)?;
         let (result, cleared) = owner
             .admit_marked_remote_routine(
                 host,
@@ -720,7 +904,7 @@ async fn admit_prepared_property_action<'a>(
                     expires_at: expires_at.ok_or(PropertyActionError::Unavailable)?,
                 },
                 &protection,
-                None,
+                repository.as_deref(),
                 is_current,
             )
             .await?;
@@ -748,27 +932,40 @@ async fn admit_prepared_property_action<'a>(
         space,
         collection_key,
         store: runtime.routines().clone(),
-        remote: None,
+        repository: None,
+        current: None,
     };
     match admitted {
         Ok(action) if !cleared && source.belongs(&retained.space, action.action()) => {
             if let Some(repository) = repository {
-                let candidate = action
-                    .remote_candidate()
-                    .ok_or(PropertyActionError::Unavailable)?
-                    .clone();
-                if !repository.verify_current(Some(&candidate)).await?
+                let binding = if expires_at.is_some() {
+                    if action.remote_candidate().is_some() {
+                        return Err(PropertyActionError::Unavailable);
+                    }
+                    PropertyRepositoryBinding::Local(repository)
+                } else {
+                    let candidate = action
+                        .remote_candidate()
+                        .ok_or(PropertyActionError::Unavailable)?
+                        .clone();
+                    PropertyRepositoryBinding::Remote {
+                        repository,
+                        candidate,
+                    }
+                };
+                if !binding.verify_current().await?
                     || !retained
                         .protection
                         .matches_property(lease, &retained.intent)
+                    || !selected_is_current()
+                    || !source
+                        .observe_space()
+                        .is_ok_and(|current| current == retained.space)
                 {
                     return Err(PropertyActionError::Unavailable);
                 }
-                retained.remote = Some(RemotePropertyBinding {
-                    repository,
-                    candidate,
-                });
-            } else if action.remote_candidate().is_some() {
+                retained.repository = Some(binding);
+            } else if action.remote_candidate().is_some() || current.is_some() {
                 return Err(PropertyActionError::Unavailable);
             }
             Ok(PreparedPropertyResult::Admitted(Box::new(
@@ -919,19 +1116,34 @@ impl AcceptingSource<'_> {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn verify_current_property_action(
+        &self,
+        action: &AdmittedPropertyAction,
+    ) -> Result<PropertySpace, PropertyActionError> {
+        let space = self.observe_space()?;
+        self.verify_retained().await?;
+        if !self.current_selection_before_action() || !self.belongs(&space, action) {
+            return Err(PropertyActionError::Unavailable);
+        }
+        Ok(space)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn current_selection_before_action(&self) -> bool {
+        self.retained
+            .and_then(|retained| retained.current.as_ref())
+            .is_none_or(|current| current.selection.matches_current_before_action())
+    }
+
     async fn verify_retained(&self) -> Result<(), PropertyActionError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(retained) = self.retained {
             if !self.current_retained() {
                 return Err(PropertyActionError::Unavailable);
             }
-            if let Some(remote) = &retained.remote {
-                if !remote
-                    .repository
-                    .verify_current(Some(&remote.candidate))
-                    .await?
-                    || !self.current_retained()
-                {
+            if let Some(repository) = &retained.repository {
+                if !repository.verify_current().await? || !self.current_retained() {
                     return Err(PropertyActionError::Unavailable);
                 }
             }
@@ -1061,6 +1273,10 @@ impl AcceptingSource<'_> {
         permit: &PermittedPropertyAction,
     ) -> Result<(), PropertyActionError> {
         let pool = self.checked_pool(space).await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !self.current_selection_before_action() {
+            return Err(PropertyActionError::Unavailable);
+        }
         if !verify_permitted_property_action(&pool, permit, self.execution_owner()).await?
             || self
                 .live_entry(space, permit.action())
@@ -1071,6 +1287,10 @@ impl AcceptingSource<'_> {
             return Err(PropertyActionError::Unavailable);
         }
         self.verify_retained().await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !self.current_selection_before_action() {
+            return Err(PropertyActionError::Unavailable);
+        }
         Ok(())
     }
 
@@ -1226,7 +1446,7 @@ where
                     &retained.marker,
                     *action,
                     retained.repository(),
-                    || source.current_retained(),
+                    || source.current_retained() && source.current_selection_before_action(),
                 )
                 .await?
         }
@@ -3558,7 +3778,9 @@ mod tests {
                 PreparedPropertyKind::Local {
                     repository_id: "fixture-repo".into(),
                     expires_at: seed.expires(),
+                    current_repository: None,
                 },
+                None,
                 read_boot,
             )
             .await

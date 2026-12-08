@@ -33,13 +33,15 @@ use super::{Claims, ProjectClaim, ProjectRuntime};
 mod active_projection;
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 mod current_dispatch;
+pub(crate) use current_dispatch::CurrentPropertySelection;
 pub use current_dispatch::{
     CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest, CurrentLocalAutomaticRefusal,
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
     CurrentRoutineDispatch, CurrentRoutineDispatchRequest, CurrentRoutineFence,
     CurrentRoutinePreflightError, CurrentRoutineReady, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
-    PreparedCurrentManualDispatch, PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
+    PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
+    PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
 };
 mod driver;
 mod ephemeral;

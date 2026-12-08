@@ -34,8 +34,6 @@ use crate::watcher::FileWatcher;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod startup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use startup::StartupGate;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use startup::{
     CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest, CurrentLocalAutomaticRefusal,
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineAction,
@@ -43,10 +41,12 @@ pub use startup::{
     CurrentRoutinePreflightError, CurrentRoutineReady, LocalMcpActiveContextUpdate,
     PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
-    PreparedCurrentManualDispatch, PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
-    PreparedLocalMcpClaim, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
-    StartupRecoveryState,
+    PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
+    PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
+    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use startup::{CurrentPropertySelection, StartupGate};
 
 const REINDEX_PARALLELISM: usize = 4;
 

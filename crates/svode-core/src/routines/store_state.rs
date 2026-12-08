@@ -367,6 +367,7 @@ impl VerifiedDiscoveryStore<'_> {
                                 *expires_at,
                                 self.identity,
                                 intent_id,
+                                current_local_repository.map(|repository| repository.witness_id()),
                             ),
                         )),
                         None,

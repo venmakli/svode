@@ -1854,6 +1854,11 @@ impl RetainedRoutineIntent {
 }
 
 impl RoutineWorkProtection {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn original_work_id(&self) -> u64 {
+        self.work_id
+    }
+
     fn entry<'a>(&self, state: &'a State) -> Option<&'a RetainedRoutineWork> {
         let protection = state.work.get(&self.work_id)?.protection.as_ref()?;
         self.generation

@@ -846,7 +846,6 @@ impl PreparedLocalRoutineExecution {
         {
             return Err(wrong().into());
         }
-        let original = run.clone();
         let mut admission = run.admission.clone();
         self.bind_initial_admission(&mut admission)?;
         let run = NewAdmittedRoutineRun {
@@ -901,23 +900,14 @@ impl PreparedLocalRoutineExecution {
             |repository_id: &str,
              coordination: AutomaticCoordination|
              -> Result<AutomaticAdmission, PreparedRoutineAdmissionError> {
-                let actual = AutomaticAdmission::new(repository_id, coordination, run.clone())?;
                 if let Some((expected, _)) = selected_automatic {
-                    // Compare the original admission before binding its
-                    // boot/scope witness, not only a matching nominal key.
-                    if AutomaticAdmission::new(
-                        repository_id,
-                        actual.coordination().clone(),
-                        original.clone(),
-                    )?
-                    .with_selected_event(expected.selected_event())?
-                        != *expected
-                    {
-                        return Err(RoutineBootRecoveryError::WrongScope.into());
-                    }
-                    Ok(actual.with_selected_event(expected.selected_event())?)
+                    Ok(expected.bind_prepared_run(repository_id, coordination, run.clone())?)
                 } else {
-                    Ok(actual)
+                    Ok(AutomaticAdmission::new(
+                        repository_id,
+                        coordination,
+                        run.clone(),
+                    )?)
                 }
             };
         let plan = match kind {
