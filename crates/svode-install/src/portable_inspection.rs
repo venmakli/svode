@@ -6,7 +6,7 @@ use crate::InstallError;
 use crate::archive::StandaloneTarget;
 use crate::host_inspection::{
     HostInspection, HostInstallation, InspectionSource, MAX_RUNTIME_RECORD_BYTES, Pending,
-    PendingJournal, RuntimeEvidence, RuntimeRecord, StoredRuntime, inspect_installation,
+    RuntimeEvidence, RuntimeRecord, StoredRuntime, inspect_installation,
     legacy_completion_unverified, update_in_progress,
 };
 
@@ -40,7 +40,7 @@ impl Evidence<'_> {
         if self.record.len() > MAX_RUNTIME_RECORD_BYTES {
             return Err(unreadable());
         }
-        let stored: StoredRuntime = serde_json::from_str(self.record).map_err(|_| unreadable())?;
+        let stored = StoredRuntime::decode(self.record.as_bytes())?;
         Ok(stored.record)
     }
 }
@@ -197,9 +197,13 @@ impl InspectionSource for Snapshot<'_> {
         // Preserve the existing typed refusal for a legacy pending journal.
         let pending = pending
             .map(|record| {
-                PendingJournal::decode(record.as_bytes())
-                    .map_err(|_| unreadable())?
-                    .ordinary()
+                Pending::decode(record.as_bytes()).map_err(|error| {
+                    if error.code == "INSTALL_UPDATE_INVALID" {
+                        unreadable()
+                    } else {
+                        error
+                    }
+                })
             })
             .transpose()?;
         // A portable snapshot can refuse delivery but cannot attest to
@@ -210,9 +214,7 @@ impl InspectionSource for Snapshot<'_> {
             return Err(legacy_completion_unverified());
         }
         for evidence in runtimes.values() {
-            if evidence.runtime_record()?.legacy_lineage_sha256.is_some() {
-                return Err(legacy_completion_unverified());
-            }
+            evidence.runtime_record()?;
         }
         Ok(pending)
     }

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,11 +18,6 @@ pub(crate) const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
 
 mod stable_leaf;
-pub(crate) use stable_leaf::{
-    OrdinaryStableObserver, StableLeafContents, StableLeafObserver, StableWriteFailure,
-    StagedStableLeaf, same_renamed_leaf,
-};
-
 /// One runtime directory under `runtimes/`.
 #[derive(Debug, Clone)]
 pub struct Runtime {
@@ -79,43 +74,6 @@ impl Runtime {
             .join(PAYLOAD)
             .join(".claude-plugin/plugin.json")
             .is_file()
-    }
-}
-
-/// Only legacy candidate staging needs the private journal's directory
-/// policy. The ordinary installer's creation behavior is unchanged.
-#[derive(Clone, Copy)]
-pub(crate) enum RuntimeDirectoryMode {
-    Ordinary,
-    Owned,
-}
-
-impl RuntimeDirectoryMode {
-    fn create_all(self, path: &Path) -> Result<(), InstallError> {
-        match self {
-            Self::Ordinary => create_dir(path),
-            Self::Owned => fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(path)
-                .map_err(|error| InstallError::io(path, error)),
-        }
-    }
-
-    fn write_record(self, path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
-        match self {
-            Self::Ordinary => write(path, bytes),
-            Self::Owned => {
-                use std::io::Write;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)
-                    .and_then(|mut file| file.write_all(bytes))
-                    .map_err(|error| InstallError::io(path, error))
-            }
-        }
     }
 }
 
@@ -225,7 +183,6 @@ impl Layout {
         &self,
         record: &RuntimeRecord,
         image_sha256: Option<&str>,
-        directories: RuntimeDirectoryMode,
         fill: impl FnOnce(&Path) -> Result<(), InstallError>,
     ) -> Result<Runtime, InstallError> {
         if !record
@@ -245,17 +202,10 @@ impl Layout {
         };
         let id = format!("{kind}-{}-{}", record.version, unique());
         let staging = runtimes.join(format!("{STAGING}{id}"));
-        if matches!(directories, RuntimeDirectoryMode::Owned) {
-            // Never take ownership of an existing interrupted directory.
-            fs::DirBuilder::new()
-                .mode(0o755)
-                .create(&staging)
-                .map_err(|error| InstallError::io(&staging, error))?;
-        }
         let built = (|| {
-            directories.create_all(&staging.join("bin"))?;
+            create_dir(&staging.join("bin"))?;
             fill(&staging)?;
-            directories.write_record(
+            write(
                 &staging.join(RECORD),
                 &runtime_record_bytes(record, image_sha256)?,
             )
@@ -265,15 +215,6 @@ impl Layout {
             return Err(error);
         }
         let dir = runtimes.join(&id);
-        if matches!(directories, RuntimeDirectoryMode::Owned)
-            && !fs::symlink_metadata(&dir)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err(InstallError::new(
-                "INSTALL_IMAGE_CHANGED",
-                "The unpublished generation name is already occupied",
-            ));
-        }
         fs::rename(&staging, &dir).map_err(|error| InstallError::io(&dir, error))?;
         Ok(Runtime {
             dir,
@@ -294,7 +235,7 @@ impl Layout {
     /// reader sees either the old or the new runtime.
     fn switch(&self, link: &str, runtime: &Runtime) -> Result<(), InstallError> {
         let root = File::open(&self.root).map_err(|error| InstallError::io(&self.root, error))?;
-        self.switch_observed(&root, link, runtime, &mut OrdinaryStableObserver)
+        self.switch_at(&root, link, runtime)
     }
 
     pub(crate) fn remove_standalone_link(&self) -> Result<(), InstallError> {
@@ -307,7 +248,7 @@ impl Layout {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(InstallError::io(&self.root, error)),
         };
-        self.restore_selector_observed(&root, link, None, &mut OrdinaryStableObserver)
+        self.restore_selector_at(&root, link, None)
     }
 
     /// Writes the launchers as copies of `source`, each replaced by rename
@@ -318,7 +259,7 @@ impl Layout {
         which: Launchers,
     ) -> Result<(), InstallError> {
         let root = self.open_launcher_root()?;
-        self.install_launchers_observed(&root, source, which, &mut OrdinaryStableObserver)
+        self.write_launchers_at(&root, source, which)
     }
 
     pub(crate) fn open_launcher_root(&self) -> Result<File, InstallError> {
@@ -376,7 +317,6 @@ pub(crate) fn fill_runtime(
     binaries: &Path,
     payload: &Path,
     link_binaries: bool,
-    directories: RuntimeDirectoryMode,
 ) -> Result<(), InstallError> {
     for name in crate::RUNTIME_BINARIES {
         let (source, target) = (binaries.join(name), dir.join("bin").join(name));
@@ -391,34 +331,12 @@ pub(crate) fn fill_runtime(
     // an older serving directory. Both names reach the same executable.
     let alias = dir.join("bin").join(LEGACY_SERVER_BINARY);
     symlink(SERVER_BINARY, &alias).map_err(|error| InstallError::io(&alias, error))?;
-    copy_tree(payload, &dir.join(PAYLOAD), directories)
+    copy_tree(payload, &dir.join(PAYLOAD))
 }
 
 /// A complete runtime source: every binary and the payload of the version.
 pub(crate) fn check_source(binaries: &Path, payload: &Path) -> Result<(), InstallError> {
     check_bundle(binaries, payload, binaries.join(SERVER_BINARY))
-}
-
-/// Read back the exact unpublished immutable record as well as its
-/// files; an ordinary linked generation cannot be substituted here.
-pub(crate) fn verify_unpublished_image(
-    runtime: &Runtime,
-    expected_record: &RuntimeRecord,
-    image_sha256: &str,
-) -> Result<(), InstallError> {
-    let path = runtime.dir.join(RECORD);
-    if runtime.record != *expected_record
-        || runtime.image_sha256.as_deref() != Some(image_sha256)
-        || fs::read(&path).map_err(|error| InstallError::io(&path, error))?
-            != runtime_record_bytes(expected_record, Some(image_sha256))?
-    {
-        return Err(InstallError::new(
-            "INSTALL_IMAGE_CHANGED",
-            "The prepared legacy candidate record changed",
-        ));
-    }
-    check_installed(runtime)?;
-    Ok(())
 }
 
 pub(crate) fn check_installed(runtime: &Runtime) -> Result<(), InstallError> {
@@ -481,12 +399,8 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn copy_tree(
-    source: &Path,
-    target: &Path,
-    directories: RuntimeDirectoryMode,
-) -> Result<(), InstallError> {
-    directories.create_all(target)?;
+fn copy_tree(source: &Path, target: &Path) -> Result<(), InstallError> {
+    create_dir(target)?;
     let entries = fs::read_dir(source).map_err(|error| InstallError::io(source, error))?;
     for entry in entries {
         let entry = entry.map_err(|error| InstallError::io(source, error))?;
@@ -495,7 +409,7 @@ fn copy_tree(
             .file_type()
             .map_err(|error| InstallError::io(&from, error))?;
         if kind.is_dir() {
-            copy_tree(&from, &to, directories)?;
+            copy_tree(&from, &to)?;
         } else if kind.is_symlink() {
             let link = fs::read_link(&from).map_err(|error| InstallError::io(&from, error))?;
             symlink(link, &to).map_err(|error| InstallError::io(&to, error))?;
@@ -507,10 +421,7 @@ fn copy_tree(
 }
 
 pub(crate) fn decode_runtime_record(dir: PathBuf, bytes: &[u8]) -> Result<Runtime, InstallError> {
-    let path = dir.join(RECORD);
-    let stored: StoredRuntime = serde_json::from_slice(bytes).map_err(|error| {
-        InstallError::new("INVALID_RUNTIME", format!("{}: {error}", path.display()))
-    })?;
+    let stored = StoredRuntime::decode(bytes)?;
     Ok(Runtime {
         dir,
         record: stored.record,

@@ -40,7 +40,7 @@ pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceEr
         &svode_install::effective_home().map_err(|_| error)?,
     )
     .ok_or(error)?;
-    check_binary_location(DesktopReleaseTarget::MacosUniversal, root, executable)?;
+    check_binary_location("Contents/MacOS", root, executable)?;
 
     let parent = root.parent().ok_or(error)?;
     // SAFETY: native current effective account.
@@ -60,15 +60,15 @@ pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceEr
     if metadata.dev() != fs::symlink_metadata(parent).map_err(|_| error)?.dev() {
         return Err(error);
     }
-    let ownership = match metadata.uid() {
-        0 => CandidateTreeOwnership::System,
-        current if current == uid => CandidateTreeOwnership::CurrentAccount,
+    let owner_uid = match metadata.uid() {
+        0 => 0,
+        current if current == uid => current,
         _ => return Err(error),
     };
     ordinary_directory(root, metadata.uid(), 0o7022)?;
     Ok(NativeRoot {
         root: root.to_owned(),
-        ownership,
+        owner_uid,
     })
 }
 
@@ -76,7 +76,7 @@ async fn verify_bundle_identity(root: &Path, version: &str) -> Result<(), Instal
     let error = InstalledSourceError::UnverifiedPackage;
     // Native static integrity of the whole app plus nested code. This is
     // not publisher evidence (a valid ad-hoc seal is not an official
-    // release); the independent official catalog must match every byte.
+    // release). Immutable generation verification is separate.
     native_output(
         "/usr/bin/codesign",
         &[
@@ -120,17 +120,27 @@ pub(super) async fn verify_declared_package(
     root: &NativeRoot,
     version: &str,
 ) -> Result<(), InstalledSourceError> {
-    verify_bundle_identity(&root.root, version).await
-}
-
-pub(super) async fn verify_package(
-    root: &NativeRoot,
-    catalog: &VerifiedDesktopReleaseCatalog,
-) -> Result<(), InstalledSourceError> {
-    if catalog.target() != DesktopReleaseTarget::MacosUniversal {
-        return Err(InstalledSourceError::UnverifiedSource);
+    let bin = root.root.join("Contents/MacOS");
+    ordinary_directory(&root.root.join("Contents"), root.owner_uid, 0o7022)?;
+    ordinary_directory(&bin, root.owner_uid, 0o7022)?;
+    for name in svode_install::RUNTIME_BINARIES
+        .into_iter()
+        .chain(["svode-desktop", "svode-speech"])
+    {
+        let path = bin.join(name);
+        let info =
+            fs::symlink_metadata(&path).map_err(|_| InstalledSourceError::UnverifiedSource)?;
+        if !info.is_file()
+            || info.uid() != root.owner_uid
+            || info.nlink() != 1
+            || info.mode() & 0o7022 != 0
+            || info.mode() & 0o111 == 0
+            || fs::canonicalize(&path).ok().as_deref() != Some(path.as_path())
+        {
+            return Err(InstalledSourceError::UnverifiedSource);
+        }
     }
-    verify_declared_package(root, catalog.version()).await
+    verify_bundle_identity(&root.root, version).await
 }
 
 #[cfg(test)]

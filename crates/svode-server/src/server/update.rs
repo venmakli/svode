@@ -16,8 +16,6 @@ use svode_runtime::lifecycle::{Lifecycle, LifecycleStatus};
 use super::{Result, join, print_json, status};
 
 mod handoff;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod historical;
 
 use handoff::{RESTART_ENV, RestartDescriptor, inheritable};
 

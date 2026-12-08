@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use svode_core::project::scaffold;
 use svode_core::runtime::device;
-use svode_install::{Layout, LegacyRetiredInventory, LegacyTransitionBinding, effective_home};
+use svode_install::{Layout, effective_home};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -22,7 +22,6 @@ const IDENTIFIER: &str = "svode-prehost";
 const RESTART: &str = "SVODE_INSTALL_RESTART";
 const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
 const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
-const INVALID: &str = "INSTALL_UPDATE_INVALID";
 const CONTENDED: &str = "INSTALL_UPDATE_IN_PROGRESS";
 
 struct Fixture {
@@ -78,20 +77,11 @@ impl Fixture {
 
     fn pending(&self) {
         device::create_config_dir(self.layout.root()).unwrap();
-        self.layout
-            .begin_legacy_transition(
-                &LegacyTransitionBinding {
-                    legacy_source_sha256: "a".repeat(64),
-                    candidate_content_sha256: "b".repeat(64),
-                    host_identity_sha256: "c".repeat(64),
-                    account_identity_sha256: "d".repeat(64),
-                },
-                &LegacyRetiredInventory {
-                    topology_sha256: "e".repeat(64),
-                    rollback_sha256: "f".repeat(64),
-                },
-            )
-            .unwrap();
+        fs::write(
+            self.layout.root().join("pending-install.json"),
+            br#"{"legacy_transition":{}}"#,
+        )
+        .unwrap();
     }
 
     fn snapshot(&self) -> BTreeMap<PathBuf, Entry> {
@@ -206,37 +196,30 @@ async fn direct_prehost_refuses_pending_without_config_installation_or_project_e
     fixture.parse_only().await;
     assert!(!fixture.config.exists());
 
-    // A real retiring journal renamed into the completed slot has no
-    // final proof. The slot also applies stricter file metadata validation:
-    // macOS temp files can inherit a group other than the effective group.
-    // Observe the shared classifier's exact refusal, not an OS guess.
+    // Reserved root artifacts are refused by name, not reopened as a
+    // receipt. Neither their permissions nor old contents authorize work.
     let journal = fixture.layout.root().join("pending-install.json");
     let completed = fixture.layout.root().join(".legacy-completed.json");
     fs::rename(&journal, &completed).unwrap();
     let before = fixture.snapshot();
-    let refusal = fixture.layout.guard_ordinary_pending().unwrap_err();
-    let metadata = fs::metadata(&completed).unwrap();
-    // SAFETY: getegid reads no caller memory.
-    let group_matches = metadata.gid() == unsafe { libc::getegid() };
-    eprintln!(
-        "Renamed retiring receipt: {}, mode {:o}, effective group matches: {group_matches}",
-        refusal.code,
-        metadata.mode() & 0o7777,
-    );
-    assert!(
-        matches!(refusal.code, INVALID | UNKNOWN),
-        "Unexpected completed slot classification: {refusal}"
+    assert_eq!(
+        fixture.layout.guard_ordinary_pending().unwrap_err().code,
+        UNKNOWN
     );
     assert_eq!(fixture.snapshot(), before);
-    fixture.all_routes_refused(refusal.code).await;
+    fixture.all_routes_refused(UNKNOWN).await;
     fs::remove_file(&completed).unwrap();
 
-    // A malformed raw record must deterministically be invalid on both
-    // platforms; unlike the real journal, it cannot reach proof checks.
+    // Malformed bytes are equally unsupported at the reserved root name.
     fs::write(&completed, b"{malformed").unwrap();
     fs::set_permissions(&completed, Permissions::from_mode(0o600)).unwrap();
-    fixture.all_routes_refused(INVALID).await;
+    fixture.all_routes_refused(UNKNOWN).await;
     fs::remove_file(completed).unwrap();
+
+    // Malformed ordinary journal data is invalid, not an absent update.
+    fs::write(&journal, b"{malformed").unwrap();
+    fixture.all_routes_refused("INSTALL_UPDATE_INVALID").await;
+    fs::remove_file(&journal).unwrap();
 
     // Losing the journal while retirement evidence survives still refuses.
     device::create_config_dir(&fixture.layout.root().join(".legacy-retired")).unwrap();

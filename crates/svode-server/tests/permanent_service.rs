@@ -71,7 +71,6 @@ impl Installation {
                 version: "0.0.11".into(),
                 binaries: None,
                 ssh_bridge: false,
-                legacy_lineage_sha256: None,
             })
             .unwrap(),
         )
@@ -123,7 +122,6 @@ impl Installation {
                 version: "0.0.11".into(),
                 binaries: (kind == RuntimeKind::Desktop).then_some(binaries.clone()),
                 ssh_bridge: true,
-                legacy_lineage_sha256: None,
             })
             .unwrap(),
         )

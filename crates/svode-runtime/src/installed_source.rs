@@ -1,24 +1,14 @@
-//! Prepared native source evidence and first-legacy receipt preparation.
-//! The complete source comparator is read-only; the receipt guard uses the
-//! installer transaction. Neither selects or launches a runtime, edits the
-//! native package, or authorizes another writer.
+//! Native package/source observations for ordinary installed runtime selection.
 
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
     time::Duration,
 };
 
 use svode_core::process::native_sources::{CurrentNativeSource, observe_current_native_source};
-use svode_install::{
-    candidate_tree::{CandidateTreeObservation, CandidateTreeOwnership, compare_candidate_tree},
-    release_catalog::{DesktopReleaseTarget, VerifiedDesktopReleaseCatalog},
-};
 use tokio::{io::AsyncReadExt, process::Command};
-
-use crate::release_catalog::OfficialDesktopReleaseCatalogReceipt;
 
 #[cfg(target_os = "linux")]
 #[path = "installed_source/linux.rs"]
@@ -26,9 +16,6 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "installed_source/macos.rs"]
 mod platform;
-
-mod legacy_guard;
-pub use legacy_guard::{advance_native_legacy_receipt, prepare_native_legacy_receipt};
 
 const NATIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -38,49 +25,12 @@ pub enum InstalledSourceError {
     UnverifiedSource,
     #[error("The exact native Desktop package record or integrity is unverified.")]
     UnverifiedPackage,
-    #[error("The exact installed Desktop catalog contents are unverified.")]
-    UnverifiedTree,
-}
-
-/// Combined sampled native source and complete catalog evidence. Private
-/// construction; neither historical drain nor permission to retire/repair,
-/// persist a first-transition receipt, admit or publish follows from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledCandidateObservation {
-    tree: CandidateTreeObservation,
-    current: CurrentNativeSource,
-}
-
-impl InstalledCandidateObservation {
-    pub fn tree(&self) -> &CandidateTreeObservation {
-        &self.tree
-    }
-
-    pub fn current_source(&self) -> &Path {
-        self.current.path()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeRoot {
     root: PathBuf,
-    ownership: CandidateTreeOwnership,
-}
-
-/// Only the independently acquired official release receipt may enter this
-/// prepared path. Current native source resolution is not supplied by the
-/// caller, a request, an environment variable or a development path. Actual
-/// direct entrypoint/journal composition and known-live refusal remain in the
-/// owning transition guard; this does not fetch a catalog or write anything.
-pub async fn observe_current_installed_candidate(
-    receipt: Arc<OfficialDesktopReleaseCatalogReceipt>,
-) -> Result<InstalledCandidateObservation, InstalledSourceError> {
-    let executor = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        NativeInstallation::current()?.observe_catalog(&executor, receipt.catalog())
-    })
-    .await
-    .map_err(|_| InstalledSourceError::UnverifiedTree)?
+    owner_uid: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,37 +53,15 @@ impl NativeInstallation {
         }
         Ok(())
     }
+}
 
-    // Called on the blocking installation owner. Fresh official and exact
-    // locally reopened stored catalog origins share this one comparator.
-    // No async executor thread hashes the tree or waits for the Layout lock.
-    fn observe_catalog(
-        &self,
-        executor: &tokio::runtime::Handle,
-        catalog: &VerifiedDesktopReleaseCatalog,
-    ) -> Result<InstalledCandidateObservation, InstalledSourceError> {
-        let native =
-            DesktopReleaseTarget::native().ok_or(InstalledSourceError::UnverifiedSource)?;
-        if catalog.target() != native || catalog.version() != svode_install::VERSION {
-            return Err(InstalledSourceError::UnverifiedPackage);
-        }
-        self.require_current()?;
-        executor.block_on(platform::verify_package(&self.root, catalog))?;
-        let compare = || {
-            compare_candidate_tree(catalog, &self.root.root, self.root.ownership)
-                .map_err(|_| InstalledSourceError::UnverifiedTree)
-        };
-        let tree = compare()?;
-        executor.block_on(platform::verify_package(&self.root, catalog))?;
-        if compare()? != tree {
-            return Err(InstalledSourceError::UnverifiedSource);
-        }
-        self.require_current()?;
-        Ok(InstalledCandidateObservation {
-            tree,
-            current: self.current.clone(),
-        })
-    }
+/// Read-only verification seam for ordinary installed selection (7.5a.2b.2).
+/// This observes the native package and current loaded image, not serving admission.
+pub async fn observe_current_installed_source() -> Result<PathBuf, InstalledSourceError> {
+    let installation = NativeInstallation::current()?;
+    platform::verify_declared_package(&installation.root, svode_install::VERSION).await?;
+    installation.require_current()?;
+    Ok(installation.root.root)
 }
 
 fn current_source() -> Result<CurrentNativeSource, InstalledSourceError> {
@@ -141,14 +69,20 @@ fn current_source() -> Result<CurrentNativeSource, InstalledSourceError> {
 }
 
 fn check_binary_location(
-    target: DesktopReleaseTarget,
+    binary_directory: &str,
     root: &Path,
     executable: &Path,
 ) -> Result<(), InstalledSourceError> {
-    if !executable
-        .strip_prefix(root)
-        .is_ok_and(|relative| target.is_installed_binary(relative))
-        || std::fs::canonicalize(root).ok().as_deref() != Some(root)
+    if !executable.strip_prefix(root).is_ok_and(|relative| {
+        relative.parent() == Some(Path::new(binary_directory))
+            && relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    svode_install::RUNTIME_BINARIES.contains(&name)
+                        || matches!(name, "svode-desktop" | "svode-speech")
+                })
+    }) || std::fs::canonicalize(root).ok().as_deref() != Some(root)
         || std::fs::canonicalize(executable).ok().as_deref() != Some(executable)
     {
         return Err(InstalledSourceError::UnverifiedSource);

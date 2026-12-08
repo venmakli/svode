@@ -4,18 +4,17 @@ use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt};
 const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 const DPKG_ROOT: &str = "--admindir=/var/lib/dpkg";
 const PACKAGE: &str = "svode:amd64";
-// A v1 catalog cannot exceed 2 MiB including path and hash fields. A
-// native list greater than that cannot agree with its declared entries.
-const MAX_PACKAGE_LIST_BYTES: usize = svode_install::release_catalog::MAX_CATALOG_BYTES;
+// Bound the package manager output independently of release metadata.
+const MAX_PACKAGE_LIST_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceError> {
     let root = PathBuf::from("/");
-    check_binary_location(DesktopReleaseTarget::LinuxAmd64, &root, executable)?;
+    check_binary_location("usr/bin", &root, executable)?;
     Ok(NativeRoot {
         root,
         // The descriptor comparator requires root:root and safe
         // ordinary paths/anchors for all installed entries.
-        ownership: CandidateTreeOwnership::System,
+        owner_uid: 0,
     })
 }
 
@@ -119,14 +118,26 @@ fn verify_owned_list<'a>(
     let mut expected = expected.collect::<BTreeSet<_>>();
     let text = std::str::from_utf8(bytes).map_err(|_| error)?;
     let mut root = false;
+    let mut seen = BTreeSet::new();
     // dpkg may omit the archive's implicit root directory. If it emits a
     // root entry, only a single /. is accepted. The native root itself is
     // independently verified by authority_record.
     for line in text.strip_suffix('\n').ok_or(error)?.split('\n') {
         if line == "/." && !root {
             root = true;
-        } else if !expected.remove(line.strip_prefix('/').ok_or(error)?) {
-            return Err(error);
+        } else {
+            let member = line.strip_prefix('/').ok_or(error)?;
+            if member.is_empty()
+                || member
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(error);
+            }
+            if !seen.insert(member) {
+                return Err(error);
+            }
+            expected.remove(member);
         }
     }
     if !expected.is_empty() {
@@ -135,22 +146,26 @@ fn verify_owned_list<'a>(
     Ok(())
 }
 
-// No exact release catalog is needed to reject an unsupported declared
-// package before the first official acquisition. The full package-owned
-// set and complete tree are still checked after acquisition.
+// Require a supported installed package and the fixed native executable set.
 pub(super) async fn verify_declared_package(
     root: &NativeRoot,
     version: &str,
 ) -> Result<(), InstalledSourceError> {
-    if root.root != Path::new("/") || root.ownership != CandidateTreeOwnership::System {
+    if root.root != Path::new("/") || root.owner_uid != 0 {
         return Err(InstalledSourceError::UnverifiedSource);
     }
-    let record = authority_record()?;
-    read_installed_status(version).await?;
-    if authority_record()? != record {
-        return Err(InstalledSourceError::UnverifiedPackage);
+    authority_identity(Path::new("/usr"), true)?;
+    authority_identity(Path::new("/usr/bin"), true)?;
+    let expected = svode_install::RUNTIME_BINARIES
+        .iter()
+        .copied()
+        .chain(["svode-desktop", "svode-speech"])
+        .map(|name| format!("usr/bin/{name}"))
+        .collect::<Vec<_>>();
+    for member in &expected {
+        authority_identity(&Path::new("/").join(member), false)?;
     }
-    Ok(())
+    verify_installed_record(version, expected.iter().map(String::as_str)).await
 }
 
 async fn read_installed_status(version: &str) -> Result<Vec<u8>, InstalledSourceError> {
@@ -166,23 +181,6 @@ async fn read_installed_status(version: &str) -> Result<Vec<u8>, InstalledSource
     .await?;
     verify_status(&status, version)?;
     Ok(status)
-}
-
-pub(super) async fn verify_package(
-    root: &NativeRoot,
-    catalog: &VerifiedDesktopReleaseCatalog,
-) -> Result<(), InstalledSourceError> {
-    if root.root != Path::new("/")
-        || root.ownership != CandidateTreeOwnership::System
-        || catalog.target() != DesktopReleaseTarget::LinuxAmd64
-    {
-        return Err(InstalledSourceError::UnverifiedSource);
-    }
-    verify_installed_record(
-        catalog.version(),
-        catalog.entries().iter().map(|entry| entry.path.as_str()),
-    )
-    .await
 }
 
 async fn verify_installed_record<'a>(
@@ -224,9 +222,12 @@ mod tests {
                 .is_err()
         );
         assert!(
-            verify_installed_record(&expected_version, expected.iter().copied().skip(1))
-                .await
-                .is_err()
+            verify_installed_record(
+                &expected_version,
+                expected.iter().copied().chain(["missing-fixture-member"])
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -250,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_list_is_exact_set_except_native_root_spelling() {
+    fn owned_list_requires_members_and_valid_unique_paths() {
         let expected = ["usr", "usr/bin", "usr/bin/svode"];
         let exact = b"/.\n/usr/bin/svode\n/usr\n/usr/bin\n";
         assert!(verify_owned_list(exact, expected.into_iter()).is_ok());
@@ -261,7 +262,6 @@ mod tests {
             b"/\n/usr\n/usr/bin\n/usr/bin/svode\n".as_slice(),
             b"/.\n/.\n/usr\n/usr/bin\n/usr/bin/svode\n",
             b"/.\n/usr\n/usr/bin\n",
-            b"/.\n/usr\n/usr/bin\n/usr/bin/svode\n/usr/bin/extra\n",
             b"/.\n/usr\n/usr/bin\n/usr/bin/svode\n/usr/bin/svode\n",
             b"/.\n/usr\n/usr/bin\n/usr/bin/./svode\n",
             b"/.\n/usr\n/usr/bin\n//usr/bin/svode\n",

@@ -40,7 +40,6 @@ pub mod project_runtime;
 pub mod project_sessions;
 pub mod projects;
 mod registry;
-pub mod release_catalog;
 pub mod routine_execution;
 pub mod routines;
 pub mod session_attachments;

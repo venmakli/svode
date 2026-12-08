@@ -72,7 +72,7 @@ snapshot() {
     if [ "$is_project" = yes ] || exists "$root/config.json"; then field yes; else field no; fi
     link "$root/current"
     link "$root/standalone"
-    if [ "$have_pending" = yes ] || exists "$root/pending-install.json"; then field yes; record "$root/pending-install.json" 262145; else field no; fi
+    if [ "$have_pending" = yes ] || exists "$root/pending-install.json"; then field yes; record "$root/pending-install.json" 65537; else field no; fi
     for runtime do
         case "$runtime" in
             "$runtimes/*"|"$runtimes/.[!.]*"|"$runtimes/..?*") if ! exists "$runtime"; then continue; fi;;

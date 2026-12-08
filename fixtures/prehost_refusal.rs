@@ -10,9 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use svode_install::{
-    DesktopRuntime, Layout, LegacyRetiredInventory, LegacyTransitionBinding, take_desktop_ownership,
-};
+use svode_install::{DesktopRuntime, Layout, take_desktop_ownership};
 
 pub const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
 pub const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
@@ -87,19 +85,11 @@ impl Fixture {
         // pending fixture must already have the private root required by
         // the strict transition journal owner (including under umask 0002).
         fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
-        let binding = LegacyTransitionBinding {
-            legacy_source_sha256: "a".repeat(64),
-            candidate_content_sha256: "b".repeat(64),
-            host_identity_sha256: "c".repeat(64),
-            account_identity_sha256: "d".repeat(64),
-        };
-        let inventory = LegacyRetiredInventory {
-            topology_sha256: "e".repeat(64),
-            rollback_sha256: "f".repeat(64),
-        };
-        layout
-            .begin_legacy_transition(&binding, &inventory)
-            .unwrap();
+        fs::write(
+            layout.root().join("pending-install.json"),
+            br#"{"legacy_transition":{}}"#,
+        )
+        .unwrap();
     }
 
     pub fn unsealed_completion(&self) {

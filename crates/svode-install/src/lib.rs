@@ -25,23 +25,18 @@
 //! never created: it would make the home directory a Svode project.
 
 pub mod archive;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod candidate_tree;
+#[cfg(unix)]
+mod descriptor;
 #[cfg(unix)]
 pub mod diagnostic;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod directory_scan;
 mod error;
 pub mod host_inspection;
 #[cfg(unix)]
 mod image;
 #[cfg(unix)]
 mod layout;
-#[cfg(unix)]
-mod legacy_catalog;
-#[cfg(unix)]
-mod legacy_permissions;
-#[cfg(unix)]
-mod legacy_retirement;
-mod legacy_transition;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_account;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -49,7 +44,6 @@ pub use native_account::effective_home;
 #[cfg(unix)]
 mod ownership;
 pub mod portable_inspection;
-pub mod release_catalog;
 #[cfg(unix)]
 pub mod shell_path;
 #[cfg(unix)]
@@ -57,22 +51,14 @@ mod update;
 #[cfg(any(windows, test))]
 pub mod windows_fixture;
 
+#[cfg(unix)]
+pub(crate) use descriptor::ObservedIdentity;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use descriptor::observe_owned_app_config;
 pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
 pub use layout::{Layout, Runtime};
-#[cfg(unix)]
-pub use legacy_permissions::{
-    LegacyAppConfigPermissionObservation, LegacyStablePermissionObservation, ObservedContent,
-    ObservedEntry,
-};
-#[cfg(unix)]
-pub use legacy_transition::ObservedIdentity;
-pub use legacy_transition::{
-    LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation, LegacyBootPlatform,
-    LegacyReceiptAdvance, LegacyRetiredInventory, LegacyTransitionBinding,
-    LegacyTransitionProgress, StoredLegacyTransitionCatalog,
-};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
@@ -80,14 +66,10 @@ pub use ownership::{
     prepare_immutable_desktop_ownership, resolve_launch, take_desktop_ownership,
     uninstall_standalone,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use update::guard_effective_account_ingress;
 #[cfg(unix)]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use update::{
-    LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
-    LegacyReceiptProvider, LegacyReceiptScope, PreparedHistoricalInheritedOrigin,
-    guard_effective_account_ingress,
-};
 
 /// The existing native descriptor permission check, also usable by an
 /// installation-local runtime owner. The path is for error context only;
@@ -97,8 +79,8 @@ pub fn require_plain_unix_descriptor_permissions(
     path: &std::path::Path,
     file: &std::fs::File,
 ) -> Result<(), InstallError> {
-    legacy_permissions::require_plain_mode_filesystem(path, file)?;
-    legacy_permissions::no_acl(path, file)
+    descriptor::require_plain_mode_filesystem(path, file)?;
+    descriptor::no_acl(path, file)
 }
 
 /// Launchers of the stable location, by the file name they run as.

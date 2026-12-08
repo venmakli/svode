@@ -19,41 +19,20 @@ fn ordinary_record(layout: &Layout, id: &str, lineage: Option<String>) -> PathBu
         kind: RuntimeKind::Standalone,
         version: "0.0.11".into(),
         binaries: None,
-        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
-        legacy_lineage_sha256: lineage,
+        ssh_bridge: crate::BUNDLE_HAS_SSH_BRIDGE,
     };
-    let image = "a".repeat(64);
     let path = generation.join(layout::RECORD);
-    fs::write(
-        &path,
-        layout::runtime_record_bytes(
-            &record,
-            record
-                .legacy_lineage_sha256
-                .as_ref()
-                .map(|_| image.as_str()),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let mut value = serde_json::to_value(&record).unwrap();
+    if let Some(lineage) = lineage {
+        value["legacyLineageSha256"] = lineage.into();
+    }
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
 
 fn begin_pending(layout: &Layout) {
-    let binding = LegacyTransitionBinding {
-        legacy_source_sha256: "a".repeat(64),
-        candidate_content_sha256: "b".repeat(64),
-        host_identity_sha256: "c".repeat(64),
-        account_identity_sha256: "d".repeat(64),
-    };
-    let inventory = LegacyRetiredInventory {
-        topology_sha256: "e".repeat(64),
-        rollback_sha256: "f".repeat(64),
-    };
-    layout
-        .begin_legacy_transition(&binding, &inventory)
-        .unwrap();
+    fs::write(layout.root().join(PENDING), br#"{"legacy_transition":{}}"#).unwrap();
 }
 
 #[test]
@@ -187,8 +166,6 @@ fn prehost_ingress_absent_clean_ordinary_and_home_project_read_only() {
         phase: Phase::Waiting,
         confirmation: None,
         error: None,
-        historical_restart_origin: None,
-        historical_standby_adjustment: None,
     };
     ordinary_record(&ambient, &pending.candidate, None);
     let journal = ambient.root().join(PENDING);
@@ -218,7 +195,7 @@ fn prehost_ingress_each_home_refuses_migration_evidence_without_effects() {
         );
         assert_eq!(fs::read(&pending).unwrap(), bytes);
 
-        let completed = layout.root().join(COMPLETED_RECEIPT);
+        let completed = layout.root().join(".legacy-completed.json");
         fs::rename(&pending, &completed).unwrap();
         assert!(check().is_err());
         assert_eq!(fs::read(&completed).unwrap(), bytes);

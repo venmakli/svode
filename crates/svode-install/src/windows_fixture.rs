@@ -216,8 +216,6 @@ impl FixtureInstall {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
-            historical_restart_origin: None,
-            historical_standby_adjustment: None,
         });
         self.write(&state)
     }
@@ -417,17 +415,14 @@ impl FixtureInstall {
     }
 
     fn read(&self) -> Result<State, InstallError> {
-        let state: State = read_json(&self.root.join(STATE))?;
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.historical_standby_adjustment.is_some())
-        {
-            return Err(invalid(
-                "Historical standby adjustment is not a Windows fixture operation",
-            ));
+        let path = self.root.join(STATE);
+        let bytes = std::fs::read(&path).map_err(|error| InstallError::io(&path, error))?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| invalid(&error.to_string()))?;
+        if let Some(pending) = value.get("pending").filter(|value| !value.is_null()) {
+            Pending::decode(&serde_json::to_vec(pending).map_err(|e| invalid(&e.to_string()))?)?;
         }
-        Ok(state)
+        serde_json::from_slice(&bytes).map_err(|e| invalid(&e.to_string()))
     }
 
     fn write(&self, state: &State) -> Result<(), InstallError> {
@@ -491,11 +486,22 @@ mod tests {
             enabled: true,
             launcher: "fixture".into(),
             active: "desktop-1.0.0-a".into(),
-            pending: Some(crate::host_inspection::fixture_adjusted_pending()),
+            pending: Some(Pending {
+                candidate: "desktop-1.0.1-b".into(),
+                previous: None,
+                standalone: None,
+                phase: Phase::Failed,
+                confirmation: None,
+                error: Some("fixture".into()),
+            }),
         };
         install.write(&state).unwrap();
         let path = directory.join(STATE);
-        let bytes = fs::read(&path).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["pending"]["historical_standby_adjustment"] = serde_json::json!({});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).unwrap();
         assert!(install.status().is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let mut malformed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -527,8 +533,6 @@ mod tests {
             phase: Phase::Waiting,
             confirmation: None,
             error: None,
-            historical_restart_origin: None,
-            historical_standby_adjustment: None,
         };
         install
             .write(&State {

@@ -2,11 +2,13 @@
 //! removes managed client configs. The CLI must still take the shared
 //! parent observation lock; it receives no bypass or inherited authority.
 
-use super::legacy_completion::{open_optional_directory, owned_directory, read_local_runtime_link};
+use super::installation_guard::{
+    open_optional_directory, owned_directory, read_local_runtime_link,
+};
 use super::*;
 use crate::ObservedIdentity;
+use crate::descriptor::require_same_open;
 use crate::host_inspection::MAX_RUNTIME_RECORD_BYTES;
-use crate::legacy_permissions::require_same_open;
 use crate::ownership::active_desktop;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,10 +155,7 @@ fn require_absent(path: &Path) -> Result<(), InstallError> {
 }
 
 fn ordinary_pending_bytes(layout: &Layout, root: &File) -> Result<Option<FileCut>, InstallError> {
-    let pending = layout
-        .read_pending_journal_at(root)?
-        .map(PendingJournal::ordinary)
-        .transpose()?;
+    let pending = layout.read_pending_journal_at(root)?;
     let observed = small_file(
         root,
         c"pending-install.json",
@@ -165,7 +164,7 @@ fn ordinary_pending_bytes(layout: &Layout, root: &File) -> Result<Option<FileCut
     )?;
     let decoded = observed
         .as_ref()
-        .map(|file| PendingJournal::decode(&file.bytes).and_then(PendingJournal::ordinary))
+        .map(|file| Pending::decode(&file.bytes))
         .transpose()?;
     if serde_json::to_vec(&pending).map_err(|_| update_changed())?
         != serde_json::to_vec(&decoded).map_err(|_| update_changed())?

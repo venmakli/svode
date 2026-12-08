@@ -23,14 +23,6 @@ pub struct RuntimeRecord {
     /// Older installations predate the stdio bridge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ssh_bridge: bool,
-    /// Immutable migration identity present only on receipt-bound
-    /// generations. Absence retains the ordinary historical record shape.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_lineage"
-    )]
-    pub legacy_lineage_sha256: Option<String>,
 }
 
 /// The public inspection record remains unchanged. Older readers ignore the
@@ -48,17 +40,6 @@ pub(crate) struct StoredRuntime {
 }
 
 pub(crate) const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
-
-fn deserialize_present_lineage<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    let lineage = String::deserialize(deserializer)?;
-    crate::legacy_transition::validate_digest(&lineage).map_err(serde::de::Error::custom)?;
-    if lineage == crate::legacy_transition::UNSEALED_CONTINUITY {
-        return Err(serde::de::Error::custom("Invalid legacy migration lineage"));
-    }
-    Ok(Some(lineage))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,12 +132,10 @@ pub fn can_deliver(report: &HostInspection) -> bool {
     match &report.installation {
         HostInstallation::Absent => true,
         HostInstallation::Installed { active, pending } => {
-            active.legacy_lineage_sha256.is_none()
-                && active.kind == RuntimeKind::Standalone
-                && !pending.as_ref().is_some_and(|p| {
-                    p.candidate.kind == RuntimeKind::Desktop
-                        || p.candidate.legacy_lineage_sha256.is_some()
-                })
+            active.kind == RuntimeKind::Standalone
+                && !pending
+                    .as_ref()
+                    .is_some_and(|p| p.candidate.kind == RuntimeKind::Desktop)
         }
         HostInstallation::Unknown { .. } => false,
     }
@@ -235,18 +214,6 @@ fn host_architecture() -> &'static str {
 
 use crate::InstallError;
 
-mod historical_standby;
-pub(crate) use historical_standby::HistoricalStandbyAdjustment;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use historical_standby::HistoricalStandbyTemporary;
-#[cfg(test)]
-pub(crate) use historical_standby::fixture_adjusted_pending;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use historical_standby::{
-    HistoricalStandbyFile, HistoricalStandbyLaunchers, HistoricalStandbyRuntime,
-    HistoricalStandbySelection, HistoricalStandbyState,
-};
-
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
@@ -266,120 +233,51 @@ pub(crate) struct Pending {
     pub confirmation: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub historical_restart_origin: Option<Box<HistoricalRestartOrigin>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "historical_standby::deserialize_present"
-    )]
-    pub historical_standby_adjustment: Option<Box<HistoricalStandbyAdjustment>>,
 }
 
-/// Exact nonsecret witness in a historical Booting journal. Merely reading
-/// this record cannot reconstruct its anonymous inherited capability.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HistoricalRestartOrigin {
-    pub pid: u32,
-    pub root_fd: i32,
-    pub root: crate::legacy_transition::PhysicalDirectory,
-    pub channel_fd: i32,
-    pub channel_device: u64,
-    pub channel_inode: u64,
-    pub digest: String,
-}
+/// One ordinary pending codec. Reserved old fields are conflicts, even when null.
+pub(crate) const MAX_PENDING_JOURNAL_BYTES: usize = 64 * 1024;
 
-impl HistoricalRestartOrigin {
-    fn validate(&self) -> Result<(), InstallError> {
-        if self.pid == 0
-            || self.root_fd < 3
-            || self.channel_fd < 3
-            || self.root_fd == self.channel_fd
-            || self.root.inode == 0
-            || self.channel_inode == 0
-        {
-            return Err(legacy_completion_unverified());
-        }
-        crate::legacy_transition::validate_digest(&self.digest)
-            .map_err(|_| legacy_completion_unverified())
-    }
-}
-
-/// The one pending installation record has two mutually exclusive forms.
-#[derive(Clone, Serialize)]
-#[serde(untagged)]
-pub(crate) enum PendingJournal {
-    Ordinary(Pending),
-    Legacy(Box<crate::legacy_transition::LegacyPendingRecord>),
-}
-
-// The exact validated catalog is stored as a JSON string, which can at
-// most double its valid UTF-8 JSON bytes through escaping. Leave a small
-// separate overhead for the original journal and the receipt metadata.
-pub(crate) const MAX_PENDING_JOURNAL_BYTES: usize =
-    2 * crate::release_catalog::MAX_CATALOG_BYTES + 64 * 1024;
-
-impl PendingJournal {
+impl Pending {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, InstallError> {
         if bytes.len() > MAX_PENDING_JOURNAL_BYTES {
-            return Err(crate::InstallError::new(
+            return Err(InstallError::new(
                 "INSTALL_UPDATE_INVALID",
                 "The pending installation journal is too large",
             ));
         }
-        fn invalid(error: serde_json::Error) -> InstallError {
+        let invalid = |error: serde_json::Error| {
             InstallError::new("INSTALL_UPDATE_INVALID", error.to_string())
-        }
+        };
         let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
         if value.get("legacy_transition").is_some() {
-            // Parse the original bytes again, so duplicate fields and mixed
-            // ordinary/legacy envelopes are rejected, never downgraded.
-            let record: crate::legacy_transition::LegacyPendingRecord =
-                serde_json::from_slice(bytes).map_err(|_| {
-                    crate::InstallError::new(
-                        "INSTALL_UPDATE_INVALID",
-                        "The legacy transition journal is malformed or unrecognized",
-                    )
-                })?;
-            record.legacy_transition.validate()?;
-            Ok(Self::Legacy(Box::new(record)))
-        } else {
-            // Preserve ordinary readers' tolerance for unrelated extra
-            // metadata, except the explicitly reserved historical origin.
-            let pending: Pending = serde_json::from_slice(bytes).map_err(invalid)?;
-            // A reserved historical field may never downgrade to absence
-            // (including an explicit null or a non-Booting record).
-            if value.get("historical_restart_origin").is_some() {
-                let origin = pending
-                    .historical_restart_origin
-                    .as_ref()
-                    .filter(|_| pending.phase == Phase::Booting)
-                    .ok_or_else(legacy_completion_unverified)?;
-                origin.validate()?;
-            }
-            if value.get("historical_standby_adjustment").is_some() {
-                pending
-                    .historical_standby_adjustment
-                    .as_deref()
-                    .ok_or_else(legacy_completion_unverified)?
-                    .validate(&pending)?;
-            }
-            Ok(Self::Ordinary(pending))
+            return Err(legacy_transition_pending());
         }
+        if ["historical_restart_origin", "historical_standby_adjustment"]
+            .iter()
+            .any(|key| value.get(key).is_some())
+        {
+            return Err(legacy_completion_unverified());
+        }
+        serde_json::from_slice(bytes).map_err(invalid)
     }
+}
 
-    pub(crate) fn ordinary(self) -> Result<Pending, InstallError> {
-        match self {
-            Self::Ordinary(pending)
-                if pending.historical_restart_origin.is_none()
-                    && pending.historical_standby_adjustment.is_none() =>
-            {
-                Ok(pending)
-            }
-            Self::Ordinary(_) => Err(legacy_completion_unverified()),
-            Self::Legacy(_) => Err(legacy_transition_pending()),
+impl StoredRuntime {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, InstallError> {
+        let invalid =
+            |error: serde_json::Error| InstallError::new("INVALID_RUNTIME", error.to_string());
+        if bytes.len() > MAX_RUNTIME_RECORD_BYTES {
+            return Err(InstallError::new(
+                "INVALID_RUNTIME",
+                "The runtime record is too large",
+            ));
         }
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if value.get("legacyLineageSha256").is_some() {
+            return Err(legacy_completion_unverified());
+        }
+        serde_json::from_slice(bytes).map_err(invalid)
     }
 }
 
@@ -388,14 +286,14 @@ pub(crate) const LEGACY_TRANSITION_PENDING: &str = "INSTALL_LEGACY_TRANSITION_PE
 pub(crate) fn legacy_transition_pending() -> InstallError {
     InstallError::new(
         LEGACY_TRANSITION_PENDING,
-        "A legacy installation transition is pending. Its recorded progress is not activation evidence.",
+        "The installation contains unsupported legacy transition metadata.",
     )
 }
 
 pub(crate) fn legacy_completion_unverified() -> InstallError {
     InstallError::new(
         "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-        "Legacy installation completion or migration lineage is unavailable or unverified",
+        "The installation contains unsupported or unverified legacy artifacts",
     )
 }
 
@@ -411,7 +309,6 @@ impl Pending {
     pub(crate) fn fail_reason(&mut self, reason: String) {
         self.phase = Phase::Failed;
         self.confirmation = None;
-        self.historical_restart_origin = None;
         self.error = Some(reason);
     }
 
@@ -466,9 +363,6 @@ pub(crate) struct RuntimeEvidence {
 
 impl RuntimeEvidence {
     fn validate(self) -> Result<RuntimeRecord, InstallError> {
-        if self.record.legacy_lineage_sha256.is_some() {
-            return Err(legacy_transition_pending());
-        }
         semver::Version::parse(&self.record.version).map_err(|error| {
             InstallError::new(
                 "INVALID_RUNTIME",
@@ -577,7 +471,6 @@ mod consent_tests {
             version: "2.0.0".into(),
             binaries: None,
             ssh_bridge: bridge,
-            legacy_lineage_sha256: None,
         };
         report.installation = HostInstallation::Installed {
             active: record(RuntimeKind::Standalone, false),

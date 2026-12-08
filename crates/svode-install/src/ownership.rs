@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::InstallError;
-use crate::layout::{self, Launchers, Layout, Runtime, RuntimeDirectoryMode};
+use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::{BUNDLE_HAS_SSH_BRIDGE, LAUNCHER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord};
 
 /// The runtime of a running desktop app.
@@ -84,7 +84,7 @@ fn desktop_ownership(
     } else {
         layout.active()
     };
-    let record = desktop_record(desktop, None);
+    let record = desktop_record(desktop);
     if let Some(active) = &previous
         && desktop_matches(active, &record, image.as_deref())
         && (!immutable || !layout.has_desktop_update()?)
@@ -98,13 +98,7 @@ fn desktop_ownership(
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    let runtime = create_desktop_runtime(
-        layout,
-        desktop,
-        &record,
-        image.as_deref(),
-        RuntimeDirectoryMode::Ordinary,
-    )?;
+    let runtime = create_desktop_runtime(layout, desktop, &record, image.as_deref())?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
             previous: previous.map(|runtime| runtime.record),
@@ -116,18 +110,13 @@ fn desktop_ownership(
     }
 }
 
-// Shared by the existing ordinary Desktop owner and its prepared historical
-// author. Only the verified receipt reader may supply historical lineage.
-pub(crate) fn desktop_record(
-    desktop: &DesktopRuntime<'_>,
-    lineage: Option<String>,
-) -> RuntimeRecord {
+// Record of the ordinary Desktop generation.
+pub(crate) fn desktop_record(desktop: &DesktopRuntime<'_>) -> RuntimeRecord {
     RuntimeRecord {
         kind: RuntimeKind::Desktop,
         version: desktop.version.to_string(),
         binaries: Some(desktop.binaries.to_path_buf()),
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
-        legacy_lineage_sha256: lineage,
     }
 }
 
@@ -147,39 +136,23 @@ pub(crate) fn create_desktop_runtime(
     desktop: &DesktopRuntime<'_>,
     record: &RuntimeRecord,
     image: Option<&str>,
-    directories: RuntimeDirectoryMode,
 ) -> Result<Runtime, InstallError> {
-    create_source_runtime(
-        layout,
-        desktop.binaries,
-        desktop.payload,
-        record,
-        image,
-        directories,
-    )
+    create_source_runtime(layout, desktop.binaries, desktop.payload, record, image)
 }
 
-// The existing installer owns both linked Desktop generations and copied
-// generations. Historical authoring may select only the immutable path.
+// The existing installer owns linked Desktop and copied generations.
 fn create_source_runtime(
     layout: &Layout,
     binaries: &Path,
     payload: &Path,
     record: &RuntimeRecord,
     image: Option<&str>,
-    directories: RuntimeDirectoryMode,
 ) -> Result<Runtime, InstallError> {
-    layout.create_runtime(record, image, directories, |dir| {
+    layout.create_runtime(record, image, |dir| {
         if let Some(expected) = image {
-            crate::image::fill(dir, binaries, payload, expected, directories)
+            crate::image::fill(dir, binaries, payload, expected)
         } else {
-            layout::fill_runtime(
-                dir,
-                binaries,
-                payload,
-                record.kind == RuntimeKind::Desktop,
-                directories,
-            )
+            layout::fill_runtime(dir, binaries, payload, record.kind == RuntimeKind::Desktop)
         }
     })
 }
@@ -245,9 +218,7 @@ pub fn install_delivered_with_consent(
     install_archive(layout, source, version, true, Some(expected))
 }
 
-// Source/record/create are shared with the descriptor-bound historical
-// author; unpacked local archives do not themselves prove a lineage or
-// delivered consent.
+// Unpacked local archives are verified separately from delivered consent.
 pub(crate) struct StandaloneArchive<'a> {
     pub(crate) binaries: PathBuf,
     pub(crate) payload: PathBuf,
@@ -265,13 +236,12 @@ impl<'a> StandaloneArchive<'a> {
         Ok(archive)
     }
 
-    pub(crate) fn record(&self, lineage: Option<String>) -> RuntimeRecord {
+    pub(crate) fn record(&self) -> RuntimeRecord {
         RuntimeRecord {
             kind: RuntimeKind::Standalone,
             version: self.version.to_string(),
             binaries: None,
             ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
-            legacy_lineage_sha256: lineage,
         }
     }
 
@@ -280,16 +250,8 @@ impl<'a> StandaloneArchive<'a> {
         layout: &Layout,
         record: &RuntimeRecord,
         image: Option<&str>,
-        directories: RuntimeDirectoryMode,
     ) -> Result<Runtime, InstallError> {
-        create_source_runtime(
-            layout,
-            &self.binaries,
-            &self.payload,
-            record,
-            image,
-            directories,
-        )
+        create_source_runtime(layout, &self.binaries, &self.payload, record, image)
     }
 }
 
@@ -334,8 +296,8 @@ fn install_archive(
     require_archive_owner(delivered, desktop.as_ref(), || layout.has_desktop_update())?;
     layout.require_newer(version, RuntimeKind::Standalone)?;
     let launcher = archive.binaries.join(LAUNCHER_BINARY);
-    let record = archive.record(None);
-    let create = || archive.create(layout, &record, None, RuntimeDirectoryMode::Ordinary);
+    let record = archive.record();
+    let create = || archive.create(layout, &record, None);
 
     if let Some(desktop) = desktop {
         layout.guard_standby_change()?;
@@ -449,11 +411,15 @@ impl Unavailable {
     }
 
     pub fn from_error(error: &InstallError) -> Self {
-        let pending = error.code == crate::host_inspection::LEGACY_TRANSITION_PENDING;
+        let pending = matches!(
+            error.code,
+            crate::host_inspection::LEGACY_TRANSITION_PENDING
+                | "INSTALL_LEGACY_COMPLETION_UNVERIFIED"
+        );
         Self {
             message: error.message.clone(),
             hint: if pending {
-                "Complete the guarded installation transition in Svode Desktop before retrying."
+                "Stop and contact the maintainer to resolve the unsupported installation state before retrying."
             } else {
                 REINSTALL
             },
