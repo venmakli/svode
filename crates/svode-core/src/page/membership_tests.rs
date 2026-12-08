@@ -1818,7 +1818,8 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         ("page/dates.rs", "apply_date_override", PURE),
         ("page/dates.rs", "enrich_source_git_dates", READ),
         ("page/dates.rs", "derive_date_overrides", READ),
-        ("page/fields.rs", "update", Direct),
+        ("page/fields.rs", "update", Via("apply_batch")),
+        ("page/fields.rs", "update_for_routine", Via("apply_batch")),
         ("page/filename.rs", "project", PURE),
         ("page/filename.rs", "allocate_available_path", READ),
         ("page/filename.rs", "allocate_available_stem", READ),
@@ -1920,7 +1921,7 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         ("page/templates.rs", "instantiate", Direct),
         ("page/write/restore.rs", "restore", Direct),
         ("page/write/restore_source.rs", "restore_source", READ),
-        ("page/write/runtime.rs", "write", Direct),
+        ("page/write/runtime.rs", "write", Via("write_with_origin")),
         (
             "structure/commit.rs",
             "schedule_rename",
