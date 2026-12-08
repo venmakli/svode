@@ -175,3 +175,286 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         // dropping this isolated fixture at the end of the test.
     }).await.expect("bounded elected server prepared placement fixture");
 }
+
+struct RecoveryClaimFixture {
+    _fixture: tempfile::TempDir,
+    config: PathBuf,
+    project: PathBuf,
+    replacement: PathBuf,
+    alias: PathBuf,
+    host: Arc<RuntimeHost>,
+    listener: Box<local::LocalListener>,
+    placement: ProjectPlacement,
+    lifecycle: svode_runtime::lifecycle::Lifecycle,
+}
+
+impl RecoveryClaimFixture {
+    async fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::Builder::new()
+            .prefix("sv-claim-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let config = base.join("config");
+        let data = base.join("data");
+        let project = base.join("project");
+        let replacement = base.join("replacement");
+        let alias = base.join("alias");
+
+        svode_core::runtime::device::create_config_dir(&config).unwrap();
+        svode_core::runtime::device::create_config_dir(&data).unwrap();
+        for root in [&project, &replacement] {
+            scaffold::scaffold(root, "Unopened", "", "", scaffold::Storage::Own).unwrap();
+            fs::set_permissions(root.join(".svode"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        registry::add(&config, "unopened", alias.to_str().unwrap()).unwrap();
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap()
+        else {
+            panic!("fresh isolated installation must elect the real listener");
+        };
+        let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+            &listener,
+            host.clone(),
+            &data,
+            foreground_spec(vec![]).guarantees,
+        )
+        .unwrap();
+        Self {
+            _fixture: fixture,
+            config,
+            project,
+            replacement,
+            alias,
+            host,
+            listener,
+            placement,
+            lifecycle,
+        }
+    }
+
+    async fn assert_unopened(&self, root: &Path) {
+        assert!(!self.placement.serves(root));
+        assert!(self.placement.projects().project_for_path(root).is_none());
+        assert!(
+            !self
+                .placement
+                .projects()
+                .index()
+                .is_project_open(root)
+                .await
+        );
+        assert!(
+            self.placement
+                .projects()
+                .index()
+                .project_roots()
+                .await
+                .is_empty()
+        );
+        assert!(!root.join(".svode/index.db").exists());
+        assert!(!database_path(root).exists());
+        assert!(self.lifecycle.status().work.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn prepared_server_recovery_claim_only_retains_registered_unopened_project() {
+    let f = RecoveryClaimFixture::new().await;
+    let owner = f.listener.owner();
+    let projects = f.placement.projects();
+    let address = f.host.local_project_address("unopened".into());
+    let other = f.host.local_project_address("unselected".into());
+    registry::add(&f.config, "unselected", f.replacement.to_str().unwrap()).unwrap();
+    let missing = f.project.with_file_name("missing");
+    registry::add(&f.config, "missing", missing.to_str().unwrap()).unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    let config_before = fs::read(f.project.join(".svode/config.json")).unwrap();
+    assert!(!projects.owns_project(&f.project));
+    f.assert_unopened(&f.project).await;
+
+    // Only the address from the elected host registry is supplied. Concurrent
+    // exact retries preserve the same canonical physical owner.
+    let (first, second) = tokio::join!(
+        projects.claim_startup_project(&address),
+        projects.claim_startup_project(&address)
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(projects.owns_project(&f.project));
+    assert!(!projects.owns_project(&f.alias));
+    assert_eq!(
+        owner.project_owner(&f.alias).unwrap(),
+        Some(owner.identity())
+    );
+    f.assert_unopened(&f.project).await;
+    assert!(!projects.owns_project(&f.replacement));
+    projects.claim_startup_project(&other).await.unwrap();
+    assert!(projects.owns_project(&f.replacement));
+    f.assert_unopened(&f.replacement).await;
+    // An unrelated unavailable registration cannot make the actual
+    // readable claims ineligible for recovery-only retention. It remains
+    // unknown for the complete inventory and cannot be created or opened.
+    assert!(
+        projects
+            .claim_startup_project(&f.host.local_project_address("missing".into()))
+            .await
+            .is_err()
+    );
+    assert!(!missing.exists());
+    assert!(f.lifecycle.has_pending_work());
+    assert!(projects.observe_startup_project(&address).await.is_err());
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    // After removing this unrelated entry explicitly in the fixture, all
+    // registrations are readable but the startup continuity is still
+    // unknown. The ordinary open below is denied by that existing gate.
+    registry::remove(&f.config, "missing").unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+
+    assert!(
+        projects
+            .routines()
+            .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .is_err()
+    );
+    let claim = owner.claim_project(&f.project).unwrap();
+    // Neither a provisioning claim nor even the old prepared direct open
+    // may convert this retained startup claim into an ordinary writer while
+    // discovery is unknown. The keyed normal open is gated by Lifecycle.
+    assert!(
+        projects
+            .preparation_claim(&f.project, claim.clone())
+            .is_err()
+    );
+    assert!(
+        ProjectAccess::new(f.placement.clone(), owner.clone())
+            .open_startup_project(&f.project, claim)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.placement
+            .admit_runtime_work(&f.project, "ordinary_open")
+            .is_err()
+    );
+    assert!(projects.hold_project(&f.project).is_none());
+    assert!(projects.hold_repository(&f.project).is_none());
+    assert!(!f.lifecycle.stop_if_idle());
+    projects
+        .close_project(&f.placement, &f.project, false)
+        .await;
+    projects.close_all(&f.placement).await;
+    assert!(projects.owns_project(&f.project));
+    let embedded_host = RuntimeHost::open(&f.config).unwrap();
+    let embedded = LocalOwner::embedded(&embedded_host).unwrap();
+    assert!(matches!(
+        embedded.claim_project(&f.project),
+        Err(LocalError::ProjectOwned(actual)) if actual == owner.identity()
+    ));
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert_eq!(
+        fs::read(f.project.join(".svode/config.json")).unwrap(),
+        config_before
+    );
+    f.assert_unopened(&f.project).await;
+    f.assert_unopened(&f.replacement).await;
+}
+
+#[tokio::test]
+async fn prepared_server_recovery_claim_refuses_ambiguity_foreign_owner_and_retarget() {
+    let f = RecoveryClaimFixture::new().await;
+    let owner = f.listener.owner();
+    let projects = f.placement.projects();
+    let address = f.host.local_project_address("unopened".into());
+
+    let mut foreign_address = address.clone();
+    foreign_address.machine_id = f.host.identity().instance_id;
+    assert_ne!(foreign_address.machine_id, address.machine_id);
+    assert!(
+        projects
+            .claim_startup_project(&foreign_address)
+            .await
+            .is_err()
+    );
+    let unknown = f.host.local_project_address("not-registered".into());
+    assert!(projects.claim_startup_project(&unknown).await.is_err());
+
+    // A second spelling of the same physical directory or an ambiguous
+    // logical address cannot establish any recovery claim.
+    registry::add(&f.config, "alias", f.project.to_str().unwrap()).unwrap();
+    assert!(projects.claim_startup_project(&address).await.is_err());
+    assert!(!projects.owns_project(&f.project));
+    registry::remove(&f.config, "alias").unwrap();
+    registry::mutate(&f.config, |registry| {
+        registry.spaces.push(registry::RegistryEntry::new(
+            "unopened",
+            f.replacement.to_str().unwrap(),
+        ));
+    })
+    .unwrap();
+    assert!(projects.claim_startup_project(&address).await.is_err());
+    assert!(!projects.owns_project(&f.project));
+    registry::remove(&f.config, "unopened").unwrap();
+    registry::add(&f.config, "unopened", f.alias.to_str().unwrap()).unwrap();
+
+    let foreign_host = RuntimeHost::open(&f.config).unwrap();
+    let foreign = LocalOwner::embedded(&foreign_host).unwrap();
+    let foreign_claim = foreign.claim_project(&f.project).unwrap();
+    assert!(matches!(
+        projects.claim_startup_project(&address).await,
+        Err(local::RoutineDiscoveryError::Ownership(LocalError::ProjectOwned(actual)))
+            if actual == foreign.identity()
+    ));
+    assert!(!projects.owns_project(&f.project));
+    drop(foreign_claim);
+
+    projects.claim_startup_project(&address).await.unwrap();
+    // Even if the original registered spelling has not changed, a different
+    // current physical target is not the retained recovery source.
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(projects.claim_startup_project(&address).await.is_err());
+    assert!(
+        projects
+            .open_claimed_project(
+                &f.placement,
+                &f.replacement,
+                owner.claim_project(&f.replacement).unwrap()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!projects.owns_project(&f.replacement));
+    assert!(projects.owns_project(&f.project));
+
+    // Removed and re-registered under a different logical ID is not the
+    // original source either. The actual original claim stays retained.
+    registry::remove(&f.config, "unopened").unwrap();
+    assert!(projects.claim_startup_project(&address).await.is_err());
+    registry::add(&f.config, "new-id", f.project.to_str().unwrap()).unwrap();
+    assert!(
+        projects
+            .claim_startup_project(&f.host.local_project_address("new-id".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        owner.project_owner(&f.project).unwrap(),
+        Some(owner.identity())
+    );
+    assert!(f.lifecycle.has_pending_work());
+    assert!(f.lifecycle.status().work.is_empty());
+    f.assert_unopened(&f.project).await;
+    f.assert_unopened(&f.replacement).await;
+}

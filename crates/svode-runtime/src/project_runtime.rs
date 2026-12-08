@@ -69,11 +69,33 @@ pub struct ProjectRuntime {
     watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
     served_roots: Mutex<HashSet<PathBuf>>,
-    claims: Arc<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
+    claims: Arc<Claims>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     startup: Option<Arc<StartupGate>>,
+}
+
+type Claims = Mutex<HashMap<PathBuf, ProjectClaim>>;
+
+#[derive(Clone)]
+struct ProjectClaim {
+    lease: crate::local::ProjectLease,
+    // Bind only a recovery-only acquisition to its exact current registry
+    // identity. Keep this witness beside the sole physical claim, never in
+    // a second owner or logical-project registry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    startup_registration: Option<startup::Registration>,
+}
+
+impl ProjectClaim {
+    fn ordinary(lease: crate::local::ProjectLease) -> Self {
+        Self {
+            lease,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            startup_registration: None,
+        }
+    }
 }
 
 /// The existing terminal hold, retaining the same physical ProjectLease.
@@ -85,7 +107,7 @@ pub struct RetainedTerminalProject {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     root: PathBuf,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    runtime_claims: Weak<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
+    runtime_claims: Weak<Claims>,
 }
 
 impl RetainedTerminalProject {
@@ -122,7 +144,7 @@ impl Default for ProjectRuntime {
 /// project and its current ready Space. Observe the existing owners, never
 /// acquire a separate OS claim or keep a project alive through the store Arc.
 struct ClaimedRoutineStoreScope {
-    claims: Weak<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
+    claims: Weak<Claims>,
     index: IndexRuntimeState,
 }
 
@@ -144,7 +166,7 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
                 .lock()
                 .unwrap()
                 .get(key.project())
-                .cloned()
+                .map(|entry| entry.lease.clone())
                 .ok_or_else(denied)?;
             if !claim.is_standalone() || claim.validate(key.project()).is_err() {
                 return Err(denied());
@@ -178,7 +200,11 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
                     .lock()
                     .unwrap()
                     .get(key.project())
-                    .is_some_and(|current| current.matches_generation(&claim.observe_generation()))
+                    .is_some_and(|current| {
+                        current
+                            .lease
+                            .matches_generation(&claim.observe_generation())
+                    })
             {
                 return Err(denied());
             }
@@ -316,12 +342,17 @@ impl ProjectRuntime {
                     .lock()
                     .unwrap()
                     .get(&project)
-                    .cloned()
+                    .map(|entry| entry.lease.clone())
                     .ok_or_else(crate::apps::process::app_project_not_open)?,
                 // The legacy Windows embedded Desktop has no claim. The
                 // standalone server supplies one and open_owner verifies it.
                 #[cfg(windows)]
-                claim: self.claims.lock().unwrap().get(&project).cloned(),
+                claim: self
+                    .claims
+                    .lock()
+                    .unwrap()
+                    .get(&project)
+                    .map(|entry| entry.lease.clone()),
                 _work: work,
             };
             Some(hold)
@@ -465,10 +496,18 @@ impl ProjectRuntime {
         claim.validate(&path)?;
         let mut claims = self.claims.lock().unwrap();
         let inserted = if let Some(existing) = claims.get(&path) {
-            existing.validate(&path)?;
+            existing.lease.validate(&path)?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if existing.startup_registration.is_some()
+                && !existing
+                    .lease
+                    .matches_generation(&claim.observe_generation())
+            {
+                return Err(crate::local::LocalError::UnknownOwner(path).into());
+            }
             None
         } else {
-            claims.insert(path.clone(), claim);
+            claims.insert(path.clone(), ProjectClaim::ordinary(claim));
             Some(path)
         };
         Ok(PreparationClaim {
@@ -497,7 +536,7 @@ impl ProjectRuntime {
         if self
             .startup
             .as_ref()
-            .is_some_and(|gate| !gate.owns_claim(project, &claim))
+            .is_some_and(|gate| !gate.allows_project_open(project, &claim))
         {
             return Err(crate::local::LocalError::UnknownOwner(project.to_path_buf()).into());
         }
@@ -508,9 +547,9 @@ impl ProjectRuntime {
                 if !claim.is_standalone()
                     || claims.iter().any(|(path, existing)| {
                         if path == project {
-                            !existing.matches_generation(&witness)
+                            !existing.lease.matches_generation(&witness)
                         } else {
-                            existing.matches_generation(&witness)
+                            existing.lease.matches_generation(&witness)
                         }
                     })
                 {
@@ -519,7 +558,15 @@ impl ProjectRuntime {
                     );
                 }
             }
-            claims.insert(project.to_path_buf(), claim);
+            // The ordinary open of a retained recovery claim consumes the
+            // same generation, preserving its exact registered-source witness.
+            if self.routines.is_protected() {
+                claims
+                    .entry(project.to_path_buf())
+                    .or_insert_with(|| ProjectClaim::ordinary(claim));
+            } else {
+                claims.insert(project.to_path_buf(), ProjectClaim::ordinary(claim));
+            }
         }
         Ok(self.open_project_locked(host, project).await?)
     }
@@ -685,7 +732,7 @@ impl ProjectRuntime {
             return None;
         }
         let claims = self.claims.lock().unwrap();
-        let claim = claims.get(project)?;
+        let claim = &claims.get(project)?.lease;
         claim.validate(project).ok()?;
         Some(RetainedTerminalProject {
             lease: Arc::new(claim.clone()),
@@ -730,7 +777,7 @@ impl ProjectRuntime {
                         root.canonicalize()
                             .is_ok_and(|root| overlaps(&root, repository))
                     });
-                matched.then_some(claim)
+                matched.then_some(claim.lease)
             })
             .collect();
         (!holds.is_empty()).then(|| Arc::new(holds) as svode_agents::turns::TurnHold)
@@ -742,7 +789,7 @@ impl ProjectRuntime {
             .lock()
             .unwrap()
             .get(project)
-            .is_some_and(|claim| claim.validate(project).is_ok())
+            .is_some_and(|claim| claim.lease.validate(project).is_ok())
     }
 
     /// Reobserve the actual lease retained by this runtime composition, not
@@ -757,8 +804,10 @@ impl ProjectRuntime {
             .unwrap()
             .get(project)
             .is_some_and(|claim| {
-                claim.matches_generation(&expected.observe_generation())
-                    && claim.validate(project).is_ok()
+                claim
+                    .lease
+                    .matches_generation(&expected.observe_generation())
+                    && claim.lease.validate(project).is_ok()
             })
     }
 
@@ -772,7 +821,7 @@ impl ProjectRuntime {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(root, claim)| path.starts_with(root) && claim.validate(root).is_ok())
+            .filter(|(root, claim)| path.starts_with(root) && claim.lease.validate(root).is_ok())
             .max_by_key(|(root, _)| root.components().count())
             .map(|(root, _)| root.clone())?;
         self.startup_allows_path(&root).then_some(root)

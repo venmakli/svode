@@ -24,16 +24,20 @@ use crate::routine_execution::boot_witness::{
     RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
 };
 
-use super::ProjectRuntime;
-
-type Claims = Mutex<HashMap<PathBuf, ProjectLease>>;
+use super::{Claims, ProjectClaim, ProjectRuntime};
 
 #[derive(Clone, PartialEq, Eq)]
-struct Registration {
+pub(super) struct Registration {
     id: String,
     path: String,
     root: PathBuf,
     physical: String,
+}
+
+impl Registration {
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.id == other.id || self.root == other.root || self.physical == other.physical
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -96,19 +100,44 @@ impl StartupGate {
 
     // A missing registry cannot be treated as an empty installation.
     fn registrations(&self) -> Result<Vec<Registration>, RoutineDiscoveryError> {
+        self.observe_registrations(false)
+    }
+
+    // Claim-only observation may skip an unavailable unrelated physical
+    // source. This is never a complete inventory or a clean credential:
+    // the ordinary startup observation above refuses any such gap.
+    fn observe_registrations(
+        &self,
+        skip_unavailable: bool,
+    ) -> Result<Vec<Registration>, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
         if !registry::file(self.host.config_dir()).is_file() {
             return Err(unverified());
         }
         let registry = self.host.projects().map_err(|_| unverified())?;
         let mut ids = HashSet::new();
+        let mut roots = HashSet::new();
         let mut physical = HashSet::new();
         let mut registrations = Vec::with_capacity(registry.spaces.len());
         for entry in registry.spaces {
-            let root = Path::new(&entry.path).canonicalize()?;
-            let key = LocalOwner::physical_directory_key(&root)?;
-            if entry.id.is_empty() || !ids.insert(entry.id.clone()) || !physical.insert(key.clone())
-            {
+            // Even unavailable paths participate in logical uniqueness.
+            if entry.id.is_empty() || !ids.insert(entry.id.clone()) {
+                return Err(unverified());
+            }
+            let root = match Path::new(&entry.path).canonicalize() {
+                Ok(root) => root,
+                Err(_) if skip_unavailable => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !roots.insert(root.clone()) {
+                return Err(unverified());
+            }
+            let key = match LocalOwner::physical_directory_key(&root) {
+                Ok(key) => key,
+                Err(_) if skip_unavailable => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !physical.insert(key.clone()) {
                 return Err(unverified());
             }
             registrations.push(Registration {
@@ -207,21 +236,156 @@ impl StartupGate {
         })
     }
 
-    pub(crate) fn owns_claim(&self, root: &Path, lease: &ProjectLease) -> bool {
-        root.canonicalize().is_ok_and(|canonical| canonical == root)
-            // Read-only recovery may claim an exactly registered root even
-            // if another source or the installation anchor is unknown. It
-            // may not open arbitrary roots from a historic marker/hash.
-            && self.host.projects().is_ok_and(|registry| registry.spaces.iter().any(|entry|
-                Path::new(&entry.path).canonicalize().is_ok_and(|path| path == root)))
+    fn registration_for_recovery_claim(
+        &self,
+        address: &ProjectAddress,
+    ) -> Result<Registration, RoutineDiscoveryError> {
+        if address.machine_id != self.host.identity().machine.id {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        self.observe_registrations(true)?
+            .into_iter()
+            .find(|entry| entry.id == address.project_id)
+            .ok_or(RoutineDiscoveryError::Unverified)
+    }
+
+    // Called with the existing per-project lifecycle gate held. Check the
+    // exact registration again after waiting for that gate and for native
+    // ownership. No project service or routine store participates in this
+    // acquisition.
+    async fn retain_registered_claim(
+        &self,
+        address: &ProjectAddress,
+        registration: Registration,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let _scan = self.scan.lock().await;
+        if self.registration_for_recovery_claim(address)? != registration {
+            return Err(unverified());
+        }
+        let claims = self.claims.upgrade().ok_or_else(unverified)?;
+        let compatible = |claims: &HashMap<PathBuf, ProjectClaim>, lease: Option<&ProjectLease>| {
+            claims.iter().all(|(root, entry)| {
+                let same_generation = lease.is_some_and(|lease| {
+                    entry.lease.matches_generation(&lease.observe_generation())
+                });
+                let conflicts = root == &registration.root
+                    || entry
+                        .startup_registration
+                        .as_ref()
+                        .is_some_and(|bound| bound.conflicts_with(&registration))
+                    || same_generation;
+                !conflicts
+                    || (root == &registration.root
+                        && entry.startup_registration.as_ref() == Some(&registration)
+                        && (lease.is_none() || same_generation))
+            })
+        };
+        {
+            let claims = claims.lock().unwrap();
+            if !compatible(&claims, None) {
+                return Err(unverified());
+            }
+        }
+
+        let owner = self.owner.clone();
+        let root = registration.root.clone();
+        let lease = tokio::task::spawn_blocking(move || owner.claim_project(&root))
+            .await
+            .map_err(crate::local::LocalError::from)??;
+
+        let mut claims = claims.lock().unwrap();
+        if self.registration_for_recovery_claim(address)? != registration
+            || self.owner.physical_project_keys(
+                &self.host,
+                &lease,
+                &registration.root,
+                &registration.root,
+            )?[2]
+                != registration.physical
+            || !compatible(&claims, Some(&lease))
+        {
+            return Err(unverified());
+        }
+        // An exact retry observes the existing generation. Its witness and
+        // retained lease are never replaced by another registered target.
+        claims
+            .entry(registration.root.clone())
+            .or_insert(ProjectClaim {
+                lease,
+                startup_registration: Some(registration),
+            });
+        Ok(())
+    }
+
+    pub(super) fn allows_project_open(&self, root: &Path, lease: &ProjectLease) -> bool {
+        if !(root.canonicalize().is_ok_and(|canonical| canonical == root)
+            && self.host.projects().is_ok_and(|registry| {
+                registry.spaces.iter().any(|entry| {
+                    Path::new(&entry.path)
+                        .canonicalize()
+                        .is_ok_and(|path| path == root)
+                })
+            })
             && self
                 .owner
                 .physical_project_keys(&self.host, lease, root, root)
-                .is_ok()
+                .is_ok())
+        {
+            return false;
+        }
+
+        // The prior prepared fixture path may still open an unbound claim.
+        // For a registered recovery-only claim, ordinary open must instead
+        // consume that exact lease only after a clean cut. A retarget cannot
+        // use a new path or ID to bypass an existing retained witness.
+        let Some(claims) = self.claims.upgrade() else {
+            return false;
+        };
+        let bound: Vec<_> = claims
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|entry| entry.startup_registration.clone())
+            .collect();
+        if bound.is_empty() {
+            return true;
+        }
+        let Ok(registrations) = self.registrations() else {
+            return false;
+        };
+        let Some(registration) = registrations.iter().find(|entry| entry.root == root) else {
+            return false;
+        };
+        for previous in bound
+            .iter()
+            .filter(|bound| bound.conflicts_with(registration))
+        {
+            if previous != registration
+                || !self
+                    .claim(registration)
+                    .is_some_and(|current| current.matches_generation(&lease.observe_generation()))
+                || !self.allows_project(&self.host.local_project_address(registration.id.clone()))
+            {
+                return false;
+            }
+        }
+        true
     }
 
-    fn claim(&self, root: &Path) -> Option<ProjectLease> {
-        self.claims.upgrade()?.lock().unwrap().get(root).cloned()
+    fn claim(&self, registration: &Registration) -> Option<ProjectLease> {
+        self.claims
+            .upgrade()?
+            .lock()
+            .unwrap()
+            .get(&registration.root)
+            .filter(|entry| {
+                entry
+                    .startup_registration
+                    .as_ref()
+                    .is_none_or(|bound| bound == registration)
+            })
+            .map(|entry| entry.lease.clone())
     }
 
     fn is_current(
@@ -230,7 +394,7 @@ impl StartupGate {
         registrations: &[Registration],
         clean: &CleanProject,
     ) -> bool {
-        let Some(lease) = self.claim(&clean.target.registration.root) else {
+        let Some(lease) = self.claim(&clean.target.registration) else {
             return false;
         };
         lease.matches_generation(&clean.claim)
@@ -433,7 +597,7 @@ impl StartupGate {
             .iter()
             .find(|entry| entry.id == address.project_id)
             .ok_or_else(unverified)?;
-        let lease = self.claim(&registration.root).ok_or_else(unverified)?;
+        let lease = self.claim(registration).ok_or_else(unverified)?;
         let claim = lease.observe_generation();
         let target = self.target(address, &registrations, &lease)?;
         let (anchor, markers) = self.owner.read_prior_recovery_inventory(&self.host)?;
@@ -452,7 +616,7 @@ impl StartupGate {
                     .target(address, &registrations, &lease)
                     .is_ok_and(|current| current == target)
                 && self
-                    .claim(&registration.root)
+                    .claim(registration)
                     .is_some_and(|current| current.matches_generation(&claim))
         };
         for marker in markers {
@@ -517,7 +681,7 @@ impl StartupGate {
             .find(|entry| entry.id == address.project_id)
             .cloned()
             .ok_or_else(unverified)?;
-        let lease = self.claim(&registration.root).ok_or_else(unverified)?;
+        let lease = self.claim(&registration).ok_or_else(unverified)?;
         let target = self.target(address, &registrations, &lease)?;
         let before = Arc::new(self.owner.begin_routine_discovery_cut(&self.host)?);
         // Hold every current verified store under the existing per-key lock
@@ -539,7 +703,7 @@ impl StartupGate {
                 if self.registrations()? != registrations
                     || self.target(address, &registrations, &lease)? != target
                     || !self
-                        .claim(&registration.root)
+                        .claim(&registration)
                         .is_some_and(|current| current.matches_generation(&claim))
                 {
                     return Err(unverified());
@@ -597,6 +761,23 @@ impl ProjectRuntime {
             Lifecycle::with_startup_gate(host.identity().instance_id, guarantees, gate.clone());
         projects.startup = Some(gate);
         Ok((projects, lifecycle))
+    }
+
+    /// Retain only the actual elected owner's physical lease for an exact
+    /// current registered ProjectAddress. This route never opens the project,
+    /// index, operational stores or watchers, and never admits Work. An
+    /// unknown installation inventory remains fenced.
+    pub async fn claim_startup_project(
+        &self,
+        address: &ProjectAddress,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let registration = gate.registration_for_recovery_claim(address)?;
+        let _project = self.lifecycle_gate(&registration.root).lock_owned().await;
+        gate.retain_registered_claim(address, registration).await
     }
 
     /// Prepared ACP recovery of an installation's prior exact anchored
@@ -796,5 +977,114 @@ impl ProjectRuntime {
         let root = Path::new(&root.path).canonicalize()?;
         let _project = self.lifecycle_gate(&root).lock_owned().await;
         gate.observe(address, &self.routines).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    use super::*;
+    use crate::lifecycle::{
+        BootStart, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
+    };
+
+    #[tokio::test]
+    async fn recovery_only_claim_rechecks_registration_after_wait_and_retains_exact_generation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let config = root.join("config");
+        svode_core::runtime::device::create_config_dir(&config).unwrap();
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        registry::add(&config, "project", original.to_str().unwrap()).unwrap();
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let address = host.local_project_address("project".into());
+        let (runtime, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+            host.clone(),
+            owner.clone(),
+            Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            ProjectRuntime::default()
+                .claim_startup_project(&address)
+                .await
+                .is_err()
+        );
+        // A registration resolved before waiting on the existing project
+        // lifecycle lock may not resolve to another source when that lock
+        // becomes available.
+        let guard = runtime.lifecycle_gate(&original).lock_owned().await;
+        let mut attempt = Box::pin(runtime.claim_startup_project(&address));
+        poll_fn(|cx| {
+            assert!(attempt.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        registry::mutate(&config, |registry| {
+            registry.spaces[0].path = replacement.to_str().unwrap().to_owned();
+        })
+        .unwrap();
+        drop(guard);
+        assert!(attempt.await.is_err());
+        assert!(runtime.claims.lock().unwrap().is_empty());
+        assert!(owner.project_owner(&original).unwrap().is_none());
+        assert!(owner.project_owner(&replacement).unwrap().is_none());
+
+        registry::mutate(&config, |registry| {
+            registry.spaces[0].path = original.to_str().unwrap().to_owned();
+        })
+        .unwrap();
+        runtime.claim_startup_project(&address).await.unwrap();
+        let gate = runtime.startup.as_ref().unwrap();
+        let registration = gate.registration_for_recovery_claim(&address).unwrap();
+        let first = gate.claim(&registration).unwrap();
+        let generation = first.observe_generation();
+        drop(first);
+        runtime.claim_startup_project(&address).await.unwrap();
+        assert!(
+            gate.claim(&registration)
+                .unwrap()
+                .matches_generation(&generation)
+        );
+        assert_eq!(runtime.claims.lock().unwrap().len(), 1);
+        assert!(runtime.index.project_roots().await.is_empty());
+        assert!(runtime.index_tasks.lock().unwrap().is_empty());
+        assert!(runtime.served_roots.lock().unwrap().is_empty());
+        assert!(lifecycle.status().work.is_empty());
+
+        // The same canonical spelling is not authority over a replacement
+        // directory at that path. Retain the original native claim instead.
+        let parked = root.join("parked");
+        std::fs::rename(&original, &parked).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        assert!(runtime.claim_startup_project(&address).await.is_err());
+        assert!(!runtime.owns_project(&original));
+        assert!(
+            runtime.claims.lock().unwrap()[&original]
+                .lease
+                .matches_generation(&generation)
+        );
+        assert_eq!(
+            owner.project_owner(&parked).unwrap(),
+            Some(owner.identity())
+        );
+        assert!(lifecycle.has_pending_work());
     }
 }
