@@ -9,6 +9,7 @@ use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 
 use super::{ProjectAddress, RuntimeHost};
 use crate::RuntimeError;
+use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::lifecycle::TerminalWorkWitness;
 use crate::lifecycle::{
@@ -50,6 +51,21 @@ impl AcceptedHostWorkWitness {
             && claim.matches_generation(&self.claim)
     }
 
+    pub(crate) fn is_current_unpublished_canonical_work(
+        &self,
+        lifecycle: &Lifecycle,
+        claim: &ProjectLease,
+    ) -> bool {
+        lifecycle.matches_unpublished_canonical_agent_work(&self.work)
+            && claim.matches_generation(&self.claim)
+    }
+
+    /// Lifecycle publication derives its entry from the actual accepted
+    /// host witness, not an independently supplied Work identity.
+    pub(crate) fn agent_work_witness(&self) -> &AgentWorkWitness {
+        &self.work
+    }
+
     /// Protected Routine work keeps its original accepted (unpromoted)
     /// identity. Observe only its exact actionable generation.
     pub(crate) fn observe_routine_producer(
@@ -68,16 +84,28 @@ impl AcceptedHostWorkWitness {
     /// The exact selected first-prompt owner supplies the canonical key
     /// and consumes its draft selection in the lifecycle commit boundary.
     pub(crate) fn promote_provisional(
-        &mut self,
+        self,
         lifecycle: &Lifecycle,
         claim: &ProjectLease,
-        turn: &svode_agents::SessionTurnWitness,
+        session: &svode_agents::identity::SessionKey,
         consume: impl FnOnce() -> bool,
+        accepted: impl FnOnce(AcceptedHostWorkWitness) -> Option<AcceptedExclusiveTurn>,
     ) -> Result<bool, RuntimeError> {
         if !claim.matches_generation(&self.claim) {
             return Err(RuntimeError::AddressDenied);
         }
-        lifecycle.promote_provisional_agent_work(&mut self.work, turn.session(), consume)
+        let Self {
+            work,
+            claim,
+            source,
+        } = self;
+        lifecycle.promote_provisional_agent_work(work, session, consume, |work| {
+            accepted(Self {
+                work,
+                claim,
+                source,
+            })
+        })
     }
 
     /// The actual producer's working directory must have the same physical

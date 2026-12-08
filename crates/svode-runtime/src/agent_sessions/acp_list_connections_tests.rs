@@ -1969,6 +1969,8 @@ mod canonical_managed {
         started: Mutex<Vec<TurnBoundary>>,
         ended: Mutex<Vec<(TurnBoundary, Option<TurnHold>)>>,
         promoted_at_begin: Mutex<Option<(Lifecycle, u64)>>,
+        publication_lifecycle: Mutex<Option<Lifecycle>>,
+        publications_at_begin: Mutex<Vec<(TurnBoundary, Vec<AcceptedExclusiveTurn>)>>,
     }
 
     impl TurnObserver for Observer {
@@ -1979,6 +1981,12 @@ mod canonical_managed {
                 assert_eq!(status.work[0].id, *id);
                 assert!(matches!(&status.work[0].work,
                     Work::AgentTurn { session: Some(session), .. } if session == &turn.session));
+            }
+            if let Some(lifecycle) = self.publication_lifecycle.lock().unwrap().as_ref() {
+                self.publications_at_begin
+                    .lock()
+                    .unwrap()
+                    .push((turn.clone(), lifecycle.accepted_exclusive_turns()));
             }
             self.started.lock().unwrap().push(turn.clone());
             Box::pin(async {})
@@ -1993,12 +2001,14 @@ mod canonical_managed {
 
     struct Custody<'a> {
         host: &'a Host,
+        lifecycle: &'a Lifecycle,
         accepted: Mutex<Vec<(SessionKey, String)>>,
     }
 
     impl PromptAdmission for Custody<'_> {
         fn claim(&self, session: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
             assert!(self.host.prepared.load(Ordering::SeqCst) > 0);
+            assert!(self.lifecycle.accepted_exclusive_turns().is_empty());
             self.accepted
                 .lock()
                 .unwrap()
@@ -2075,16 +2085,16 @@ mod canonical_managed {
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         fn new_native(change_root: bool) -> Self {
-            Self::new_native_mode(change_root, false)
+            Self::new_native_mode(change_root, false, false)
         }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         fn new_native_continued(change_root: bool) -> Self {
-            Self::new_native_mode(change_root, true)
+            Self::new_native_mode(change_root, true, false)
         }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        fn new_native_mode(change_root: bool, list: bool) -> Self {
+        fn new_native_mode(change_root: bool, list: bool, deferred: bool) -> Self {
             Self::new_with_launch(|launch, temp| {
                 let source = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/exclusive_first_host.c");
@@ -2133,6 +2143,9 @@ mod canonical_managed {
                     std::fs::write(&change, b"change").unwrap();
                 }
                 launch.program = program;
+                if deferred {
+                    launch.draft_session = svode_agents::drafts::DraftSession::Unsupported;
+                }
                 launch.lists_catalog = list;
                 launch.args = [temp.join("calls"), temp.join("reply"), change, replacement]
                     .into_iter()
@@ -2169,6 +2182,7 @@ mod canonical_managed {
             );
             let runtime = AgentRuntime::default();
             let observer = Arc::new(Observer::default());
+            *observer.publication_lifecycle.lock().unwrap() = Some(lifecycle.clone());
             runtime.observe_turns(observer.clone());
             let log = temp.path().join("calls");
             let gate = temp.path().join("reply");
@@ -2451,6 +2465,32 @@ done"#;
         }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn assert_publication_at_begin(
+            &self,
+            accepted: &AcceptedExclusiveTurn,
+            count: usize,
+        ) {
+            self.until(|| self.observer.publications_at_begin.lock().unwrap().len() == count)
+                .await;
+            let observations = self.observer.publications_at_begin.lock().unwrap();
+            let (boundary, publications) = &observations[count - 1];
+            assert_eq!(boundary.turn_id, accepted.canonical().turn_id());
+            assert_eq!(&boundary.session, accepted.canonical().session());
+            assert_eq!(publications.len(), 1, "before provider task sends");
+            let observed = &publications[0];
+            assert!(accepted.same_publication(observed));
+            assert_eq!(
+                observed.canonical().work_id(),
+                accepted.canonical().work_id()
+            );
+            assert_eq!(
+                observed.native_root().is_some(),
+                accepted.native_root().is_some()
+            );
+            assert!(self.lifecycle.matches_exclusive_publication(observed));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         async fn finish_exclusive(&self, accepted: &AcceptedExclusiveTurn, count: usize) {
             self.reply(1);
             self.until(|| {
@@ -2465,11 +2505,15 @@ done"#;
             })
             .await;
             std::fs::remove_file(format!("{}.1", self.gate.display())).unwrap();
+            assert!(self.validate_exclusive(accepted).is_err());
+            assert!(self.lifecycle.matches_exclusive_publication(accepted));
             // The ordinary observer owns any extra Git/task-end hold until
             // it completes; do not manufacture cessation by dropping it.
             let hold = self.observer.ended.lock().unwrap()[count - 1].1.take();
             assert!(hold.is_some());
             drop(hold);
+            self.until(|| self.lifecycle.accepted_exclusive_turns().is_empty())
+                .await;
         }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2538,6 +2582,7 @@ done"#;
                 .await,
         );
         let key = first.canonical().session().clone();
+        fixture.assert_publication_at_begin(&first, 1).await;
         fixture.until(|| fixture.prompt_count() == 1).await;
         assert!(fixture.validate_exclusive(&first).is_ok());
         assert!(
@@ -2591,6 +2636,7 @@ done"#;
                 .work_id();
             let custody = Custody {
                 host: &fixture.host,
+                lifecycle: &fixture.lifecycle,
                 accepted: Mutex::default(),
             };
             let selected = started_exclusive(
@@ -2617,6 +2663,7 @@ done"#;
                 custody.accepted.lock().unwrap().as_slice(),
                 &[(key.clone(), selected.canonical().turn_id().to_owned())]
             );
+            fixture.assert_publication_at_begin(&selected, count).await;
             fixture.until(|| fixture.prompt_count() == count).await;
             let snapshot = fixture.runtime().watch(&key).unwrap().snapshot;
             assert_eq!(
@@ -2701,6 +2748,7 @@ done"#;
         assert_eq!(accepted.canonical().work_id(), id);
         assert_eq!(accepted.canonical().session(), &fixture.key);
         assert!(accepted.native_root().is_none());
+        fixture.assert_publication_at_begin(&accepted, 1).await;
         assert!(fixture.validate(accepted.canonical()).is_ok());
         fixture.until(|| fixture.prompt_count() == 1).await;
         let methods = calls(&fixture.log);
@@ -3208,6 +3256,7 @@ done"#;
         impl PromptAdmission for FirstCustody {
             fn claim(&self, session: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
                 let status = self.lifecycle.status();
+                assert!(self.lifecycle.accepted_exclusive_turns().is_empty());
                 assert_eq!(status.work.len(), 1);
                 assert_eq!(status.work[0].id, self.id);
                 assert!(matches!(
@@ -3222,10 +3271,24 @@ done"#;
             }
         }
 
-        for use_draft in [false, true] {
-            let fixture = Fixture::new_native(false);
-            let draft = if use_draft {
-                Some(fixture.exclusive_draft(fixture.host.client).await)
+        for mode in [0, 1, 2] {
+            let fixture = Fixture::new_native_mode(false, false, mode == 2);
+            let draft = if mode == 1 {
+                let (hold, key) = fixture.exclusive_draft(fixture.host.client).await;
+                Some((hold, Some(key)))
+            } else if mode == 2 {
+                let draft = fixture
+                    .host
+                    .sessions
+                    .hold_draft_exclusive_prepared(fixture.host.client, "codex", &fixture.cwd)
+                    .await;
+                assert!(
+                    draft.session.is_none(),
+                    "deferred actual root, no session yet"
+                );
+                assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
+                assert!(!calls(&fixture.log).iter().any(|call| call == "session/new"));
+                Some((draft.hold.unwrap(), None))
             } else {
                 None
             };
@@ -3260,6 +3323,7 @@ done"#;
                     .await,
             );
             let canonical = accepted.canonical();
+            fixture.assert_publication_at_begin(&accepted, 1).await;
             assert_eq!(canonical.work_id(), id);
             assert_eq!(canonical.work().space_id(), Some("child"));
             assert_eq!(fixture.lifecycle.status().work[0].id, id);
@@ -3327,7 +3391,9 @@ done"#;
                 canonical.turn_id()
             );
             if let Some((hold, key)) = draft {
-                assert_eq!(canonical.session(), &key);
+                if let Some(key) = key {
+                    assert_eq!(canonical.session(), &key);
+                }
                 assert!(
                     fixture
                         .start_exclusive(
@@ -3445,6 +3511,7 @@ done"#;
         let canonical = accepted.canonical();
         assert_eq!(canonical.work_id(), id);
         assert!(accepted.native_root().is_none());
+        fixture.assert_publication_at_begin(&accepted, 1).await;
         assert!(fixture.validate_exclusive(&accepted).is_err());
         assert!(
             fixture.validate(canonical).is_ok(),
@@ -3473,6 +3540,72 @@ done"#;
         fixture.observer.ended.lock().unwrap()[0].1.take();
         assert!(fixture.lifecycle.status().work.is_empty());
         assert_eq!(fixture.prompt_count(), 1);
+        fixture.runtime().shutdown().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+    #[tokio::test]
+    async fn provisional_exclusive_native_publication_rechecks_root_changed_during_prompt() {
+        let fixture = Fixture::new_native(false);
+        assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
+        let accepted = started_exclusive(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    None,
+                )
+                .await,
+        );
+        fixture.assert_publication_at_begin(&accepted, 1).await;
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        let publication = fixture.lifecycle.accepted_exclusive_turns().pop().unwrap();
+        let original_root = publication.native_root().unwrap();
+        assert!(fixture.validate_exclusive(&publication).is_ok());
+        std::fs::write(
+            format!("{}.change-during-prompt", fixture.gate.display()),
+            b"exec",
+        )
+        .unwrap();
+        fixture
+            .until(|| {
+                calls(&fixture.log)
+                    .iter()
+                    .any(|call| call == "fixture/root-changed")
+            })
+            .await;
+        assert!(
+            !fixture
+                .runtime()
+                .is_current_exclusive_session_connection_root(original_root)
+        );
+        assert!(fixture.validate_exclusive(&publication).is_err());
+        assert!(
+            fixture.validate(publication.canonical()).is_ok(),
+            "ordinary prompt still active"
+        );
+        assert!(
+            fixture
+                .lifecycle
+                .matches_exclusive_publication(&publication)
+        );
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        assert!(fixture.lifecycle.accepted_exclusive_turns()[0].same_publication(&publication));
+        assert!(
+            fixture
+                .runtime()
+                .prompt(
+                    publication.canonical().session(),
+                    &[PromptPart::text("replay")]
+                )
+                .is_err()
+        );
+        assert_eq!(fixture.prompt_count(), 1);
+        fixture.finish_exclusive(&publication, 1).await;
+        assert!(fixture.validate_exclusive(&publication).is_err());
+        assert!(fixture.lifecycle.status().work.is_empty());
         fixture.runtime().shutdown().await;
     }
 
@@ -3554,6 +3687,7 @@ done"#;
             })
         ));
         assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
         assert!(calls(&fixture.log).is_empty());
         let foreign = fixture.host.sessions.open_client();
         let (foreign_hold, _) = fixture.exclusive_draft(foreign).await;
@@ -3632,6 +3766,7 @@ done"#;
             .until(|| fixture.runtime().writers().writer(&key).is_none())
             .await;
         assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
         assert_eq!(fixture.prompt_count(), 0);
         assert!(fixture.observer.started.lock().unwrap().is_empty());
 
@@ -3661,6 +3796,7 @@ done"#;
                 .is_err()
         );
         assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
         assert_eq!(fixture.prompt_count(), 0);
         fixture
             .host
@@ -3758,6 +3894,12 @@ done"#;
                     .await,
             );
             fixture.until(|| fixture.prompt_count() == 1).await;
+            assert!(fixture.lifecycle.accepted_exclusive_turns().is_empty());
+            assert!(
+                fixture.observer.publications_at_begin.lock().unwrap()[0]
+                    .1
+                    .is_empty()
+            );
             if let Some((hold, key)) = draft {
                 assert_eq!(first.session(), &key);
                 fixture
@@ -3978,6 +4120,7 @@ done"#;
         let fixture = Fixture::new();
         let custody = Custody {
             host: &fixture.host,
+            lifecycle: &fixture.lifecycle,
             accepted: Mutex::default(),
         };
         fixture.open(OpenIntent::Confirmed).await;

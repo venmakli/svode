@@ -32,8 +32,8 @@ use crate::runtime::FirstPromptSelection;
 use crate::turns::{TurnHold, TurnMark};
 use crate::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
 use crate::{
-    AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, ConnectionLease,
-    ExclusiveContinuedSelection, ExclusiveSourceStamp, ExistingSessionDirectory,
+    AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, CanonicalPromptAcceptance,
+    ConnectionLease, ExclusiveContinuedSelection, ExclusiveSourceStamp, ExistingSessionDirectory,
     IdleExclusiveWriter, LaunchRefused, LaunchValues, SessionSubscription, SessionTurnWitness,
     SettingValue,
 };
@@ -245,7 +245,7 @@ pub trait FirstPromptObserver: Send + Sync {
     /// is refused by the runtime.
     fn accept(
         &self,
-        witness: SessionTurnWitness,
+        acceptance: CanonicalPromptAcceptance,
         consume: &mut dyn FnMut() -> bool,
     ) -> Result<(), AgentRuntimeError>;
 }
@@ -253,13 +253,13 @@ pub trait FirstPromptObserver: Send + Sync {
 impl<F: Fn(SessionTurnWitness) + Send + Sync> FirstPromptObserver for F {
     fn accept(
         &self,
-        witness: SessionTurnWitness,
+        acceptance: CanonicalPromptAcceptance,
         consume: &mut dyn FnMut() -> bool,
     ) -> Result<(), AgentRuntimeError> {
         if !consume() {
             return Err(selection_refused());
         }
-        self(witness);
+        self(acceptance.into_turn());
         Ok(())
     }
 }
@@ -1215,7 +1215,7 @@ impl AgentSessionHost {
                         .as_ref()
                         .is_none_or(|draft| draft.0.consume_selected())
                 },
-                |witness, consume| prepared.accepted.accept(witness, consume),
+                |receipt, consume| prepared.accepted.accept(receipt, consume),
             )
         } else {
             let result = runtime.prompt_admitted(
@@ -1442,7 +1442,7 @@ impl AgentSessionHost {
         recheck: impl AsyncFn() -> Result<(), AgentRuntimeError>,
         verify: impl Fn(&SessionKey, &Path) -> Result<(), AgentRuntimeError>,
         current: impl Fn() -> bool,
-        accepted: impl FnOnce(SessionTurnWitness),
+        accepted: impl FnOnce(CanonicalPromptAcceptance),
     ) -> Result<SessionStart, AgentRuntimeError> {
         if intent == OpenIntent::Read
             || prior

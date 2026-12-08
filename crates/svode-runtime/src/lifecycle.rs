@@ -20,6 +20,7 @@ use svode_core::routines::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 use crate::channel::{RequestAddress, ResolvedAddress};
 use crate::error::AppError;
 use crate::identity::ProjectAddress;
@@ -172,6 +173,9 @@ struct State {
 struct WorkEntry {
     work: Work,
     protection: Option<RetainedRoutineWork>,
+    // The one actual accepted exclusive ordinary producer's immutable
+    // weak evidence. It retains no WorkLease, claim, connection or task.
+    exclusive_turn: Option<AcceptedExclusiveTurn>,
     // One actual ordinary Operation, with a private source hold. In
     // particular an unregistered target is never serialized as an address.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -202,6 +206,7 @@ impl WorkEntry {
         Self {
             work,
             protection: None,
+            exclusive_turn: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_mcp: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -654,6 +659,7 @@ impl Lifecycle {
             WorkEntry {
                 work,
                 protection: None,
+                exclusive_turn: None,
                 local_mcp: Some(request.clone()),
                 manual_operation: None,
             },
@@ -720,6 +726,95 @@ impl Lifecycle {
         })
     }
 
+    /// Snapshot the actual ordinary exclusive publications, never a
+    /// catalogue lookup or a caller-supplied Work identity. Even an
+    /// accepted turn with unknown native evidence is represented. This
+    /// does not prove current turn/root/physical source or grant authority.
+    /// Revalidate each observation outside the lifecycle lock.
+    pub fn accepted_exclusive_turns(&self) -> Vec<AcceptedExclusiveTurn> {
+        let Ok(state) = self.0.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .work
+            .iter()
+            .filter(|(id, _)| state.agent_work(**id).is_some())
+            .filter_map(|(_, entry)| entry.exclusive_turn.clone())
+            .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_exclusive_publication(&self, turn: &AcceptedExclusiveTurn) -> bool {
+        self.0.state.lock().ok().is_some_and(|state| {
+            let id = turn.canonical().work_id();
+            state.agent_work(id).is_some()
+                && state.work.get(&id).is_some_and(|entry| {
+                    entry.protection.is_none()
+                        && entry
+                            .exclusive_turn
+                            .as_ref()
+                            .is_some_and(|actual| actual.same_publication(turn))
+                })
+        })
+    }
+
+    fn is_unpublished_ordinary_work(state: &State, witness: &AgentWorkWitness) -> bool {
+        state.agent_work(witness.id) == Some((&witness.project, &witness.work))
+            && state
+                .work
+                .get(&witness.id)
+                .is_some_and(|entry| entry.protection.is_none() && entry.exclusive_turn.is_none())
+    }
+
+    pub(crate) fn matches_unpublished_canonical_agent_work(
+        &self,
+        witness: &AgentWorkWitness,
+    ) -> bool {
+        self.matches_work_owner(witness)
+            && matches!(
+                &witness.work,
+                Work::AgentTurn {
+                    session: Some(_),
+                    ..
+                }
+            )
+            && self
+                .0
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|state| Self::is_unpublished_ordinary_work(&state, witness))
+    }
+
+    /// Publish only to the actual accepted ordinary canonical Work at the
+    /// continued prompt's synchronous acceptance callback. A retired Work
+    /// cannot obtain evidence, even if the ordinary prompt was accepted.
+    pub(crate) fn publish_exclusive_continuation(&self, turn: AcceptedExclusiveTurn) {
+        let witness = turn.canonical().work().agent_work_witness();
+        if !self.matches_work_owner(witness)
+            || !matches!(
+                &witness.work,
+                Work::AgentTurn {
+                    session: Some(_),
+                    ..
+                }
+            )
+        {
+            return;
+        }
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
+        if Self::is_unpublished_ordinary_work(&state, witness) {
+            let id = witness.id;
+            state
+                .work
+                .get_mut(&id)
+                .expect("validated Work")
+                .exclusive_turn = Some(turn);
+        }
+    }
+
     /// Exact original terminal Operation Work from its retained lease.
     /// Readback, maintenance, agent and other operations cannot stand in.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -774,11 +869,7 @@ impl Lifecycle {
 
     fn is_provisional(state: &State, witness: &AgentWorkWitness) -> bool {
         matches!(&witness.work, Work::AgentTurn { session: None, .. })
-            && state.agent_work(witness.id) == Some((&witness.project, &witness.work))
-            && state
-                .work
-                .get(&witness.id)
-                .is_some_and(|entry| entry.protection.is_none())
+            && Self::is_unpublished_ordinary_work(state, witness)
     }
 
     /// Promote the single actual accepted Work under its existing lock.
@@ -788,11 +879,12 @@ impl Lifecycle {
     /// commit, and must not re-enter either owner.
     pub(crate) fn promote_provisional_agent_work(
         &self,
-        witness: &mut AgentWorkWitness,
+        mut witness: AgentWorkWitness,
         session: &SessionKey,
         consume: impl FnOnce() -> bool,
+        accepted: impl FnOnce(AgentWorkWitness) -> Option<AcceptedExclusiveTurn>,
     ) -> Result<bool, RuntimeError> {
-        if !self.matches_work_owner(witness) {
+        if !self.matches_work_owner(&witness) {
             return Err(RuntimeError::AddressDenied);
         }
         let mut state = self
@@ -800,7 +892,7 @@ impl Lifecycle {
             .state
             .lock()
             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-        if !Self::is_provisional(&state, witness)
+        if !Self::is_provisional(&state, &witness)
             || !matches!(&witness.work, Work::AgentTurn { agent, .. }
                 if agent == &session.agent && !session.session_id.is_empty())
         {
@@ -810,7 +902,7 @@ impl Lifecycle {
             return Ok(false);
         }
         let Work::AgentTurn {
-            session: accepted, ..
+            session: promoted, ..
         } = &mut state
             .work
             .get_mut(&witness.id)
@@ -819,8 +911,10 @@ impl Lifecycle {
         else {
             unreachable!()
         };
-        *accepted = Some(session.clone());
-        witness.work = state.work[&witness.id].work.clone();
+        *promoted = Some(session.clone());
+        let entry = state.work.get_mut(&witness.id).expect("validated Work");
+        witness.work = entry.work.clone();
+        entry.exclusive_turn = accepted(witness);
         state.work_revision += 1; // A pre-promotion Stop confirmation is stale.
         Ok(true)
     }
@@ -989,7 +1083,7 @@ impl Lifecycle {
             return None;
         }
         let entry = state.work.get_mut(&work.id)?;
-        if entry.protection.is_some() {
+        if entry.protection.is_some() || entry.exclusive_turn.is_some() {
             return None;
         }
         let generation = Arc::new(());

@@ -32,7 +32,15 @@ int main(int argc, char **argv) {
     // This is the same actual child and pipes, but another loaded native
     // image. Complete the outstanding session/new or load without another call.
     mark(log, "fixture/root-changed");
-    if (argc == 7 && strcmp(argv[6], "load") == 0) {
+    if (argc == 7 && strcmp(argv[6], "prompt") == 0) {
+        char reply[4096];
+        if (snprintf(reply, sizeof(reply), "%s.%d", gate, ++prompts) >= sizeof(reply))
+            return 108;
+        while (access(reply, F_OK) != 0)
+            usleep(10000);
+        printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"stopReason\":\"end_turn\"}}\n", strtoull(argv[5], NULL, 10));
+        fflush(stdout);
+    } else if (argc == 7 && strcmp(argv[6], "load") == 0) {
         printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{}}\n", strtoull(argv[5], NULL, 10));
         fflush(stdout);
     } else {
@@ -126,8 +134,20 @@ int main(int argc, char **argv) {
             char reply[4096];
             if (snprintf(reply, sizeof(reply), "%s.%d", gate, ++prompts) >= sizeof(reply))
                 return 98;
-            while (access(reply, F_OK) != 0)
+            while (access(reply, F_OK) != 0) {
+#ifndef ROOT_REPLACEMENT
+                char change_during_prompt[4096];
+                if (snprintf(change_during_prompt, sizeof(change_during_prompt), "%s.change-during-prompt", gate) >= sizeof(change_during_prompt))
+                    return 109;
+                if (access(change_during_prompt, F_OK) == 0) {
+                    char request[32];
+                    snprintf(request, sizeof(request), "%llu", id);
+                    execl(replacement, replacement, log, gate, change, replacement, request, "prompt", (char *)0);
+                    return 110;
+                }
+#endif
                 usleep(10000);
+            }
             printf("{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":{\"stopReason\":\"end_turn\"}}\n", id);
         } else if (strcmp(method, "session/close") == 0 ||
                    strcmp(method, "session/delete") == 0) {

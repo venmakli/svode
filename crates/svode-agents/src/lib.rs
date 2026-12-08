@@ -30,9 +30,10 @@ pub use error::{AgentRuntimeError, SettingRefusal};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use runtime::SessionConnectionRootObservation;
 pub use runtime::{
-    AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, ConnectionId,
-    ConnectionLease, ConnectionStatus, ExclusiveContinuedSelection, ExclusiveSourceStamp,
-    ExistingSessionDirectory, IdleExclusiveWriter, LaunchEnvironment, LaunchRefused, LaunchValues,
-    Retention, RuntimeConfig, ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt,
-    SessionFileProof, SessionSubscription, SessionTurnWitness, SessionWriterWitness, SettingValue,
+    AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, CanonicalPromptAcceptance,
+    ConnectionId, ConnectionLease, ConnectionStatus, ExclusiveContinuedSelection,
+    ExclusiveSourceStamp, ExistingSessionDirectory, IdleExclusiveWriter, LaunchEnvironment,
+    LaunchRefused, LaunchValues, Retention, RuntimeConfig, ScopedPrompt, ScopedTerminalOrigin,
+    ScopedTerminalReceipt, SessionFileProof, SessionSubscription, SessionTurnWitness,
+    SessionWriterWitness, SettingValue,
 };

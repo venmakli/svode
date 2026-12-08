@@ -1167,7 +1167,7 @@ done"#;
             }
             fn accept(
                 &self,
-                _: SessionTurnWitness,
+                _: crate::CanonicalPromptAcceptance,
                 _: &mut dyn FnMut() -> bool,
             ) -> Result<(), AgentRuntimeError> {
                 panic!("lost generation accepted")

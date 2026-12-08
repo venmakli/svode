@@ -510,6 +510,7 @@ impl SessionTurnWitness {
 /// sessions may have the same root; this is not unique-work attribution,
 /// accepted-peer provenance, tool authority or a cessation receipt.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone)]
 pub struct SessionConnectionRootObservation {
     turn: SessionTurnWitness,
     root: ProcessTreeRootObservation,
@@ -532,6 +533,36 @@ impl SessionConnectionRootObservation {
             && observed.connection.ptr_eq(&supplied.connection)
             && observed.claim.same_claim_generation(&supplied.claim)
             && observed.cwd == supplied.cwd
+    }
+}
+
+/// The receipt of an actual canonical prompt admission. Its optional
+/// native sample came from this selected exclusive connection before
+/// taking the admission locks; it is never sampled by the host callback.
+/// Missing native evidence does not change the accepted turn.
+pub struct CanonicalPromptAcceptance {
+    turn: SessionTurnWitness,
+    exclusive: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_root: Option<SessionConnectionRootObservation>,
+}
+
+impl CanonicalPromptAcceptance {
+    pub fn turn(&self) -> &SessionTurnWitness {
+        &self.turn
+    }
+
+    pub fn into_turn(self) -> SessionTurnWitness {
+        self.turn
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn native_root(&self) -> Option<&SessionConnectionRootObservation> {
+        self.native_root.as_ref()
     }
 }
 
@@ -647,7 +678,7 @@ struct CanonicalPromptRequest<'a> {
     exclusive_source: Option<ExclusiveSourceStamp>,
     current: Box<dyn Fn() -> bool + 'a>,
     verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + 'a>>,
-    accepted: Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>,
+    accepted: Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + 'a>,
 }
 
 struct ScopedPromptBinding {
@@ -1475,27 +1506,9 @@ impl AgentRuntime {
         // successful connection initialization can establish a baseline.
         // A known changed image/generation must never remint evidence, even
         // if the same image appears again later on this child handle.
-        {
-            let Ok(process) = connection.process.try_lock() else {
-                return false;
-            };
-            let Ok(mut initialized) = connection.initialized_root.try_lock() else {
-                return false;
-            };
-            if !initialized
-                .as_ref()
-                .is_some_and(|root| observed.root.same_root_generation(root))
-            {
-                return false;
-            }
-            if !process
-                .as_ref()
-                .is_some_and(|tree| tree.is_current_root_generation(&observed.root))
-            {
-                initialized.take();
-                return false;
-            }
-        };
+        if Self::sample_initialized_root(&connection, Some(&observed.root)).is_none() {
+            return false;
+        }
         self.is_current_session_turn(&observed.turn)
             && connection
                 .initialized_root
@@ -1505,6 +1518,30 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(|root| observed.root.same_root_generation(root))
                 })
+    }
+
+    /// Sample only the original initialized process on its actual owner.
+    /// A changed native root retires the baseline, not the ordinary turn.
+    /// Call without any projection, canonical route or host owner lock.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn sample_initialized_root(
+        connection: &Connection,
+        expected: Option<&ProcessTreeRootObservation>,
+    ) -> Option<ProcessTreeRootObservation> {
+        let process = connection.process.try_lock().ok()?;
+        let mut initialized = connection.initialized_root.try_lock().ok()?;
+        let root = initialized.as_ref()?;
+        if expected.is_some_and(|expected| !expected.same_root_generation(root)) {
+            return None;
+        }
+        if !process
+            .as_ref()
+            .is_some_and(|tree| tree.is_current_root_generation(root))
+        {
+            initialized.take();
+            return None;
+        }
+        Some(root.clone())
     }
 
     /// Inspect the same exact canonical route under the existing writer
@@ -3347,7 +3384,7 @@ impl AgentRuntime {
             None,
             None,
             current,
-            accepted,
+            |receipt| accepted(receipt.into_turn()),
         )
     }
 
@@ -3374,7 +3411,7 @@ impl AgentRuntime {
             None,
             None,
             current,
-            accepted,
+            |receipt| accepted(receipt.into_turn()),
         )
     }
 
@@ -3390,7 +3427,7 @@ impl AgentRuntime {
         source: ExclusiveSourceStamp,
         verify: impl Fn() -> Result<(), AgentRuntimeError>,
         current: impl Fn() -> bool,
-        accepted: impl FnOnce(SessionTurnWitness),
+        accepted: impl FnOnce(CanonicalPromptAcceptance),
     ) -> Result<String, AgentRuntimeError> {
         self.prompt_continuation_observed(
             &selected.writer,
@@ -3417,7 +3454,7 @@ impl AgentRuntime {
         exclusive_source: Option<ExclusiveSourceStamp>,
         verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + '_>>,
         current: impl Fn() -> bool,
-        accepted: impl FnOnce(SessionTurnWitness),
+        accepted: impl FnOnce(CanonicalPromptAcceptance),
     ) -> Result<String, AgentRuntimeError> {
         self.prompt_inner(
             &writer.key,
@@ -3460,7 +3497,7 @@ impl AgentRuntime {
         current: impl Fn() -> bool,
         consume: impl FnOnce() -> bool,
         accepted: impl FnOnce(
-            SessionTurnWitness,
+            CanonicalPromptAcceptance,
             &mut dyn FnMut() -> bool,
         ) -> Result<(), AgentRuntimeError>,
     ) -> Result<String, AgentRuntimeError> {
@@ -3587,6 +3624,14 @@ impl AgentRuntime {
         {
             verify()?;
         }
+        // The exclusive attempt was already spent by the exact selected
+        // canonical writer above. Native observation must not run under
+        // the projection/route/RPC/host locks used by the acceptance.
+        let exclusive = session.connection.is_exclusive();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let native_root = exclusive
+            .then(|| Self::sample_initialized_root(&session.connection, None))
+            .flatten();
         let scoped = {
             let mut projection = session.projection.lock().unwrap();
             if projection.turn_active() {
@@ -3710,12 +3755,21 @@ impl AgentRuntime {
                         turn_id: turn_id.clone(),
                         scope: None,
                     };
+                    let receipt = CanonicalPromptAcceptance {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        native_root: native_root.map(|root| SessionConnectionRootObservation {
+                            turn: witness.clone(),
+                            root,
+                        }),
+                        turn: witness,
+                        exclusive,
+                    };
                     if first {
-                        (canonical.accepted)(witness)?;
+                        (canonical.accepted)(receipt)?;
                         projection.begin_turn(&turn_id, &text, segments);
                     } else {
                         projection.begin_turn(&turn_id, &text, segments);
-                        (canonical.accepted)(witness)?;
+                        (canonical.accepted)(receipt)?;
                     }
                     if let Some(kind) = canonical.mode.exclusive_kind() {
                         // The same commit owns the accepted marker and

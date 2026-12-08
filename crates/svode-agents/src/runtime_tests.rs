@@ -7987,7 +7987,7 @@ mod native_connection_root {
                 || true,
                 |witness, consume| {
                     assert!(consume());
-                    accepted = Some(witness);
+                    accepted = Some(witness.into_turn());
                     Ok(())
                 },
             )
@@ -9531,7 +9531,7 @@ mod native_connection_root {
                 || true,
                 || panic!("refused selection not consumed"),
                 |witness, _| {
-                    offered = Some(witness);
+                    offered = Some(witness.into_turn());
                     Err(refused.clone())
                 },
             ),
