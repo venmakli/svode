@@ -550,6 +550,11 @@ fn legacy_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
     let a = machine.archive("A");
     let b = machine.archive("B");
     install_standalone(&layout, &a, "1.1.0").unwrap();
+    // Beginning a prepared legacy transition requires a private home
+    // and stable root, independently of the fixture runner's umask.
+    for path in [machine.home.as_path(), layout.root()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
     let binding = LegacyTransitionBinding {
         legacy_source_sha256: "a".repeat(64),
@@ -1777,9 +1782,26 @@ impl LegacyCandidateFixture {
         install_standalone(&layout, &machine.archive("standby"), "0.0.8").unwrap();
         let (old_bin, old_payload) = machine.desktop("legacy");
         take_desktop(&machine, &old_bin, &old_payload);
+        // These tests start with the prepared, trusted legacy namespace;
+        // they do not exercise normalization of historical group-write
+        // permissions. Make its required modes independent of host umask.
+        for path in [machine.home.as_path(), layout.root()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(
+            layout.root().join("runtimes"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         assert!(layout.active().unwrap().binary("svode").is_symlink());
         let old = legacy_selection(&layout);
         let (bin, payload) = machine.desktop("candidate");
+        // The immutable image binding includes file modes. Its source
+        // must be a trusted candidate, not group-writable fixture files
+        // accidentally produced by the ambient runner umask.
+        for name in [".claude-plugin/plugin.json", "skills/svode/SKILL.md"] {
+            fs::set_permissions(payload.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let binding = LegacyTransitionBinding {
             legacy_source_sha256: "a".repeat(64),
             candidate_content_sha256: DesktopRuntime {
@@ -2133,8 +2155,8 @@ fn legacy_candidate_refuses_tampered_missing_or_reselected_generations() {
 fn legacy_candidate_creates_owned_directories_under_group_writable_umask() {
     const CHILD: &str = "SVODE_TEST_LEGACY_CANDIDATE_UMASK";
     if let Some(root) = std::env::var_os(CHILD) {
-        // Only this isolated child starts under umask 0002. Its input is a
-        // trusted fixture already created in the parent with normal modes.
+        // This isolated child explicitly starts under umask 0002, without
+        // changing the parent test runner or the trusted fixture's modes.
         let layout = Layout::at(root);
         let binding: LegacyTransitionBinding =
             serde_json::from_str(&std::env::var("SVODE_TEST_LEGACY_BINDING").unwrap()).unwrap();
