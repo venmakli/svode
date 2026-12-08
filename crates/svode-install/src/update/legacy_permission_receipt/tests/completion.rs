@@ -324,6 +324,7 @@ fn legacy_completion_valid_local_completed_shapes_remain_blocked_and_offline() {
                 JournalClassification::PreparedCompleted
             ));
         }
+        assert!(fixture.layout.guard_prehost_ingress().is_err());
         assert_denied(&fixture);
         assert!(provider.prepare().is_err());
         assert!(advance(&fixture, &mut provider, 'b').is_err());
@@ -1255,6 +1256,7 @@ fn legacy_history_exact_native_field_only_same_or_later_boot() {
             classify_completed(&fixture).unwrap(),
             JournalClassification::PreparedHistorical
         ));
+        assert!(fixture.layout.guard_prehost_ingress().is_err());
         assert_denied(&fixture);
         assert!(provider.prepare().is_err());
         assert!(finish(&fixture, &mut provider, 'b').is_err());

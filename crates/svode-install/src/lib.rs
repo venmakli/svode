@@ -42,6 +42,10 @@ mod legacy_permissions;
 #[cfg(unix)]
 mod legacy_retirement;
 mod legacy_transition;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native_account;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native_account::effective_home;
 #[cfg(unix)]
 mod ownership;
 pub mod portable_inspection;
@@ -79,7 +83,7 @@ pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use update::{
     LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
-    LegacyReceiptProvider, LegacyReceiptScope,
+    LegacyReceiptProvider, LegacyReceiptScope, guard_effective_account_ingress,
 };
 
 /// The existing native descriptor permission check, also usable by an

@@ -44,6 +44,8 @@ pub use legacy_permission_receipt::{
 
 pub(crate) const PENDING: &str = "pending-install.json";
 mod legacy_completion;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use legacy_completion::guard_effective_account_ingress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JournalSlot {
@@ -182,15 +184,24 @@ impl Layout {
         })
     }
 
-    /// Take a coherent snapshot without running either bundle or recovering an update.
-    pub fn inspect_installation(&self) -> Result<HostInstallation, InstallError> {
+    fn try_shared_installation_lock(&self) -> Result<File, InstallError> {
+        use std::os::unix::fs::OpenOptionsExt;
         let directory = self.root().parent().unwrap_or(self.root());
-        let transaction = open(directory)?;
+        let transaction = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(directory)
+            .map_err(|error| InstallError::io(directory, error))?;
         transaction.try_lock_shared().map_err(|error| match error {
             TryLockError::WouldBlock => update_in_progress(),
             TryLockError::Error(error) => InstallError::io(directory, error),
         })?;
+        Ok(transaction)
+    }
 
+    /// Take a coherent snapshot without running either bundle or recovering an update.
+    pub fn inspect_installation(&self) -> Result<HostInstallation, InstallError> {
+        let _transaction = self.try_shared_installation_lock()?;
         inspect_installation(self)
     }
 

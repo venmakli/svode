@@ -35,6 +35,78 @@ impl JournalClassification {
     }
 }
 
+/// Refuse prehost ingress on migration evidence or an unknown native
+/// account/layout. Read-only and intentionally not a serving credential:
+/// actual admission must still use the existing installation/host owner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn guard_effective_account_ingress() -> Result<(), InstallError> {
+    let home = crate::effective_home()?;
+    guard_ingress_layouts(&home, Layout::user().ok())?;
+    if crate::effective_home()? != home {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn guard_ingress_layouts(native_home: &Path, ambient: Option<Layout>) -> Result<(), InstallError> {
+    let native = Layout::at(native_home.join(".svode"));
+    native.guard_prehost_ingress()?;
+    if let Some(ambient) = ambient.filter(|layout| layout.root() != native.root()) {
+        ambient.guard_prehost_ingress()?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Layout {
+    pub(super) fn guard_prehost_ingress(&self) -> Result<(), InstallError> {
+        if self.root().file_name() != Some(std::ffi::OsStr::new(".svode")) {
+            return Err(unverified());
+        }
+        let parent = self.root().parent().ok_or_else(unverified)?;
+        let transaction = self.try_shared_installation_lock()?;
+        let observe_parent = || {
+            let metadata = require_same_open(parent, &transaction)?;
+            // SAFETY: geteuid has no pointer arguments.
+            if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(unverified());
+            }
+            let canonical = fs::canonicalize(parent).map_err(|_| unverified())?;
+            Ok((physical_directory(&metadata), canonical))
+        };
+        let before = observe_parent()?;
+        // Every path comes from a home Layout. Resolve the root through
+        // the locked containing directory, not through another pathname.
+        match open_optional_directory(&transaction, c".svode")? {
+            Some(directory) => {
+                // Legacy pending/completed/historical and missing lineage
+                // evidence retain the existing ordinary refusal policy.
+                // Ordinary pending still follows the existing update owner.
+                // A Home project is not installation authority; no
+                // installation-specific project exclusion is imposed here.
+                self.read_pending_journal_at(&directory)?
+                    .map(PendingJournal::ordinary)
+                    .transpose()?;
+            }
+            None => {
+                // The parent and its lock must be real even for an absent
+                // root. Confirm absence by path and the same descriptor.
+                if !fs::symlink_metadata(self.root())
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                    || open_optional_directory(&transaction, c".svode")?.is_some()
+                {
+                    return Err(unverified());
+                }
+            }
+        }
+        if observe_parent()? != before {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+}
+
 impl Layout {
     /// Classify only within the existing root descriptor. Ordinary callers
     /// use this under the existing lock or as a bounded read-only launcher
@@ -535,3 +607,7 @@ fn require_exact_link(root: &File, name: &CStr, expected: &Path) -> Result<(), I
     }
     Ok(())
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "legacy_completion/prehost_tests.rs"]
+mod prehost_tests;

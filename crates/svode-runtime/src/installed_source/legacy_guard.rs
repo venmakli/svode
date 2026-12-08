@@ -74,7 +74,7 @@ where
     let executor = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let installation = NativeInstallation::current().map_err(source_error)?;
-        let home = effective_home().map_err(source_error)?;
+        let home = svode_install::effective_home().map_err(|_| unverified_source())?;
         let account = read_account()?;
         // A development/ambiguous account invocation must never repair
         // the real installed product or influence the initial transition.
@@ -132,7 +132,9 @@ struct NativeProvider<'a, F> {
 impl<F> NativeProvider<'_, F> {
     fn require_current_account(&self) -> Result<(), InstallError> {
         self.installation.require_current().map_err(source_error)?;
-        if effective_home().map_err(source_error)? != self.home || read_account()? != self.account {
+        if svode_install::effective_home().map_err(|_| unverified_source())? != self.home
+            || read_account()? != self.account
+        {
             return Err(unverified_source());
         }
         if svode_core::runtime::device::installed_config_dir(&self.home).is_none() {

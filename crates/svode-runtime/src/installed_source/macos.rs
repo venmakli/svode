@@ -35,7 +35,11 @@ fn bundle_parent<'a>(executable: &'a Path, home: &Path) -> Option<(&'a Path, boo
 
 pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceError> {
     let error = InstalledSourceError::UnverifiedSource;
-    let (root, system) = bundle_parent(executable, &effective_home()?).ok_or(error)?;
+    let (root, system) = bundle_parent(
+        executable,
+        &svode_install::effective_home().map_err(|_| error)?,
+    )
+    .ok_or(error)?;
     check_binary_location(DesktopReleaseTarget::MacosUniversal, root, executable)?;
 
     let parent = root.parent().ok_or(error)?;
@@ -157,7 +161,7 @@ mod tests {
         ] {
             assert!(bundle_parent(Path::new(wrong), home).is_none());
         }
-        assert!(effective_home().is_ok());
+        assert!(svode_install::effective_home().is_ok());
     }
 
     fn sign_fixture(root: &Path) {
