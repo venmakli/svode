@@ -232,6 +232,13 @@ pub(crate) trait StableLeafObserver {
         Ok(false)
     }
 
+    /// The actual adjustment owner may have durably bound this exact
+    /// private leaf to its existing journal before the rename. It must
+    /// retain that leaf on a subsequent refusal for exact recovery.
+    fn retain_private_leaf_on_error(&self) -> bool {
+        false
+    }
+
     fn write_failed(
         &mut self,
         _directory: &File,
@@ -322,6 +329,7 @@ impl Layout {
                     identity: ObservedIdentity::from(&metadata),
                 },
                 observer,
+                true,
             )?;
         }
         Ok(())
@@ -371,7 +379,53 @@ impl Layout {
                 identity: ObservedIdentity::from(&metadata),
             },
             observer,
+            true,
         )
+    }
+
+    /// Recovery may resume only the exact persisted, verified private
+    /// Standalone selector. Reopen its actual native symlink descriptor
+    /// and use the one existing rename owner; never create another leaf.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn resume_standby_switch_observed(
+        &self,
+        root: &File,
+        runtime: &Runtime,
+        temporary: &str,
+        expected: &ObservedIdentity,
+        observer: &mut impl StableLeafObserver,
+    ) -> Result<(), InstallError> {
+        let suffix = temporary
+            .strip_prefix(".standalone.")
+            .ok_or_else(unverified)?;
+        if suffix.is_empty()
+            || suffix.len() > 64
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(unverified());
+        }
+        let temporary = CString::new(temporary).map_err(|_| unverified())?;
+        let destination = c"standalone";
+        let target = runtime
+            .dir
+            .strip_prefix(&self.root)
+            .map_err(|_| unverified())?;
+        let file = open_link(root, &temporary).ok_or_else(unverified)?;
+        let leaf = StagedStableLeaf {
+            directory: root,
+            directory_path: &self.root,
+            temporary: &temporary,
+            destination,
+            file: Some(&file),
+            contents: StableLeafContents::Selector(target),
+            identity: expected.clone(),
+        };
+        leaf.observe_temporary()?;
+        // A recovery refusal must not remove an already durable stage
+        // whose wider transaction cut may have changed.
+        rename_leaf(&leaf, observer, false)
     }
 
     pub(crate) fn restore_selector_observed(
@@ -494,9 +548,10 @@ fn open_link(directory: &File, name: &CStr) -> Option<File> {
 fn rename_leaf(
     leaf: &StagedStableLeaf<'_>,
     observer: &mut impl StableLeafObserver,
+    cleanup_new_leaf: bool,
 ) -> Result<(), InstallError> {
     if let Err(error) = observer.before_rename(leaf) {
-        if leaf.owns_temporary() {
+        if cleanup_new_leaf && !observer.retain_private_leaf_on_error() && leaf.owns_temporary() {
             let _ = unlink_owned(leaf.directory, leaf.temporary);
         }
         return Err(error);
@@ -515,7 +570,11 @@ fn rename_leaf(
         let destination = leaf.path(leaf.destination);
         // A native rename error leaves no destination effect; only an
         // exact still-owned temporary may be cleaned and reported as such.
-        if leaf.owns_temporary() && unlink_owned(leaf.directory, leaf.temporary) {
+        if cleanup_new_leaf
+            && !observer.retain_private_leaf_on_error()
+            && leaf.owns_temporary()
+            && unlink_owned(leaf.directory, leaf.temporary)
+        {
             observer.write_failed(
                 leaf.directory,
                 &destination,

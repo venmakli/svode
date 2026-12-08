@@ -16,7 +16,8 @@ mod historical_ordinary;
 pub use historical_ordinary::PreparedHistoricalInheritedOrigin;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(in crate::update) use historical_ordinary::{
-    FailedStandbyCut, PublicationCheckpoint, ReservationCheckpoint, RestartTransferCheckpoint,
+    FailedStandbyCheckpoint, FailedStandbyCut, PublicationCheckpoint, ReservationCheckpoint,
+    RestartTransferCheckpoint,
 };
 
 /// The only transient allowance is a borrowed actual writer-created leaf.
@@ -25,6 +26,29 @@ pub(in crate::update) use historical_ordinary::{
 enum HistoricalStaged<'a, 'b> {
     Journal(&'a StagedJournal<'b>),
     Stable(&'a layout::StagedStableLeaf<'b>),
+    // Only the actual Failed standby owner needs to bind its held
+    // selector in the same checked journal before the native rename.
+    JournalAndStable {
+        journal: &'a StagedJournal<'b>,
+        stable: &'a layout::StagedStableLeaf<'b>,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl<'a, 'b> HistoricalStaged<'a, 'b> {
+    fn journal(self) -> Option<&'a StagedJournal<'b>> {
+        match self {
+            Self::Journal(journal) | Self::JournalAndStable { journal, .. } => Some(journal),
+            Self::Stable(_) => None,
+        }
+    }
+
+    fn stable(self) -> Option<&'a layout::StagedStableLeaf<'b>> {
+        match self {
+            Self::Stable(stable) | Self::JournalAndStable { stable, .. } => Some(stable),
+            Self::Journal(_) => None,
+        }
+    }
 }
 
 pub(crate) const COMPLETED_RECEIPT: &str = ".legacy-completed.json";

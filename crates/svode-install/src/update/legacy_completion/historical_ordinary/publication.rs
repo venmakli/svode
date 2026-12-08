@@ -49,6 +49,12 @@ impl PreparedHistoricalOrdinary<'_> {
         interrupt: impl FnMut(PublicationCheckpoint, &Path) -> Result<(), InstallError>,
     ) -> Result<bool, InstallError> {
         self.reobserve(layout)?;
+        if self.failed_standby_cut() == Some(FailedStandbyCut::Stable) {
+            // Its exact original Failed/current/launchers and effective
+            // standby are already recovered. Never roll back to the
+            // historical old standby or restart the failed candidate.
+            return Ok(false);
+        }
         self.require_no_failed_standby_adjustment()?;
         let Some(pending) = self.pending().cloned() else {
             return Ok(false);

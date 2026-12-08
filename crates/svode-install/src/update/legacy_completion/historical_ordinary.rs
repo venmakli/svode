@@ -18,6 +18,8 @@ pub use inherited_origin::PreparedHistoricalInheritedOrigin;
 mod publication;
 mod reservation;
 mod standby;
+#[cfg(test)]
+pub(in crate::update) use failed_standby::FailedStandbyCheckpoint;
 pub(in crate::update) use failed_standby::FailedStandbyCut;
 #[cfg(test)]
 pub(in crate::update) use publication::{PublicationCheckpoint, RestartTransferCheckpoint};
@@ -128,6 +130,17 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         ids
     }
 
+    fn require_settled_failed_standby_adjustment(&self) -> Result<(), InstallError> {
+        if self
+            .verified
+            .adjustment
+            .is_some_and(|cut| cut != FailedStandbyCut::Stable)
+        {
+            return Err(update_in_progress());
+        }
+        Ok(())
+    }
+
     fn require_no_failed_standby_adjustment(&self) -> Result<(), InstallError> {
         if self.verified.adjustment.is_some() {
             return Err(update_in_progress());
@@ -163,7 +176,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         after_copy: impl FnOnce(&Runtime),
     ) -> Result<PreparedHistoricalDesktopCandidate<'a>, InstallError> {
         self.reobserve(layout)?;
-        self.require_no_failed_standby_adjustment()?;
+        self.require_settled_failed_standby_adjustment()?;
         if self
             .pending()
             .is_some_and(|pending| matches!(pending.phase, Phase::Retiring | Phase::Booting))
@@ -259,7 +272,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         after_copy: impl FnOnce(&Runtime),
     ) -> Result<PreparedHistoricalStandaloneCandidate<'a>, InstallError> {
         self.reobserve(layout)?;
-        self.require_no_failed_standby_adjustment()?;
+        self.require_settled_failed_standby_adjustment()?;
         layout.check_not_project()?;
         if !archive.is_absolute() {
             return Err(unverified());
@@ -571,7 +584,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         after_rename: impl FnOnce(),
     ) -> Result<Option<PreparedHistoricalOrdinary<'a>>, InstallError> {
         self.reobserve(layout)?;
-        self.require_no_failed_standby_adjustment()?;
+        self.require_settled_failed_standby_adjustment()?;
         source.verify()?;
         let Some(candidate) = candidate else {
             self.reobserve(layout)?;
@@ -581,7 +594,7 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
             || self.pending().is_some_and(|pending| {
                 !matches!(pending.phase, Phase::Waiting | Phase::Failed)
                     || pending.previous.as_deref() != Some(self.verified.current.as_str())
-                    || pending.standalone != self.verified.standalone
+                    || self.effective_pending_standby() != self.verified.standalone.as_deref()
             })
         {
             // Leave an interrupted publication or rollback, including a
@@ -599,9 +612,13 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         }
         self.reobserve(layout)?;
         let pending = waiting_pending(candidate, Some(self.current()), self.standalone())?;
-        self.write_pending_exact(
+        // This exact recovered Waiting replacement is the only generic
+        // writer allowed to consume a stable adjusted Failed. Its newly
+        // generated Pending names the effective, not original, standby.
+        self.write_pending_owner_checked(
             layout,
             &pending,
+            None,
             |temporary| {
                 before_rename(temporary);
                 source.verify()
@@ -759,14 +776,8 @@ impl HistoricalCut {
             layout::StableLeafContents::Selector(_) => {
                 let exact =
                     |selector: &Selector| selector.id == target && &selector.identity == installed;
-                same_physical_owner_mode(&self.root, &after.root)
-                    && self.parent == after.parent
-                    && self.runtimes == after.runtimes
-                    && self.receipt == after.receipt
-                    && self.pending == after.pending
+                self.same_except_selectors(after)
                     && self.adjustment_stage == after.adjustment_stage
-                    && self.entries == after.entries
-                    && self.namespace == after.namespace
                     && match leaf.destination().to_bytes() {
                         b"current" => self.standalone == after.standalone && exact(&after.current),
                         b"standalone" => {
@@ -777,6 +788,57 @@ impl HistoricalCut {
                     }
             }
         }
+    }
+
+    fn same_except_selectors(&self, after: &Self) -> bool {
+        same_physical_owner_mode(&self.root, &after.root)
+            && self.parent == after.parent
+            && self.runtimes == after.runtimes
+            && self.receipt == after.receipt
+            && self.pending == after.pending
+            && self.entries == after.entries
+            && self.namespace == after.namespace
+    }
+
+    fn only_added_adjustment_stage(
+        &self,
+        after: &Self,
+        leaf: &layout::StagedStableLeaf<'_>,
+        target: &str,
+    ) -> bool {
+        self.staged.is_none()
+            && after.staged.is_none()
+            && self.adjustment_stage.is_none()
+            && after
+                .adjustment_stage
+                .as_ref()
+                .is_some_and(|stage| stage.id == target && &stage.identity == leaf.identity())
+            && self.current == after.current
+            && self.standalone == after.standalone
+            && self.same_except_selectors(after)
+    }
+
+    fn only_renamed_adjustment_stage(
+        &self,
+        after: &Self,
+        leaf: &layout::StagedStableLeaf<'_>,
+        installed: &ObservedIdentity,
+        target: &str,
+    ) -> bool {
+        self.staged.is_none()
+            && after.staged.is_none()
+            && self
+                .adjustment_stage
+                .as_ref()
+                .is_some_and(|stage| stage.id == target && &stage.identity == leaf.identity())
+            && after.adjustment_stage.is_none()
+            && self.current == after.current
+            && after
+                .standalone
+                .as_ref()
+                .is_some_and(|standby| standby.id == target && &standby.identity == installed)
+            && layout::same_renamed_leaf(leaf.identity(), installed)
+            && self.same_except_selectors(after)
     }
 
     fn only_cleaned_private_stable(&self, after: &Self, launcher: bool) -> bool {
@@ -843,19 +905,31 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         Ok(after)
     }
 
-    // A persisted exact owned standby stage can coexist with the one
-    // actual borrowed journal leaf, whose descriptor must still match.
+    // The exact old cut may include an already persisted owned standby
+    // stage or this writer's actual still-borrowed stable descriptor.
     pub(in crate::update) fn require_staged_journal(
         &self,
         layout: &Layout,
         staged: &StagedJournal<'_>,
     ) -> Result<(), InstallError> {
+        self.require_staged_journal_with(layout, staged, None)
+    }
+
+    fn require_staged_journal_with(
+        &self,
+        layout: &Layout,
+        staged: &StagedJournal<'_>,
+        stable: Option<&layout::StagedStableLeaf<'_>>,
+    ) -> Result<(), InstallError> {
+        let staged_cut = match stable {
+            Some(stable) => HistoricalStaged::JournalAndStable {
+                journal: staged,
+                stable,
+            },
+            None => HistoricalStaged::Journal(staged),
+        };
         let JournalClassification::PreparedHistorical(verified) = layout
-            .classify_journal_with_parent(
-                self.root,
-                Some(self.transaction),
-                Some(HistoricalStaged::Journal(staged)),
-            )?
+            .classify_journal_with_parent(self.root, Some(self.transaction), Some(staged_cut))?
         else {
             return Err(unverified());
         };
@@ -867,6 +941,27 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
             return Err(unverified());
         }
         Ok(())
+    }
+
+    fn observe_borrowed_adjustment_stage(
+        &self,
+        layout: &Layout,
+        leaf: &layout::StagedStableLeaf<'_>,
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        let JournalClassification::PreparedHistorical(verified) = layout
+            .classify_journal_with_parent(
+                self.root,
+                Some(self.transaction),
+                Some(HistoricalStaged::Stable(leaf)),
+            )?
+        else {
+            return Err(unverified());
+        };
+        Ok(PreparedHistoricalOrdinary {
+            transaction: self.transaction,
+            root: self.root,
+            verified,
+        })
     }
 
     // The same precise descriptor-bound ordinary journal writer is used
@@ -884,6 +979,32 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
         if pending.historical_standby_adjustment.is_some() {
             return Err(update_in_progress());
         }
+        self.write_pending_owner_checked(layout, pending, None, before_rename, after_rename)
+    }
+
+    /// Native descriptor write/readback shared by ordinary phases and the
+    /// dedicated Failed adjustment owner. Its callers derive and authorize
+    /// the exact record before entering this single physical writer.
+    fn write_pending_owner_checked(
+        &self,
+        layout: &Layout,
+        pending: &Pending,
+        stable: Option<&layout::StagedStableLeaf<'_>>,
+        before_rename: impl FnOnce(&Path) -> Result<(), InstallError>,
+        after_rename: impl FnOnce() -> Result<(), InstallError>,
+    ) -> Result<PreparedHistoricalOrdinary<'a>, InstallError> {
+        if let Some(stable) = stable {
+            if self
+                .observe_borrowed_adjustment_stage(layout, stable)?
+                .verified
+                .cut
+                != self.verified.cut
+            {
+                return Err(unverified());
+            }
+        } else {
+            self.reobserve(layout)?;
+        }
         let journal = PendingJournal::Ordinary(pending.clone());
         let (written, staged_identity) = layout.write_pending_journal_checked(
             self.root,
@@ -895,12 +1016,26 @@ impl<'a> PreparedHistoricalOrdinary<'a> {
                         .root()
                         .join(std::ffi::OsStr::from_bytes(staged.name.to_bytes())),
                 )?;
-                self.require_staged_journal(layout, staged)
+                if stable.is_some() {
+                    self.require_staged_journal_with(layout, staged, stable)
+                } else {
+                    self.require_staged_journal(layout, staged)
+                }
             },
         )?;
         after_rename()?;
         let observation = layout.prepare_historical_ordinary(self.transaction, self.root)?;
         let cut = &observation.verified.cut;
+        if let Some(stable) = stable {
+            if cut
+                .adjustment_stage
+                .as_ref()
+                .is_none_or(|stage| &stage.identity != stable.identity())
+                || stable.observe_temporary()? != *stable.identity()
+            {
+                return Err(unverified());
+            }
+        }
         let identity = ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
             &layout.root().join(PENDING),
             &written,
@@ -1033,20 +1168,33 @@ impl Layout {
             }
         }
         let pending_cut = observe_ordinary_pending(root, directory, pending)?;
-        let staged_cut = staged
+        let adjustment =
+            pending.and_then(|pending| pending.historical_standby_adjustment.as_deref());
+        // A combined stage is meaningful only for the existing reserved
+        // adjustment. Ordinary publication still has one exact private leaf.
+        if adjustment.is_none() && matches!(staged, Some(HistoricalStaged::JournalAndStable { .. }))
+        {
+            return Err(unverified());
+        }
+        let borrowed_standby = adjustment.and_then(|_| staged.and_then(HistoricalStaged::stable));
+        let transient = if adjustment.is_some() {
+            staged
+                .and_then(HistoricalStaged::journal)
+                .map(HistoricalStaged::Journal)
+        } else {
+            staged
+        };
+        let staged_cut = transient
             .map(|staged| observe_historical_stage(root, directory, staged))
             .transpose()?;
         let current = owned_selector(root, directory, c"current")?.ok_or_else(unverified)?;
         let standalone = owned_selector(root, directory, c"standalone")?;
-        let adjustment =
-            pending.and_then(|pending| pending.historical_standby_adjustment.as_deref());
-        if adjustment.is_some() && matches!(staged, Some(HistoricalStaged::Stable(_))) {
-            // Reader-only slice: unbound stable stages are not recoverable.
-            // The future adjustment owner must supply its precise combined
-            // native stage/journal handoff, not bypass this namespace check.
-            return Err(unverified());
-        }
-        let adjustment_stage = failed_standby::observe_recorded_stage(root, directory, adjustment)?;
+        let adjustment_stage = failed_standby::observe_adjustment_stage(
+            root,
+            directory,
+            adjustment,
+            borrowed_standby,
+        )?;
         let mut expected = std::collections::HashSet::from([
             b"bin".as_slice(),
             layout::RUNTIMES.as_bytes(),
@@ -1065,7 +1213,7 @@ impl Layout {
         {
             return Err(unverified());
         }
-        if let Some(name) = staged.and_then(staged_root_name)
+        if let Some(name) = transient.and_then(staged_root_name)
             && !expected.insert(name.to_bytes())
         {
             return Err(unverified());
@@ -1219,16 +1367,20 @@ impl Layout {
             plan,
             directory,
             &launcher_sources,
-            staged.and_then(staged_launcher),
+            transient.and_then(staged_launcher),
         )?;
         require_layout()?;
         if owned_selector(root, directory, c"current")?.as_ref() != Some(&current)
             || owned_selector(root, directory, c"standalone")? != standalone
-            || failed_standby::observe_recorded_stage(root, directory, adjustment)?
-                != adjustment_stage
+            || failed_standby::observe_adjustment_stage(
+                root,
+                directory,
+                adjustment,
+                borrowed_standby,
+            )? != adjustment_stage
             || self.verify_legacy_historical_record(directory, transition)? != receipt
             || observe_ordinary_pending(root, directory, pending)? != pending_cut
-            || staged
+            || transient
                 .map(|staged| observe_historical_stage(root, directory, staged))
                 .transpose()?
                 != staged_cut
@@ -1251,7 +1403,13 @@ impl Layout {
         };
         let adjustment = adjustment
             .map(|adjustment| {
-                failed_standby::verify_adjustment(adjustment, transition, &cut, &complete)
+                failed_standby::verify_adjustment(
+                    adjustment,
+                    transition,
+                    &cut,
+                    &complete,
+                    borrowed_standby.is_some(),
+                )
             })
             .transpose()?;
         Ok(VerifiedHistorical {
@@ -1317,6 +1475,7 @@ fn staged_root_name<'a>(staged: HistoricalStaged<'a, '_>) -> Option<&'a CStr> {
             layout::StableLeafContents::Selector(_) => Some(staged.temporary()),
             layout::StableLeafContents::Launcher(_) => None,
         },
+        HistoricalStaged::JournalAndStable { .. } => None,
     }
 }
 
@@ -1352,6 +1511,7 @@ fn observe_historical_stage(
             }
             leaf.observe_temporary()
         }
+        HistoricalStaged::JournalAndStable { .. } => Err(unverified()),
     }
 }
 

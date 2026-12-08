@@ -237,7 +237,7 @@ use crate::InstallError;
 
 mod historical_standby;
 pub(crate) use historical_standby::HistoricalStandbyAdjustment;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use historical_standby::HistoricalStandbyTemporary;
 #[cfg(test)]
 pub(crate) use historical_standby::fixture_adjusted_pending;

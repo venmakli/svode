@@ -31,7 +31,7 @@ fn write_adjustment(
     pending
 }
 
-fn prepare_fixture() -> (Bootstrap, Runtime, Pending, tempfile::TempDir) {
+pub(super) fn prepare_fixture() -> (Bootstrap, Runtime, Pending, tempfile::TempDir) {
     let fixture = historical_ordinary_fixture();
     let old = install_prior_standalone(&fixture, false, "0.0.13");
     let (_, _, failed) = pending_fixture(&fixture, Phase::Failed, "0.0.15");
@@ -39,7 +39,7 @@ fn prepare_fixture() -> (Bootstrap, Runtime, Pending, tempfile::TempDir) {
     (fixture, old, failed, archive)
 }
 
-fn assert_cut(
+pub(super) fn assert_cut(
     fixture: &Bootstrap,
     transaction: &File,
     root: &File,
@@ -75,9 +75,14 @@ fn assert_cut(
     ]);
     retained.extend(extras.iter().copied());
     assert_eq!(read.retained_pending_runtime_ids(), retained);
-    // Reader only: even stable adjusted Failed may not enter ordinary
-    // recovery or author a new candidate in this slice.
-    assert!(read.recover_idle(&fixture.layout).is_err());
+    // Unresolved adjustments fence generic recovery; stable adjusted
+    // Failed is a positively recovered no-effect ordinary state.
+    let recovery = read.recover_idle(&fixture.layout);
+    if cut == Cut::Stable {
+        assert!(!recovery.unwrap());
+    } else {
+        assert!(recovery.is_err());
+    }
     assert!(fixture.layout.guard_ordinary_pending().is_err());
     assert_eq!(installation_fingerprint(fixture), before);
 }
@@ -120,6 +125,31 @@ fn historical_failed_standby_actual_intent_stage_absence_rename_and_stable_read(
         old_id,
         &[new_id],
     );
+    let before = installation_fingerprint(&fixture);
+    let read = fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)
+        .unwrap();
+    assert!(
+        read.author_standalone_candidate(&fixture.layout, archive.path(), "0.0.16")
+            .is_err()
+    );
+    let read = fixture
+        .layout
+        .prepare_historical_ordinary(&transaction, &root)
+        .unwrap();
+    assert!(
+        read.author_desktop_candidate(
+            &fixture.layout,
+            &DesktopRuntime {
+                version: "0.0.16",
+                ..fixture.desktop()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(installation_fingerprint(&fixture), before);
+
     let temporary_name = ".standalone.abc";
     let temporary = fixture.layout.root().join(temporary_name);
     symlink(Path::new(layout::RUNTIMES).join(new_id), &temporary).unwrap();
@@ -214,30 +244,6 @@ fn historical_failed_standby_actual_intent_stage_absence_rename_and_stable_read(
         new_id,
         &[new_id],
     );
-    let before = installation_fingerprint(&fixture);
-    let read = fixture
-        .layout
-        .prepare_historical_ordinary(&transaction, &root)
-        .unwrap();
-    assert!(
-        read.author_standalone_candidate(&fixture.layout, archive.path(), "0.0.16")
-            .is_err()
-    );
-    let read = fixture
-        .layout
-        .prepare_historical_ordinary(&transaction, &root)
-        .unwrap();
-    assert!(
-        read.author_desktop_candidate(
-            &fixture.layout,
-            &DesktopRuntime {
-                version: "0.0.16",
-                ..fixture.desktop()
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(installation_fingerprint(&fixture), before);
     assert_eq!(snapshot(&completed(&fixture)), receipt);
     assert_eq!(runtime_fingerprints(&fixture), runtimes);
 }

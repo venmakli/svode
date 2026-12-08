@@ -93,7 +93,7 @@ pub(super) fn deserialize_present<'de, D: serde::Deserializer<'de>>(
 }
 
 impl HistoricalStandbyAdjustment {
-    pub(super) fn validate(&self, pending: &Pending) -> Result<(), InstallError> {
+    pub(crate) fn validate(&self, pending: &Pending) -> Result<(), InstallError> {
         if pending.phase != Phase::Failed
             || pending.error.is_none()
             || pending.confirmation.is_some()

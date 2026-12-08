@@ -8,10 +8,16 @@ use crate::host_inspection::{
     HistoricalStandbyRuntime, HistoricalStandbySelection, HistoricalStandbyState,
 };
 
+mod writer;
+#[cfg(test)]
+pub(in crate::update) use writer::FailedStandbyCheckpoint;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::update) enum FailedStandbyCut {
     Stable,
     Intent,
+    /// Only within the actual writer's held native selector descriptor.
+    BorrowedStage,
     Staged,
     StagedAbsent,
     Renamed,
@@ -34,11 +40,51 @@ pub(super) fn observe_recorded_stage(
     Ok(owned_selector(root, directory, &name)?.map(|selector| (temporary.name.clone(), selector)))
 }
 
+pub(super) fn observe_adjustment_stage(
+    root: &Path,
+    directory: &File,
+    adjustment: Option<&HistoricalStandbyAdjustment>,
+    borrowed: Option<&layout::StagedStableLeaf<'_>>,
+) -> Result<Option<(String, Selector)>, InstallError> {
+    let recorded = observe_recorded_stage(root, directory, adjustment)?;
+    let Some(leaf) = borrowed else {
+        return Ok(recorded);
+    };
+    let adjustment = adjustment.ok_or_else(unverified)?;
+    let (target, bound) = match &adjustment.state {
+        HistoricalStandbyState::Intent { to, .. } => (&to.id, false),
+        HistoricalStandbyState::Staged { to, .. } => (&to.id, true),
+        HistoricalStandbyState::Stable { .. } => return Err(unverified()),
+    };
+    if leaf.directory_path() != root
+        || leaf.destination().to_bytes() != layout::STANDALONE.as_bytes()
+        || owned_directory(root, leaf.directory())? != owned_directory(root, directory)?
+    {
+        return Err(unverified());
+    }
+    require_staged_selector(leaf, target)?;
+    let actual = (
+        leaf.temporary()
+            .to_str()
+            .map_err(|_| unverified())?
+            .to_owned(),
+        Selector {
+            id: target.clone(),
+            identity: leaf.observe_temporary()?,
+        },
+    );
+    if bound && recorded.as_ref() != Some(&actual) {
+        return Err(unverified());
+    }
+    Ok(Some(actual))
+}
+
 pub(super) fn verify_adjustment(
     adjustment: &HistoricalStandbyAdjustment,
     transition: &LegacyTransition,
     cut: &HistoricalCut,
     complete: &BTreeMap<String, Runtime>,
+    borrowed: bool,
 ) -> Result<FailedStandbyCut, InstallError> {
     if adjustment.layout != transition.layout
         || adjustment.root_mode != cut.root.mode
@@ -74,10 +120,14 @@ pub(super) fn verify_adjustment(
         HistoricalStandbyState::Intent { from, to } => {
             require_runtime(&from.runtime, cut, complete)?;
             require_runtime(to, cut, complete)?;
-            if !matches_selection(from, selected) || stage.is_some() {
+            if !matches_selection(from, selected) {
                 return Err(unverified());
             }
-            Ok(FailedStandbyCut::Intent)
+            match stage {
+                None if !borrowed => Ok(FailedStandbyCut::Intent),
+                Some(stage) if borrowed && stage.id == to.id => Ok(FailedStandbyCut::BorrowedStage),
+                _ => Err(unverified()),
+            }
         }
         HistoricalStandbyState::Staged {
             from,
@@ -174,16 +224,48 @@ fn launcher_binding(
     }
 }
 
-// Fixture author only. Use the very same actual native observation that the
-// later production adjustment writer must consume, never mocked identities.
-#[cfg(test)]
+// The exact same recovered historical reader owns the initial intent.
 impl PreparedHistoricalOrdinary<'_> {
-    pub(in crate::update) fn fixture_failed_standby_intent(
+    fn require_recovered_failed_base(&self, layout: &Layout) -> Result<(), InstallError> {
+        self.reobserve(layout)?;
+        self.require_settled_failed_standby_adjustment()?;
+        let pending = self.pending().ok_or_else(update_in_progress)?;
+        if pending.phase != Phase::Failed
+            || self.current().record.kind != RuntimeKind::Desktop
+            || pending.previous.as_deref() != Some(self.verified.current.as_str())
+            || self.effective_pending_standby() != self.verified.standalone.as_deref()
+        {
+            return Err(update_in_progress());
+        }
+        // A failed active candidate cannot be retried or its incomplete
+        // rollback reinterpreted as authorization for standby-only work.
+        if crate::legacy_retirement::verify_historical_launcher_pair(
+            layout,
+            self.root,
+            &[self.current()],
+            None,
+        )? != self.verified.cut.namespace.1
+        {
+            return Err(unverified());
+        }
+        self.reobserve(layout)?;
+        Ok(())
+    }
+
+    fn build_failed_standby_intent(
         &self,
         layout: &Layout,
         candidate: &Runtime,
     ) -> Result<HistoricalStandbyAdjustment, InstallError> {
-        self.reobserve(layout)?;
+        self.require_recovered_failed_base(layout)?;
+        if self.standalone().is_none()
+            || candidate.record.kind != RuntimeKind::Standalone
+            || self
+                .standalone()
+                .is_some_and(|old| old.dir == candidate.dir)
+        {
+            return Err(update_changed());
+        }
         let pending = self.pending().ok_or_else(unverified)?;
         let cut = &self.verified.cut;
         let complete = &self.verified.runtimes;
@@ -218,6 +300,18 @@ impl PreparedHistoricalOrdinary<'_> {
             digest: String::new(),
         };
         adjustment.digest = adjustment.calculate_digest(pending)?;
+        adjustment.validate(pending)?;
         Ok(adjustment)
+    }
+
+    // Fixture-only author for reader shape tests; the actual writer uses
+    // the same exact intent builder, never mocked identities.
+    #[cfg(test)]
+    pub(in crate::update) fn fixture_failed_standby_intent(
+        &self,
+        layout: &Layout,
+        candidate: &Runtime,
+    ) -> Result<HistoricalStandbyAdjustment, InstallError> {
+        self.build_failed_standby_intent(layout, candidate)
     }
 }

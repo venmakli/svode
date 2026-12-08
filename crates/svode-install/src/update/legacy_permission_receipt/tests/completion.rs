@@ -9,6 +9,7 @@ use crate::update::legacy_completion::{COMPLETED_RECEIPT, JournalClassification}
 use crate::{resolve_launch, take_desktop_ownership, uninstall_standalone};
 
 mod failed_standby;
+mod failed_standby_writer;
 mod restart_transfer;
 mod standalone_author;
 mod standalone_pending;
