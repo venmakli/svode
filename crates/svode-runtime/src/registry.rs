@@ -9,7 +9,7 @@ use svode_tools::{
 
 use crate::{
     Capability, Connection, Kind, Projection, RuntimeError, Scope,
-    channel::{OperationKey, OperationOutcome, RequestAddress, ResolvedAddress},
+    channel::{AgentTool, OperationKey, OperationOutcome, RequestAddress, ResolvedAddress},
 };
 
 pub(crate) type OperationFuture<'a> =
@@ -209,6 +209,7 @@ pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) local_registered_metadata: bool,
     agent_origin_refused: bool,
+    agent_project: Option<crate::identity::ProjectAddress>,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
@@ -223,6 +224,7 @@ impl ChannelRegistry {
             groups: Vec::new(),
             local_registered_metadata: false,
             agent_origin_refused: false,
+            agent_project: None,
             lifecycle: None,
             git_runtime: None,
             streams: None,
@@ -240,6 +242,67 @@ impl ChannelRegistry {
         let mut registry = Self::new([]);
         registry.agent_origin_refused = true;
         registry
+    }
+
+    /// The accepting native Agent owner has frozen this exact project. The
+    /// client may discover its address, never select one using this metadata.
+    pub fn with_agent_project(mut self, project: crate::identity::ProjectAddress) -> Self {
+        self.agent_project = Some(project);
+        self
+    }
+
+    fn require_agent_origin(&self) -> Result<(), RuntimeError> {
+        if self.agent_origin_refused {
+            Err(RuntimeError::operation(
+                "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                serde_json::json!({"message": "The origin of this automatic Agent call could not be verified."}),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn agent_catalogue(
+        &self,
+        connection: &Connection,
+    ) -> Result<Vec<AgentTool>, RuntimeError> {
+        if connection.projection() != Projection::Agent {
+            return Err(RuntimeError::ProjectionDenied);
+        }
+        self.require_agent_origin()?;
+        let group = self
+            .groups
+            .iter()
+            .find(|group| group.capability == Capability::AgentTools)
+            .ok_or(RuntimeError::CapabilityUnavailable)?;
+        let project = self
+            .agent_project
+            .as_ref()
+            .ok_or(RuntimeError::AddressDenied)?;
+        svode_tools::catalog::definitions()
+            .into_iter()
+            .filter_map(|definition| {
+                let (scope, _) = group.select.lookup(definition.name)?;
+                Some(
+                    serde_json::to_value(&definition)
+                        .map(|definition| AgentTool {
+                            definition,
+                            address: match scope {
+                                Scope::Host => RequestAddress::Host,
+                                Scope::Project => RequestAddress::Project {
+                                    project: project.clone(),
+                                },
+                                Scope::Space | Scope::HostOrProject => {
+                                    unreachable!("Agent catalogue has only host and project tools")
+                                }
+                            },
+                        })
+                        .map_err(|error| RuntimeError::ResponseEncoding {
+                            message: error.to_string(),
+                        }),
+                )
+            })
+            .collect()
     }
 
     /// Only the authenticated local Interface may read saved session lists
@@ -346,11 +409,8 @@ impl ChannelRegistry {
         name: &str,
     ) -> Result<(Scope, Kind, &ChannelCapability), RuntimeError> {
         let projection = connection.projection();
-        if projection == Projection::Agent && self.agent_origin_refused {
-            return Err(RuntimeError::operation(
-                "AGENT_CALLER_ORIGIN_UNVERIFIED",
-                serde_json::json!({"message": "The origin of this automatic Agent call could not be verified."}),
-            ));
+        if projection == Projection::Agent {
+            self.require_agent_origin()?;
         }
         let mut owned = false;
         for group in &self.groups {

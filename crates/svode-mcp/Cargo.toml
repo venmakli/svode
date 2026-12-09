@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 svode-connect = { path = "../svode-connect" }
 svode-tools = { path = "../svode-tools" }
+svode-core = { path = "../svode-core" }
+svode-runtime = { path = "../svode-runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal", "time"] }
@@ -24,7 +26,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 svode-install = { path = "../svode-install" }
-svode-core = { path = "../svode-core" }
 svode-testkit = { path = "../svode-testkit" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3"

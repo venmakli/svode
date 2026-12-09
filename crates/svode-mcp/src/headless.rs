@@ -98,8 +98,11 @@ async fn serve(
         cwd,
     };
     let (host_ref, target_ref) = (&host, &target);
-    let served =
-        stdio::serve(move |method, params| request(host_ref, target_ref, method, params)).await;
+    let served = stdio::serve(
+        move |method, params| request(host_ref, target_ref, method, params),
+        false,
+    )
+    .await;
     host.close().await;
     served
 }

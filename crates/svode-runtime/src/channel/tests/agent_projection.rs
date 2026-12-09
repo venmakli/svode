@@ -237,6 +237,7 @@ async fn prepared_agent_r2_calls_cannot_cross_projection_or_acquire_ui_controls(
         crate::project_details::Operation::bind_channel(fixture.clone()).unwrap(),
         bound,
     ])
+    .with_agent_project(fixture.runtime.local_project_address("served".into()))
     .with_local_registered_metadata()
     .with_git_runtime(Arc::new(GitRuntime::without_cli()))
     .with_lifecycle(lifecycle.clone())
@@ -276,6 +277,21 @@ async fn prepared_agent_r2_calls_cannot_cross_projection_or_acquire_ui_controls(
                 assert_eq!(client.hello().projection, Projection::Agent);
                 assert_eq!(client.hello().caller, owner);
                 assert_eq!(client.hello().capabilities, [Capability::AgentTools]);
+                let catalogue = client.agent_catalogue().await.unwrap();
+                assert_eq!(catalogue.len(), 3);
+                for entry in catalogue {
+                    let name = entry.definition["name"].as_str().unwrap();
+                    let expected = definitions().into_iter().find(|d| d.name == name).unwrap();
+                    assert_eq!(entry.definition, serde_json::to_value(expected).unwrap());
+                    assert_eq!(
+                        entry.address,
+                        if requires_project(name) {
+                            target.clone()
+                        } else {
+                            RequestAddress::Host
+                        }
+                    );
+                }
                 for (address, operation, params) in [
                     (RequestAddress::Host, "get_svode_guide", Map::new()),
                     (target.clone(), "list_spaces", Map::new()),
@@ -424,6 +440,10 @@ async fn prepared_agent_r2_calls_cannot_cross_projection_or_acquire_ui_controls(
                     Capability::OwnerIdentity
                 ]
             );
+            assert!(matches!(
+                client.agent_catalogue().await,
+                Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+            ));
             assert_eq!(
                 client
                     .call(target.clone(), "list_spaces", Map::new())

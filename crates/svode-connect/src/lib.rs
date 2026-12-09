@@ -28,8 +28,8 @@ pub use error::ConnectError;
 pub use machine::{ActiveRuntime, Client, Machine};
 pub use manager::{connect, disconnect, reconcile, remove_shared_skill};
 pub use status::{
-    ArtifactStatus, BridgeProbe, ClientStatus, DoctorReport, Issue, ManualConfig, RESTART_NOTICE,
-    RuntimeInfo, SharedSkillStatus, Status, client_statuses, doctor, manual_config,
+    AgentBridgeProbe, ArtifactStatus, BridgeProbe, ClientStatus, DoctorReport, Issue, ManualConfig,
+    RESTART_NOTICE, RuntimeInfo, SharedSkillStatus, Status, client_statuses, doctor, manual_config,
     manual_config_text, runtime_info, shared_skill_status,
 };
 

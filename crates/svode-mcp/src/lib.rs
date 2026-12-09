@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod bridge;
 pub mod cli;
 pub mod control;

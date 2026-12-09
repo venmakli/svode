@@ -215,6 +215,15 @@ impl RecoveryClaimFixture {
         seed_anchor: bool,
         guarantees: svode_runtime::lifecycle::Guarantees,
     ) -> Self {
+        Self::new_with_config_relative(parent, seed_anchor, guarantees, Path::new("config")).await
+    }
+
+    async fn new_with_config_relative(
+        parent: &Path,
+        seed_anchor: bool,
+        guarantees: svode_runtime::lifecycle::Guarantees,
+        config_relative: &Path,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::Builder::new()
@@ -223,7 +232,7 @@ impl RecoveryClaimFixture {
             .unwrap();
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let base = fixture.path().canonicalize().unwrap();
-        let config = base.join("config");
+        let config = base.join(config_relative);
         let data = base.join("data");
         let project = base.join("project");
         let replacement = base.join("replacement");

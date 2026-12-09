@@ -7,13 +7,20 @@ use crate::bridge;
 use crate::protocol::IpcResponse;
 
 pub(crate) async fn run_stdio() -> Result<(), ToolError> {
-    serve(|method, params| async move { bridge::desktop_request(&method, params).await }).await
+    serve(
+        |method, params| async move { bridge::desktop_request(&method, params).await },
+        false,
+    )
+    .await
 }
 
 /// Serves one MCP stdio session until stdin ends or the process receives
 /// SIGINT/SIGTERM. A request in flight completes first; nothing runs after
 /// the loop ends.
-pub(crate) async fn serve<Request, Future>(request: Request) -> Result<(), ToolError>
+pub(crate) async fn serve<Request, Future>(
+    request: Request,
+    typed_errors: bool,
+) -> Result<(), ToolError>
 where
     Request: Fn(String, Value) -> Future,
     Future: std::future::Future<Output = Result<IpcResponse, ToolError>>,
@@ -31,7 +38,7 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_jsonrpc_line_with(&line, &request).await {
+        if let Some(response) = handle_jsonrpc_line_with(&line, &request, typed_errors).await {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
             stdout.write_all(&bytes).await?;
@@ -67,6 +74,7 @@ async fn shutdown_signal() {
 async fn handle_jsonrpc_line_with<Request, Future>(
     line: &str,
     desktop_request: Request,
+    typed_errors: bool,
 ) -> Option<Value>
 where
     Request: Fn(String, Value) -> Future,
@@ -91,6 +99,7 @@ where
                 id,
                 method,
                 desktop_request(method.to_string(), params).await,
+                typed_errors,
             ))
         }
         _ => Some(error_response(id, -32601, "method not found")),
@@ -101,26 +110,27 @@ fn forward_desktop_response(
     id: Value,
     method: &str,
     response: Result<IpcResponse, ToolError>,
+    typed_errors: bool,
 ) -> Value {
     let response = match response {
         Ok(response) => response,
         Err(error) if method == "tools/call" => {
             return ok_tool_response(id, ToolCallResult::business_error(error));
         }
-        Err(error) => return error_response(id, -32603, &error.message),
+        Err(error) => return tool_error_response(id, -32603, error, typed_errors),
     };
 
     if let Some(error) = response.error {
         if matches!(error.code.as_str(), "INVALID_REQUEST" | "UNKNOWN_TOOL") {
-            return error_response(id, -32602, &error.message);
+            return tool_error_response(id, -32602, error, typed_errors);
         }
         if error.code == "UNKNOWN_METHOD" {
-            return error_response(id, -32601, &error.message);
+            return tool_error_response(id, -32601, error, typed_errors);
         }
         if method == "tools/call" {
             return ok_tool_response(id, ToolCallResult::business_error(error));
         }
-        return error_response(id, -32603, &error.message);
+        return tool_error_response(id, -32603, error, typed_errors);
     }
 
     if method == "tools/call" {
@@ -148,6 +158,14 @@ fn ok_tool_response(id: Value, result: ToolCallResult) -> Value {
 
 fn ok_response(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn tool_error_response(id: Value, code: i64, error: ToolError, typed_errors: bool) -> Value {
+    let mut response = error_response(id, code, &error.message);
+    if typed_errors {
+        response["error"]["data"] = json!(error);
+    }
+    response
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
@@ -181,6 +199,7 @@ mod tests {
                     error: None,
                 })
             },
+            false,
         )
         .await
         .expect("response");
@@ -200,6 +219,7 @@ mod tests {
                     error: None,
                 })
             },
+            false,
         )
         .await
         .expect("response");
@@ -223,6 +243,7 @@ mod tests {
                     )),
                 })
             },
+            false,
         )
         .await
         .expect("response");
@@ -253,6 +274,7 @@ mod tests {
         let first = handle_jsonrpc_line_with(
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#,
             &request,
+            false,
         )
         .await
         .expect("first response");
@@ -262,6 +284,7 @@ mod tests {
         let second = handle_jsonrpc_line_with(
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
             &request,
+            false,
         )
         .await
         .expect("second response");
@@ -273,6 +296,7 @@ mod tests {
         let response = handle_jsonrpc_line_with(
             r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#,
             |_, _| async { unreachable!("unknown methods stay in the transport adapter") },
+            false,
         )
         .await
         .expect("response");

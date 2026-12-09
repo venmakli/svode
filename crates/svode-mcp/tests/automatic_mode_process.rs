@@ -70,7 +70,18 @@ fn session(
     env: &[(&str, &str)],
     requests: &[Value],
 ) -> BTreeMap<u64, Value> {
+    session_with_args(cwd, discovery, env, requests, &[])
+}
+
+fn session_with_args(
+    cwd: &Path,
+    discovery: &Path,
+    env: &[(&str, &str)],
+    requests: &[Value],
+    args: &[&str],
+) -> BTreeMap<u64, Value> {
     let mut child = Command::new(BIN)
+        .args(args)
         .current_dir(cwd)
         .env("SVODE_MCP_DISCOVERY", discovery)
         .env("SVODE_PRODUCT_IDENTIFIER", "app.svode.desktop.test")
@@ -218,6 +229,53 @@ impl FakeDesktop {
             .into_inner()
             .unwrap()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_server_refuses_unavailable_endpoint_without_legacy_or_headless_fallback() {
+    let (temp, project) = fixture();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    // An actual compatibility-shaped legacy discovery and a valid
+    // project must not redirect this selected server session.
+    let legacy = discovery(temp.path(), 1);
+    let home = home.to_str().unwrap();
+    let responses = session_with_args(
+        &project,
+        &legacy,
+        &[
+            ("HOME", home),
+            ("XDG_CONFIG_HOME", home),
+            ("SVODE_PRODUCT_IDENTIFIER", "isolated-server"),
+        ],
+        &[
+            method(1, "initialize"),
+            method(2, "tools/list"),
+            call(
+                3,
+                "write_page",
+                json!({"path":"notes.md","content":"Must not write","sourceVersion":"stale"}),
+            ),
+        ],
+        &["--app", "server"],
+    );
+    assert_eq!(
+        responses[&1]["error"]["data"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
+    assert_eq!(
+        responses[&2]["error"]["data"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
+    assert_eq!(
+        responses[&3]["result"]["structuredContent"]["error"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("notes.md")).unwrap(),
+        "---\ntitle: Notes\n---\nNotes body\n"
+    );
 }
 
 #[test]

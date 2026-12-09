@@ -83,6 +83,14 @@ pub enum RequestAddress {
     },
 }
 
+/// The exact catalogue and addresses issued by the accepting Agent owner.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTool {
+    pub definition: Value,
+    pub address: RequestAddress,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ClientMessage {
@@ -121,6 +129,9 @@ pub(crate) enum ClientMessage {
         capability: Capability,
         object: String,
         transfer: Transfer,
+    },
+    AgentCatalogue {
+        id: u64,
     },
     OperationOutcome {
         id: u64,

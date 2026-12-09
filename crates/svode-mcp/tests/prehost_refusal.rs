@@ -43,12 +43,14 @@ fn direct_mcp_refuses_every_mode_before_bridge_or_headless_effects() {
         for args in [
             &[][..],
             &["--app", "desktop"],
+            &["--app", "server"],
             &["--project", "."],
             &["--space", "root", "--project", "."],
             &["install", "--client", "claude-code"],
             &["remove", "--client", "codex"],
             &["print-config", "--client", "codex"],
             &["doctor"],
+            &["doctor", "--app", "server"],
         ] {
             let output = fixture
                 .command(BIN)
@@ -71,7 +73,12 @@ fn direct_mcp_refuses_every_mode_before_bridge_or_headless_effects() {
             );
             assert_eq!(fixture.snapshot(), before, "{args:?}");
         }
-        for args in [&["--help"][..], &["--version"], &["--bridge-protocol"]] {
+        for args in [
+            &["--help"][..],
+            &["--version"],
+            &["--bridge-protocol"],
+            &["--bridge-protocol", "--app", "server"],
+        ] {
             let output = fixture.command(BIN).args(args).output().unwrap();
             assert!(output.status.success(), "{args:?}");
             assert!(!output.stdout.is_empty(), "{args:?}");
@@ -101,6 +108,21 @@ fn ordinary_direct_mcp_diagnostics_and_config_operations_keep_their_shape() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["version"], "0.0.9");
     assert_eq!(report["bridgeCompatible"], true);
+    let output = fixture
+        .command(BIN)
+        .args(["doctor", "--app", "server"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["bridgeCompatible"], false); // installed fixture speaks only the legacy wire
+    assert_eq!(report["agent"]["endpointReachable"], false);
+    assert_eq!(report["agent"]["errorCode"], "RUNTIME_UNAVAILABLE");
+    assert!(!report["messages"].to_string().contains("headless"));
     assert_eq!(fixture.snapshot(), before);
 
     // Keep ordinary automatic and explicit headless modes usable without a

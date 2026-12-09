@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <stdint.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 
 // Optional fixture-only private Unix peer. The same long-lived native
 // child connects once at initialization and again after the accepted
@@ -164,6 +165,25 @@ static void connect_fixture_peer(void) {
     while (getppid() == root && access(end, F_OK) != 0 && access(gate, F_OK) != 0)
         usleep(10000);
     if (getppid() == root && access(end, F_OK) != 0) {
+        // The optional stdio fixture runs the actual MCP binary as the
+        // native descendant after prompt acceptance, not a second R2 client.
+        const char *mcp = getenv("SVODE_FIXTURE_MCP_BINARY");
+        if (mcp) {
+            const char *exchange = getenv("SVODE_FIXTURE_R2_EXCHANGE");
+            char input[4096], output[4096], error[4096];
+            if (!exchange ||
+                snprintf(input, sizeof(input), "%s.stdin", exchange) >= sizeof(input) ||
+                snprintf(output, sizeof(output), "%s.stdout", exchange) >= sizeof(output) ||
+                snprintf(error, sizeof(error), "%s.stderr", exchange) >= sizeof(error))
+                _exit(125);
+            close(early);
+            if (open(input, O_RDONLY) != STDIN_FILENO ||
+                open(output, O_WRONLY | O_CREAT | O_TRUNC, 0600) != STDOUT_FILENO ||
+                open(error, O_WRONLY | O_CREAT | O_TRUNC, 0600) != STDERR_FILENO)
+                _exit(126);
+            execl(mcp, mcp, "--app", "server", (char *)0);
+            _exit(127);
+        }
         int late = open_fixture_peer(path);
         const char *exchange = getenv("SVODE_FIXTURE_R2_EXCHANGE");
         if (exchange)

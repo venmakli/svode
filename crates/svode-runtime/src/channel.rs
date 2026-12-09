@@ -31,7 +31,9 @@ pub use events::SignalNotification;
 pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
 use flow::{Link, Writer};
 use messages::ServerMessage;
-pub use messages::{ClientClass, ClientHello, Generations, Rejection, RequestAddress, ServerHello};
+pub use messages::{
+    AgentTool, ClientClass, ClientHello, Generations, Rejection, RequestAddress, ServerHello,
+};
 #[cfg(test)]
 use messages::{ClientMessage, Reply};
 pub use positioned::{

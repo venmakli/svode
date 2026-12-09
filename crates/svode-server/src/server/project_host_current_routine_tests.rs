@@ -3446,6 +3446,14 @@ async fn current_native_custody_fixture(
     f: &RecoveryClaimFixture,
     change_root: bool,
 ) -> (local::AgentListener, PathBuf, PathBuf, PathBuf) {
+    current_native_custody_fixture_with_mcp(f, change_root, None).await
+}
+
+async fn current_native_custody_fixture_with_mcp(
+    f: &RecoveryClaimFixture,
+    change_root: bool,
+    mcp: Option<&Path>,
+) -> (local::AgentListener, PathBuf, PathBuf, PathBuf) {
     use svode_agents::custom::CustomAgentDefinition;
     use svode_core::default_agent::DefaultAgent;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3506,21 +3514,35 @@ async fn current_native_custody_fixture(
                     .into_iter()
                     .map(|p| p.to_str().unwrap().to_owned())
                     .collect(),
-                env: [
-                    (
-                        "SVODE_FIXTURE_AGENT_SOCKET".into(),
-                        f.config.join(".rt/as").to_str().unwrap().to_owned(),
-                    ),
-                    (
-                        "SVODE_FIXTURE_PEER_END".into(),
-                        end.to_str().unwrap().to_owned(),
-                    ),
-                    (
-                        "SVODE_FIXTURE_R2_EXCHANGE".into(),
-                        f.config.join("native-r2").to_str().unwrap().to_owned(),
-                    ),
-                ]
-                .into(),
+                env: {
+                    let mut env = std::collections::BTreeMap::from([
+                        (
+                            "SVODE_FIXTURE_AGENT_SOCKET".into(),
+                            f.config.join(".rt/as").to_str().unwrap().to_owned(),
+                        ),
+                        (
+                            "SVODE_FIXTURE_PEER_END".into(),
+                            end.to_str().unwrap().to_owned(),
+                        ),
+                        (
+                            "SVODE_FIXTURE_R2_EXCHANGE".into(),
+                            f.config.join("native-r2").to_str().unwrap().to_owned(),
+                        ),
+                    ]);
+                    if let Some(mcp) = mcp {
+                        let home = f.project.parent().unwrap().to_str().unwrap().to_owned();
+                        env.extend([
+                            (
+                                "SVODE_FIXTURE_MCP_BINARY".into(),
+                                mcp.to_str().unwrap().to_owned(),
+                            ),
+                            ("HOME".into(), home.clone()),
+                            ("XDG_CONFIG_HOME".into(), home),
+                            ("SVODE_PRODUCT_IDENTIFIER".into(), "config".into()),
+                        ]);
+                    }
+                    env
+                },
             },
             false,
         )
@@ -7178,6 +7200,250 @@ async fn actual_prepared_native_ordinary_agent_tool_route() {
         .unwrap()
         .unwrap()
         .unwrap();
+    fs::write(reply, "done").unwrap();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, exact built svode-mcp binary and same-account peer evidence"]
+async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
+    use svode_agents::prompt::PromptPart;
+    use svode_runtime::agent_sessions::operations_host::{
+        AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
+    };
+
+    let binary = PathBuf::from(
+        std::env::var_os("SVODE_TEST_MCP_BIN").expect("exact built svode-mcp binary"),
+    );
+    assert!(binary.is_absolute() && binary.is_file());
+    #[cfg(target_os = "macos")]
+    let config = Path::new("Library/Application Support/config");
+    #[cfg(target_os = "linux")]
+    let config = Path::new("config");
+    let f = RecoveryClaimFixture::new_with_config_relative(
+        Path::new("/tmp"),
+        true,
+        foreground_spec(vec![]).guarantees,
+        config,
+    )
+    .await;
+    let home = f.project.parent().unwrap();
+    seed_current_fixture(&f).await;
+    fs::write(
+        f.project.join("bridge.md"),
+        "---\ntitle: Bridge\n---\nBridge fixture\n",
+    )
+    .unwrap();
+    let method =
+        |id: u64, name: &str| serde_json::json!({"jsonrpc": "2.0", "id":id, "method":name});
+    let call = |id: u64, name: &str, arguments: Value| {
+        serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call","params": {"name":name,"arguments":arguments}
+        })
+    };
+    let requests = [
+        method(1, "initialize"),
+        method(2, "tools/list"),
+        call(3, "read_page", serde_json::json!({"path":"bridge.md"})),
+        call(
+            4,
+            "create_page",
+            serde_json::json!({"parentPath":"","title":"Native MCP proof","content":"Written by native stdio"}),
+        ),
+        call(5, "run_routine", serde_json::json!({})),
+        call(
+            6,
+            "write_page",
+            serde_json::json!({"path":"bridge.md","content":"Must not write","sourceVersion":"stale"}),
+        ),
+        call(7, "get_svode_guide", serde_json::json!({})),
+    ];
+    let input = f.config.join("native-r2.stdin");
+    fs::write(
+        &input,
+        requests
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let (mut listener, reply, _end, _) =
+        current_native_custody_fixture_with_mcp(&f, false, Some(&binary)).await;
+    open_clean_current_fixture(&f).await;
+    let default = f.placement.setup().default_agent().unwrap().unwrap();
+    let client = ClientPlacement::new(
+        f.placement.clone(),
+        None,
+        f.lifecycle.clone(),
+        None,
+        CallerAuthority::Local,
+        f.host.identity().owner().device_id.to_string(),
+        f.host.identity().owner(),
+    );
+    let work = f
+        .lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: default.agent.to_string(),
+                session: None,
+                cwd: f.project.clone(),
+            },
+            Some(managed_agent_project(&f)),
+        )
+        .unwrap();
+    let claim = f.listener.owner().claim_project(&f.project).unwrap();
+    let turn = f.placement.git_service().local_turn_work().unwrap();
+    let AcceptedExclusiveManagedStart::Started(publication) = turn
+        .scope(start_provisional_managed_exclusive(
+            &client,
+            f.host.clone(),
+            &f.lifecycle,
+            f.listener.owner(),
+            work,
+            claim,
+            &[],
+            &[PromptPart::text("actual MCP stdio fixture")],
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("actual exclusive turn")
+    };
+    drop(accept_current_fixture_peer(&mut listener).await);
+    let placement = f.placement.clone();
+    let actual_mcp = accept_current_fixture_peer(&mut listener).await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        placement.serve_prepared_agent(actual_mcp, f.access.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let responses = |raw: &str| {
+        raw.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let stdout = fs::read_to_string(f.config.join("native-r2.stdout")).unwrap();
+    let stderr = fs::read_to_string(f.config.join("native-r2.stderr")).unwrap();
+    let responses_mcp = responses(&stdout);
+    assert_eq!(responses_mcp.len(), requests.len(), "{stdout}\n{stderr}");
+    assert_eq!(
+        responses_mcp[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    let expected: Vec<_> = svode_tools::catalog::definitions()
+        .into_iter()
+        .filter(|tool| tool.name != "run_routine")
+        .collect();
+    assert_eq!(
+        responses_mcp[1]["result"]["tools"],
+        serde_json::to_value(expected).unwrap()
+    );
+    assert_eq!(
+        responses_mcp[2]["result"]["structuredContent"]["page"]["body"],
+        "Bridge fixture\n"
+    );
+    assert!(
+        !responses_mcp[3]["result"]["isError"]
+            .as_bool()
+            .unwrap_or(false),
+        "{responses_mcp:?}"
+    );
+    let created_paths = responses_mcp[3]["result"]["structuredContent"]["changedPaths"]
+        .as_array()
+        .unwrap();
+    assert!(created_paths.iter().any(|path| {
+        fs::read_to_string(f.project.join(path.as_str().unwrap()))
+            .is_ok_and(|text| text.contains("Written by native stdio"))
+    }));
+    assert_eq!(responses_mcp[4]["error"]["code"], -32602);
+    assert_eq!(responses_mcp[4]["error"]["data"]["code"], "UNKNOWN_TOOL");
+    assert_eq!(
+        responses_mcp[5]["result"]["structuredContent"]["error"]["code"],
+        "SOURCE_STALE"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join("bridge.md")).unwrap(),
+        "---\ntitle: Bridge\n---\nBridge fixture\n"
+    );
+    assert!(
+        !responses_mcp[6]["result"]["isError"]
+            .as_bool()
+            .unwrap_or(false),
+        "{responses_mcp:?}"
+    );
+    assert!(
+        f.lifecycle
+            .status()
+            .work
+            .iter()
+            .any(|work| work.id == publication.canonical().work_id())
+    );
+
+    // Same actual binary, same native OS account and reachable endpoint,
+    // but not the original managed producer. Env/cwd cannot grant origin.
+    let run = |args: &[&str]| {
+        let mut command = std::process::Command::new(&binary);
+        command
+            .args(args)
+            .current_dir(&f.project)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("SVODE_PRODUCT_IDENTIFIER", "config")
+            .env("SVODE_MCP_PROJECT_PATH", &f.project)
+            .env("SVODE_MCP_ROUTINE_CALLER_TOKEN", "unverified")
+            .env("SVODE_MCP_DISCOVERY", f.config.join("missing-old-wire"))
+            .env("PATH", "")
+            .stdin(fs::File::open(&input).unwrap())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+    };
+    let foreign = run(&["--app", "server"]);
+    let peer = accept_current_fixture_peer(&mut listener).await;
+    f.placement
+        .serve_prepared_agent(peer, f.access.clone())
+        .await
+        .unwrap();
+    let foreign = foreign.await.unwrap();
+    let denied = responses(std::str::from_utf8(&foreign.stdout).unwrap());
+    assert_eq!(
+        denied[0]["error"]["data"]["code"],
+        "AGENT_CALLER_ORIGIN_UNVERIFIED"
+    );
+    assert_eq!(
+        denied[1]["error"]["data"]["code"],
+        "AGENT_CALLER_ORIGIN_UNVERIFIED"
+    );
+    assert_eq!(
+        denied[3]["result"]["structuredContent"]["error"]["code"],
+        "AGENT_CALLER_ORIGIN_UNVERIFIED"
+    );
+
+    let doctor = run(&["doctor", "--app", "server"]);
+    let peer = accept_current_fixture_peer(&mut listener).await;
+    f.placement
+        .serve_prepared_agent(peer, f.access.clone())
+        .await
+        .unwrap();
+    let doctor = doctor.await.unwrap();
+    let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor["agent"]["endpointReachable"], true);
+    assert_eq!(
+        doctor["agent"]["errorCode"],
+        "AGENT_CALLER_ORIGIN_UNVERIFIED"
+    );
+    assert_eq!(doctor["desktopReachable"], false);
+    assert!(!doctor["messages"].to_string().contains("headless"));
+
     fs::write(reply, "done").unwrap();
     f.placement.agents().shutdown().await;
 }

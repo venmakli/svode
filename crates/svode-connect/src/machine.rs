@@ -222,6 +222,8 @@ pub struct Machine {
     /// PATH the agent executables are searched in instead of the process
     /// PATH, e.g. the login shell PATH of a GUI app.
     pub(crate) search_path: Option<OsString>,
+    /// Prepared server generation uses native origin; no forwarded token.
+    pub(crate) server_agent_config: bool,
 }
 
 impl Machine {
@@ -253,6 +255,7 @@ impl Machine {
             codex_requirements: PathBuf::from("/etc/codex/requirements.toml"),
             qwen_system_settings: system_qwen_settings(),
             search_path: None,
+            server_agent_config: false,
         }
     }
 
@@ -267,6 +270,14 @@ impl Machine {
             .guard_ordinary_pending()
             .map_err(ConnectError::from)?;
         Ok(())
+    }
+
+    /// Select the configuration/diagnostics contract of the server
+    /// Agent bridge at cutover. Keep the installed stable launcher and the
+    /// same existing managed entry owner.
+    pub fn with_server_agent_config(mut self) -> Self {
+        self.server_agent_config = true;
+        self
     }
 
     /// Searches agent executables in `path` instead of the process PATH.

@@ -2,7 +2,7 @@ use serde_json::json;
 use svode_connect::{Client, ConnectError, Machine};
 use svode_tools::error::ToolError;
 
-use crate::{MCP_BRIDGE_PROTOCOL, MCP_VERSION, bridge, headless, stdio};
+use crate::{MCP_BRIDGE_PROTOCOL, MCP_VERSION, agent, bridge, headless, stdio};
 
 pub async fn run() -> i32 {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -20,6 +20,13 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
         None => {
             guard_runtime_ingress()?;
             automatic().await
+        }
+        Some("--app") if args.get(1).map(String::as_str) == Some("server") => {
+            if args.len() != 2 {
+                return Err(ToolError::new("INVALID_ARGS", "expected --app server"));
+            }
+            guard_runtime_ingress()?;
+            agent::run().await
         }
         Some("--app") if args.get(1).map(String::as_str) == Some("desktop") => {
             guard_runtime_ingress()?;
@@ -45,12 +52,29 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
         }
         Some("doctor") => {
             let machine = machine()?;
-            let report = svode_connect::doctor(&machine, Some(&bridge::probe().await));
+            let report = if args.get(1).map(String::as_str) == Some("--app")
+                && args.get(2).map(String::as_str) == Some("server")
+                && args.len() == 3
+            {
+                svode_connect::doctor(
+                    &machine.with_server_agent_config(),
+                    Some(&agent::probe().await),
+                )
+            } else {
+                svode_connect::doctor(&machine, Some(&bridge::probe().await))
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Some("--bridge-protocol") => {
-            println!("{MCP_BRIDGE_PROTOCOL}");
+            if args.get(1).map(String::as_str) == Some("--app")
+                && args.get(2).map(String::as_str) == Some("server")
+                && args.len() == 3
+            {
+                println!("{}", agent::protocol());
+            } else {
+                println!("{MCP_BRIDGE_PROTOCOL}");
+            }
             Ok(())
         }
         Some("--version") | Some("-V") => {
@@ -171,6 +195,9 @@ fn usage() -> String {
       outside a project, tools that need one answer PROJECT_UNAVAILABLE
       until create_project gives the session the project it creates.
   svode-mcp --app desktop
+  svode-mcp --app server
+      Use the existing OS-private server Agent endpoint. An unverified
+      origin or unavailable endpoint is refused without fallback.
   svode-mcp --project <path> [--space <root|space-id>]
   svode-mcp install --client <{ids}>
       Connect the client to Svode: skill, svode and this server (same as
@@ -181,8 +208,8 @@ fn usage() -> String {
       stays, and `svode integration disconnect --shared-skill` removes it.
   svode-mcp print-config --client <agent>
       MCP config for a client you configure by hand.
-  svode-mcp doctor
-  svode-mcp --bridge-protocol
+  svode-mcp doctor [--app server]
+  svode-mcp --bridge-protocol [--app server]
   svode-mcp --version
   svode-mcp --help"
     )

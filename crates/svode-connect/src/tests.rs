@@ -242,6 +242,35 @@ fn reconcile_makes_a_managed_codex_entry_forward_the_routine_caller_token() {
 }
 
 #[test]
+fn prepared_server_reconciles_the_same_managed_entry_without_origin_token() {
+    let home = Home::with_desktop();
+    connect(&home.machine(), codex_client()).unwrap();
+    let content = format!(
+        "# user settings\nmodel = \"test\"\n\n{}",
+        home.read(".codex/config.toml")
+    );
+    home.write(".codex/config.toml", &content);
+    let machine = home.machine().with_server_agent_config();
+    assert_eq!(reconcile(&machine), (true, Vec::new()));
+    let config = home.read(".codex/config.toml");
+    assert!(config.starts_with("# user settings\nmodel = \"test\""));
+    assert!(!config.contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
+    assert!(config.contains(crate::MARKER));
+    assert!(client(&status(&machine, &[], None), codex_client()).complete);
+    assert_eq!(reconcile(&machine), (false, Vec::new()));
+    assert!(
+        !crate::manual_config_text(&machine, codex_client())
+            .contains("SVODE_MCP_ROUTINE_CALLER_TOKEN")
+    );
+
+    // An unmarked custom entry is not a migration candidate.
+    let custom = "[mcp_servers.svode]\ncommand = \"custom-mcp\"\nenv_vars = [\"SVODE_MCP_ROUTINE_CALLER_TOKEN\"]\n";
+    home.write(".codex/config.toml", custom);
+    assert_eq!(reconcile(&machine), (false, Vec::new()));
+    assert_eq!(home.read(".codex/config.toml"), custom);
+}
+
+#[test]
 fn a_previous_desktop_entry_becomes_a_full_connection_without_reenabling() {
     let home = Home::with_desktop();
     home.previous_entries();
@@ -688,6 +717,7 @@ fn the_doctor_reports_whether_the_runtime_speaks_the_bridge_protocol() {
         discovery_file: None,
         discovery_present: false,
         desktop_reachable: false,
+        agent: None,
     };
     // The script binaries of the runtime answer `--bridge-protocol` with this line.
     let spoken = "svode-mcp 0.0.9 --bridge-protocol";

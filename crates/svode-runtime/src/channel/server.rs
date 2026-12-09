@@ -229,6 +229,7 @@ enum Parameters {
 }
 
 enum Request {
+    AgentCatalogue,
     Call {
         address: RequestAddress,
         operation: String,
@@ -311,6 +312,7 @@ impl Server<'_> {
                             let bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
                             (id, Request::Upload { address, capability, object, bytes })
                         }
+                        Ok(ClientMessage::AgentCatalogue { id }) => (id, Request::AgentCatalogue),
                         Ok(ClientMessage::OperationOutcome { id, address, operation, key }) => (
                             id, Request::Outcome { address, operation, key }
                         ),
@@ -378,6 +380,11 @@ impl Server<'_> {
         cancellable: &AtomicBool,
     ) -> Result<Response, RuntimeError> {
         match request {
+            Request::AgentCatalogue => {
+                encode_result(self.registry.agent_catalogue(self.caller)?, true)
+                    .await
+                    .map(Response::Encoded)
+            }
             Request::Call {
                 address,
                 operation,

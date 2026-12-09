@@ -140,6 +140,7 @@ pub async fn probe() -> svode_connect::BridgeProbe {
             .map(|path| path.to_string_lossy().to_string()),
         discovery_present: discovery_exists(),
         desktop_reachable: desktop_reachable().await,
+        agent: None,
     }
 }
 

@@ -22,6 +22,7 @@ fn assert_refused(machine: &Machine, expected: &str) {
         discovery_file: Some("/unused".into()),
         discovery_present: true,
         desktop_reachable: true,
+        agent: None,
     };
     let status = svode_connect::status(machine, &[], Some(&bridge));
     assert_ne!(status.server.status, "installed");

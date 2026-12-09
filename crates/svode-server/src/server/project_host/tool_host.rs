@@ -888,6 +888,7 @@ impl ProjectPlacement {
                 let registry = match bound {
                     Some(origin) => {
                         let owner = placement.clone();
+                        let project = origin.project().clone();
                         let served = placement.serves(Path::new(&origin.target().project_path));
                         let group = ChannelCapability::bind_prepared_agent_tools(
                             move |name| serves_prepared_tool(name, served),
@@ -1014,7 +1015,7 @@ impl ProjectPlacement {
                                 }
                             },
                         );
-                        ChannelRegistry::new(group)
+                        ChannelRegistry::new(group).with_agent_project(project)
                     }
                     None => ChannelRegistry::refused_agent_origin(),
                 };

@@ -22,10 +22,11 @@ use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
-    CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink, GENERATION, Link, OperationKey,
-    OperationOutcome, PositionedStream, READ_OWNER_PROFILE, Rejection, RequestAddress,
-    ResumePosition, ServerHello, SignalNotification, StreamQuery, UPDATE_OWNER_PROFILE,
-    control_frame, decode, fits_control, read_control, run_link, write_control,
+    AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink, GENERATION, Link,
+    OperationKey, OperationOutcome, PositionedStream, READ_OWNER_PROFILE, Rejection,
+    RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
+    UPDATE_OWNER_PROFILE, control_frame, decode, fits_control, read_control, run_link,
+    write_control,
 };
 
 enum Response {
@@ -273,6 +274,19 @@ impl ChannelClient {
         }
         self.invoke(address, operation.into(), params, Some(key), pending())
             .await
+    }
+
+    /// Obtain the served tool definitions and their server-issued addresses,
+    /// on this same authenticated Agent connection.
+    pub async fn agent_catalogue(&self) -> Result<Vec<AgentTool>, ChannelError> {
+        let mut request = self.request()?;
+        request
+            .send(control_frame(&ClientMessage::AgentCatalogue {
+                id: request.id,
+            })?)
+            .await?;
+        serde_json::from_value(value(request.wait(ready(()), pending()).await?)?)
+            .map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn operation_outcome(
