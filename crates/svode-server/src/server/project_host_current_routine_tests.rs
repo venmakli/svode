@@ -854,6 +854,7 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
         AutomaticCoordination::Schedule {
             expected: expected.clone(),
             next,
+            discarded: None,
         },
         NewAdmittedRoutineRun {
             routine_run_id: "current-pending",
@@ -1288,6 +1289,7 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
     let AutomaticCoordination::Schedule {
         expected: selected,
         next,
+        ..
     } = local_admission.coordination()
     else {
         panic!("exact saved schedule");

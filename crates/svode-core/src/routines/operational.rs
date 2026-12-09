@@ -11,7 +11,7 @@ use super::model::{
     RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
     RoutineOwnerKind, RoutineRunAdmission, RoutineRunInitiator, RoutineRunLaunch,
     RoutineRunLiveState, RoutineRunReasonCode, RoutineRunRecord, RoutineRunRow,
-    RoutineRunTerminalStatus, RoutineTrigger,
+    RoutineRunTerminalStatus, RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -148,6 +148,88 @@ pub struct RoutineScheduleState {
     pub definition_fingerprint: String,
     pub checkpoint_at: String,
     pub next_run_at: String,
+}
+
+/// Historical v1 stores may have no skip projection yet. Read without
+/// creating storage; absence is not history fabricated from a checkpoint.
+pub async fn latest_confirmed_skip(
+    pool: &SqlitePool,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineSkipRecord>, RoutineStoreError> {
+    let mut transaction = pool.begin().await?;
+    let present: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routine_latest_skip')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    if present == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query("SELECT nominal_at, reason FROM routine_latest_skip WHERE owner_path = ? AND routine_id = ?")
+        .bind(owner_path)
+        .bind(routine_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let nominal_at: String = row.try_get("nominal_at")?;
+    let reason = match row.try_get::<String, _>("reason")?.as_str() {
+        "missed_schedule_policy" => RoutineSkipReason::MissedSchedulePolicy,
+        "coalesced_schedule" => RoutineSkipReason::CoalescedSchedule,
+        "active_run_overlap" => RoutineSkipReason::ActiveRunOverlap,
+        "invalid_pending_event" => RoutineSkipReason::InvalidPendingEvent,
+        _ => {
+            return Err(RoutineStoreError::General(
+                "invalid recorded skip reason".into(),
+            ));
+        }
+    };
+    let skip = RoutineSkipRecord { nominal_at, reason };
+    skip_time(&skip)?;
+    Ok(Some(skip))
+}
+
+pub(super) fn skip_time(skip: &RoutineSkipRecord) -> Result<DateTime<Utc>, RoutineStoreError> {
+    let time = skip
+        .nominal_at
+        .parse::<DateTime<Utc>>()
+        .map_err(|_| RoutineStoreError::General("invalid skip timestamp".into()))?;
+    if RoutineSkipRecord::new(time, skip.reason).nominal_at != skip.nominal_at {
+        return Err(RoutineStoreError::General(
+            "noncanonical skip timestamp".into(),
+        ));
+    }
+    Ok(time)
+}
+
+/// The caller owns the existing checkpoint/queue writer transaction. An
+/// older or repeated nominal occurrence cannot replace the latest result.
+async fn record_skip_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    skip: &RoutineSkipRecord,
+) -> Result<(), RoutineStoreError> {
+    skip_time(skip)?;
+    sqlx::query(super::storage::LATEST_SKIP_DDL)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(
+        r#"INSERT INTO routine_latest_skip (owner_path, routine_id, nominal_at, reason)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (owner_path, routine_id) DO UPDATE SET
+            nominal_at = excluded.nominal_at, reason = excluded.reason
+        WHERE excluded.nominal_at > routine_latest_skip.nominal_at"#,
+    )
+    .bind(owner_path)
+    .bind(routine_id)
+    .bind(&skip.nominal_at)
+    .bind(skip.reason.as_str())
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +410,138 @@ pub(super) async fn write_schedule_state_on(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+/// The shared schedule writer for confirmed maintenance and admission.
+pub(super) async fn write_schedule_transition_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    expected: Option<&RoutineScheduleState>,
+    next: &RoutineScheduleState,
+    skip: Option<&RoutineSkipRecord>,
+) -> Result<(), RoutineStoreError> {
+    if let Some(skip) = skip {
+        let invalid = || RoutineStoreError::General("skip is outside schedule transition".into());
+        let expected = expected.ok_or_else(invalid)?;
+        let previous = expected
+            .checkpoint_at
+            .parse::<DateTime<Utc>>()
+            .map_err(|_| invalid())?;
+        let checkpoint = next
+            .checkpoint_at
+            .parse::<DateTime<Utc>>()
+            .map_err(|_| invalid())?;
+        let skipped_at = skip_time(skip)?;
+        if expected.definition_fingerprint != next.definition_fingerprint
+            || skipped_at <= previous
+            || skipped_at > checkpoint
+            || skip.reason == RoutineSkipReason::InvalidPendingEvent
+        {
+            return Err(RoutineStoreError::General(
+                "skip is outside schedule transition".into(),
+            ));
+        }
+    }
+    write_schedule_state_on(
+        connection,
+        owner_path,
+        routine_id,
+        &next.definition_fingerprint,
+        &next.checkpoint_at,
+        &next.next_run_at,
+    )
+    .await?;
+    if let Some(skip) = skip {
+        record_skip_on(connection, owner_path, routine_id, skip).await?;
+    }
+    Ok(())
+}
+
+/// The retained embedded scheduler uses the same transition until cutover.
+pub async fn compare_schedule_with_skip(
+    pool: &SqlitePool,
+    owner_path: &str,
+    routine_id: &str,
+    expected: &RoutineScheduleState,
+    next: &RoutineScheduleState,
+    skip: &RoutineSkipRecord,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if schedule_state_on(&mut transaction, owner_path, routine_id)
+        .await?
+        .as_ref()
+        != Some(expected)
+    {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    write_schedule_transition_on(
+        &mut transaction,
+        owner_path,
+        routine_id,
+        Some(expected),
+        next,
+        Some(skip),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// Retire only a still pending, unaccepted exact head. Its durable queue
+/// observation (not the time of this tick) is the skipped trigger time.
+pub(super) async fn retire_invalid_scheduler_event_on(
+    connection: &mut SqliteConnection,
+    event: &QueuedRoutineEvent,
+) -> Result<bool, RoutineStoreError> {
+    if next_pending_event_on(connection, &event.owner_path)
+        .await?
+        .as_ref()
+        != Some(event)
+        || super::automatic_admission::has_pending_intent(
+            connection,
+            &event.owner_path,
+            &event.routine_id,
+        )
+        .await?
+        || blocking_run(connection, &event.owner_path, &event.routine_id)
+            .await?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let observed_at: String = sqlx::query_scalar(
+        "SELECT observed_at FROM routine_event_queue WHERE queue_key = ? AND state = 'pending'",
+    )
+    .bind(&event.queue_key)
+    .fetch_one(&mut *connection)
+    .await?;
+    let nominal_at = observed_at
+        .parse::<DateTime<Utc>>()
+        .map_err(|_| RoutineStoreError::General("invalid event observation timestamp".into()))?;
+    finish_event_on(connection, &event.queue_key, "failed").await?;
+    record_skip_on(
+        connection,
+        &event.owner_path,
+        &event.routine_id,
+        &RoutineSkipRecord::new(nominal_at, RoutineSkipReason::InvalidPendingEvent),
+    )
+    .await?;
+    Ok(true)
+}
+
+pub async fn retire_invalid_scheduler_event(
+    pool: &SqlitePool,
+    event: &QueuedRoutineEvent,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !retire_invalid_scheduler_event_on(&mut transaction, event).await? {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    transaction.commit().await?;
+    Ok(true)
 }
 
 pub async fn claim_local_run(

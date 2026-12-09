@@ -7,12 +7,13 @@ use svode_core::{
         automatic_admission::{AutomaticAdmitResult, pending_remote_claims},
         model::{
             CollectionEvent, CollectionEventOrigin, MissedRuns, ResolvedRoutineOwner,
-            RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator, RoutineTimeBasis,
+            RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator, RoutineSkipReason,
+            RoutineTimeBasis,
         },
         observation::{CollectionEventPayload, IndexedItemSnapshot, queue_collection_events},
         operational::{
-            QueuedRoutineEvent, RoutineScheduleState, next_pending_event, read_run_by_id,
-            replace_catalog_snapshot, schedule_state, write_schedule_state,
+            QueuedRoutineEvent, RoutineScheduleState, latest_confirmed_skip, next_pending_event,
+            read_run_by_id, replace_catalog_snapshot, schedule_state, write_schedule_state,
         },
     },
 };
@@ -1334,6 +1335,12 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
         .expect("scheduler sets a baseline without a run");
     assert_eq!(baseline.definition_fingerprint, x.fingerprint);
     x.assert_no_start().await;
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(x.f.lifecycle.status().work.is_empty());
 
     let AutomaticInput::Schedule(previous) = &x.input else {
@@ -1364,6 +1371,12 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
     scheduler_home_hold(&x.home, true).await;
     fs::write(x.program.with_extension("hold-prompt"), b"hold").unwrap();
     scheduler.tick_current_automation(&access).await;
+    let coalesced = latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(coalesced.reason, RoutineSkipReason::CoalescedSchedule);
+    // Replayed checkpoint is not a new accepted or skipped run.
     // A due occurrence while the original run is genuinely live is
     // skipped without another admission/claim. Seed the next due checkpoint
     // in the fixture rather than wait for a wall-clock next day.
@@ -1379,6 +1392,12 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
     .unwrap();
     scheduler.tick_current_automation(&access).await;
     assert_eq!(x.run_count().await, 1);
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        Some(coalesced)
+    );
     assert_ne!(
         schedule_state(&x.pool, ".", &x.routine_id)
             .await
@@ -1555,6 +1574,24 @@ async fn prepared_scheduler_preserves_missed_skip_without_claim() {
         .await
         .unwrap()
         .unwrap();
+    let RoutineTrigger::Schedule {
+        cron,
+        time_basis,
+        missed_runs,
+    } = &x.definition.trigger
+    else {
+        panic!("schedule")
+    };
+    let expected = svode_core::routines::schedule::evaluate(
+        cron,
+        time_basis,
+        before.checkpoint_at.parse().unwrap(),
+        std::time::SystemTime::now().into(),
+        *missed_runs,
+    )
+    .unwrap()
+    .latest_policy_skip
+    .expect("missed nominal slot");
     let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
     x.f.placement.tick_current_automation(&access).await;
     let after = schedule_state(&x.pool, ".", &x.routine_id)
@@ -1563,12 +1600,102 @@ async fn prepared_scheduler_preserves_missed_skip_without_claim() {
         .unwrap();
     assert_ne!(before, after, "confirmed missed slot advances checkpoint");
     x.assert_no_start().await;
+    assert_eq!(expected.reason, RoutineSkipReason::MissedSchedulePolicy);
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    x.f.placement.tick_current_automation(&access).await;
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        Some(expected)
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
             .fetch_one(&x.pool)
             .await
             .unwrap(),
         0,
+    );
+}
+
+#[tokio::test]
+async fn prepared_scheduler_records_only_a_due_slot_discarded_during_manual_work() {
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let x = AutomaticRoutineFixture::new(false).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&x.f).await;
+    fs::write(x.program.with_extension("hold-prompt"), "").unwrap();
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&x.f, &caller, manual_operation(&x.f), &x.routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("actual manual scope")
+    };
+    let record = handoff.record().clone();
+    let CurrentRoutineTaskStart::Accepted {
+        publication,
+        git_key,
+        completion,
+    } =
+        x.f.placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+    else {
+        panic!("actual manual prompt")
+    };
+    let before = schedule_state(&x.pool, ".", &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let RoutineTrigger::Schedule {
+        cron,
+        time_basis,
+        missed_runs,
+    } = &x.definition.trigger
+    else {
+        panic!("schedule")
+    };
+    let expected = svode_core::routines::schedule::evaluate(
+        cron,
+        time_basis,
+        before.checkpoint_at.parse().unwrap(),
+        std::time::SystemTime::now().into(),
+        *missed_runs,
+    )
+    .unwrap()
+    .overlap_skip(Some(&RoutineExecutionTrigger::Manual))
+    .unwrap();
+    let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
+    x.f.placement.tick_current_automation(&access).await;
+    assert_eq!(x.run_count().await, 1, "no second accepted run");
+    assert_eq!(expected.reason, RoutineSkipReason::ActiveRunOverlap);
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    fs::remove_file(x.program.with_extension("hold-prompt")).unwrap();
+    drop(completion);
+    await_current_task_close(&x.f, &x.pool, &record, &publication, &git_key).await;
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap(),
+        Some(expected)
     );
 }
 
@@ -1693,11 +1820,26 @@ async fn prepared_scheduler_permanent_approved_project_without_home() {
 #[tokio::test]
 async fn prepared_scheduler_retires_only_invalid_pending_event_without_claim() {
     let x = AutomaticRoutineFixture::new(true).await;
+    let observed: String = sqlx::query_scalar("SELECT observed_at FROM routine_event_queue")
+        .fetch_one(&x.pool)
+        .await
+        .unwrap();
     std::fs::remove_file(x.owner.owner_root.join(".routines/review.md")).unwrap();
     let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
     x.f.placement.tick_current_automation(&access).await;
     x.assert_no_start().await;
     assert_eq!(x.event_state().await, ("failed".into(), None));
+    let skip = latest_confirmed_skip(&x.pool, &x.owner.descriptor.owner_path, &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skip.reason, RoutineSkipReason::InvalidPendingEvent);
+    // The existing observation writer records milliseconds; the skip
+    // projection normalizes to nanoseconds without changing that time.
+    assert_eq!(
+        skip.nominal_at,
+        format!("{}000000Z", observed.strip_suffix("Z").unwrap())
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
             .fetch_one(&x.pool)
@@ -1708,4 +1850,10 @@ async fn prepared_scheduler_retires_only_invalid_pending_event_without_claim() {
     x.f.placement.tick_current_automation(&access).await;
     assert_eq!(x.event_state().await, ("failed".into(), None));
     assert!(x.f.lifecycle.status().work.is_empty());
+    assert_eq!(
+        latest_confirmed_skip(&x.pool, &x.owner.descriptor.owner_path, &x.routine_id)
+            .await
+            .unwrap(),
+        Some(skip)
+    );
 }

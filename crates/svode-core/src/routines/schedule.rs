@@ -4,7 +4,9 @@ use chrono::{DateTime, LocalResult, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
 use croner::Cron;
 
-use super::model::{MissedRuns, RoutineTimeBasis};
+use super::model::{
+    MissedRuns, RoutineExecutionTrigger, RoutineSkipReason, RoutineSkipRecord, RoutineTimeBasis,
+};
 
 const LIVE_SLOT_TOLERANCE_SECONDS: i64 = 90;
 const DST_GAP_SEARCH_MINUTES: i64 = 180;
@@ -21,6 +23,28 @@ pub struct ScheduleEvaluation {
     pub due: Option<ScheduleOccurrence>,
     pub had_occurrence: bool,
     pub next_at: DateTime<Utc>,
+    pub latest_policy_skip: Option<RoutineSkipRecord>,
+    latest_occurrence: Option<ScheduleOccurrence>,
+}
+
+impl ScheduleEvaluation {
+    pub fn overlap_skip(
+        &self,
+        active: Option<&RoutineExecutionTrigger>,
+    ) -> Option<RoutineSkipRecord> {
+        let occurrence = self.latest_occurrence.as_ref()?;
+        // A replayed checkpoint must not call the already accepted
+        // scheduled occurrence (or its coalesced predecessors) a skip.
+        if let Some(RoutineExecutionTrigger::Schedule { due_at, .. }) = active
+            && occurrence.due_at <= due_at.parse::<DateTime<Utc>>().ok()?
+        {
+            return None;
+        }
+        Some(RoutineSkipRecord::new(
+            occurrence.due_at,
+            RoutineSkipReason::ActiveRunOverlap,
+        ))
+    }
 }
 
 /// Initialization and ordinary evaluation of the same saved schedule. It
@@ -99,12 +123,13 @@ pub fn evaluate(
     let (cron, timezone) = parse(cron, time_basis)?;
     let mut cursor = checkpoint;
     let mut latest_due: Option<ScheduleOccurrence> = None;
+    let mut previous_due: Option<ScheduleOccurrence> = None;
 
     loop {
         let occurrence = next_occurrence(&cron, timezone, cursor)?;
         if occurrence.due_at > now {
             let had_occurrence = latest_due.is_some();
-            let due = match (latest_due, missed_runs) {
+            let due = match (latest_due.clone(), missed_runs) {
                 (Some(due), MissedRuns::RunOnce) => Some(due),
                 (Some(due), MissedRuns::Skip)
                     if now.signed_duration_since(due.due_at).num_seconds()
@@ -114,14 +139,30 @@ pub fn evaluate(
                 }
                 _ => None,
             };
+            let discarded = if due.is_some() {
+                previous_due
+            } else {
+                latest_due.clone()
+            };
+            let latest_policy_skip = discarded.map(|discarded| {
+                RoutineSkipRecord::new(
+                    discarded.due_at,
+                    match missed_runs {
+                        MissedRuns::Skip => RoutineSkipReason::MissedSchedulePolicy,
+                        MissedRuns::RunOnce => RoutineSkipReason::CoalescedSchedule,
+                    },
+                )
+            });
             return Ok(ScheduleEvaluation {
                 due,
                 had_occurrence,
                 next_at: occurrence.due_at,
+                latest_policy_skip,
+                latest_occurrence: latest_due,
             });
         }
         cursor = occurrence.due_at;
-        latest_due = Some(occurrence);
+        previous_due = latest_due.replace(occurrence);
     }
 }
 
@@ -283,6 +324,48 @@ mod tests {
         )
         .expect("evaluate live schedule");
         assert_eq!(live.due.map(|due| due.due_at), Some(utc(2026, 8, 7, 9, 0)));
+    }
+
+    #[test]
+    fn confirmed_skip_identifies_nominal_discarded_slot_not_tick_or_accepted_occurrence() {
+        let checkpoint = utc(2026, 8, 5, 8, 0);
+        let now = utc(2026, 8, 7, 12, 0);
+        let basis = fixed("UTC");
+        for (policy, day, reason) in [
+            (MissedRuns::Skip, 7, RoutineSkipReason::MissedSchedulePolicy),
+            (MissedRuns::RunOnce, 6, RoutineSkipReason::CoalescedSchedule),
+        ] {
+            let evaluated = evaluate("0 9 * * *", &basis, checkpoint, now, policy).unwrap();
+            assert_eq!(
+                evaluated.latest_policy_skip,
+                Some(RoutineSkipRecord::new(utc(2026, 8, day, 9, 0), reason))
+            );
+            assert_eq!(
+                evaluated.overlap_skip(Some(&RoutineExecutionTrigger::Manual)),
+                Some(RoutineSkipRecord::new(
+                    utc(2026, 8, 7, 9, 0),
+                    RoutineSkipReason::ActiveRunOverlap
+                ))
+            );
+            let active = RoutineExecutionTrigger::Schedule {
+                due_at: "2026-08-07T09:00:00Z".into(),
+                nominal_civil_time: "2026-08-07T09:00".into(),
+            };
+            assert_eq!(evaluated.overlap_skip(Some(&active)), None);
+        }
+        let live_skip = evaluate(
+            "0 9 * * *",
+            &basis,
+            checkpoint,
+            utc(2026, 8, 7, 9, 1),
+            MissedRuns::Skip,
+        )
+        .unwrap();
+        assert!(live_skip.due.is_some());
+        assert_eq!(
+            live_skip.latest_policy_skip.unwrap().nominal_at,
+            "2026-08-06T09:00:00.000000000Z"
+        );
     }
 
     #[test]

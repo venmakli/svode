@@ -15,7 +15,7 @@ use super::model::{
     RoutineAction, RoutineActionTarget, RoutineDefinition, RoutineExecutionAgent,
     RoutineExecutionOwner, RoutineExecutionTrigger, RoutineOwnerKind, RoutineRunAdmission,
     RoutineRunInitiator, RoutineRunLaunch, RoutineRunReasonCode, RoutineRunRecord,
-    RoutineRunTerminalStatus, RoutineTrigger,
+    RoutineRunTerminalStatus, RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
 };
 use super::operational::{
     self, NewAdmittedRoutineRun, QueuedRoutineEvent, RoutineRunAdmitResult, RoutineRunChange,
@@ -43,6 +43,8 @@ pub enum AutomaticCoordination {
     Schedule {
         expected: RoutineScheduleState,
         next: RoutineScheduleState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discarded: Option<RoutineSkipRecord>,
     },
     Event {
         queue_key: String,
@@ -131,6 +133,7 @@ impl AutomaticCoordination {
             Self::Schedule {
                 expected: expected.clone(),
                 next,
+                discarded: evaluation.latest_policy_skip,
             },
             RoutineExecutionTrigger::from(&due),
         )))
@@ -242,18 +245,43 @@ impl AutomaticAdmission {
             &run.definition.trigger,
         ) {
             (
-                AutomaticCoordination::Schedule { expected, next },
+                AutomaticCoordination::Schedule {
+                    expected,
+                    next,
+                    discarded,
+                },
                 RoutineExecutionTrigger::Schedule {
                     nominal_civil_time,
                     due_at,
                 },
-                RoutineTrigger::Schedule { time_basis, .. },
+                RoutineTrigger::Schedule {
+                    time_basis,
+                    missed_runs,
+                    ..
+                },
             ) if expected.definition_fingerprint == run.definition_fingerprint
                 && next.definition_fingerprint == run.definition_fingerprint
                 && date(&expected.checkpoint_at)? < date(due_at)?
                 && date(due_at)? <= date(&next.checkpoint_at)?
                 && date(&next.checkpoint_at)? < date(&next.next_run_at)? =>
             {
+                if let Some(skip) = discarded {
+                    let skipped_at = operational::skip_time(skip)?;
+                    let reason_matches = match missed_runs {
+                        super::model::MissedRuns::Skip => {
+                            skip.reason == RoutineSkipReason::MissedSchedulePolicy
+                        }
+                        super::model::MissedRuns::RunOnce => {
+                            skip.reason == RoutineSkipReason::CoalescedSchedule
+                        }
+                    };
+                    if !reason_matches
+                        || skipped_at <= date(&expected.checkpoint_at)?
+                        || skipped_at >= date(due_at)?
+                    {
+                        return Err(invalid("invalid discarded schedule occurrence"));
+                    }
+                }
                 Ok(scheduled_run_key(
                     repository_id,
                     run.routine_id,
@@ -625,14 +653,18 @@ async fn advance_coordination(
     won: bool,
 ) -> Result<(), RoutineStoreError> {
     match &request.coordination {
-        AutomaticCoordination::Schedule { next, .. } => {
-            operational::write_schedule_state_on(
+        AutomaticCoordination::Schedule {
+            expected,
+            next,
+            discarded,
+        } => {
+            operational::write_schedule_transition_on(
                 connection,
                 request.owner_path(),
                 &request.routine_id,
-                &next.definition_fingerprint,
-                &next.checkpoint_at,
-                &next.next_run_at,
+                Some(expected),
+                next,
+                if won { discarded.as_ref() } else { None },
             )
             .await?;
         }

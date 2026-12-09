@@ -638,6 +638,46 @@ impl From<&super::schedule::ScheduleOccurrence> for RoutineExecutionTrigger {
     }
 }
 
+/// One confirmed discarded trigger, not an accepted run or a session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineSkipReason {
+    MissedSchedulePolicy,
+    CoalescedSchedule,
+    ActiveRunOverlap,
+    InvalidPendingEvent,
+}
+
+impl RoutineSkipReason {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::MissedSchedulePolicy => "missed_schedule_policy",
+            Self::CoalescedSchedule => "coalesced_schedule",
+            Self::ActiveRunOverlap => "active_run_overlap",
+            Self::InvalidPendingEvent => "invalid_pending_event",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineSkipRecord {
+    pub nominal_at: String,
+    pub reason: RoutineSkipReason,
+}
+
+impl RoutineSkipRecord {
+    pub(super) fn new(
+        nominal_at: chrono::DateTime<chrono::Utc>,
+        reason: RoutineSkipReason,
+    ) -> Self {
+        Self {
+            nominal_at: nominal_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            reason,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "type",

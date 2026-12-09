@@ -24,6 +24,7 @@ use svode_core::routines::service;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventDispatchPreflight {
+    DiscardInvalid,
     RunAgent,
     UpdateProperties { mutation_paths: Vec<PathBuf> },
 }
@@ -43,15 +44,18 @@ pub async fn event_dispatch_preflight(
             definition_fingerprint: &event.definition_fingerprint,
         },
     ) else {
-        return None;
+        return Some(EventDispatchPreflight::DiscardInvalid);
     };
     let definition = &candidate.definition;
     match &definition.action {
         RoutineAction::RunAgent { .. } => scheduled_dispatch_ready(setup, owner, definition)
             .await
             .then_some(EventDispatchPreflight::RunAgent),
-        RoutineAction::UpdateProperties { .. } => property_dispatch_paths(owner, event, definition)
-            .map(|mutation_paths| EventDispatchPreflight::UpdateProperties { mutation_paths }),
+        RoutineAction::UpdateProperties { .. } => Some(
+            property_dispatch_paths(owner, event, definition)
+                .map(|mutation_paths| EventDispatchPreflight::UpdateProperties { mutation_paths })
+                .unwrap_or(EventDispatchPreflight::DiscardInvalid),
+        ),
     }
 }
 
@@ -783,7 +787,10 @@ mod tests {
         set.insert("Person".into(), serde_json::json!("person.md"));
         let current = write_event(&owner, &definition, &payload);
         assert_ne!(current.definition_fingerprint, event.definition_fingerprint);
-        assert_eq!(event_dispatch_preflight(&setup, &owner, &event).await, None);
+        assert_eq!(
+            event_dispatch_preflight(&setup, &owner, &event).await,
+            Some(EventDispatchPreflight::DiscardInvalid)
+        );
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &current).await,
             Some(EventDispatchPreflight::UpdateProperties {
@@ -799,36 +806,36 @@ mod tests {
         invalid.payload_json = serde_json::to_string(&deleted).unwrap();
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &invalid).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
         invalid.payload_json = serde_json::to_string(&no_new_item).unwrap();
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &invalid).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
         invalid.payload_json = "{".into();
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &invalid).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
 
         definition.enabled = Some(false);
         let disabled = write_event(&owner, &definition, &payload);
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &disabled).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
         definition.enabled = Some(true);
         definition.trigger = RoutineTrigger::Manual;
         let invalid = write_event(&owner, &definition, &payload);
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &invalid).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
         fs::remove_file(owner.routines_dir().join("review-item.md")).unwrap();
         assert_eq!(
             event_dispatch_preflight(&setup, &owner, &current).await,
-            None
+            Some(EventDispatchPreflight::DiscardInvalid)
         );
         assert_eq!(fs::read(&item).unwrap(), before);
         assert_eq!(fs::read(&inverse).unwrap(), inverse_before);

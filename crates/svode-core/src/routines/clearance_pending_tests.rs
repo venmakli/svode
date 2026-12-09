@@ -563,6 +563,7 @@ async fn pending_automatic_intent_keeps_original_typed_precedence() {
         AutomaticCoordination::Schedule {
             expected: before.clone(),
             next,
+            discarded: None,
         },
         NewAdmittedRoutineRun {
             accepted_at: time(LATER),

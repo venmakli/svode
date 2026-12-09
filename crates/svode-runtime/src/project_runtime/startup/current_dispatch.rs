@@ -1162,7 +1162,11 @@ impl SelectedRoutineSource {
             && authority::read_key(&self.source.owner.space_path, &self.source.owner.identity())
                 .unwrap_or(false)
             && match intent.coordination() {
-                AutomaticCoordination::Schedule { expected, .. } => intent.run().is_ok_and(|run| {
+                AutomaticCoordination::Schedule {
+                    expected,
+                    discarded,
+                    ..
+                } => intent.run().is_ok_and(|run| {
                     AutomaticCoordination::due_schedule(
                         run.definition,
                         run.definition_fingerprint,
@@ -1171,7 +1175,12 @@ impl SelectedRoutineSource {
                     )
                     .ok()
                     .flatten()
-                    .is_some_and(|(_, trigger)| trigger == run.admission.trigger)
+                    .is_some_and(|(coordination, trigger)| {
+                        trigger == run.admission.trigger
+                            && matches!(coordination,
+                            AutomaticCoordination::Schedule { discarded: current, .. }
+                            if &current == discarded)
+                    })
                 }),
                 AutomaticCoordination::Event { .. } => true,
             }
@@ -1804,6 +1813,7 @@ impl ProjectRuntime {
                 _ => continue,
             };
             let mut skip_authority = None;
+            let mut confirmed_skip = None;
             let (checkpoint, next_at, requires_consent) = match check {
                 SavedScheduleCheck::Baseline { next_at } => (
                     now.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -1824,6 +1834,12 @@ impl ProjectRuntime {
                         continue;
                     }
                     if active.is_some() {
+                        confirmed_skip = evaluation.overlap_skip(
+                            active
+                                .as_ref()
+                                .and_then(|row| row.admission.as_ref())
+                                .map(|admission| &admission.trigger),
+                        );
                         (
                             now.to_rfc3339_opts(SecondsFormat::Secs, true),
                             evaluation.next_at,
@@ -1856,6 +1872,7 @@ impl ProjectRuntime {
                             continue;
                         };
                         skip_authority = Some((executor, ready.executor, authorized));
+                        confirmed_skip = evaluation.latest_policy_skip;
                         (
                             now.to_rfc3339_opts(SecondsFormat::Secs, true),
                             evaluation.next_at,
@@ -1879,6 +1896,7 @@ impl ProjectRuntime {
                     expected.as_ref(),
                     &next,
                     active.as_deref(),
+                    confirmed_skip.as_ref(),
                     || {
                         recheck(requires_consent)?;
                         if let Some((executor, resolved, authorized)) = &skip_authority
@@ -3380,14 +3398,24 @@ impl ProjectRuntime {
             }
             // Reject a different nominal slot or a slot that is no longer
             // eligible after waits; do not silently adopt the later winner.
-            if let AutomaticCoordination::Schedule { expected, .. } = admission.coordination() {
+            if let AutomaticCoordination::Schedule {
+                expected,
+                discarded,
+                ..
+            } = admission.coordination()
+            {
                 let due = AutomaticCoordination::due_schedule(
                     &candidate.definition,
                     &candidate.execution_fingerprint,
                     expected,
                     chrono::Utc::now(),
                 )?;
-                if !due.is_some_and(|(_, trigger)| trigger == metadata.trigger) {
+                if !due.is_some_and(|(coordination, trigger)| {
+                    trigger == metadata.trigger
+                        && matches!(coordination,
+                        AutomaticCoordination::Schedule { discarded: current, .. }
+                        if &current == discarded)
+                }) {
                     return Ok(not_eligible("Automatic schedule occurrence changed"));
                 }
             }

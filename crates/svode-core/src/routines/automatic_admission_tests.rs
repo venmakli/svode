@@ -155,6 +155,10 @@ fn due_schedule_intent_only_selects_a_current_nominal_occurrence() {
         AutomaticCoordination::Schedule {
             expected: expected.clone(),
             next: schedule_state("2026-12-05T09:30:00Z", "2026-12-05T10:00:00Z"),
+            discarded: Some(super::super::model::RoutineSkipRecord::new(
+                date("2026-12-05T08:00:00Z").unwrap(),
+                super::super::model::RoutineSkipReason::CoalescedSchedule,
+            )),
         }
     );
     assert!(
@@ -239,6 +243,7 @@ fn schedule_request(
         AutomaticCoordination::Schedule {
             expected: schedule_state(BEFORE, DUE),
             next: schedule_state(CLAIM, NEXT),
+            discarded: None,
         },
         NewAdmittedRoutineRun {
             routine_run_id: run_id,
@@ -322,6 +327,35 @@ async fn seed_schedule(pool: &SqlitePool) {
     operational::write_schedule_state(pool, ".", "routine", "fp", BEFORE, DUE)
         .await
         .unwrap();
+}
+
+fn coalesced_request(request: &mut AutomaticAdmission) -> RoutineScheduleState {
+    let expected = schedule_state("2026-12-05T07:45:00Z", "2026-12-05T08:00:00Z");
+    let (coordination, trigger) = AutomaticCoordination::due_schedule(
+        &request.definition,
+        &request.definition_fingerprint,
+        &expected,
+        date(CLAIM).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(trigger, request.admission.trigger);
+    request.coordination = coordination;
+    expected
+}
+
+async fn seed_coalesced_request(db: &SqlitePool, request: &mut AutomaticAdmission) {
+    let expected = coalesced_request(request);
+    operational::write_schedule_state(
+        db,
+        request.owner_path(),
+        request.routine_id(),
+        &expected.definition_fingerprint,
+        &expected.checkpoint_at,
+        &expected.next_run_at,
+    )
+    .await
+    .unwrap();
 }
 
 async fn seed_event(pool: &SqlitePool) {
@@ -557,6 +591,63 @@ async fn local_event_transaction_rollback_and_failed_before_action_are_not_repla
 }
 
 #[tokio::test]
+async fn local_won_admission_coalesces_only_discarded_slot_in_the_claim_transaction() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let db = pool(&path).await;
+    let mut request = schedule_request("repo", "coalesced", runtime());
+    seed_coalesced_request(&db, &mut request).await;
+    let expected = current_schedule(&db).await;
+    sqlx::query("CREATE TRIGGER fail_skip BEFORE INSERT ON routine_latest_skip BEGIN SELECT RAISE(ABORT, 'fixture crash boundary'); END")
+        .execute(&db).await.unwrap();
+    assert!(
+        admit_local_automatic(&db, &request, date(NEXT).unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(current_schedule(&db).await, expected);
+    assert_eq!(run_count(&db).await, 0);
+    assert_eq!(local_claim_count(&db).await, 0);
+    assert_eq!(
+        operational::latest_confirmed_skip(&db, request.owner_path(), request.routine_id())
+            .await
+            .unwrap(),
+        None
+    );
+    sqlx::query("DROP TRIGGER fail_skip")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        admit_local_automatic(&db, &request, date(NEXT).unwrap())
+            .await
+            .unwrap(),
+        AutomaticAdmitResult::Admitted(_)
+    ));
+    let skip = RoutineSkipRecord::new(
+        date("2026-12-05T08:00:00Z").unwrap(),
+        RoutineSkipReason::CoalescedSchedule,
+    );
+    assert_eq!(
+        operational::latest_confirmed_skip(&db, request.owner_path(), request.routine_id())
+            .await
+            .unwrap(),
+        Some(skip.clone())
+    );
+    assert_eq!(run_count(&db).await, 1);
+    db.close().await;
+    let db = pool(&path).await;
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+    assert_eq!(
+        operational::latest_confirmed_skip(&db, request.owner_path(), request.routine_id())
+            .await
+            .unwrap(),
+        Some(skip)
+    );
+    assert_eq!(run_count(&db).await, 1);
+}
+
+#[tokio::test]
 async fn legacy_expired_local_lease_consumes_key_without_inventing_run_or_skip() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("routines.db");
@@ -568,7 +659,8 @@ async fn legacy_expired_local_lease_consumes_key_without_inventing_run_or_skip()
         .await
         .unwrap();
     seed_schedule(&db).await;
-    let req = schedule_request("repo", "old-claim", runtime());
+    let mut req = schedule_request("repo", "old-claim", runtime());
+    seed_coalesced_request(&db, &mut req).await;
     operational::claim_local_run(&db, req.run_key(), req.routine_id(), BEFORE, DUE)
         .await
         .unwrap();
@@ -590,6 +682,12 @@ async fn legacy_expired_local_lease_consumes_key_without_inventing_run_or_skip()
     assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
     assert_eq!(run_count(&db).await, 0);
     assert_eq!(local_claim_count(&db).await, 1);
+    assert_eq!(
+        operational::latest_confirmed_skip(&db, req.owner_path(), req.routine_id())
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 struct Remote {
@@ -773,6 +871,8 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
         let repo = remote.repo_id().await;
         let mut one = schedule_request(&repo, "first-run", runtime());
         let mut two = schedule_request(&repo, "second-run", runtime());
+        seed_coalesced_request(&first_db, &mut one).await;
+        seed_coalesced_request(&second_db, &mut two).await;
         // Synthetic native evidence stays in each local automatic intent and
         // durable run; it is not part of the shared Git claim.
         for (index, request) in [&mut one, &mut two].into_iter().enumerate() {
@@ -924,6 +1024,17 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
                 assert_eq!(run_count(db).await, 0);
             }
             assert_eq!(current_schedule(db).await, schedule_state(CLAIM, NEXT));
+            let skip =
+                operational::latest_confirmed_skip(db, request.owner_path(), request.routine_id())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                skip,
+                after_head.won().then(|| RoutineSkipRecord::new(
+                    date("2026-12-05T08:00:00Z").unwrap(),
+                    RoutineSkipReason::CoalescedSchedule
+                ))
+            );
             assert_eq!(
                 resolve_remote_automatic(
                     db,

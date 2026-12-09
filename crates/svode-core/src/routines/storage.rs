@@ -165,6 +165,19 @@ pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, R
                 return Err(unavailable());
             }
         }
+        // The reserved skip projection is optional only for historical
+        // v1 files. When present it must have the exact additive schema,
+        // not an unknown replacement table/view or a weaker primary key.
+        let skip_schema = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT sql FROM sqlite_master WHERE lower(name) = 'routine_latest_skip'",
+        )
+        .fetch_optional(&pool)
+        .await?;
+        if skip_schema.is_some_and(|sql| {
+            sql.is_none_or(|sql| normalized(&sql) != normalized(LATEST_SKIP_DDL))
+        }) {
+            return Err(unavailable());
+        }
         let check = sqlx::query_scalar::<_, String>("PRAGMA quick_check")
             .fetch_all(&pool)
             .await?;
@@ -321,6 +334,17 @@ const AUTOMATIC_ADMISSION_DDL: [&str; 2] = [
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_automatic_intent ON routine_automatic_admissions(owner_path, routine_id) WHERE phase IN ('prepared', 'intent')",
 ];
 
+// Additive v1 projection, absent in historical stores. Recovery-only
+// startup need not migrate it: an actual confirmed skip may create this
+// table in the same existing writer transaction that advances its trigger.
+pub(super) const LATEST_SKIP_DDL: &str = r#"CREATE TABLE IF NOT EXISTS routine_latest_skip (
+    owner_path TEXT NOT NULL,
+    routine_id TEXT NOT NULL,
+    nominal_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (owner_path, routine_id)
+)"#;
+
 async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     // Serialise additive migration across independent processes.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -352,6 +376,9 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     for statement in AUTOMATIC_ADMISSION_DDL {
         sqlx::query(statement).execute(&mut *transaction).await?;
     }
+    sqlx::query(LATEST_SKIP_DDL)
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -478,6 +505,7 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
     for statement in AUTOMATIC_ADMISSION_DDL {
         sqlx::query(statement).execute(pool).await?;
     }
+    sqlx::query(LATEST_SKIP_DDL).execute(pool).await?;
     sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
         .bind(SCHEMA_VERSION)
         .execute(pool)
@@ -492,6 +520,200 @@ pub fn database_path(space_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn latest_confirmed_skip_is_additive_atomic_monotonic_and_survives_reopen() {
+        use crate::routines::{
+            model::{RoutineSkipReason, RoutineSkipRecord},
+            operational::{
+                RoutineScheduleState, compare_schedule_with_skip, latest_confirmed_skip,
+                next_pending_event, retire_invalid_scheduler_event, schedule_state,
+                write_schedule_state,
+            },
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let pool = open_pool(&path, false).await.unwrap().pool;
+        sqlx::query("DROP TABLE routine_latest_skip")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = RoutineScheduleState {
+            definition_fingerprint: "fp".into(),
+            checkpoint_at: "2026-08-01T00:00:00Z".into(),
+            next_run_at: "2026-08-01T09:00:00Z".into(),
+        };
+        let after = RoutineScheduleState {
+            checkpoint_at: "2026-08-02T12:00:00Z".into(),
+            next_run_at: "2026-08-03T09:00:00Z".into(),
+            ..before.clone()
+        };
+        write_schedule_state(
+            &pool,
+            ".",
+            "routine",
+            "fp",
+            &before.checkpoint_at,
+            &before.next_run_at,
+        )
+        .await
+        .unwrap();
+        pool.close().await;
+        let pool = reopen_existing_pool(&path).await.unwrap();
+        assert_eq!(
+            latest_confirmed_skip(&pool, ".", "routine").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_master WHERE name='routine_latest_skip'"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0,
+            "recovery-only open does not migrate"
+        );
+        let skip = RoutineSkipRecord::new(
+            "2026-08-02T09:00:00Z".parse().unwrap(),
+            RoutineSkipReason::MissedSchedulePolicy,
+        );
+        assert!(
+            compare_schedule_with_skip(&pool, ".", "routine", &before, &after, &skip)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            latest_confirmed_skip(&pool, ".", "routine").await.unwrap(),
+            Some(skip.clone())
+        );
+        assert!(
+            !compare_schedule_with_skip(&pool, ".", "routine", &before, &after, &skip)
+                .await
+                .unwrap()
+        );
+
+        // A failure after changing the checkpoint but before the skip row
+        // commits cannot leave an advanced checkpoint without evidence.
+        let later = RoutineScheduleState {
+            checkpoint_at: "2026-08-03T12:00:00Z".into(),
+            next_run_at: "2026-08-04T09:00:00Z".into(),
+            ..after.clone()
+        };
+        let later_skip = RoutineSkipRecord::new(
+            "2026-08-03T09:00:00Z".parse().unwrap(),
+            RoutineSkipReason::MissedSchedulePolicy,
+        );
+        sqlx::query("CREATE TRIGGER fail_skip BEFORE INSERT ON routine_latest_skip BEGIN SELECT RAISE(ABORT, 'fixture crash boundary'); END")
+            .execute(&pool).await.unwrap();
+        assert!(
+            compare_schedule_with_skip(&pool, ".", "routine", &after, &later, &later_skip)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            schedule_state(&pool, ".", "routine").await.unwrap(),
+            Some(after)
+        );
+        assert_eq!(
+            latest_confirmed_skip(&pool, ".", "routine").await.unwrap(),
+            Some(skip.clone())
+        );
+
+        // A failed confirmed event skip rolls back queue retirement too.
+        for (key, observed) in [
+            ("old", "2026-08-01T09:00:00.123Z"),
+            ("new", "2026-08-04T09:00:00.456Z"),
+        ] {
+            sqlx::query("INSERT INTO routine_event_queue(queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES(?,?,'.','routine','fp','collection.entry_created','item.md','{}',?,'pending')")
+                .bind(key).bind(key).bind(observed).execute(&pool).await.unwrap();
+        }
+        let old = next_pending_event(&pool, ".").await.unwrap().unwrap();
+        assert!(retire_invalid_scheduler_event(&pool, &old).await.is_err());
+        assert_eq!(
+            next_pending_event(&pool, ".").await.unwrap(),
+            Some(old.clone())
+        );
+        sqlx::query("DROP TRIGGER fail_skip")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(retire_invalid_scheduler_event(&pool, &old).await.unwrap());
+        assert_eq!(
+            latest_confirmed_skip(&pool, ".", "routine").await.unwrap(),
+            Some(skip)
+        );
+        assert!(!retire_invalid_scheduler_event(&pool, &old).await.unwrap());
+        let new = next_pending_event(&pool, ".").await.unwrap().unwrap();
+        assert!(retire_invalid_scheduler_event(&pool, &new).await.unwrap());
+        assert_eq!(next_pending_event(&pool, ".").await.unwrap(), None);
+        pool.close().await;
+        let pool = reopen_existing_pool(&path).await.unwrap();
+        let expected = RoutineSkipRecord::new(
+            "2026-08-04T09:00:00.456Z".parse().unwrap(),
+            RoutineSkipReason::InvalidPendingEvent,
+        );
+        assert_eq!(
+            latest_confirmed_skip(&pool, ".", "routine").await.unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            latest_confirmed_skip(&pool, "another", "routine")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_latest_skip")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT version FROM schema_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        // Historical readers still consume the same v1 checkpoint shape;
+        // the new projection is not a run or change to their query.
+        assert_eq!(
+            schedule_state(&pool, ".", "routine")
+                .await
+                .unwrap()
+                .unwrap()
+                .checkpoint_at,
+            "2026-08-02T12:00:00Z"
+        );
+        sqlx::query("DROP TABLE routine_latest_skip")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE routine_latest_skip(owner_path TEXT, routine_id TEXT, nominal_at TEXT, reason TEXT)")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+        assert!(reopen_existing_pool(&path).await.is_err());
+        let preserved = connect(&path, false).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pragma_table_info('routine_latest_skip') WHERE pk > 0"
+            )
+            .fetch_one(&preserved)
+            .await
+            .unwrap(),
+            0,
+            "strict verification never repairs malformed optional projection"
+        );
+    }
 
     #[tokio::test]
     async fn unsupported_schema_is_left_untouched() {

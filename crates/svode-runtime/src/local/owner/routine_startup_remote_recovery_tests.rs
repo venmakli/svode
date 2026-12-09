@@ -278,6 +278,7 @@ async fn prepare_action(
         AutomaticCoordination::Schedule {
             expected: schedule(&fingerprint, false),
             next: schedule(&fingerprint, true),
+            discarded: None,
         }
     };
     f.owner

@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::pending;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use chrono::{SecondsFormat, TimeDelta, Utc};
 use svode_core::collections::engine::ItemFieldBatchIntent;
@@ -27,6 +30,7 @@ struct RecordingHost {
     scheduled: Mutex<Vec<String>>,
     scheduled_spaces: Mutex<Vec<String>>,
     events: Mutex<Vec<QueuedRoutineEvent>>,
+    defer_event: AtomicBool,
 }
 
 impl RecordingHost {
@@ -64,7 +68,7 @@ impl SchedulerHost for RecordingHost {
         _: &ResolvedRoutineOwner,
         _: &QueuedRoutineEvent,
     ) -> Option<EventDispatchPreflight> {
-        Some(EventDispatchPreflight::RunAgent)
+        (!self.defer_event.load(Ordering::SeqCst)).then_some(EventDispatchPreflight::RunAgent)
     }
 
     async fn mutation_paths_ready(&self, _: Vec<PathBuf>) -> bool {
@@ -210,6 +214,23 @@ async fn a_project_without_a_window_runs_its_due_schedule() {
     tick_project(&host, &root).await.unwrap();
 
     assert_eq!(host.scheduled().len(), 1);
+    let pool = host
+        .stores
+        .get_or_create(&root_owner.index_key, &root_owner.space_path)
+        .await
+        .unwrap();
+    let skip = svode_core::routines::operational::latest_confirmed_skip(
+        &pool,
+        &root_owner.descriptor.owner_path,
+        &host.scheduled()[0],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        skip.reason,
+        svode_core::routines::model::RoutineSkipReason::CoalescedSchedule
+    );
 }
 
 #[tokio::test]
@@ -523,6 +544,29 @@ async fn an_event_written_by_svode_mcp_without_a_window_is_dispatched() {
     .unwrap();
     session.close().await;
 
+    host.defer_event.store(true, Ordering::SeqCst);
+    tick_project(&host, &root).await.unwrap();
+    let pool = host
+        .stores
+        .get_or_create(&tasks.index_key, &tasks.space_path)
+        .await
+        .unwrap();
+    let event = next_pending_event(&pool, &tasks.descriptor.owner_path)
+        .await
+        .unwrap()
+        .expect("unready executor leaves the event pending");
+    assert!(host.events().is_empty());
+    assert_eq!(
+        svode_core::routines::operational::latest_confirmed_skip(
+            &pool,
+            &tasks.descriptor.owner_path,
+            &event.routine_id
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    host.defer_event.store(false, Ordering::SeqCst);
     tick_project(&host, &root).await.unwrap();
 
     let events = host.events();

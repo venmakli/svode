@@ -369,6 +369,7 @@ impl VerifiedDiscoveryStore<'_> {
         expected: Option<&super::operational::RoutineScheduleState>,
         next: &super::operational::RoutineScheduleState,
         active: Option<&super::model::RoutineRunRecord>,
+        skip: Option<&super::model::RoutineSkipRecord>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<bool, RoutineStoreError> {
         use super::operational::{self, RoutineAdmissionBlocker};
@@ -392,13 +393,13 @@ impl VerifiedDiscoveryStore<'_> {
             transaction.rollback().await?;
             return Ok(false);
         }
-        operational::write_schedule_state_on(
+        operational::write_schedule_transition_on(
             &mut transaction,
             owner_path,
             routine_id,
-            &next.definition_fingerprint,
-            &next.checkpoint_at,
-            &next.next_run_at,
+            expected,
+            next,
+            skip,
         )
         .await?;
         self.recheck_incarnation()?;
@@ -420,22 +421,10 @@ impl VerifiedDiscoveryStore<'_> {
         let mut transaction = self.entry.pool.begin_with("BEGIN IMMEDIATE").await?;
         self.recheck_incarnation()?;
         recheck()?;
-        if operational::next_pending_event_on(&mut transaction, &event.owner_path)
-            .await?
-            .as_ref()
-            != Some(event)
-            || operational::read_admission_blocker(
-                &mut transaction,
-                &event.owner_path,
-                &event.routine_id,
-            )
-            .await?
-            .is_some()
-        {
+        if !operational::retire_invalid_scheduler_event_on(&mut transaction, event).await? {
             transaction.rollback().await?;
             return Ok(false);
         }
-        operational::finish_event_on(&mut transaction, &event.queue_key, "failed").await?;
         self.recheck_incarnation()?;
         recheck()?;
         transaction.commit().await?;
@@ -3652,7 +3641,10 @@ mod prepared_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn scheduler_maintenance_compares_original_row_and_rechecks_before_commit() {
-        use crate::routines::operational::RoutineScheduleState;
+        use crate::routines::{
+            model::{RoutineSkipReason, RoutineSkipRecord},
+            operational::{RoutineScheduleState, latest_confirmed_skip},
+        };
         let (root, key) = fixture();
         let store = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
         store
@@ -3670,7 +3662,7 @@ mod prepared_tests {
         };
         assert!(
             verified
-                .compare_scheduler_schedule(".", "id", None, &baseline, None, || Ok(()))
+                .compare_scheduler_schedule(".", "id", None, &baseline, None, None, || Ok(()))
                 .await
                 .unwrap()
         );
@@ -3681,44 +3673,76 @@ mod prepared_tests {
         };
         assert!(
             !verified
-                .compare_scheduler_schedule(".", "id", None, &next, None, || Ok(()))
+                .compare_scheduler_schedule(".", "id", None, &next, None, None, || Ok(()))
                 .await
                 .unwrap()
         );
         assert_eq!(
             verified.automatic_schedule_state(".", "id").await.unwrap(),
             Some(baseline.clone())
+        );
+        let skip = RoutineSkipRecord::new(
+            "2026-08-01T09:00:00Z".parse().unwrap(),
+            RoutineSkipReason::MissedSchedulePolicy,
         );
         // Fail the repeated real pre-commit source check after the state
         // update, proving rollback instead of a partial checkpoint change.
         let checks = std::cell::Cell::new(0);
         assert!(
             verified
-                .compare_scheduler_schedule(".", "id", Some(&baseline), &next, None, || {
-                    checks.set(checks.get() + 1);
-                    if checks.get() == 2 {
-                        Err(RoutineStoreError::General("changed source".into()))
-                    } else {
-                        Ok(())
+                .compare_scheduler_schedule(
+                    ".",
+                    "id",
+                    Some(&baseline),
+                    &next,
+                    None,
+                    Some(&skip),
+                    || {
+                        checks.set(checks.get() + 1);
+                        if checks.get() == 2 {
+                            Err(RoutineStoreError::General("changed source".into()))
+                        } else {
+                            Ok(())
+                        }
                     }
-                })
+                )
                 .await
                 .is_err()
         );
         assert_eq!(checks.get(), 2);
+        assert_eq!(
+            latest_confirmed_skip(&verified.entry.pool, ".", "id")
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(
             verified.automatic_schedule_state(".", "id").await.unwrap(),
             Some(baseline.clone())
         );
         assert!(
             verified
-                .compare_scheduler_schedule(".", "id", Some(&baseline), &next, None, || Ok(()))
+                .compare_scheduler_schedule(
+                    ".",
+                    "id",
+                    Some(&baseline),
+                    &next,
+                    None,
+                    Some(&skip),
+                    || Ok(())
+                )
                 .await
                 .unwrap()
         );
         assert_eq!(
             verified.automatic_schedule_state(".", "id").await.unwrap(),
             Some(next)
+        );
+        assert_eq!(
+            latest_confirmed_skip(&verified.entry.pool, ".", "id")
+                .await
+                .unwrap(),
+            Some(skip)
         );
     }
 

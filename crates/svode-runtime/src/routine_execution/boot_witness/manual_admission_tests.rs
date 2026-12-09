@@ -860,6 +860,7 @@ impl AdmissionFixture {
             AutomaticCoordination::Schedule {
                 expected: automatic_schedule_state(AUTO_BEFORE, AUTO_DUE),
                 next: automatic_schedule_state(AUTO_CLAIM, AUTO_NEXT),
+                discarded: None,
             }
         }
     }

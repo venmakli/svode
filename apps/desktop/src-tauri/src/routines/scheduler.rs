@@ -21,11 +21,12 @@ use svode_core::routines::automatic_admission::local_automatic_lease_expiry;
 use svode_core::routines::dispatch::{event_run_key, schedule_candidates, scheduled_run_key};
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineDefinition, RoutineDispatchBlockedCode, RoutineDispatchResult,
-    RoutineLiveEvidence, RoutineOwnerKind,
+    RoutineLiveEvidence, RoutineOwnerKind, RoutineSkipRecord,
 };
 use svode_core::routines::operational::{
-    QueuedRoutineEvent, activate_event, claim_local_run, finish_event, latest_remote_claim,
-    latest_run_record, next_pending_event, record_remote_claim, schedule_state,
+    QueuedRoutineEvent, RoutineScheduleState, activate_event, claim_local_run,
+    compare_schedule_with_skip, finish_event, latest_remote_claim, latest_run_record,
+    next_pending_event, record_remote_claim, retire_invalid_scheduler_event, schedule_state,
     write_schedule_state,
 };
 use svode_core::routines::schedule;
@@ -555,6 +556,7 @@ async fn tick_owner<H: SchedulerHost>(
                     &candidate.execution_fingerprint,
                     now,
                     next_at,
+                    None,
                 )
                 .await
                 {
@@ -594,6 +596,11 @@ async fn tick_owner<H: SchedulerHost>(
             latest_run_record(&pool, &owner.descriptor.owner_path, routine_id).await?
             && run.blocks_relaunch(&live)
         {
+            // A durable unresolved row or retained scope can block
+            // admission without proving a live run. It is not an overlap.
+            if !run.to_ref(&live).active {
+                continue;
+            }
             advance_checkpoint(
                 host,
                 &pool,
@@ -602,6 +609,10 @@ async fn tick_owner<H: SchedulerHost>(
                 &candidate.execution_fingerprint,
                 now,
                 evaluation.next_at,
+                evaluation
+                    .overlap_skip(run.admission.as_ref().map(|value| &value.trigger))
+                    .as_ref()
+                    .map(|skip| (&state, skip)),
             )
             .await?;
             continue;
@@ -622,6 +633,10 @@ async fn tick_owner<H: SchedulerHost>(
                 &candidate.execution_fingerprint,
                 now,
                 evaluation.next_at,
+                evaluation
+                    .latest_policy_skip
+                    .as_ref()
+                    .map(|skip| (&state, skip)),
             )
             .await?;
             continue;
@@ -699,6 +714,11 @@ async fn tick_owner<H: SchedulerHost>(
             &candidate.execution_fingerprint,
             now,
             evaluation.next_at,
+            evaluation
+                .latest_policy_skip
+                .as_ref()
+                .filter(|_| should_dispatch)
+                .map(|skip| (&state, skip)),
         )
         .await?;
         if !should_dispatch {
@@ -752,9 +772,15 @@ async fn dispatch_next_event<H: SchedulerHost>(
         return Ok(());
     }
     let Some(preflight) = host.event_preflight(owner, &event).await else {
-        finish_event(pool, &event.queue_key, "failed").await?;
+        // Local readiness or a transient source failure is not a discarded event.
         return Ok(());
     };
+    if preflight == EventDispatchPreflight::DiscardInvalid {
+        if retire_invalid_scheduler_event(pool, &event).await? {
+            host.invalidate(owner);
+        }
+        return Ok(());
+    }
     if let EventDispatchPreflight::UpdateProperties { mutation_paths } = &preflight
         && !host.mutation_paths_ready(mutation_paths.clone()).await
     {
@@ -861,16 +887,37 @@ async fn advance_checkpoint<H: SchedulerHost>(
     fingerprint: &str,
     checkpoint: DateTime<Utc>,
     next: DateTime<Utc>,
+    confirmed_skip: Option<(&RoutineScheduleState, &RoutineSkipRecord)>,
 ) -> Result<(), AppError> {
-    write_schedule_state(
-        pool,
-        &owner.descriptor.owner_path,
-        routine_id,
-        fingerprint,
-        &checkpoint.to_rfc3339_opts(SecondsFormat::Secs, true),
-        &next.to_rfc3339_opts(SecondsFormat::Secs, true),
-    )
-    .await?;
+    let next = RoutineScheduleState {
+        definition_fingerprint: fingerprint.into(),
+        checkpoint_at: checkpoint.to_rfc3339_opts(SecondsFormat::Secs, true),
+        next_run_at: next.to_rfc3339_opts(SecondsFormat::Secs, true),
+    };
+    if let Some((expected, skip)) = confirmed_skip {
+        if !compare_schedule_with_skip(
+            pool,
+            &owner.descriptor.owner_path,
+            routine_id,
+            expected,
+            &next,
+            skip,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    } else {
+        write_schedule_state(
+            pool,
+            &owner.descriptor.owner_path,
+            routine_id,
+            &next.definition_fingerprint,
+            &next.checkpoint_at,
+            &next.next_run_at,
+        )
+        .await?;
+    }
     host.invalidate(owner);
     Ok(())
 }
