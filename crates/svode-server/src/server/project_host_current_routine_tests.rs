@@ -7307,6 +7307,216 @@ async fn actual_prepared_native_ordinary_agent_tool_route() {
 }
 
 #[tokio::test]
+#[ignore = "requires native Unix compiler and exact built svode-mcp binary"]
+async fn contextual_managed_mcp_reuses_connection_across_ordinary_turns() {
+    use std::io::Write;
+    use svode_agents::prompt::PromptPart;
+    use svode_core::git::versions::turns::work_for_turn_at;
+    use svode_runtime::agent_sessions::{AgentRuntimeOperations, StartedSession};
+
+    let binary = PathBuf::from(
+        std::env::var_os("SVODE_TEST_MCP_BIN").expect("exact built svode-mcp binary"),
+    );
+    #[cfg(target_os = "macos")]
+    let config = Path::new("Library/Application Support/config");
+    #[cfg(target_os = "linux")]
+    let config = Path::new("config");
+    let f = RecoveryClaimFixture::new_with_config_relative(
+        Path::new("/tmp"),
+        true,
+        foreground_spec(vec![]).guarantees,
+        config,
+    )
+    .await;
+    seed_current_fixture(&f).await;
+    fs::write(
+        f.project.join("bridge.md"),
+        "---\ntitle: Bridge\n---\nBridge fixture\n",
+    )
+    .unwrap();
+    let fifo = f.config.join("native-r2.stdin");
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (mut listener, reply, _end, trace) =
+        current_native_custody_fixture_with_mcp(&f, false, Some(&binary)).await;
+    open_clean_current_fixture(&f).await;
+    let create_client = || {
+        ClientPlacement::new(
+            f.placement.clone(),
+            None,
+            f.lifecycle.clone(),
+            None,
+            CallerAuthority::Local,
+            f.host.identity().owner().device_id.to_string(),
+            f.host.identity().owner(),
+        )
+    };
+    let owner = create_client();
+    let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
+    let turn = f.placement.git_service().local_turn_work().unwrap();
+    let StartedSession::Started {
+        session, turn_id, ..
+    } = turn
+        .scope(owner.agent_runtime_start_session(
+            agent.to_string(),
+            f.project.clone(),
+            vec![],
+            vec![PromptPart::text("first turn")],
+            None,
+            None,
+            Some(f.project.to_string_lossy().into_owned()),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("ordinary first prompt");
+    };
+    let key = format!("acp:{}:{}", session.agent, turn_id);
+    let first = f
+        .lifecycle
+        .accepted_exclusive_turns()
+        .pop()
+        .expect("actual tokenized first Work");
+    assert_eq!(first.canonical().turn_id(), turn_id);
+    drop(accept_current_fixture_peer(&mut listener).await);
+    let mut input = tokio::time::timeout(Duration::from_secs(10), async {
+        use std::os::unix::fs::OpenOptionsExt;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("fixture FIFO open: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let peer = accept_current_fixture_peer(&mut listener).await;
+    let placement = f.placement.clone();
+    let access = f.access.clone();
+    let server = tokio::spawn(async move {
+        placement
+            .serve_contextual_prepared_agent(peer, access)
+            .await
+            .unwrap();
+    });
+    let output = f.config.join("native-r2.stdout");
+    let request = |id: u64| {
+        json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"read_page","arguments":{"path":"bridge.md"}}
+        })
+    };
+    let read = |id: u64| {
+        let output = output.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(text) = fs::read_to_string(&output)
+                        && let Some(response) = text
+                            .lines()
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .find(|response| response["id"] == id)
+                    {
+                        break response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    writeln!(input, "{}", request(1)).unwrap();
+    let response = read(1).await;
+    assert_eq!(
+        response["result"]["structuredContent"]["page"]["body"], "Bridge fixture\n",
+        "{response:?}"
+    );
+    let first_version = work_for_turn_at(&key, &f.project).expect("original Git Work");
+    // Detach the original window while the turn's actual provider and MCP
+    // connection continue, then repeat the read on the same pipe.
+    drop(owner);
+    writeln!(input, "{}", request(2)).unwrap();
+    let response = read(2).await;
+    assert_eq!(
+        response["result"]["structuredContent"]["page"]["body"], "Bridge fixture\n",
+        "{response:?}"
+    );
+
+    fs::write(&reply, "done").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.accepted_exclusive_turns().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writeln!(input, "{}", request(3)).unwrap();
+    let response = read(3).await;
+    assert_eq!(
+        response["result"]["structuredContent"]["error"]["code"], "AGENT_CALLER_ORIGIN_UNVERIFIED",
+        "{response:?}"
+    );
+
+    let owner = create_client();
+    let turn = f.placement.git_service().local_turn_work().unwrap();
+    let next_id = turn
+        .scope(owner.agent_runtime_prompt(
+            session.clone(),
+            vec![PromptPart::text("second turn")],
+            None,
+            Some(f.project.to_string_lossy().into_owned()),
+        ))
+        .await
+        .unwrap();
+    let next = f
+        .lifecycle
+        .accepted_exclusive_turns()
+        .pop()
+        .expect("rebound Work");
+    assert_ne!(first.canonical().work_id(), next.canonical().work_id());
+    let next_key = format!("acp:{}:{}", session.agent, next_id);
+    let next_version = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(work) = work_for_turn_at(&next_key, &f.project) {
+                break work;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!first_version.same_work(&next_version));
+    writeln!(input, "{}", request(4)).unwrap();
+    let response = read(4).await;
+    assert_eq!(
+        response["result"]["structuredContent"]["page"]["body"], "Bridge fixture\n",
+        "{response:?}"
+    );
+    let wire = fs::read_to_string(trace).unwrap();
+    assert_eq!(wire.lines().filter(|line| *line == "initialize").count(), 1);
+    drop(input);
+    fs::write(f.config.join("native-reply.2"), "done").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires native Unix compiler, exact built svode-mcp binary and same-account peer evidence"]
 async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     use svode_agents::prompt::PromptPart;
@@ -7422,7 +7632,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     let actual_mcp = accept_current_fixture_peer(&mut listener).await;
     tokio::time::timeout(
         Duration::from_secs(30),
-        placement.serve_prepared_agent(actual_mcp, f.access.clone()),
+        placement.serve_contextual_prepared_agent(actual_mcp, f.access.clone()),
     )
     .await
     .unwrap()
@@ -7491,7 +7701,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
 
     // Same actual binary, same native OS account and reachable endpoint,
     // but not the original managed producer. Env/cwd cannot grant origin.
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], managed: bool| {
         let mut command = std::process::Command::new(&binary);
         command
             .args(args)
@@ -7500,19 +7710,23 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
             .env("XDG_CONFIG_HOME", home)
             .env("SVODE_PRODUCT_IDENTIFIER", "config")
             .env("SVODE_MCP_PROJECT_PATH", &f.project)
-            .env("SVODE_MCP_ROUTINE_CALLER_TOKEN", "unverified")
+            .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
+            .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
             .env("SVODE_MCP_DISCOVERY", f.config.join("missing-old-wire"))
             .env("PATH", "")
             .stdin(fs::File::open(&input).unwrap())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if managed {
+            command.env("SVODE_MCP_MANAGED_AGENT_TOKEN", "unverified");
+        }
         let child = command.spawn().unwrap();
         tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
     };
-    let foreign = run(&["--app", "server"]);
+    let foreign = run(&["--app", "server"], true);
     let peer = accept_current_fixture_peer(&mut listener).await;
     f.placement
-        .serve_prepared_agent(peer, f.access.clone())
+        .serve_contextual_prepared_agent(peer, f.access.clone())
         .await
         .unwrap();
     let foreign = foreign.await.unwrap();
@@ -7530,10 +7744,10 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
         "AGENT_CALLER_ORIGIN_UNVERIFIED"
     );
 
-    let doctor = run(&["doctor", "--app", "server"]);
+    let doctor = run(&["doctor", "--app", "server"], true);
     let peer = accept_current_fixture_peer(&mut listener).await;
     f.placement
-        .serve_prepared_agent(peer, f.access.clone())
+        .serve_contextual_prepared_agent(peer, f.access.clone())
         .await
         .unwrap();
     let doctor = doctor.await.unwrap();
@@ -7545,6 +7759,23 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     );
     assert_eq!(doctor["desktopReachable"], false);
     assert!(!doctor["messages"].to_string().contains("headless"));
+
+    let external = run(&["--app", "server"], false);
+    let peer = accept_current_fixture_peer(&mut listener).await;
+    f.placement
+        .serve_contextual_prepared_agent(peer, f.access.clone())
+        .await
+        .unwrap();
+    let external = external.await.unwrap();
+    let external = responses(std::str::from_utf8(&external.stdout).unwrap());
+    assert_eq!(
+        external[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        external[2]["result"]["structuredContent"]["page"]["body"],
+        "Bridge fixture\n"
+    );
 
     fs::write(reply, "done").unwrap();
     f.placement.agents().shutdown().await;

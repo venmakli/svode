@@ -205,11 +205,20 @@ impl ChannelCapability {
 }
 
 /// The placement binds owners for the capabilities it can actually serve.
+enum AgentTarget {
+    Frozen(Option<std::path::PathBuf>),
+    Managed,
+}
+
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) local_registered_metadata: bool,
-    agent_origin_refused: bool,
+    agent_origin_error: Option<RuntimeError>,
     agent_project: Option<crate::identity::ProjectAddress>,
+    // A contextual Agent address can represent an unsaved local project.
+    // This path is selected once by the accepting owner, never decoded
+    // from the request's address.
+    agent_local_target: Option<AgentTarget>,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
@@ -223,8 +232,9 @@ impl ChannelRegistry {
         let mut registry = Self {
             groups: Vec::new(),
             local_registered_metadata: false,
-            agent_origin_refused: false,
+            agent_origin_error: None,
             agent_project: None,
+            agent_local_target: None,
             lifecycle: None,
             git_runtime: None,
             streams: None,
@@ -239,8 +249,15 @@ impl ChannelRegistry {
     /// The actual native accepting owner has no positively matched
     /// producer. Do not resolve a project or advertise a tool capability.
     pub fn refused_agent_origin() -> Self {
+        Self::refused_agent_context(RuntimeError::operation(
+            "AGENT_CALLER_ORIGIN_UNVERIFIED",
+            serde_json::json!({"message": "The origin of this automatic Agent call could not be verified."}),
+        ))
+    }
+
+    pub fn refused_agent_context(error: RuntimeError) -> Self {
         let mut registry = Self::new([]);
-        registry.agent_origin_refused = true;
+        registry.agent_origin_error = Some(error);
         registry
     }
 
@@ -251,15 +268,59 @@ impl ChannelRegistry {
         self
     }
 
-    fn require_agent_origin(&self) -> Result<(), RuntimeError> {
-        if self.agent_origin_refused {
-            Err(RuntimeError::operation(
-                "AGENT_CALLER_ORIGIN_UNVERIFIED",
-                serde_json::json!({"message": "The origin of this automatic Agent call could not be verified."}),
-            ))
-        } else {
-            Ok(())
+    /// Bind an exact connection-scoped opaque address to its frozen local
+    /// target. It is not a project registration or a physical claim.
+    pub fn with_agent_local_target(
+        mut self,
+        machine_id: uuid::Uuid,
+        root: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.agent_project = Some(crate::identity::ProjectAddress {
+            machine_id,
+            project_id: uuid::Uuid::new_v4().to_string(),
+        });
+        self.agent_local_target = Some(AgentTarget::Frozen(root));
+        self
+    }
+
+    pub fn with_managed_agent_target(mut self, machine_id: uuid::Uuid) -> Self {
+        self.agent_project = Some(crate::identity::ProjectAddress {
+            machine_id,
+            project_id: uuid::Uuid::new_v4().to_string(),
+        });
+        self.agent_local_target = Some(AgentTarget::Managed);
+        self
+    }
+
+    pub(crate) fn resolve_agent_local_target(
+        &self,
+        caller: &Connection,
+        scope: Scope,
+        address: &RequestAddress,
+    ) -> Option<Result<ResolvedAddress, RuntimeError>> {
+        let target = self.agent_local_target.as_ref()?;
+        if caller.projection() != Projection::Agent {
+            return None;
         }
+        Some(match (scope, address) {
+            (Scope::Host, RequestAddress::Host) => Ok(ResolvedAddress::Host),
+            (Scope::Project, RequestAddress::Project { project })
+                if self.agent_project.as_ref() == Some(project) =>
+            {
+                match target {
+                    AgentTarget::Managed => Ok(ResolvedAddress::ManagedAgentProject),
+                    AgentTarget::Frozen(root) => root.clone().map(ResolvedAddress::Project).ok_or_else(|| {
+                        RuntimeError::operation("PROJECT_REQUIRED",
+                            serde_json::json!({"message":"No local project was selected for this Agent connection."}))
+                    }),
+                }
+            }
+            _ => Err(RuntimeError::AddressDenied),
+        })
+    }
+
+    fn require_agent_origin(&self) -> Result<(), RuntimeError> {
+        self.agent_origin_error.clone().map_or(Ok(()), Err)
     }
 
     pub(crate) fn agent_catalogue(

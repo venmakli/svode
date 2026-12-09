@@ -242,7 +242,7 @@ fn reconcile_makes_a_managed_codex_entry_forward_the_routine_caller_token() {
 }
 
 #[test]
-fn prepared_server_reconciles_the_same_managed_entry_without_origin_token() {
+fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
     let home = Home::with_desktop();
     connect(&home.machine(), codex_client()).unwrap();
     let content = format!(
@@ -255,12 +255,18 @@ fn prepared_server_reconciles_the_same_managed_entry_without_origin_token() {
     let config = home.read(".codex/config.toml");
     assert!(config.starts_with("# user settings\nmodel = \"test\""));
     assert!(!config.contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
+    assert!(config.contains("SVODE_MCP_MANAGED_AGENT_TOKEN"));
     assert!(config.contains(crate::MARKER));
     assert!(client(&status(&machine, &[], None), codex_client()).complete);
     assert_eq!(reconcile(&machine), (false, Vec::new()));
     assert!(
         !crate::manual_config_text(&machine, codex_client())
             .contains("SVODE_MCP_ROUTINE_CALLER_TOKEN")
+    );
+
+    assert!(
+        crate::manual_config_text(&machine, codex_client())
+            .contains("SVODE_MCP_MANAGED_AGENT_TOKEN")
     );
 
     // An unmarked custom entry is not a migration candidate.

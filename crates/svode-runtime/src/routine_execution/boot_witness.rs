@@ -784,6 +784,11 @@ impl RoutinePromptProducer {
         self.turn.turn_id()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_managed_token(&self, runtime: &AgentRuntime, token: &str) -> bool {
+        runtime.is_current_managed_token(&self.turn, token)
+    }
+
     pub(crate) fn matches_generation(&self, generation: &RoutineProducerGeneration) -> bool {
         self.generation.matches(generation)
     }

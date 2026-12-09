@@ -81,7 +81,7 @@ pub async fn serve_channel(
 /// Build the channel's capability owners after authenticating its handshake.
 /// Watch calls and invalidation interests share the same subscriber lifetime.
 pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
-    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    io: impl AsyncRead + AsyncWrite + Unpin,
     runtime: &Arc<RuntimeHost>,
     connection: &Connection,
     build_registry: impl FnOnce(Option<Arc<SignalSubscriber>>, Option<CallerIdentity>) -> R,
@@ -89,14 +89,70 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
     resources: ChannelResources<'_>,
 ) -> Result<(), ChannelError> {
-    let (hello, owner_device) = match read_control(&mut io).await {
+    serve_channel_inner(
+        io,
+        runtime,
+        connection,
+        move |signals, caller, _| std::future::ready(build_registry(signals, caller)),
+        build,
+        may_serve,
+        resources,
+        false,
+    )
+    .await
+}
+
+/// Only a private, OS-authenticated Agent listener selects this path. A
+/// caller's context selects no projection or identity.
+pub(crate) async fn serve_agent_channel<F: std::future::Future<Output = ChannelRegistry>>(
+    io: impl AsyncRead + AsyncWrite + Unpin,
+    runtime: &Arc<RuntimeHost>,
+    connection: &Connection,
+    build: &str,
+    build_registry: impl FnOnce(super::AgentHelloContext) -> F,
+) -> Result<(), ChannelError> {
+    serve_channel_inner(
+        io,
+        runtime,
+        connection,
+        move |_, _, context| build_registry(context.expect("validated Agent hello")),
+        build,
+        |_, _, _| false,
+        ChannelResources::default(),
+        true,
+    )
+    .await
+}
+
+async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<Output = R>>(
+    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    runtime: &Arc<RuntimeHost>,
+    connection: &Connection,
+    build_registry: impl FnOnce(
+        Option<Arc<SignalSubscriber>>,
+        Option<CallerIdentity>,
+        Option<super::AgentHelloContext>,
+    ) -> F,
+    build: &str,
+    may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
+    resources: ChannelResources<'_>,
+    agent_context: bool,
+) -> Result<(), ChannelError> {
+    let (hello, owner_device, context) = match read_control(&mut io).await {
         Ok(None) => return Ok(()),
-        Ok(Some(ClientMessage::Hello(hello))) => (hello, None),
+        Ok(Some(ClientMessage::Hello(hello))) if !agent_context => (hello, None, None),
+        Ok(Some(ClientMessage::AgentHello { hello, context }))
+            if agent_context
+                && connection.projection() == crate::Projection::Agent
+                && hello.client_class == super::ClientClass::AgentBridge =>
+        {
+            (hello, None, Some(context))
+        }
         Ok(Some(ClientMessage::OwnerHello {
             hello,
             device,
             expected_machine_id,
-        })) => (hello, Some((device, expected_machine_id))),
+        })) if !agent_context => (hello, Some((device, expected_machine_id)), None),
         Ok(Some(_)) => return reject(&mut io, Rejection::HandshakeRequired).await,
         Err(ChannelError::InvalidMessage) => {
             return reject(&mut io, Rejection::InvalidMessage).await;
@@ -179,7 +235,9 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     let registry = build_registry(
         interests.as_ref().map(Interests::subscriber),
         registered_connection.as_ref().map(Connection::identity),
-    );
+        context,
+    )
+    .await;
     let registry = registry.borrow();
     let hello = ServerHello {
         generation: GENERATION,
@@ -397,16 +455,23 @@ impl Server<'_> {
                     && self.registry.local_registered_metadata
                     && scope == crate::Scope::Project
                     && crate::project_open::registered_metadata_operation(&operation);
-                let resolved = address
-                    .resolve(
-                        scope,
-                        self.runtime,
-                        self.caller,
-                        |caller, address, entry| {
-                            registered_metadata || (self.may_serve)(caller, address, entry)
-                        },
-                    )
-                    .await?;
+                let resolved = if let Some(result) =
+                    self.registry
+                        .resolve_agent_local_target(self.caller, scope, &address)
+                {
+                    result?
+                } else {
+                    address
+                        .resolve(
+                            scope,
+                            self.runtime,
+                            self.caller,
+                            |caller, address, entry| {
+                                registered_metadata || (self.may_serve)(caller, address, entry)
+                            },
+                        )
+                        .await?
+                };
                 // The Interface's automatic project/version context and Work
                 // admission are not Agent provenance. The prepared Agent
                 // group classifies calls only; its later actual ToolHost must
@@ -414,6 +479,9 @@ impl Server<'_> {
                 let project = if interface {
                     match &resolved {
                         ResolvedAddress::Host => None,
+                        ResolvedAddress::ManagedAgentProject => {
+                            return Err(RuntimeError::AddressDenied);
+                        }
                         ResolvedAddress::Project(project)
                         | ResolvedAddress::Space { project, .. } => Some(project.clone()),
                     }

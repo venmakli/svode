@@ -15,6 +15,7 @@ use svode_core::index::{
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineInvalidationPayload, RoutineLiveEvidence,
 };
+use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths, resolve_context};
 use svode_runtime::project_runtime::ManagedAgentOrigin;
 use svode_runtime::project_sessions::{
     AdmittedLocalMcpRequest, AdmittedShortSource, ProtectedSessionError,
@@ -80,7 +81,8 @@ enum ToolAuthority<'a> {
     Data(&'a AdmittedLocalMcpRequest),
     Provisioning {
         access: &'a ProjectAccess,
-        origin: &'a ManagedAgentOrigin,
+        target: Option<&'a ActiveProjectContext>,
+        origin: Option<&'a ManagedAgentOrigin>,
         work: &'a VersionWork,
     },
 }
@@ -250,7 +252,8 @@ impl ProjectPlacement {
     async fn call_prepared_provisioning_tool(
         &self,
         access: &ProjectAccess,
-        origin: &ManagedAgentOrigin,
+        target: Option<&ActiveProjectContext>,
+        origin: Option<&ManagedAgentOrigin>,
         work: &VersionWork,
         name: &str,
         args: Value,
@@ -259,6 +262,7 @@ impl ProjectPlacement {
             placement: self,
             authority: ToolAuthority::Provisioning {
                 access,
+                target,
                 origin,
                 work,
             },
@@ -282,23 +286,25 @@ impl ProjectPlacement {
         // Host tools have no target argument. The explicit Space creator
         // retains the original verified Project (including its Space ID in
         // the request context), not any directory selected by the params.
-        let target = (name == "create_space").then(|| RequestTarget {
-            project_path: origin.target().project_path.clone(),
-            default_space_id: origin.target().active_space_id.clone(),
-            default_space_path: origin.target().active_space_path.clone(),
-            routine_caller: origin.routine(),
-        });
+        let project = target.map(|target| PathBuf::from(&target.project_path));
+        let target = target
+            .filter(|_| name == "create_space")
+            .map(|target| RequestTarget {
+                project_path: target.project_path.clone(),
+                default_space_id: target.active_space_id.clone(),
+                default_space_path: target.active_space_path.clone(),
+                routine_caller: origin.and_then(ManagedAgentOrigin::routine),
+            });
         let call = Box::pin(svode_tools::dispatch::call_tool(
             &host,
             target.as_ref(),
             name,
             args,
         ));
-        scope_project(
-            PathBuf::from(&origin.target().project_path),
-            work.scope(call),
-        )
-        .await
+        match project {
+            Some(project) => scope_project(project, work.scope(call)).await,
+            None => work.scope(call).await,
+        }
     }
 }
 
@@ -344,7 +350,11 @@ impl ServerToolHost<'_> {
                 .recheck_admitted_managed_invocation(&self.placement.0.lifecycle, request)
                 .await
                 .map_err(source_error),
-            ToolAuthority::Provisioning { origin, work, .. } => {
+            ToolAuthority::Provisioning {
+                origin: Some(origin),
+                work,
+                ..
+            } => {
                 let current = origin
                     .current_work(self.placement.projects(), &self.placement.0.lifecycle)
                     .await
@@ -359,6 +369,22 @@ impl ServerToolHost<'_> {
                         "AGENT_CALLER_ORIGIN_UNVERIFIED",
                         "The original Agent work is no longer current",
                     ));
+                }
+                Ok(())
+            }
+            ToolAuthority::Provisioning {
+                origin: None,
+                target,
+                ..
+            } => {
+                if let Some(target) = target {
+                    self.placement
+                        .projects()
+                        .prepare_local_mcp_claim(target)
+                        .await
+                        .map_err(|error| {
+                            ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
+                        })?;
                 }
                 Ok(())
             }
@@ -660,13 +686,17 @@ impl ToolHost for ServerToolHost<'_> {
         request: svode_core::project::space::SpaceCreate,
     ) -> Result<svode_core::project::space::SpaceCreated, ToolError> {
         self.recheck().await?;
-        let ToolAuthority::Provisioning { origin, .. } = self.authority else {
+        let ToolAuthority::Provisioning {
+            target: Some(target),
+            ..
+        } = self.authority
+        else {
             return Err(ToolError::new(
                 "MODE_UNAVAILABLE",
                 "The Space provisioning request was not admitted",
             ));
         };
-        if request.project != Path::new(&origin.target().project_path) {
+        if request.project != Path::new(&target.project_path) {
             return Err(ToolError::new(
                 "PROJECT_UNAVAILABLE",
                 "The request addresses another project",
@@ -687,10 +717,10 @@ impl ToolHost for ServerToolHost<'_> {
         _target: Option<&RequestTarget>,
         _created: &svode_core::project::root::ProjectCreated,
     ) -> NextRequests {
-        let ToolAuthority::Provisioning { origin, .. } = self.authority else {
+        let ToolAuthority::Provisioning { target, .. } = self.authority else {
             return NextRequests::PerCommand;
         };
-        NextRequests::KeptProject(Some(PathBuf::from(&origin.target().project_path)))
+        NextRequests::KeptProject(target.map(|target| PathBuf::from(&target.project_path)))
     }
 
     fn content_relocating(&self, space: &Path) {
@@ -867,8 +897,8 @@ impl ProjectPlacement {
         accepted: svode_runtime::local::AcceptedAgent,
         access: ProjectAccess,
     ) -> Result<(), svode_runtime::channel::ChannelError> {
-        use svode_runtime::channel::{RequestAddress, ResolvedAddress};
-        use svode_runtime::{ChannelCapability, ChannelRegistry};
+        use svode_runtime::ChannelRegistry;
+        use svode_runtime::channel::RequestAddress;
         // Freeze on the exact serving lifetime, not a late candidate cut
         // from an older/pool-shared/native process.
         let placement = self.clone();
@@ -887,135 +917,14 @@ impl ProjectPlacement {
                 let address = bound.as_ref().map(|origin| origin.project().clone());
                 let registry = match bound {
                     Some(origin) => {
-                        let owner = placement.clone();
                         let project = origin.project().clone();
-                        let served = placement.serves(Path::new(&origin.target().project_path));
-                        let group = ChannelCapability::bind_prepared_agent_tools(
-                            move |name| serves_prepared_tool(name, served),
-                            move |name, params, address| {
-                                let owner = owner.clone();
-                                let origin = origin.clone();
-                                let access = access.clone();
-                                async move {
-                                    let target = Path::new(&origin.target().project_path);
-                                    if !match address {
-                                        ResolvedAddress::Host => {
-                                            !svode_tools::dispatch::requires_project(&name)
-                                        }
-                                        ResolvedAddress::Project(root) => {
-                                            svode_tools::dispatch::requires_project(&name)
-                                                && root == target
-                                        }
-                                        ResolvedAddress::Space { .. } => false,
-                                    } {
-                                        return Err(svode_runtime::RuntimeError::AddressDenied);
-                                    }
-                                    // Claim/short request have no effect before the exact
-                                    // native producer and version context are rechecked.
-                                    let work = origin
-                                        .current_work(owner.projects(), &owner.0.lifecycle)
-                                        .await?;
-                                    if provisioning_or_guidance(&name) {
-                                        // Exact creation Work retains the original accepted
-                                        // producer, without a short session blocking topology.
-                                        // Targetless read-only guidance needs no new Work.
-                                        let operation = match name.as_str() {
-                                            "create_project" => Some(RequestAddress::Host),
-                                            "create_space" => Some(RequestAddress::Project {
-                                                project: origin.project().clone(),
-                                            }),
-                                            _ => None,
-                                        };
-                                        let admitted = operation
-                                            .map(|address| {
-                                                owner.0.lifecycle.admit(
-                                                    svode_runtime::lifecycle::Work::Operation {
-                                                        operation: name.clone(),
-                                                        address,
-                                                    },
-                                                )
-                                            })
-                                            .transpose()?;
-                                        let task = tokio::spawn(async move {
-                                            let _admitted = admitted;
-                                            owner
-                                                .call_prepared_provisioning_tool(
-                                                    &access,
-                                                    &origin,
-                                                    &work,
-                                                    &name,
-                                                    Value::Object(params),
-                                                )
-                                                .await
-                                        });
-                                        let result = task.await.map_err(|_| {
-                                            svode_runtime::RuntimeError::OperationOutcomeUnknown
-                                        })?;
-                                        return serde_json::to_value(result).map_err(|_| {
-                                            svode_runtime::RuntimeError::OperationOutcomeUnknown
-                                        });
-                                    }
-                                    let claim = owner
-                                        .projects()
-                                        .prepare_local_mcp_claim(origin.target())
-                                        .await
-                                        .map_err(|error| {
-                                            svode_runtime::RuntimeError::Operation {
-                                                code: "RUNTIME_UNAVAILABLE".into(),
-                                                evidence: json!({"message":error.to_string()}),
-                                            }
-                                        })?;
-                                    let prepared =
-                                        owner.prepare_local_mcp_request(claim).await.map_err(
-                                            |error| svode_runtime::RuntimeError::Operation {
-                                                code: "RUNTIME_UNAVAILABLE".into(),
-                                                evidence: json!({"message":error.to_string()}),
-                                            },
-                                        )?;
-                                    origin
-                                        .current_work(owner.projects(), &owner.0.lifecycle)
-                                        .await?;
-                                    let mut request =
-                                        owner.admit_local_mcp_request(prepared).await.map_err(
-                                            |error| svode_runtime::RuntimeError::Operation {
-                                                code: "RUNTIME_UNAVAILABLE".into(),
-                                                evidence: json!({"message":error.to_string()}),
-                                            },
-                                        )?;
-                                    let routine = origin.routine();
-                                    let work = owner
-                                        .projects()
-                                        .bind_admitted_managed_agent(
-                                            &owner.0.lifecycle,
-                                            &mut request,
-                                            origin,
-                                        )
-                                        .await?;
-                                    // An admitted mutation owns the short request
-                                    // until its actual source outcome. Dropping the
-                                    // reply waiter does not abandon an in-flight
-                                    // write. Its original native guard is weak.
-                                    let task = tokio::spawn(async move {
-                                        owner
-                                            .call_admitted_local_tool(
-                                                &request,
-                                                routine,
-                                                Some(&work),
-                                                &name,
-                                                Value::Object(params),
-                                            )
-                                            .await
-                                    });
-                                    let result = task.await.map_err(|_| {
-                                        svode_runtime::RuntimeError::OperationOutcomeUnknown
-                                    })?;
-                                    serde_json::to_value(result).map_err(|_| {
-                                        svode_runtime::RuntimeError::OperationOutcomeUnknown
-                                    })
-                                }
-                            },
-                        );
-                        ChannelRegistry::new(group).with_agent_project(project)
+                        let target = origin.target().clone();
+                        placement.agent_tool_registry(
+                            AgentCallAuthority::Native(std::sync::Arc::new(origin)),
+                            Some(target),
+                            access,
+                            Some(project),
+                        )
                     }
                     None => ChannelRegistry::refused_agent_origin(),
                 };
@@ -1033,5 +942,285 @@ impl ProjectPlacement {
                 (registry, may_serve)
             })
             .await
+    }
+}
+
+#[derive(Clone)]
+enum AgentCallAuthority {
+    Native(std::sync::Arc<ManagedAgentOrigin>),
+    Token(std::sync::Arc<str>),
+    External,
+}
+
+impl ProjectPlacement {
+    /// New contextual Agent route, prepared without changing the default
+    /// serving path. An invalid nonempty token is never treated as external.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared native Agent route; cutover pending")
+    )]
+    pub(super) async fn serve_contextual_prepared_agent(
+        &self,
+        accepted: svode_runtime::local::AcceptedAgent,
+        access: ProjectAccess,
+    ) -> Result<(), svode_runtime::channel::ChannelError> {
+        use svode_runtime::ChannelRegistry;
+        let proved_owner = self
+            .projects()
+            .accepts_contextual_agent(&accepted, &self.0.lifecycle);
+        let placement = self.clone();
+        accepted
+            .serve_contextual(env!("CARGO_PKG_VERSION"), move |context| async move {
+                if !proved_owner {
+                    return ChannelRegistry::refused_agent_origin();
+                }
+                if let Some(token) = context.managed_token.filter(|token| !token.is_empty()) {
+                    let token: std::sync::Arc<str> = token.into();
+                    if !placement.agents().runtime().is_live_managed_token(&token)
+                        && !placement.projects().has_current_managed_pty_token(
+                            &placement.0.lifecycle,
+                            placement.terminals(),
+                            &token,
+                        )
+                    {
+                        return ChannelRegistry::refused_agent_origin();
+                    }
+                    return placement.agent_tool_registry(
+                        AgentCallAuthority::Token(token),
+                        None,
+                        access,
+                        None,
+                    );
+                }
+                let active = placement
+                    .projects()
+                    .current_local_mcp_active_context()
+                    .await;
+                let config = placement.identity().config_dir().to_owned();
+                let target = tokio::task::spawn_blocking(move || {
+                    resolve_context(
+                        Some(&config),
+                        CallerPaths::from_text(
+                            context.project_path.as_deref(),
+                            context.caller_cwd.as_deref(),
+                        ),
+                        || active,
+                    )
+                })
+                .await;
+                match target {
+                    Ok(Ok(target)) => placement.agent_tool_registry(
+                        AgentCallAuthority::External,
+                        target,
+                        access,
+                        None,
+                    ),
+                    Ok(Err(error)) => {
+                        let error = ToolError::from(error);
+                        ChannelRegistry::refused_agent_context(
+                            svode_runtime::RuntimeError::Operation {
+                                code: error.code,
+                                evidence: json!({"message":error.message}),
+                            },
+                        )
+                    }
+                    Err(_) => ChannelRegistry::refused_agent_context(
+                        svode_runtime::RuntimeError::RuntimeUnavailable,
+                    ),
+                }
+            })
+            .await
+    }
+
+    fn agent_tool_registry(
+        &self,
+        authority: AgentCallAuthority,
+        target: Option<ActiveProjectContext>,
+        access: ProjectAccess,
+        legacy_address: Option<svode_runtime::identity::ProjectAddress>,
+    ) -> svode_runtime::ChannelRegistry {
+        use svode_runtime::channel::ResolvedAddress;
+        use svode_runtime::{ChannelCapability, ChannelRegistry, RuntimeError};
+        let managed = matches!(&authority, AgentCallAuthority::Token(_));
+        let root = target
+            .as_ref()
+            .map(|target| PathBuf::from(&target.project_path));
+        let owner = self.clone();
+        let served = root.as_ref().is_some_and(|root| self.serves(root));
+        let group = ChannelCapability::bind_prepared_agent_tools(
+            move |name| serves_prepared_tool(name, served),
+            move |name, params, address| {
+                let owner = owner.clone();
+                let authority = authority.clone();
+                let target = target.clone();
+                let access = access.clone();
+                async move {
+                    let addressed = match address {
+                        ResolvedAddress::Host => !svode_tools::dispatch::requires_project(&name),
+                        ResolvedAddress::Project(root) => {
+                            svode_tools::dispatch::requires_project(&name)
+                                && target
+                                    .as_ref()
+                                    .is_some_and(|target| root == Path::new(&target.project_path))
+                        }
+                        ResolvedAddress::ManagedAgentProject => {
+                            matches!(&authority, AgentCallAuthority::Token(_))
+                                && svode_tools::dispatch::requires_project(&name)
+                        }
+                        ResolvedAddress::Space { .. } => false,
+                    };
+                    if !addressed {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    let origin = match authority {
+                        AgentCallAuthority::Native(origin) => Some((*origin).clone()),
+                        AgentCallAuthority::Token(token) => Some(
+                            owner
+                                .projects()
+                                .bind_managed_token_origin(
+                                    token,
+                                    &owner.0.lifecycle,
+                                    owner.agents().runtime(),
+                                    owner.terminals(),
+                                )
+                                .await?,
+                        ),
+                        AgentCallAuthority::External => None,
+                    };
+                    if let Some(origin) = origin.as_ref()
+                        && target.as_ref().is_some_and(|target| !{
+                            target.project_path == origin.target().project_path
+                                && target.active_space_id == origin.target().active_space_id
+                                && target.active_space_path == origin.target().active_space_path
+                        })
+                    {
+                        return Err(RuntimeError::Operation {
+                            code: "AGENT_CALLER_ORIGIN_UNVERIFIED".into(),
+                            evidence: json!({"message":"The original Agent source is no longer current."}),
+                        });
+                    }
+                    let target = origin
+                        .as_ref()
+                        .map(|origin| origin.target().clone())
+                        .or(target);
+                    let work = match &origin {
+                        Some(origin) => {
+                            origin
+                                .current_work(owner.projects(), &owner.0.lifecycle)
+                                .await?
+                        }
+                        None => owner.git_runtime().version_work(
+                            svode_core::git::version_context::AuthorSource::GitConfig,
+                        ),
+                    };
+                    if provisioning_or_guidance(&name) {
+                        // The existing topology owner uses the same work
+                        // fence and does not hold a blocking short session.
+                        let address = if name == "create_project" {
+                            Some(svode_runtime::channel::RequestAddress::Host)
+                        } else if name == "create_space" {
+                            origin
+                                .as_ref()
+                                .map(|origin| svode_runtime::channel::RequestAddress::Project {
+                                    project: origin.project().clone(),
+                                })
+                                .or(Some(svode_runtime::channel::RequestAddress::Host))
+                        } else {
+                            None
+                        };
+                        let admitted = address
+                            .map(|address| {
+                                owner
+                                    .0
+                                    .lifecycle
+                                    .admit(svode_runtime::lifecycle::Work::Operation {
+                                        operation: name.clone(),
+                                        address,
+                                    })
+                            })
+                            .transpose()?;
+                        let task = tokio::spawn(async move {
+                            let _admitted = admitted;
+                            owner
+                                .call_prepared_provisioning_tool(
+                                    &access,
+                                    target.as_ref(),
+                                    origin.as_ref(),
+                                    &work,
+                                    &name,
+                                    Value::Object(params),
+                                )
+                                .await
+                        });
+                        let result = task
+                            .await
+                            .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                        return serde_json::to_value(result)
+                            .map_err(|_| RuntimeError::OperationOutcomeUnknown);
+                    }
+                    let target = target.as_ref().ok_or(RuntimeError::AddressDenied)?;
+                    let unavailable = |error: &dyn std::fmt::Display| RuntimeError::Operation {
+                        code: "RUNTIME_UNAVAILABLE".into(),
+                        evidence: json!({"message":error.to_string()}),
+                    };
+                    let claim = owner
+                        .projects()
+                        .prepare_local_mcp_claim(target)
+                        .await
+                        .map_err(|error| unavailable(&error))?;
+                    let prepared = owner
+                        .prepare_local_mcp_request(claim)
+                        .await
+                        .map_err(|error| unavailable(&error))?;
+                    if let Some(ref origin) = origin {
+                        origin
+                            .current_work(owner.projects(), &owner.0.lifecycle)
+                            .await?;
+                    }
+                    let mut request = owner
+                        .admit_local_mcp_request(prepared)
+                        .await
+                        .map_err(|error| unavailable(&error))?;
+                    let routine = origin.as_ref().and_then(ManagedAgentOrigin::routine);
+                    let work = match origin {
+                        Some(origin) => {
+                            owner
+                                .projects()
+                                .bind_admitted_managed_agent(
+                                    &owner.0.lifecycle,
+                                    &mut request,
+                                    origin,
+                                )
+                                .await?
+                        }
+                        None => work,
+                    };
+                    // The same admitted request stays with its actual
+                    // source outcome even when the client disconnects.
+                    let task = tokio::spawn(async move {
+                        owner
+                            .call_admitted_local_tool(
+                                &request,
+                                routine,
+                                Some(&work),
+                                &name,
+                                Value::Object(params),
+                            )
+                            .await
+                    });
+                    let result = task
+                        .await
+                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                    serde_json::to_value(result).map_err(|_| RuntimeError::OperationOutcomeUnknown)
+                }
+            },
+        );
+        match legacy_address {
+            Some(project) => ChannelRegistry::new(group).with_agent_project(project),
+            None if managed => ChannelRegistry::new(group)
+                .with_managed_agent_target(self.identity().identity().machine.id),
+            None => ChannelRegistry::new(group)
+                .with_agent_local_target(self.identity().identity().machine.id, root),
+        }
     }
 }

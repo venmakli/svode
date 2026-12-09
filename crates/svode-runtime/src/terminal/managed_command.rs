@@ -13,6 +13,8 @@ mod native;
 #[path = "managed_command_host.rs"]
 mod host_work;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use host_work::CurrentManagedPty;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use host_work::{AcceptedTerminalPublication, PreparedTerminalHost};
 
 /// Facts of the generated command and the terminal that admitted it. The

@@ -119,7 +119,7 @@ operations! {
           -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
           @channel ["projectPath" => project_path];
         Prompt => agent_runtime_prompt(session: SessionKey, prompt: Vec<PromptPart>, mark: Option<TurnMark>, project_path: Option<String>)
-          -> String, AppError; Project, Create; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
+          -> String, RuntimeError; Project, Create; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
           @channel ["projectPath" => project_path];
         SetSetting => agent_runtime_set_setting(session: SessionKey, value: SettingValue, project_path: Option<String>)
           -> (), AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
@@ -144,7 +144,7 @@ operations! {
           @channel [];
         StartSession => agent_runtime_start_session(agent: String, cwd: PathBuf, settings: Vec<SettingValue>,
           prompt: Vec<PromptPart>, hold: Option<u64>, mark: Option<TurnMark>, project_path: Option<String>)
-          -> StartedSession, AppError; Space, Create; |p| Address::AgentWorkdir(&p.cwd);
+          -> StartedSession, RuntimeError; Space, Create; |p| Address::AgentWorkdir(&p.cwd);
           @channel ["cwd" => space_path, "projectPath" => project_path];
         OpenSession => agent_runtime_open_session(project_path: String, session_id: String,
           intent: OpenIntent, settings: Vec<SettingValue>)

@@ -22,9 +22,9 @@ use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
-    AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink, GENERATION, Link,
-    OperationKey, OperationOutcome, PositionedStream, READ_OWNER_PROFILE, Rejection,
-    RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
+    AgentHelloContext, AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink,
+    GENERATION, Link, OperationKey, OperationOutcome, PositionedStream, READ_OWNER_PROFILE,
+    Rejection, RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
     UPDATE_OWNER_PROFILE, control_frame, decode, fits_control, read_control, run_link,
     write_control,
 };
@@ -55,11 +55,33 @@ pub struct ChannelClient {
 
 impl ChannelClient {
     pub async fn connect(
-        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         hello: ClientHello,
     ) -> Result<Self, ChannelError> {
         let generations = hello.generations;
-        write_control(&mut io, &ClientMessage::Hello(hello)).await?;
+        Self::connect_hello(io, ClientMessage::Hello(hello), generations).await
+    }
+
+    pub(crate) async fn connect_agent(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        hello: ClientHello,
+        context: AgentHelloContext,
+    ) -> Result<Self, ChannelError> {
+        let generations = hello.generations;
+        Self::connect_hello(
+            io,
+            ClientMessage::AgentHello { hello, context },
+            generations,
+        )
+        .await
+    }
+
+    async fn connect_hello(
+        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        message: ClientMessage,
+        generations: super::Generations,
+    ) -> Result<Self, ChannelError> {
+        write_control(&mut io, &message).await?;
         let hello = match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
             ServerMessage::Welcome(hello)
                 if hello.generation == GENERATION && generations.includes(hello.generation) =>

@@ -21,6 +21,7 @@ pub trait McpHost: Sync {
 
 #[derive(Default)]
 pub struct McpConfigState {
+    server_agent_config: bool,
     operation_lock: Mutex<()>,
     /// Version of the active runtime that this start of the app replaced
     /// with its own.
@@ -30,6 +31,22 @@ pub struct McpConfigState {
 impl McpConfigState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn for_server_agent_config(server_agent_config: bool) -> Self {
+        Self {
+            server_agent_config,
+            ..Self::default()
+        }
+    }
+
+    async fn machine(&self, project: Option<&Path>) -> Result<Machine, AppError> {
+        let machine = machine(project).await?;
+        Ok(if self.server_agent_config {
+            machine.with_server_agent_config()
+        } else {
+            machine
+        })
     }
 }
 
@@ -42,7 +59,10 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
+        let machine = self
+            .mcp_config()
+            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
+            .await?;
         let (changed, errors) = reconcile(&machine).await;
         if changed {
             self.emit_mcp_changed();
@@ -83,7 +103,10 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
+        let machine = self
+            .mcp_config()
+            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
+            .await?;
         let changed = svode_connect::remove_shared_skill(&machine).map_err(app_error)?;
         if changed {
             self.emit_mcp_changed();
@@ -92,7 +115,10 @@ impl<T: McpHost + Sync> McpOperations for T {
     }
 
     async fn mcp_run_doctor(&self, project_path: Option<String>) -> Result<DoctorReport, AppError> {
-        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
+        let machine = self
+            .mcp_config()
+            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
+            .await?;
         let bridge = self.mcp_desktop_bridge_probe().await;
         Ok(svode_connect::doctor(&machine, bridge.as_ref()))
     }
@@ -107,7 +133,9 @@ async fn change_client(
 ) -> Result<ConnectionsStatus, AppError> {
     let client = Client::parse(client).map_err(app_error)?;
     let _guard = state.operation_lock.lock().await;
-    let machine = machine(host.mcp_project(project_path.as_deref())?.as_deref()).await?;
+    let machine = state
+        .machine(host.mcp_project(project_path.as_deref())?.as_deref())
+        .await?;
     // A step may run the agent's own command, which can take seconds.
     let changed = blocking(&machine, move |machine| step(machine, client)).await?;
     if changed {
@@ -181,7 +209,7 @@ pub async fn reconcile_clients(
         .runtime_updated_from
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated_from;
-    let machine = match machine(project).await {
+    let machine = match state.machine(project).await {
         Ok(machine) => machine,
         Err(error) => {
             tracing::warn!("agent client connections were not reconciled: {error}");

@@ -107,6 +107,7 @@ pub struct ProjectLease {
 
 /// Weak generation of the existing physical claim; never extends its
 /// lock or instance lifetime, even during comparison.
+#[derive(Clone)]
 pub(crate) struct ProjectLeaseWitness(Weak<Claim>);
 
 impl ProjectLease {

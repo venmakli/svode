@@ -26,6 +26,7 @@ const PREVIOUS_MARKER: &str = "svode-desktop-bridge-v1";
 /// and the variables its entry names in `env_vars`, so the Codex entry
 /// names it for the Routine origin of `svode-mcp`.
 const ROUTINE_CALLER_TOKEN_ENV: &str = "SVODE_MCP_ROUTINE_CALLER_TOKEN";
+const MANAGED_AGENT_TOKEN_ENV: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Launch {
@@ -77,13 +78,18 @@ pub(crate) fn is_canonical(entry: &Entry, launcher: &Path) -> bool {
     canonical(entry, launcher, &[])
 }
 
-/// The canonical Codex entry also forwards the Routine caller token.
+/// The canonical Codex entry forwards the originating runtime's token
+/// name, not the secret value (which exists only in the child environment).
 pub(crate) fn is_canonical_codex(entry: &Entry, launcher: &Path, forward_token: bool) -> bool {
-    if forward_token {
-        canonical(entry, launcher, &[ROUTINE_CALLER_TOKEN_ENV])
-    } else {
-        is_canonical(entry, launcher)
-    }
+    canonical(
+        entry,
+        launcher,
+        &[if forward_token {
+            ROUTINE_CALLER_TOKEN_ENV
+        } else {
+            MANAGED_AGENT_TOKEN_ENV
+        }],
+    )
 }
 
 fn canonical(entry: &Entry, launcher: &Path, env_vars: &[&str]) -> bool {
@@ -148,9 +154,12 @@ pub(crate) fn codex_block(launcher: &Path, marked: bool, forward_token: bool) ->
         "[mcp_servers.svode]\ncommand = \"{}\"\n",
         toml_escape(&launcher.to_string_lossy())
     );
-    if forward_token {
-        block.push_str(&format!("env_vars = [\"{ROUTINE_CALLER_TOKEN_ENV}\"]\n"));
-    }
+    let token_env = if forward_token {
+        ROUTINE_CALLER_TOKEN_ENV
+    } else {
+        MANAGED_AGENT_TOKEN_ENV
+    };
+    block.push_str(&format!("env_vars = [\"{token_env}\"]\n"));
     if marked {
         block.push_str(&format!(
             "\n[mcp_servers.svode.env]\n{MARKER_ENV} = \"{MARKER}\"\n"

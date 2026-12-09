@@ -466,12 +466,19 @@ impl ProjectPlacement {
         if let Err(error) = setup.seed_default_agent() {
             tracing::warn!(%error, "could not seed the default agent on the host");
         }
-        let agents = Arc::new(AgentSessionHost::for_installation(
-            data,
-            setup.clone(),
-            executor.clone(),
-        ));
-        let terminals = svode_runtime::terminal::TerminalManager::new(agents.runtime().writers());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let managed = projects.supports_managed_agent_tokens(&lifecycle);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let managed = false;
+        let agents = Arc::new(if managed {
+            AgentSessionHost::for_managed_installation(data, setup.clone(), executor.clone())
+        } else {
+            AgentSessionHost::for_installation(data, setup.clone(), executor.clone())
+        });
+        let terminals = svode_runtime::terminal::TerminalManager::new_with_managed_connections(
+            agents.runtime().writers(),
+            managed,
+        );
         let catalog = AgentSessionCatalog::new().for_host(&identity);
         let projects = Arc::new(projects);
         let signals = Arc::new(SignalSubscriptions::default());
@@ -509,7 +516,7 @@ impl ProjectPlacement {
                 variables: Default::default(),
                 context: svode_runtime::agent_context::state::AgentContextState::new(),
                 sources: Default::default(),
-                mcp: svode_runtime::mcp::host::McpConfigState::new(),
+                mcp: svode_runtime::mcp::host::McpConfigState::for_server_agent_config(managed),
                 agents,
                 terminals,
                 catalog,

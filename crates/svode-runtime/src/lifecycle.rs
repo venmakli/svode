@@ -1875,6 +1875,7 @@ impl Drop for ProjectRetirement {
 
 /// Non-persistable, non-owning observation of one exact accepted agent
 /// work. IDs are unique inside a lifecycle generation, not across hosts.
+#[derive(Clone)]
 pub(crate) struct AgentWorkWitness {
     lifecycle: Weak<Inner>,
     pub(crate) instance_id: Uuid,

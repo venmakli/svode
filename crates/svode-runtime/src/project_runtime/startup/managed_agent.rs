@@ -6,7 +6,9 @@ use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 use crate::local::{AcceptedAgent, AcceptedNativeCandidate};
 use crate::mcp::context::ActiveProjectContext;
 use crate::routine_execution::boot_witness::RoutinePromptProducer;
-use crate::terminal::{AcceptedTerminalPublication, TerminalManager};
+use crate::terminal::{
+    AcceptedTerminalPublication, CurrentManagedPty, PreparedTerminalHost, TerminalManager,
+};
 use svode_agents::AgentRuntime;
 use svode_core::git::{version_context::VersionWork, versions::turns};
 use svode_tools::host::RoutineCaller;
@@ -16,6 +18,7 @@ enum FrozenProducer {
     Ordinary(AcceptedExclusiveTurn),
     Routine(Arc<RoutinePromptProducer>),
     Terminal(AcceptedTerminalPublication),
+    ManagedPty(CurrentManagedPty),
 }
 
 impl FrozenProducer {
@@ -74,6 +77,15 @@ impl FrozenProducer {
                     custody.version_work.clone()?,
                 ))
             }
+            Self::ManagedPty(publication) => Some((
+                publication.project.clone(),
+                publication.space_id.clone(),
+                None,
+                turns::work_for_turn_at(
+                    &format!("terminal:{}", publication.pty_id),
+                    Path::new(&publication.cwd),
+                )?,
+            )),
             Self::Terminal(publication) => {
                 let command = publication.command();
                 let facts = command.facts()?;
@@ -96,13 +108,19 @@ impl FrozenProducer {
 /// request must re-observe them from the original current owner.
 #[derive(Clone)]
 pub struct ManagedAgentOrigin {
-    accepted: Arc<AcceptedAgent>,
+    proof: ManagedProof,
     producer: FrozenProducer,
     project: ProjectAddress,
     target: ActiveProjectContext,
     routine: Option<RoutineCaller>,
     agents: AgentRuntime,
     terminals: TerminalManager,
+}
+
+#[derive(Clone)]
+enum ManagedProof {
+    Native(Arc<AcceptedAgent>),
+    Token(Arc<str>),
 }
 
 fn unverified() -> RuntimeError {
@@ -133,6 +151,84 @@ fn exact_target(
 }
 
 impl ProjectRuntime {
+    pub fn supports_managed_agent_tokens(&self, lifecycle: &Lifecycle) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(|gate| lifecycle.has_startup_gate(gate))
+    }
+
+    pub fn admit_managed_ordinary_turn(
+        &self,
+        lifecycle: &Lifecycle,
+        project: &Path,
+        cwd: &Path,
+        agent: &str,
+        session: Option<&svode_agents::identity::SessionKey>,
+    ) -> Result<crate::agent_sessions::operations_host::ManagedTurnAdmission, RuntimeError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(unverified)?;
+        let held = self
+            .hold_project(project)
+            .ok_or(RuntimeError::AddressDenied)?;
+        if !held.belongs_to(self, project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let registered = registry::find_by_path(gate.host.config_dir(), project)
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        let address = gate.host.local_project_address(registered.id);
+        let work = lifecycle.admit_in_project(
+            Work::AgentTurn {
+                agent: agent.to_owned(),
+                session: session.cloned(),
+                cwd: cwd.to_owned(),
+            },
+            Some(address),
+        )?;
+        let claim = held.lease().clone();
+        gate.host
+            .observe_accepted_agent_work(lifecycle, &gate.owner, &work, &claim)?;
+        Ok(
+            crate::agent_sessions::operations_host::ManagedTurnAdmission {
+                identity: gate.host.clone(),
+                owner: gate.owner.clone(),
+                lifecycle: lifecycle.clone(),
+                work,
+                claim,
+            },
+        )
+    }
+
+    pub fn has_current_managed_pty_token(
+        &self,
+        lifecycle: &Lifecycle,
+        terminals: &TerminalManager,
+        token: &str,
+    ) -> bool {
+        self.startup.as_ref().is_some_and(|gate| {
+            lifecycle.has_startup_gate(gate)
+                && terminals
+                    .current_managed_pty(
+                        token,
+                        PreparedTerminalHost::new(&gate.host, &gate.owner, self, lifecycle),
+                    )
+                    .is_some()
+        })
+    }
+
+    pub fn accepts_contextual_agent(
+        &self,
+        accepted: &AcceptedAgent,
+        lifecycle: &Lifecycle,
+    ) -> bool {
+        self.startup.as_ref().is_some_and(|gate| {
+            lifecycle.has_startup_gate(gate)
+                && accepted.matches_prepared_owner(&gate.host, lifecycle, &gate.owner)
+        })
+    }
+
     /// Bind the same frozen native caller to the actual admitted short
     /// request before any index or ToolHost operation. This extends the
     /// existing request source guard, not a second Work or executor.
@@ -208,7 +304,7 @@ impl ProjectRuntime {
             .ok_or_else(unverified)?;
         let target = exact_target(&gate.host, &project, space.as_deref())?;
         let origin = ManagedAgentOrigin {
-            accepted,
+            proof: ManagedProof::Native(accepted),
             producer,
             project,
             target,
@@ -218,6 +314,104 @@ impl ProjectRuntime {
         };
         origin.current_work(self, lifecycle).await?;
         Ok(origin)
+    }
+
+    /// Each invocation observes the current publication of the exact
+    /// runtime-issued connection token. The connection itself does not
+    /// retain a Work across the idle interval between calls.
+    pub async fn bind_managed_token_origin(
+        &self,
+        token: Arc<str>,
+        lifecycle: &Lifecycle,
+        agents: &AgentRuntime,
+        terminals: &TerminalManager,
+    ) -> Result<ManagedAgentOrigin, RuntimeError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(unverified)?;
+        let producer = self
+            .current_token_producer(lifecycle, agents, terminals, &token)
+            .await?;
+        let (project, space, routine, _) = producer
+            .current_source(lifecycle)
+            .await
+            .ok_or_else(unverified)?;
+        let target = exact_target(&gate.host, &project, space.as_deref())?;
+        let origin = ManagedAgentOrigin {
+            proof: ManagedProof::Token(token),
+            producer,
+            project,
+            target,
+            routine,
+            agents: agents.clone(),
+            terminals: terminals.clone(),
+        };
+        origin.current_work(self, lifecycle).await?;
+        Ok(origin)
+    }
+
+    async fn current_token_producer(
+        &self,
+        lifecycle: &Lifecycle,
+        agents: &AgentRuntime,
+        terminals: &TerminalManager,
+        token: &str,
+    ) -> Result<FrozenProducer, RuntimeError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(unverified)?;
+        let mut matched = Vec::new();
+        for publication in lifecycle.accepted_exclusive_turns() {
+            let canonical = publication.canonical();
+            if !canonical.matches_managed_token(agents, token) {
+                continue;
+            }
+            let root = gate
+                .host
+                .resolve_project(canonical.work().project())
+                .map_err(|_| unverified())?;
+            let root = Path::new(&root.path)
+                .canonicalize()
+                .map_err(|_| unverified())?;
+            let claim = self.hold_project(&root).ok_or_else(unverified)?;
+            if !claim.belongs_to(self, &root)
+                || !lifecycle.matches_exclusive_publication(&publication)
+            {
+                return Err(unverified());
+            }
+            canonical
+                .validate(&gate.host, lifecycle, &gate.owner, claim.lease(), agents)
+                .map_err(|_| unverified())?;
+            matched.push(FrozenProducer::Ordinary(publication));
+        }
+        for publication in lifecycle.accepted_routine_prompts() {
+            if !publication.matches_managed_token(agents, token) {
+                continue;
+            }
+            let (custody, claim) = lifecycle
+                .current_routine_custody(&publication)
+                .ok_or_else(unverified)?;
+            let custody = custody.lock().await;
+            publication
+                .validate(&custody.execution, &gate.host, &gate.owner, &claim, self)
+                .await
+                .map_err(|_| unverified())?;
+            matched.push(FrozenProducer::Routine(Arc::new(publication)));
+        }
+        if let Some(terminal) = terminals.current_managed_pty(
+            token,
+            PreparedTerminalHost::new(&gate.host, &gate.owner, self, lifecycle),
+        ) {
+            matched.push(FrozenProducer::ManagedPty(terminal));
+        }
+        if matched.len() != 1 {
+            return Err(unverified());
+        }
+        Ok(matched.pop().expect("one matched producer"))
     }
 }
 
@@ -258,18 +452,39 @@ impl ManagedAgentOrigin {
             .filter(|gate| lifecycle.has_startup_gate(gate))
             .ok_or_else(unverified)?;
         let classify = async || {
-            let current = runtime
-                .classify_automatic_agent_origin(
-                    &self.accepted,
-                    lifecycle,
-                    &self.agents,
-                    &self.terminals,
-                )
-                .await?;
-            self.producer
-                .matches(current)
-                .then_some(())
-                .ok_or_else(unverified)
+            let matches = match &self.proof {
+                ManagedProof::Native(accepted) => {
+                    let current = runtime
+                        .classify_automatic_agent_origin(
+                            accepted,
+                            lifecycle,
+                            &self.agents,
+                            &self.terminals,
+                        )
+                        .await?;
+                    self.producer.matches(current)
+                }
+                ManagedProof::Token(token) => {
+                    let current = runtime
+                        .current_token_producer(lifecycle, &self.agents, &self.terminals, token)
+                        .await?;
+                    match &current {
+                        FrozenProducer::Ordinary(value) => self
+                            .producer
+                            .matches(AcceptedNativeCandidate::Ordinary(value)),
+                        FrozenProducer::Routine(value) => self
+                            .producer
+                            .matches(AcceptedNativeCandidate::Routine(value)),
+                        FrozenProducer::Terminal(value) => self
+                            .producer
+                            .matches(AcceptedNativeCandidate::Terminal(value)),
+                        FrozenProducer::ManagedPty(value) => {
+                            matches!(&self.producer, FrozenProducer::ManagedPty(original) if original == value)
+                        }
+                    }
+                }
+            };
+            matches.then_some(()).ok_or_else(unverified)
         };
         classify().await?;
         let (project, space, routine, work) = self

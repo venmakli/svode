@@ -63,6 +63,9 @@ pub struct RoutineRuntime<'a> {
 /// Routine launch into the processes it starts.
 pub const ROUTINE_CALLER_TOKEN_ENV: &str = "SVODE_MCP_ROUTINE_CALLER_TOKEN";
 
+/// Runtime-issued context supplied only to a dedicated managed launch.
+pub const MANAGED_AGENT_TOKEN_ENV: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
+
 /// Routine-launched caller of a request. The library only distinguishes
 /// Routine origin and never takes caller identity from public arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]

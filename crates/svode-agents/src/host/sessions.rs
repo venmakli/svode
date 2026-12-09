@@ -343,7 +343,28 @@ impl CatalogDemand {
 impl AgentSessionHost {
     /// Compose the installation's agent runtime with its existing draft store.
     pub fn for_installation(data_dir: &Path, planner: AgentSetupHost, executor: Handle) -> Self {
-        let runtime = AgentRuntime::default();
+        Self::for_installation_with_runtime(data_dir, planner, executor, AgentRuntime::default())
+    }
+
+    pub fn for_managed_installation(
+        data_dir: &Path,
+        planner: AgentSetupHost,
+        executor: Handle,
+    ) -> Self {
+        Self::for_installation_with_runtime(
+            data_dir,
+            planner,
+            executor,
+            AgentRuntime::with_managed_connections(Default::default()),
+        )
+    }
+
+    fn for_installation_with_runtime(
+        data_dir: &Path,
+        planner: AgentSetupHost,
+        executor: Handle,
+        runtime: AgentRuntime,
+    ) -> Self {
         let (drafts, kept) = DraftStore::load(data_dir);
         runtime.host_drafts(Arc::new(drafts), kept.declarations, kept.pending_deletions);
         Self::new(runtime, planner, executor)

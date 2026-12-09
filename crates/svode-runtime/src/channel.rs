@@ -32,7 +32,8 @@ pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
 use flow::{Link, Writer};
 use messages::ServerMessage;
 pub use messages::{
-    AgentTool, ClientClass, ClientHello, Generations, Rejection, RequestAddress, ServerHello,
+    AgentHelloContext, AgentTool, ClientClass, ClientHello, Generations, Rejection, RequestAddress,
+    ServerHello,
 };
 #[cfg(test)]
 use messages::{ClientMessage, Reply};
@@ -40,6 +41,7 @@ pub use positioned::{
     ChannelStreamProvider, ChannelUploadProvider, PositionedItem, PositionedStream, ResumePosition,
     StreamQuery, StreamSource,
 };
+pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
 
 const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
@@ -179,7 +181,14 @@ impl Drop for CloseLink {
 pub enum ResolvedAddress {
     Host,
     Project(PathBuf),
-    Space { project: PathBuf, space: PathBuf },
+    Space {
+        project: PathBuf,
+        space: PathBuf,
+    },
+    /// Only the protected Agent registry can issue this address.
+    /// The actual source is resolved from the current managed Work
+    /// rather than from a caller-supplied project id or path.
+    ManagedAgentProject,
 }
 
 impl RequestAddress {
@@ -243,6 +252,7 @@ impl ResolvedAddress {
             Self::Project(project) => Ok(Address::Project(
                 project.to_str().ok_or(RuntimeError::AddressDenied)?,
             )),
+            Self::ManagedAgentProject => Err(RuntimeError::AddressDenied),
             Self::Space { project, space } => Ok(Address::Space {
                 project: Some(project.to_str().ok_or(RuntimeError::AddressDenied)?),
                 space: space.to_str().ok_or(RuntimeError::AddressDenied)?,
@@ -258,6 +268,7 @@ impl ResolvedAddress {
         };
         match self {
             Self::Host => Ok(SignalScope::Host),
+            Self::ManagedAgentProject => Err(RuntimeError::AddressDenied),
             Self::Project(project) => Ok(SignalScope::Project {
                 project: as_string(project)?,
             }),
@@ -271,7 +282,7 @@ impl ResolvedAddress {
     pub(crate) fn project_path(&self) -> Result<Value, RuntimeError> {
         let path = match self {
             Self::Project(path) | Self::Space { project: path, .. } => path,
-            Self::Host => return Err(RuntimeError::AddressDenied),
+            Self::Host | Self::ManagedAgentProject => return Err(RuntimeError::AddressDenied),
         };
         path.to_str()
             .map(|path| Value::String(path.to_owned()))

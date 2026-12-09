@@ -116,8 +116,12 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// token; nothing here can verify it against the launch, so the caller only
 /// keeps the Routine origin restrictions.
 pub fn request_target(space: &ResolvedSpaceTarget) -> RequestTarget {
-    let claimed =
-        std::env::var(ROUTINE_CALLER_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty());
+    let claimed = [
+        ROUTINE_CALLER_TOKEN_ENV,
+        crate::host::MANAGED_AGENT_TOKEN_ENV,
+    ]
+    .into_iter()
+    .any(|key| std::env::var_os(key).is_some_and(|token| !token.is_empty()));
     RequestTarget {
         project_path: space.project_path.to_string_lossy().to_string(),
         default_space_id: space.space_id.clone(),

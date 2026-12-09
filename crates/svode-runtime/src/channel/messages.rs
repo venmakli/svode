@@ -42,6 +42,34 @@ pub struct ClientHello {
     pub build: String,
 }
 
+/// Frozen launch inputs of an OS-local Agent client. The token is
+/// intentionally omitted from diagnostics; only the private R2 handshake
+/// can carry it, never an ordinary tool argument.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentHelloContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_cwd: Option<String>,
+}
+
+impl std::fmt::Debug for AgentHelloContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHelloContext")
+            .field(
+                "managed",
+                &self
+                    .managed_token
+                    .as_ref()
+                    .is_some_and(|token| !token.is_empty()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerHello {
@@ -95,6 +123,10 @@ pub struct AgentTool {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ClientMessage {
     Hello(ClientHello),
+    AgentHello {
+        hello: ClientHello,
+        context: AgentHelloContext,
+    },
     OwnerHello {
         hello: ClientHello,
         device: DeviceIdentity,

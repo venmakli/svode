@@ -703,42 +703,13 @@ impl svode_runtime::mcp::host::McpHost for ClientPlacement {
     }
 }
 
-impl AgentHost for ClientPlacement {
-    fn identity_host(&self) -> &RuntimeHost {
-        self.placement.identity()
-    }
-
-    fn sessions(&self) -> &Arc<AgentSessionHost> {
-        self.placement.agents()
-    }
-
-    fn setup(&self) -> &AgentSetupHost {
-        self.placement.setup()
-    }
-
-    fn session_catalog(&self) -> AgentSessionCatalog {
-        self.placement.catalog()
-    }
-
-    fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
-        Some(Arc::new(self.placement.terminals().clone()))
-    }
-
-    fn agent_client(&self) -> AgentClientId {
-        self.client
-    }
-
-    fn activity_stream(&self) -> Option<Stream> {
-        None
-    }
-
-    async fn claim_turn(
+impl ClientPlacement {
+    async fn resolve_turn_project(
         &self,
         cwd: &Path,
         project_hint: Option<&Path>,
-        agent: &str,
         session: Option<&SessionKey>,
-    ) -> Result<Option<TurnHold>, AppError> {
+    ) -> Result<PathBuf, AppError> {
         let origin = if let Some(key) = session {
             let placement = self.placement.clone();
             let key = key.clone();
@@ -770,6 +741,76 @@ impl AgentHost for ClientPlacement {
                 .await?
                 .ok_or_else(outside_project)?
         };
+        Ok(project)
+    }
+}
+
+impl AgentHost for ClientPlacement {
+    fn identity_host(&self) -> &RuntimeHost {
+        self.placement.identity()
+    }
+
+    fn sessions(&self) -> &Arc<AgentSessionHost> {
+        self.placement.agents()
+    }
+
+    fn setup(&self) -> &AgentSetupHost {
+        self.placement.setup()
+    }
+
+    fn session_catalog(&self) -> AgentSessionCatalog {
+        self.placement.catalog()
+    }
+
+    fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
+        Some(Arc::new(self.placement.terminals().clone()))
+    }
+
+    fn agent_client(&self) -> AgentClientId {
+        self.client
+    }
+
+    fn activity_stream(&self) -> Option<Stream> {
+        None
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn claim_managed_turn(
+        &self,
+        cwd: &Path,
+        project_hint: Option<&Path>,
+        agent: &str,
+        session: Option<&SessionKey>,
+    ) -> Result<
+        Option<svode_runtime::agent_sessions::operations_host::ManagedTurnAdmission>,
+        RuntimeError,
+    > {
+        if !self
+            .placement
+            .projects()
+            .supports_managed_agent_tokens(&self.lifecycle)
+        {
+            return Ok(None);
+        }
+        let project = self
+            .resolve_turn_project(cwd, project_hint, session)
+            .await?;
+        self.placement
+            .projects()
+            .admit_managed_ordinary_turn(&self.lifecycle, &project, cwd, agent, session)
+            .map(Some)
+    }
+
+    async fn claim_turn(
+        &self,
+        cwd: &Path,
+        project_hint: Option<&Path>,
+        agent: &str,
+        session: Option<&SessionKey>,
+    ) -> Result<Option<TurnHold>, AppError> {
+        let project = self
+            .resolve_turn_project(cwd, project_hint, session)
+            .await?;
         let project_lease = self
             .placement
             .projects()

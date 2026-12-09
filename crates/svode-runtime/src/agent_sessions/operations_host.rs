@@ -40,7 +40,26 @@ use super::{
     StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
 };
 
+/// The existing host's exact physical claim and ordinary Work admission.
+pub struct ManagedTurnAdmission {
+    pub identity: Arc<RuntimeHost>,
+    pub owner: LocalOwner,
+    pub lifecycle: Lifecycle,
+    pub work: WorkLease,
+    pub claim: ProjectLease,
+}
+
 pub trait AgentHost: Sync {
+    fn claim_managed_turn(
+        &self,
+        _cwd: &Path,
+        _project: Option<&Path>,
+        _agent: &str,
+        _session: Option<&SessionKey>,
+    ) -> impl Future<Output = Result<Option<ManagedTurnAdmission>, RuntimeError>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     fn identity_host(&self) -> &RuntimeHost;
     fn sessions(&self) -> &Arc<AgentSessionHost>;
     fn setup(&self) -> &AgentSetupHost;
@@ -101,22 +120,44 @@ pub(crate) async fn prompt_resolved(
     prompt: &[PromptPart],
     mark: Option<TurnMark>,
     admission: Option<&dyn PromptAdmission>,
-) -> Result<String, AppError> {
+) -> Result<String, RuntimeError> {
     let state = host.sessions();
-    let cwd = state.runtime().session_workdir(session)?;
+    let cwd = state
+        .runtime()
+        .session_workdir(session)
+        .map_err(AppError::from)?;
+    if let Some(admission_work) = host
+        .claim_managed_turn(&cwd, project, &session.agent, Some(session))
+        .await?
+    {
+        let accepted = prompt_canonical_managed(
+            host,
+            &admission_work.lifecycle,
+            &admission_work.owner,
+            admission_work.work,
+            admission_work.claim,
+            prompt,
+            mark,
+            admission,
+        )
+        .await?;
+        return Ok(accepted.turn_id().to_owned());
+    }
     let claim = host
         .claim_turn(&cwd, project, &session.agent, Some(session))
         .await?;
     host.prepare_turn(&cwd, mark).await?;
     Ok(state
         .runtime()
-        .prompt_holding_admitted(session, prompt, mark, claim, admission)?)
+        .prompt_holding_admitted(session, prompt, mark, claim, admission)
+        .map_err(AppError::from)?)
 }
 
 /// Weak in-process provenance of one actual accepted canonical ACP turn.
 /// The sole task retains the original Work and physical project claim in
 /// the ordinary TurnHold instead. This is not a caller/transport credential
 /// or permission to act on an addressed Space.
+#[derive(Clone)]
 pub struct AcceptedCanonicalTurn {
     work: AcceptedHostWorkWitness,
     turn: SessionTurnWitness,
@@ -137,6 +178,11 @@ impl AcceptedCanonicalTurn {
 
     pub fn work(&self) -> &AcceptedHostWorkWitness {
         &self.work
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_managed_token(&self, runtime: &AgentRuntime, token: &str) -> bool {
+        runtime.is_current_managed_token(&self.turn, token)
     }
 
     /// Re-observe the accepted physical work and actual writer/turn each
@@ -249,6 +295,13 @@ pub async fn prompt_canonical_managed(
                     .borrow_mut()
                     .take()
                     .map(|work| AcceptedCanonicalTurn { work, turn });
+                if let Some(turn) = accepted.as_ref()
+                    && turn.turn.is_managed_connection()
+                {
+                    lifecycle.publish_exclusive_continuation(
+                        AcceptedExclusiveTurn::tokenized_canonical(turn.clone()),
+                    );
+                }
             },
         )
         .map_err(|error| {
@@ -450,6 +503,19 @@ struct ExclusiveTurnPublication {
 }
 
 impl AcceptedExclusiveTurn {
+    // The existing publication type retains the Unix native proof for
+    // the old prepared route until cutover. The tokenized canonical
+    // publication uses the same WorkEntry with no native root evidence.
+    fn tokenized_canonical(canonical: AcceptedCanonicalTurn) -> Self {
+        Self {
+            publication: Arc::new(ExclusiveTurnPublication {
+                canonical,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                native_root: None,
+            }),
+        }
+    }
+
     // Only the existing accepting host callbacks construct this
     // observation, never an arbitrary caller, Work ID or late sample.
     fn new(work: AcceptedHostWorkWitness, receipt: CanonicalPromptAcceptance) -> Self {
@@ -632,13 +698,16 @@ impl FirstPromptObserver for ManagedFirstPrompt {
                 state.accepted = Some(PreparedAcceptedTurn::Exclusive(turn.clone()));
                 Some(turn)
             } else {
-                state.accepted = Some(PreparedAcceptedTurn::Shared(Box::new(
-                    AcceptedCanonicalTurn {
-                        work,
-                        turn: receipt.into_turn(),
-                    },
-                )));
-                None
+                let canonical = AcceptedCanonicalTurn {
+                    work,
+                    turn: receipt.into_turn(),
+                };
+                let publication = canonical
+                    .turn
+                    .is_managed_connection()
+                    .then(|| AcceptedExclusiveTurn::tokenized_canonical(canonical.clone()));
+                state.accepted = Some(PreparedAcceptedTurn::Shared(Box::new(canonical)));
+                publication
             }
         }) {
             Ok(true) => Ok(()),
@@ -862,10 +931,39 @@ pub(crate) async fn start_resolved(
     mark: Option<TurnMark>,
     project: Option<PathBuf>,
     admission: Option<Arc<dyn PromptAdmission>>,
-) -> Result<StartedSession, AppError> {
+) -> Result<StartedSession, RuntimeError> {
     session_dir(cwd)?;
     let source = AgentId::parse(agent)
         .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
+    if let Some(admission_work) = host
+        .claim_managed_turn(cwd, project.as_deref(), agent, None)
+        .await?
+    {
+        return match start_provisional_managed(
+            host,
+            admission_work.identity,
+            &admission_work.lifecycle,
+            &admission_work.owner,
+            admission_work.work,
+            admission_work.claim,
+            settings,
+            prompt,
+            hold,
+            mark,
+            admission,
+        )
+        .await?
+        {
+            AcceptedManagedStart::Started(accepted) => Ok(StartedSession::Started {
+                session_id: catalog_session_id(&source, accepted.session()),
+                session: accepted.session().clone(),
+                turn_id: accepted.turn_id().to_owned(),
+            }),
+            AcceptedManagedStart::Unavailable { reason } => {
+                Ok(StartedSession::Unavailable { reason })
+            }
+        };
+    }
     let claim = host
         .claim_turn(cwd, project.as_deref(), agent, None)
         .await?;
@@ -883,7 +981,8 @@ pub(crate) async fn start_resolved(
         claim,
         admission,
     ))
-    .await?
+    .await
+    .map_err(AppError::from)?
     {
         SessionStart::Started { session, turn_id } => Ok(StartedSession::Started {
             session_id: catalog_session_id(&source, &session),
@@ -971,7 +1070,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         prompt: Vec<PromptPart>,
         mark: Option<TurnMark>,
         project_path: Option<String>,
-    ) -> Result<String, AppError> {
+    ) -> Result<String, RuntimeError> {
         self.authorize_session(&session, project_path.as_deref())
             .await?;
         let prompt = self.resolve_prompt(prompt, project_path.as_deref().map(Path::new))?;
@@ -1078,7 +1177,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         hold: Option<u64>,
         mark: Option<TurnMark>,
         project_path: Option<String>,
-    ) -> Result<StartedSession, AppError> {
+    ) -> Result<StartedSession, RuntimeError> {
         session_dir(&cwd)?;
         let project = self
             .session_project(&cwd, project_path.as_deref().map(Path::new))

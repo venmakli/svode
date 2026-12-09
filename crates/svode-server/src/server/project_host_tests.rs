@@ -795,6 +795,78 @@ fn init_tool_repository(root: &Path) {
 }
 
 #[tokio::test]
+async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().prior,
+        Some(vec![])
+    );
+    init_tool_repository(&f.replacement);
+    fs::write(
+        f.replacement.join("needle.md"),
+        "---\ntitle: Needle\n---\nExplicit project\n",
+    )
+    .unwrap();
+    let mut listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let config = f.config.clone();
+    let explicit = f.replacement.to_string_lossy().into_owned();
+    let cwd = f.project.to_string_lossy().into_owned();
+    let connecting = tokio::spawn(async move {
+        connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "contextual-fixture",
+            AgentHelloContext {
+                managed_token: None,
+                project_path: Some(explicit),
+                caller_cwd: Some(cwd),
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let accepted = listener.accept().await.unwrap();
+    let placement = f.placement.clone();
+    let access = f.access.clone();
+    let server = tokio::spawn(async move {
+        placement
+            .serve_contextual_prepared_agent(accepted, access)
+            .await
+            .unwrap()
+    });
+    let client = connecting.await.unwrap();
+    let catalogue = client.agent_catalogue().await.unwrap();
+    let read = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    let result = client
+        .call(
+            read.address.clone(),
+            "read_page",
+            json!({"path":"needle.md"}).as_object().unwrap().clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result["structuredContent"]["page"]["body"],
+        "Explicit project\n"
+    );
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(registry::find_by_path(&f.config, &f.replacement).is_err());
+    assert!(!f.replacement.join(".svode/index.db").exists());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn prepared_tool_host_uses_actual_short_read_and_mutation_owner() {
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let report = f.placement.recover_prepared_startup().await.unwrap();

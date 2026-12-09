@@ -124,7 +124,7 @@ fn attached_with(runtime: &AgentRuntime, launch: &AcpLaunch) -> (ConnectionId, S
     let (client, agent) = tokio::io::duplex(4 * 1024 * 1024);
     let (client_read, client_write) = tokio::io::split(client);
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let id = runtime.attach(launch, client_read, client_write, None, false);
+    let id = runtime.attach(launch, client_read, client_write, None, false, None);
     (
         id,
         ScriptedAgent {

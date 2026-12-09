@@ -30,6 +30,14 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
         }
         Some("--app") if args.get(1).map(String::as_str) == Some("desktop") => {
             guard_runtime_ingress()?;
+            if has_managed_token() {
+                // A dedicated server launch cannot fall through to the old
+                // Desktop bridge with its different provenance model.
+                return Err(ToolError::new(
+                    "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                    "A managed Agent launch requires the server bridge.",
+                ));
+            }
             stdio::run_stdio().await
         }
         Some("--project" | "--space") => {
@@ -96,7 +104,15 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
 /// the desktop bridge when a compatible desktop app answers at session
 /// start, otherwise headless for the Project containing the launch
 /// directory.
+fn has_managed_token() -> bool {
+    std::env::var_os(svode_tools::host::MANAGED_AGENT_TOKEN_ENV)
+        .is_some_and(|token| !token.is_empty())
+}
+
 async fn automatic() -> Result<(), ToolError> {
+    if has_managed_token() {
+        return agent::run().await;
+    }
     if bridge::desktop_reachable().await {
         stdio::run_stdio().await
     } else {

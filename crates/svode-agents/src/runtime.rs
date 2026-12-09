@@ -502,6 +502,15 @@ impl SessionTurnWitness {
     pub fn execution_scope(&self) -> Option<&ExecutionScopeObservation> {
         self.scope.as_ref()
     }
+
+    /// Whether the exact observed connection was issued a managed token.
+    /// Used under prompt-admission locks; no registry or state lock is taken.
+    pub fn is_managed_connection(&self) -> bool {
+        self.writer
+            .connection
+            .upgrade()
+            .is_some_and(|connection| connection.managed_token.is_some())
+    }
 }
 
 /// A sampled observation of this actual initialized connection's native
@@ -825,6 +834,7 @@ impl SessionFileProof {
 #[derive(Default)]
 struct Inner {
     config: RuntimeConfig,
+    managed_connections: bool,
     next_connection: AtomicU64,
     connections: Mutex<HashMap<ConnectionId, Arc<Connection>>>,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -935,6 +945,10 @@ struct Connection {
     /// whether a selected new/draft session or an actual canonical
     /// load/resume. Neither a refusal nor a terminal turn resets it.
     exclusive: Option<AtomicU8>,
+    /// Nonpersistable credential of this exact dedicated process.
+    /// It is never placed in an AcpLaunch (which participates in
+    /// serialization, Debug and launch-plan slot matching).
+    managed_token: Option<String>,
     /// Comparison-only original accepted host source, set once with
     /// the exact exclusive acceptance. No extra Work, claim or owner.
     exclusive_source: std::sync::OnceLock<ExclusiveSourceStamp>,
@@ -1015,11 +1029,29 @@ impl Interactions {
     }
 }
 
+fn new_managed_token() -> String {
+    // Two independently generated identifiers supply launch uniqueness
+    // even when multiple launches start in the same millisecond.
+    format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new())
+}
+
 impl AgentRuntime {
     pub fn new(config: RuntimeConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
                 config,
+                ..Inner::default()
+            }),
+        }
+    }
+
+    /// Server-owned ordinary connections reserve one session each, but
+    /// can serve its subsequent turns without restarting the provider.
+    pub fn with_managed_connections(config: RuntimeConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                managed_connections: true,
                 ..Inner::default()
             }),
         }
@@ -1050,11 +1082,13 @@ impl AgentRuntime {
     ) -> Result<ConnectionId, AgentRuntimeError> {
         let mut command = tokio::process::Command::new(&launch.program);
         command.args(&launch.args);
-        Self::configure_launch(&mut command, &launch);
+        let managed_token = (exclusive || self.inner.managed_connections).then(new_managed_token);
+        Self::configure_launch(&mut command, &launch, managed_token.as_deref());
         let tree = ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
             message: error.to_string(),
         })?;
-        self.connect_tree(launch, tree, exclusive).await
+        self.connect_tree(launch, tree, exclusive, managed_token)
+            .await
     }
 
     /// A fresh connection for a prepared, separately admitted local
@@ -1072,7 +1106,8 @@ impl AgentRuntime {
         Fut: Future<Output = Result<(), AgentRuntimeError>>,
     {
         let mut command = plan.command(launch.program.as_os_str(), &launch.args);
-        Self::configure_launch(command.configure(), &launch);
+        let managed_token = new_managed_token();
+        Self::configure_launch(command.configure(), &launch, Some(&managed_token));
         let spawn_error = |error: std::io::Error| AgentRuntimeError::Spawn {
             message: error.to_string(),
         };
@@ -1082,8 +1117,11 @@ impl AgentRuntime {
             return Err(error);
         }
         let tree = prepared.activate().await.map_err(spawn_error)?;
-        self.initialized_lease(self.connect_tree(launch, tree, false).await)
-            .await
+        self.initialized_lease(
+            self.connect_tree(launch, tree, false, Some(managed_token))
+                .await,
+        )
+        .await
     }
 
     async fn initialized_lease(
@@ -1101,7 +1139,11 @@ impl AgentRuntime {
         }
     }
 
-    fn configure_launch(command: &mut tokio::process::Command, launch: &AcpLaunch) {
+    fn configure_launch(
+        command: &mut tokio::process::Command,
+        launch: &AcpLaunch,
+        managed_token: Option<&str>,
+    ) {
         if let Some(environment) = &launch.environment {
             command.env_clear().envs(environment.0.iter());
         }
@@ -1114,6 +1156,13 @@ impl AgentRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Never inherit another managed launch's credential or let an
+        // adapter descriptor impersonate this launch's provenance.
+        let token_env = svode_tools::host::MANAGED_AGENT_TOKEN_ENV;
+        command.env_remove(token_env);
+        if let Some(token) = managed_token {
+            command.env(token_env, token);
+        }
     }
 
     async fn connect_tree(
@@ -1121,12 +1170,13 @@ impl AgentRuntime {
         launch: AcpLaunch,
         mut tree: ProcessTree,
         exclusive: bool,
+        managed_token: Option<String>,
     ) -> Result<ConnectionId, AgentRuntimeError> {
         let child = tree.child();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let id = self.attach(&launch, stdout, stdin, Some(tree), exclusive);
+        let id = self.attach(&launch, stdout, stdin, Some(tree), exclusive, managed_token);
         let connection = self.connection(id)?;
         let mut stderr_task = tokio::spawn(collect_stderr(stderr, connection.stderr.clone()));
         if let Err(error) = self.initialize(&connection).await {
@@ -1164,6 +1214,7 @@ impl AgentRuntime {
         writer: W,
         process: Option<ProcessTree>,
         exclusive: bool,
+        managed_token: Option<String>,
     ) -> ConnectionId
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -1187,10 +1238,13 @@ impl AgentRuntime {
             writer_refusal: launch.writer_refusal.clone(),
             // A process that keeps its loaded sessions never loads one of
             // them again (DF-177 R3).
-            session_per_connection: launch.session_per_connection || launch.keeps_loaded_sessions,
+            session_per_connection: managed_token.is_some()
+                || launch.session_per_connection
+                || launch.keeps_loaded_sessions,
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
             exclusive: exclusive.then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
+            managed_token,
             exclusive_source: std::sync::OnceLock::new(),
             rpc,
             state: Mutex::new(ConnectionState::Starting),
@@ -1502,6 +1556,36 @@ impl AgentRuntime {
             true
         })
         .unwrap_or(false)
+    }
+
+    /// This process is still the issuer of the exact dedicated connection
+    /// token. It permits catalogue negotiation before a prompt; it is
+    /// not evidence of any current Work, session or project.
+    pub fn is_live_managed_token(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        self.inner
+            .connections
+            .lock()
+            .unwrap()
+            .values()
+            .any(|connection| {
+                connection.managed_token.as_deref() == Some(token) && connection.is_open()
+            })
+    }
+
+    /// Verify the exact prepared connection and current accepted turn.
+    /// Neither a token string nor a live connection alone confers Work
+    /// authority: the actual host must also recheck its source and work.
+    pub fn is_current_managed_token(&self, witness: &SessionTurnWitness, token: &str) -> bool {
+        !token.is_empty()
+            && witness
+                .writer
+                .connection
+                .upgrade()
+                .is_some_and(|connection| connection.managed_token.as_deref() == Some(token))
+            && self.is_current_session_turn(witness)
     }
 
     /// Prepare native evidence only from an actual admitted and still live

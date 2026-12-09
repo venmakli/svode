@@ -1,15 +1,15 @@
 //! Stdio adapter for the existing native R2 Agent channel. The accepting
-//! owner issues the catalogue and addresses; this process has no target or
-//! origin selector and does not reconnect or fall back to another runtime.
+//! owner issues the catalogue and addresses; this process forwards the
+//! launch's context once and never reconnects or falls back to another runtime.
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use svode_runtime::{
     RuntimeError,
-    channel::{AgentTool, ChannelClient, ChannelError, Rejection},
+    channel::{AgentHelloContext, AgentTool, ChannelClient, ChannelError, Rejection},
     framing::FrameError,
-    local::{AgentConnectError, Placement, connect_agent},
+    local::{AgentConnectError, Placement, connect_agent_with_context},
 };
 use svode_tools::error::ToolError;
 
@@ -36,18 +36,83 @@ async fn connect() -> Result<ChannelClient, ToolError> {
             "Svode config directory is unavailable",
         )
     })?;
-    connect_agent(&config, Placement::Standalone, MCP_VERSION)
-        .await
-        .map_err(|error| match error {
-            AgentConnectError::Channel(error) => channel_error(error),
-            AgentConnectError::WrongProjection => ToolError::new(
-                "PROJECTION_DENIED",
-                "The runtime did not authenticate an Agent connection",
-            ),
-            AgentConnectError::Transport(error) => {
-                ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
-            }
+    connect_agent_with_context(
+        &config,
+        Placement::Standalone,
+        MCP_VERSION,
+        process_context()?,
+    )
+    .await
+    .map_err(|error| match error {
+        AgentConnectError::Channel(error) => channel_error(error),
+        AgentConnectError::WrongProjection => ToolError::new(
+            "PROJECTION_DENIED",
+            "The runtime did not authenticate an Agent connection",
+        ),
+        AgentConnectError::Transport(error) => {
+            ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
+        }
+    })
+}
+
+fn process_context() -> Result<AgentHelloContext, ToolError> {
+    // A present invalid credential must never become tokenless. This
+    // includes non-Unicode OS values and the retained legacy Routine
+    // origin (which the new server cannot confirm as a managed token).
+    use svode_tools::host::{
+        MANAGED_AGENT_TOKEN_ENV, MCP_PROJECT_PATH_ENV, ROUTINE_CALLER_TOKEN_ENV,
+    };
+    let token = [MANAGED_AGENT_TOKEN_ENV, ROUTINE_CALLER_TOKEN_ENV]
+        .into_iter()
+        .find_map(|key| std::env::var_os(key).filter(|token| !token.is_empty()));
+    let managed_token = token
+        .map(|token| {
+            token.into_string().map_err(|_| {
+                ToolError::new(
+                    "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                    "The managed Agent credential is invalid.",
+                )
+            })
         })
+        .transpose()?;
+    if managed_token.is_some() {
+        // The live server is the sole source of a managed project's
+        // identity. Unmanaged caller paths cannot affect that selection.
+        return Ok(AgentHelloContext {
+            managed_token,
+            ..Default::default()
+        });
+    }
+    let project_path = std::env::var_os(MCP_PROJECT_PATH_ENV)
+        .map(|path| {
+            path.into_string().map_err(|_| {
+                ToolError::new(
+                    "PROJECT_PATH_NOT_ACCESSIBLE",
+                    "The explicit project path is not valid text.",
+                )
+            })
+        })
+        .transpose()?;
+    let caller_cwd = std::env::current_dir()
+        .map_err(|_| {
+            ToolError::new(
+                "CALLER_CWD_NOT_ACCESSIBLE",
+                "The caller's current directory is unavailable.",
+            )
+        })?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            ToolError::new(
+                "CALLER_CWD_NOT_ACCESSIBLE",
+                "The caller's current directory is not valid text.",
+            )
+        })?;
+    Ok(AgentHelloContext {
+        managed_token,
+        project_path,
+        caller_cwd: Some(caller_cwd),
+    })
 }
 
 pub(crate) async fn run() -> Result<(), ToolError> {

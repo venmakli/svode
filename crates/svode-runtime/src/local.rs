@@ -236,13 +236,6 @@ impl AgentListener {
 
 /// The accepting host obtained the stream only after verifying the OS peer.
 /// No caller can supply an identity or request the Interface projection.
-#[cfg_attr(
-    all(windows, not(any(test, feature = "test-support"))),
-    expect(
-        dead_code,
-        reason = "dormant accepted transport; native origin not yet prepared on Windows"
-    )
-)]
 pub struct AcceptedAgent {
     stream: Option<platform::AgentStream>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -293,6 +286,21 @@ pub(crate) fn test_unique_verified_candidate<'a>(
 }
 
 impl AcceptedAgent {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_prepared_owner(
+        &self,
+        host: &RuntimeHost,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+    ) -> bool {
+        std::ptr::eq(self.host.as_ref(), host)
+            && self.evidence.as_ref().is_some_and(|evidence| {
+                evidence.accepting.lifecycle.same_owner(lifecycle)
+                    && evidence.accepting.owner.same_owner(owner)
+                    && evidence.accepting.owner.is_present()
+            })
+    }
+
     /// Prepared local native evidence from this actual accept, not tool
     /// admission or caller identity. Ordinary projection is unchanged.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -637,6 +645,19 @@ impl AcceptedAgent {
         result
     }
 
+    /// Serve a contextual Agent handshake over this already authenticated
+    /// native stream. The registry owner must freeze and guard the
+    /// supplied context before publishing any tool capability.
+    pub async fn serve_contextual<F: std::future::Future<Output = ChannelRegistry>>(
+        mut self,
+        build: &str,
+        registry: impl FnOnce(crate::channel::AgentHelloContext) -> F,
+    ) -> Result<(), ChannelError> {
+        let stream = self.stream.take().expect("accepted stream");
+        let connection = Connection::authenticated(Projection::Agent, self.host.identity().owner());
+        crate::channel::serve_agent_channel(stream, &self.host, &connection, build, registry).await
+    }
+
     /// Exercise the dormant byte-channel transport with an empty Agent
     /// projection. Never classifies origin or grants a caller any authority.
     #[cfg(any(test, feature = "test-support"))]
@@ -672,16 +693,34 @@ pub async fn connect_agent(
     placement: Placement,
     build: &str,
 ) -> Result<ChannelClient, AgentConnectError> {
+    connect_agent_inner(config, placement, build, None).await
+}
+
+pub async fn connect_agent_with_context(
+    config: &Path,
+    placement: Placement,
+    build: &str,
+    context: crate::channel::AgentHelloContext,
+) -> Result<ChannelClient, AgentConnectError> {
+    connect_agent_inner(config, placement, build, Some(context)).await
+}
+
+async fn connect_agent_inner(
+    config: &Path,
+    placement: Placement,
+    build: &str,
+    context: Option<crate::channel::AgentHelloContext>,
+) -> Result<ChannelClient, AgentConnectError> {
     let stream = platform::connect_agent(config, placement).await?;
-    let client = ChannelClient::connect(
-        stream,
-        ClientHello {
-            generations: SUPPORTED_GENERATIONS,
-            client_class: ClientClass::AgentBridge,
-            build: build.to_owned(),
-        },
-    )
-    .await?;
+    let hello = ClientHello {
+        generations: SUPPORTED_GENERATIONS,
+        client_class: ClientClass::AgentBridge,
+        build: build.to_owned(),
+    };
+    let client = match context {
+        Some(context) => ChannelClient::connect_agent(stream, hello, context).await?,
+        None => ChannelClient::connect(stream, hello).await?,
+    };
     if client.hello().projection != Projection::Agent {
         return Err(AgentConnectError::WrongProjection);
     }
@@ -751,6 +790,47 @@ mod tests {
                 .await,
             Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
         ));
+    }
+
+    #[tokio::test]
+    async fn contextual_agent_hello_is_frozen_and_redacted() {
+        use crate::channel::AgentHelloContext;
+        for &placement in placements() {
+            let dir = fixture();
+            let config = dir.path().join("c");
+            let host = Arc::new(RuntimeHost::open(&config).unwrap());
+            let mut listener = AgentListener::bind(host.clone(), placement).await.unwrap();
+            let context = AgentHelloContext {
+                managed_token: Some("fixture-managed".into()),
+                project_path: Some("fixture-project".into()),
+                caller_cwd: Some("fixture-cwd".into()),
+            };
+            assert!(!format!("{context:?}").contains("fixture-managed"));
+            let configuration = config.clone();
+            let connecting = tokio::spawn(async move {
+                connect_agent_with_context(&configuration, placement, "test", context)
+                    .await
+                    .unwrap()
+            });
+            let accepted = listener.accept().await.unwrap();
+            let server = tokio::spawn(async move {
+                accepted
+                    .serve_contextual("test", |context| async move {
+                        assert_eq!(context.managed_token.as_deref(), Some("fixture-managed"));
+                        assert_eq!(context.project_path.as_deref(), Some("fixture-project"));
+                        assert_eq!(context.caller_cwd.as_deref(), Some("fixture-cwd"));
+                        ChannelRegistry::refused_agent_origin()
+                    })
+                    .await
+            });
+            let client = connecting.await.unwrap();
+            assert_eq!(client.hello().projection, Projection::Agent);
+            assert!(matches!(client.agent_catalogue().await,
+                Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"));
+            client.close().await.unwrap();
+            server.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

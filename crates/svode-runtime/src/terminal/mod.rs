@@ -6,6 +6,8 @@ pub use operations::{
     Operation, TerminalOperations, TerminalPlacement, open_terminal_subscription,
 };
 mod managed_command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use managed_command::CurrentManagedPty;
 use managed_command::GeneratedResume;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) use managed_command::tests::native::{NativeFixture, in_clean_fixture_shell_for};
@@ -325,6 +327,11 @@ struct TerminalProcess {
     session: TerminalSession,
     /// The project the terminal is opened from, given to its shell.
     mcp_project_path: Option<String>,
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "Windows protected PTY owner port pending")
+    )]
+    managed_token: Option<String>,
     private_sign_in: bool,
     shell_kind: TerminalShellKind,
     child: Box<dyn PtyChild + Send>,
@@ -513,6 +520,7 @@ type WriterClaims = Arc<Mutex<HashMap<String, WriterClaim>>>;
 
 #[derive(Clone)]
 pub struct TerminalManager {
+    managed_connections: bool,
     sessions: Arc<Mutex<HashMap<String, TerminalProcess>>>,
     agent_surfaces: Arc<Mutex<HashMap<String, AgentTerminalSurface>>>,
     /// The writer registry of the agent runtime; a managed agent PTY holds
@@ -537,7 +545,15 @@ impl Drop for TerminalRetirement {
 
 impl TerminalManager {
     pub fn new(writers: WriterRegistry) -> Self {
+        Self::new_with_managed_connections(writers, false)
+    }
+
+    pub fn new_with_managed_connections(
+        writers: WriterRegistry,
+        managed_connections: bool,
+    ) -> Self {
         Self {
+            managed_connections,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             agent_surfaces: Arc::new(Mutex::new(HashMap::new())),
             writers,
@@ -839,6 +855,20 @@ impl TerminalManager {
             .map_err(|e| AppError::General(format!("Failed to open terminal PTY: {e}")))?;
 
         let mut cmd = shell_command(&shell, &cwd_path);
+        let managed_token = (self.managed_connections
+            && cfg!(any(target_os = "macos", target_os = "linux"))
+            && work.is_some()
+            && panel.as_ref().is_some_and(|panel| {
+                matches!(
+                    panel.kind,
+                    TerminalViewKind::Resume | TerminalViewKind::PendingSession
+                )
+            }))
+        .then(|| uuid::Uuid::new_v4().to_string());
+        cmd.env_remove(svode_tools::host::MANAGED_AGENT_TOKEN_ENV);
+        if let Some(token) = &managed_token {
+            cmd.env(svode_tools::host::MANAGED_AGENT_TOKEN_ENV, token);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if let Some(discovery_path) = &host.discovery_path {
@@ -895,6 +925,7 @@ impl TerminalManager {
         let process = TerminalProcess {
             session: session.clone(),
             mcp_project_path,
+            managed_token,
             private_sign_in: panel
                 .as_ref()
                 .is_some_and(|owner| owner.kind == TerminalViewKind::SignIn),
@@ -1782,6 +1813,7 @@ impl TerminalManager {
                 rows: size.rows,
             },
             mcp_project_path: Some(system_path::user_facing_path(cwd)),
+            managed_token: None,
             private_sign_in: false,
             shell_kind: shell.kind,
             child,

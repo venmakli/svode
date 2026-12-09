@@ -20,6 +20,7 @@ use crate::local::{LocalOwner, ProjectLease, ProjectLeaseWitness};
 /// Weak, non-serializable evidence only: it retains neither the accepted
 /// lifecycle work nor the project's physical lock. No producer/session or
 /// tool authority can be inferred from this host/source observation.
+#[derive(Clone)]
 pub struct AcceptedHostWorkWitness {
     work: AgentWorkWitness,
     claim: ProjectLeaseWitness,
@@ -172,7 +173,7 @@ impl AcceptedTerminalHostWorkWitness {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct WorkSource {
     account: CallerIdentity,
     physical: [String; 4],
