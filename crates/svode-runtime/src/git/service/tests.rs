@@ -202,6 +202,9 @@ async fn terminal_observers_share_one_turn_and_a_repeated_end_is_harmless() {
     service.observe_terminal(terminal, Some(root.clone()));
     service.await_turn_jobs().await;
     assert!(turns::holds(&root));
+    let observed_key = format!("terminal:{terminal}");
+    assert!(turns::work_for_turn(&observed_key).is_some());
+    assert!(turns::work_for_turn_at(&observed_key, &root).is_none());
     edit(&root, "Page.md", "During the turn");
     service.close_versions(std::slice::from_ref(&root)).await;
     assert_eq!(commit_count(&root), 1);
@@ -245,6 +248,14 @@ async fn routine_began_closes_prior_content_and_groups_until_last_outcome() {
     assert_ne!(first, second);
     assert!(second_work.is_some());
     assert!(turns::work_for_turn(&second).is_some());
+    let first_original = turns::work_for_turn_at(&first, &root).unwrap();
+    let second_original = turns::work_for_turn_at(&second, &root).unwrap();
+    assert!(first_original.same_work(first_work.as_ref().unwrap()));
+    assert!(second_original.same_work(second_work.as_ref().unwrap()));
+    assert!(!first_original.same_work(&second_original));
+    assert!(turns::work_for_turn_at(&second, temp.path()).is_none());
+    drop(first_original);
+    drop(second_original);
     edit(&root, "Second.md", "During the second Routine");
     service.close_versions(std::slice::from_ref(&root)).await;
     assert_eq!(commit_count(&root), 2);
@@ -253,7 +264,9 @@ async fn routine_began_closes_prior_content_and_groups_until_last_outcome() {
     service.await_turn_jobs().await;
     assert!(turns::holds(&root));
     assert!(turns::work_for_turn(&first).is_none());
+    assert!(turns::work_for_turn_at(&first, &root).is_none());
     assert!(turns::work_for_turn(&second).is_some());
+    assert!(turns::work_for_turn_at(&second, &root).is_some());
     assert_eq!(commit_count(&root), 2);
 
     service.end_turn_later_holding(second.clone(), None);

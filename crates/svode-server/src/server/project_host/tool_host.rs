@@ -1,12 +1,12 @@
 //! Prepared in-process Stage 9 tools on the actual elected server owner.
-//! The Agent projection must still bind native caller authority before it
-//! can invoke this host; no channel capability is published here.
+//! The prepared native Agent projection binds the original caller before
+//! invoking this host; ordinary production startup does not publish it.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::git::version_context::{VERSION_AUTHORITY_ACTIVE, VersionWork, scope_project};
 use svode_core::index::{
@@ -34,8 +34,23 @@ fn source_error(error: ProtectedSessionError) -> ToolError {
     match error {
         ProtectedSessionError::Index(error) => error.into(),
         ProtectedSessionError::IndexUnavailable(error) => error.into(),
+        ProtectedSessionError::Work(svode_runtime::RuntimeError::Operation { code, .. })
+            if code == "AGENT_CALLER_ORIGIN_UNVERIFIED" =>
+        {
+            ToolError::new(
+                "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                "The origin of this automatic Agent call could not be verified.",
+            )
+        }
         error => ToolError::new("RUNTIME_UNAVAILABLE", error.to_string()),
     }
+}
+
+fn serves_prepared_tool(name: &str, served: bool) -> bool {
+    // Topology, retained App and Routine execution parity are still gates
+    // before publishing this catalogue in production.
+    !matches!(name, "create_project" | "create_space" | "run_routine")
+        && (served || !matches!(name, "get_app_status" | "control_app"))
 }
 
 struct ServerToolHost<'a> {
@@ -50,10 +65,6 @@ impl ProjectPlacement {
     // Accept the original admitted request, not a raw project argument.
     // Caller provenance and VersionWork must already have been verified
     // by the native caller admission that will consume this prepared host.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared tool host; native Agent route follows")
-    )]
     pub(super) async fn call_admitted_local_tool(
         &self,
         request: &AdmittedLocalMcpRequest,
@@ -78,6 +89,13 @@ impl ProjectPlacement {
                 "MODE_UNAVAILABLE",
                 "The addressed alias is not yet served by this prepared tool host",
             ));
+        }
+        if let Err(error) = self
+            .projects()
+            .recheck_admitted_managed_invocation(&self.0.lifecycle, request)
+            .await
+        {
+            return ToolCallResult::business_error(source_error(error));
         }
         let runtime = match self
             .projects()
@@ -171,7 +189,7 @@ impl ServerToolHost<'_> {
     async fn recheck(&self) -> Result<(), ToolError> {
         self.placement
             .projects()
-            .recheck_admitted_local_mcp_request(&self.placement.0.lifecycle, self.request)
+            .recheck_admitted_managed_invocation(&self.placement.0.lifecycle, self.request)
             .await
             .map_err(source_error)
     }
@@ -219,14 +237,7 @@ impl ToolHost for ServerToolHost<'_> {
     }
 
     fn serves_tool(&self, name: &str) -> bool {
-        // No partial public catalog is advertised. Topology mutations
-        // need the current startup/physical source handoff. Routine
-        // launch uses the downstream owner; retained Apps need the
-        // existing process admission on unserved sources.
-        if matches!(name, "create_project" | "create_space" | "run_routine") {
-            return false;
-        }
-        self.request.uses_served_index() || !matches!(name, "get_app_status" | "control_app")
+        serves_prepared_tool(name, self.request.uses_served_index())
     }
 
     async fn prepare_index(
@@ -467,5 +478,142 @@ impl AppProcessHost for ServerToolHost<'_> {
             )
             .await?)
         })
+    }
+}
+
+impl ProjectPlacement {
+    /// The actual server's prepared native Agent route. It authenticates
+    /// the original accepted producer and binds the existing R2 Agent
+    /// group to its exact ToolHost. No ordinary startup caller selects
+    /// this route until all parity and cutover gates are satisfied.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared native Agent route; cutover pending")
+    )]
+    pub(super) async fn serve_prepared_agent(
+        &self,
+        accepted: svode_runtime::local::AcceptedAgent,
+    ) -> Result<(), svode_runtime::channel::ChannelError> {
+        use svode_runtime::channel::{RequestAddress, ResolvedAddress};
+        use svode_runtime::{ChannelCapability, ChannelRegistry};
+        // Freeze on the exact serving lifetime, not a late candidate cut
+        // from an older/pool-shared/native process.
+        let placement = self.clone();
+        accepted
+            .serve_prepared(env!("CARGO_PKG_VERSION"), move |accepted| async move {
+                let bound = placement
+                    .projects()
+                    .bind_managed_agent_origin(
+                        accepted,
+                        &placement.0.lifecycle,
+                        placement.agents().runtime(),
+                        placement.terminals(),
+                    )
+                    .await
+                    .ok();
+                let address = bound.as_ref().map(|origin| origin.project().clone());
+                let registry = match bound {
+                    Some(origin) => {
+                        let owner = placement.clone();
+                        let served = placement.serves(Path::new(&origin.target().project_path));
+                        let group = ChannelCapability::bind_prepared_agent_tools(
+                            move |name| serves_prepared_tool(name, served),
+                            move |name, params, address| {
+                                let owner = owner.clone();
+                                let origin = origin.clone();
+                                async move {
+                                    let target = Path::new(&origin.target().project_path);
+                                    if !match address {
+                                        ResolvedAddress::Host => {
+                                            !svode_tools::dispatch::requires_project(&name)
+                                        }
+                                        ResolvedAddress::Project(root) => root == target,
+                                        ResolvedAddress::Space { .. } => false,
+                                    } {
+                                        return Err(svode_runtime::RuntimeError::AddressDenied);
+                                    }
+                                    // Claim/short request have no effect before the exact
+                                    // native producer and version context are rechecked.
+                                    origin
+                                        .current_work(owner.projects(), &owner.0.lifecycle)
+                                        .await?;
+                                    let claim = owner
+                                        .projects()
+                                        .prepare_local_mcp_claim(origin.target())
+                                        .await
+                                        .map_err(|error| {
+                                            svode_runtime::RuntimeError::Operation {
+                                                code: "RUNTIME_UNAVAILABLE".into(),
+                                                evidence: json!({"message":error.to_string()}),
+                                            }
+                                        })?;
+                                    let prepared =
+                                        owner.prepare_local_mcp_request(claim).await.map_err(
+                                            |error| svode_runtime::RuntimeError::Operation {
+                                                code: "RUNTIME_UNAVAILABLE".into(),
+                                                evidence: json!({"message":error.to_string()}),
+                                            },
+                                        )?;
+                                    origin
+                                        .current_work(owner.projects(), &owner.0.lifecycle)
+                                        .await?;
+                                    let mut request =
+                                        owner.admit_local_mcp_request(prepared).await.map_err(
+                                            |error| svode_runtime::RuntimeError::Operation {
+                                                code: "RUNTIME_UNAVAILABLE".into(),
+                                                evidence: json!({"message":error.to_string()}),
+                                            },
+                                        )?;
+                                    let routine = origin.routine();
+                                    let work = owner
+                                        .projects()
+                                        .bind_admitted_managed_agent(
+                                            &owner.0.lifecycle,
+                                            &mut request,
+                                            origin,
+                                        )
+                                        .await?;
+                                    // An admitted mutation owns the short request
+                                    // until its actual source outcome. Dropping the
+                                    // reply waiter does not abandon an in-flight
+                                    // write. Its original native guard is weak.
+                                    let task = tokio::spawn(async move {
+                                        owner
+                                            .call_admitted_local_tool(
+                                                &request,
+                                                routine,
+                                                Some(&work),
+                                                &name,
+                                                Value::Object(params),
+                                            )
+                                            .await
+                                    });
+                                    let result = task.await.map_err(|_| {
+                                        svode_runtime::RuntimeError::OperationOutcomeUnknown
+                                    })?;
+                                    serde_json::to_value(result).map_err(|_| {
+                                        svode_runtime::RuntimeError::OperationOutcomeUnknown
+                                    })
+                                }
+                            },
+                        );
+                        ChannelRegistry::new(group)
+                    }
+                    None => ChannelRegistry::refused_agent_origin(),
+                };
+                let may_serve =
+                    move |_: &svode_runtime::Connection,
+                          request: &RequestAddress,
+                          _: &svode_core::project::registry::RegistryEntry| {
+                        match request {
+                            RequestAddress::Project { project } => {
+                                address.as_ref() == Some(project)
+                            }
+                            _ => false,
+                        }
+                    };
+                (registry, may_serve)
+            })
+            .await
     }
 }

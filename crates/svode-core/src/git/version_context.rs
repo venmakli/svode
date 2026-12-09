@@ -465,7 +465,8 @@ impl VersionWork {
         Ok(())
     }
 
-    pub(crate) fn same_work(&self, other: &Self) -> bool {
+    /// Two handles retain the very same original accepted Work.
+    pub fn same_work(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 

@@ -125,7 +125,38 @@ impl ChannelCapability {
         F: Fn(Arc<H>, String, Map<String, Value>, ResolvedAddress) -> T + Send + Sync + 'static,
         T: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
     {
-        let operations: HashMap<_, _> = served_definitions(host.as_ref())
+        Self::bind_agent_tool_definitions(
+            served_definitions(host.as_ref()),
+            move |name, params, address| invoke(host.clone(), name, params, address),
+        )
+    }
+
+    /// The prepared actual server freezes the current catalogue from its
+    /// existing ToolHost policy before the per-call admitted host exists.
+    /// This binds the same Agent operation group, not another tool route.
+    pub fn bind_prepared_agent_tools<F, T>(serves: impl Fn(&str) -> bool, invoke: F) -> Option<Self>
+    where
+        F: Fn(String, Map<String, Value>, ResolvedAddress) -> T + Send + Sync + 'static,
+        T: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+    {
+        Self::bind_agent_tool_definitions(
+            svode_tools::catalog::definitions()
+                .into_iter()
+                .filter(|definition| serves(definition.name))
+                .collect(),
+            invoke,
+        )
+    }
+
+    fn bind_agent_tool_definitions<F, T>(
+        definitions: Vec<svode_tools::catalog::ToolDefinition>,
+        invoke: F,
+    ) -> Option<Self>
+    where
+        F: Fn(String, Map<String, Value>, ResolvedAddress) -> T + Send + Sync + 'static,
+        T: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+    {
+        let operations: HashMap<_, _> = definitions
             .into_iter()
             .map(|definition| {
                 let name = definition.name;
@@ -157,12 +188,10 @@ impl ChannelCapability {
                     return Box::pin(async { Err(RuntimeError::ProjectionDenied) });
                 };
                 let invoke = invoke.clone();
-                let host = host.clone();
                 let name = name.to_owned();
                 Box::pin(async move {
                     Ok(ChannelReply {
-                        encoded: encode_result(invoke(host, name, params, address).await?, true)
-                            .await?,
+                        encoded: encode_result(invoke(name, params, address).await?, true).await?,
                         stop: None,
                     })
                 })
@@ -179,6 +208,7 @@ impl ChannelCapability {
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) local_registered_metadata: bool,
+    agent_origin_refused: bool,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
@@ -192,6 +222,7 @@ impl ChannelRegistry {
         let mut registry = Self {
             groups: Vec::new(),
             local_registered_metadata: false,
+            agent_origin_refused: false,
             lifecycle: None,
             git_runtime: None,
             streams: None,
@@ -200,6 +231,14 @@ impl ChannelRegistry {
         for group in groups {
             registry.push(group);
         }
+        registry
+    }
+
+    /// The actual native accepting owner has no positively matched
+    /// producer. Do not resolve a project or advertise a tool capability.
+    pub fn refused_agent_origin() -> Self {
+        let mut registry = Self::new([]);
+        registry.agent_origin_refused = true;
         registry
     }
 
@@ -307,6 +346,12 @@ impl ChannelRegistry {
         name: &str,
     ) -> Result<(Scope, Kind, &ChannelCapability), RuntimeError> {
         let projection = connection.projection();
+        if projection == Projection::Agent && self.agent_origin_refused {
+            return Err(RuntimeError::operation(
+                "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                serde_json::json!({"message": "The origin of this automatic Agent call could not be verified."}),
+            ));
+        }
         let mut owned = false;
         for group in &self.groups {
             if group.select.projection() == projection {

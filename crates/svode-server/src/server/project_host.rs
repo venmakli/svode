@@ -447,13 +447,9 @@ impl ProjectPlacement {
             .await
     }
 
-    /// Prepared short-owner composition only, with this placement's actual
-    /// existing operational handles; no Agent route or Work admission.
+    /// Prepared short-owner composition with this placement's actual
+    /// existing operational handles; Work admission follows separately.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared local MCP Work/dispatch follows later")
-    )]
     pub(super) async fn prepare_local_mcp_request(
         &self,
         claim: svode_runtime::project_runtime::PreparedLocalMcpClaim,
@@ -466,16 +462,9 @@ impl ProjectPlacement {
             .await
     }
 
-    /// Prepared in-process admission to this same placement's ordinary
-    /// Lifecycle Work. No actual Agent route or tool dispatch exists yet.
+    /// In-process admission to this same placement's ordinary Lifecycle
+    /// Work. The prepared Agent route binds the exact caller separately.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "prepared current source/Agent dispatch follows later"
-        )
-    )]
     pub(super) async fn admit_local_mcp_request(
         &self,
         request: svode_runtime::project_sessions::PreparedLocalMcpRequest,

@@ -16,10 +16,20 @@ use crate::Projection;
 use crate::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    test,
+    feature = "test-support"
+))]
 use crate::channel::{ChannelResources, serve_channel};
 use crate::identity::RuntimeHost;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    test,
+    feature = "test-support"
+))]
 use crate::{ChannelRegistry, Connection};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
@@ -209,8 +219,10 @@ impl AgentListener {
             })
         });
         Ok(AcceptedAgent {
-            stream,
+            stream: Some(stream),
             host: self.host.clone(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            probe: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             evidence,
         })
@@ -227,7 +239,9 @@ impl AgentListener {
     )
 )]
 pub struct AcceptedAgent {
-    stream: platform::AgentStream,
+    stream: Option<platform::AgentStream>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    probe: Option<platform::AgentPeerProbe>,
     host: Arc<RuntimeHost>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     evidence: Option<AcceptedPeerEvidence>,
@@ -284,7 +298,11 @@ impl AcceptedAgent {
         if instance_id != self.host.identity().instance_id {
             return None;
         }
-        self.stream.native_peer()
+        if let Some(stream) = &self.stream {
+            stream.native_peer()
+        } else {
+            self.probe.as_ref()?.native_peer()
+        }
     }
 
     /// Immutable accept-time ordinary publication candidates only. An
@@ -572,13 +590,55 @@ impl AcceptedAgent {
         .then_some(first)
     }
 
+    /// Serve the same authenticated local Agent stream using the shared
+    /// projection. The builder receives this exact accepted evidence and
+    /// cannot refresh the immutable native candidate cut. The peer probe
+    /// is revoked when the actual serving future ends.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn serve_prepared<F, P>(
+        mut self,
+        build: &str,
+        registry: impl FnOnce(Arc<Self>) -> F,
+    ) -> Result<(), ChannelError>
+    where
+        F: std::future::Future<Output = (ChannelRegistry, P)>,
+        P: Fn(
+                &Connection,
+                &crate::channel::RequestAddress,
+                &svode_core::project::registry::RegistryEntry,
+            ) -> bool
+            + Sync,
+    {
+        let stream = self.stream.take().expect("accepted stream");
+        // An unavailable sample is deliberately not unmanaged origin.
+        let serving = stream.peer_probe().ok().flatten().map(|(socket, probe)| {
+            self.probe = Some(probe);
+            socket
+        });
+        let host = self.host.clone();
+        let connection = Connection::authenticated(Projection::Agent, host.identity().owner());
+        let (registry, may_serve) = registry(Arc::new(self)).await;
+        let result = serve_channel(
+            stream,
+            &host,
+            &connection,
+            &registry,
+            build,
+            may_serve,
+            ChannelResources::default(),
+        )
+        .await;
+        drop(serving);
+        result
+    }
+
     /// Exercise the dormant byte-channel transport with an empty Agent
     /// projection. Never classifies origin or grants a caller any authority.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn serve_empty_projection_for_test(self, build: &str) -> Result<(), ChannelError> {
         let connection = Connection::authenticated(Projection::Agent, self.host.identity().owner());
         serve_channel(
-            self.stream,
+            self.stream.expect("accepted stream"),
             &self.host,
             &connection,
             &ChannelRegistry::new([]),

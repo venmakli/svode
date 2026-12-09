@@ -424,7 +424,7 @@ pub(crate) struct CurrentRoutineExecutionCustody {
     pub(crate) execution: StartedLocalRoutineExecution,
     git_key: Option<Arc<str>>,
     git_owner: Weak<GitService>,
-    version_work: Option<VersionWork>,
+    pub(crate) version_work: Option<VersionWork>,
     git_close_scheduled: bool,
 }
 

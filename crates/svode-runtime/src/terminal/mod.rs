@@ -972,6 +972,67 @@ impl TerminalManager {
         Ok(session)
     }
 
+    /// Native integration fixture for the existing generated command
+    /// path. The actual server supplies its admitted Work, physical held
+    /// project and terminal host, and binds its real Git turn before
+    /// delivering this benign test command.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub fn prepare_native_agent_bridge_fixture(
+        &self,
+        host: TerminalHost,
+        runtime: &crate::identity::RuntimeHost,
+        root: &Path,
+        hold: crate::project_runtime::RetainedTerminalProject,
+        work: WorkLease,
+        program: String,
+        args: Vec<String>,
+    ) -> Result<(TerminalSession, AgentTerminalSpawn), AppError> {
+        let project = TerminalProject::resolve(
+            runtime.config_dir(),
+            runtime.identity().machine.id,
+            runtime.identity().instance_id,
+            &system_path::user_facing_path(root),
+        )?;
+        let source = AgentAdapterKind::Codex.id();
+        let cwd = system_path::user_facing_path(root);
+        let spawn = AgentTerminalSpawn {
+            agent_session_id: "codex:native-bridge-fixture".into(),
+            title: Some("native bridge fixture".into()),
+            source,
+            source_session_id: "native-bridge-row".into(),
+            resume_session_id: "native-bridge-resume".into(),
+            command: AgentSessionResumeCommand {
+                display: "native fixture".into(),
+                program,
+                args,
+                cwd: Some(cwd.clone()),
+            },
+            cwd: cwd.clone(),
+            mcp_project_path: Some(cwd),
+        };
+        let writer = self
+            .writers
+            .claim(
+                &native_writer_key(&spawn.source, &spawn.resume_session_id),
+                Writer::Pty,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+            )
+            .map_err(|error| AppError::General(format!("{error:?}")))?;
+        let session = self.spawn_agent_shell_session(
+            host,
+            project,
+            &spawn,
+            writer,
+            Some(TerminalProjectHold::Standalone(hold)),
+            Some(work),
+        )?;
+        Ok((session, spawn))
+    }
+
     /// Prepare the exact managed resume PTY. The accepted Git turn is bound
     /// before `start_agent_command` delivers the command to the shell.
     pub(crate) fn spawn_agent_shell_session(

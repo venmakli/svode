@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <stdint.h>
+#include <arpa/inet.h>
 
 // Optional fixture-only private Unix peer. The same long-lived native
 // child connects once at initialization and again after the accepted
@@ -34,6 +37,48 @@ static void peer_late_gate(char *gate, size_t size, const char *end, pid_t root)
         _exit(114);
 }
 
+// Optional fixture-only R2 exchange. The authenticated child sends
+// literal localhost test messages; the parent never impersonates its peer.
+static void transfer_all(int fd, void *buf, size_t len, int writing) {
+    char *bytes = buf;
+    while (len) {
+        ssize_t count = writing ? write(fd, bytes, len) : read(fd, bytes, len);
+        if (count <= 0) _exit(115);
+        bytes += count;
+        len -= (size_t)count;
+    }
+}
+
+static void fixture_agent_exchange(int fd, const char *prefix, const char *end, pid_t root) {
+    char request[4096], response[4096], temporary[4096], bytes[16384];
+    for (int n = 1; getppid() == root && access(end, F_OK) != 0; n++) {
+        if (snprintf(request, sizeof(request), "%s.%d.request", prefix, n) >= sizeof(request) ||
+            snprintf(response, sizeof(response), "%s.%d.response", prefix, n) >= sizeof(response) ||
+            snprintf(temporary, sizeof(temporary), "%s.%d.tmp", prefix, n) >= sizeof(temporary))
+            _exit(116);
+        while (getppid() == root && access(end, F_OK) != 0 && access(request, F_OK) != 0)
+            usleep(10000);
+        if (getppid() != root || access(end, F_OK) == 0) return;
+        FILE *input = fopen(request, "rb");
+        if (!input) _exit(117);
+        size_t size = fread(bytes, 1, sizeof(bytes), input);
+        if (ferror(input) || !feof(input) || fclose(input) != 0 || size == 0) _exit(118);
+        uint32_t length = htonl((uint32_t)size + 1);
+        char kind = 'J';
+        transfer_all(fd, &length, sizeof(length), 1);
+        transfer_all(fd, &kind, 1, 1);
+        transfer_all(fd, bytes, size, 1);
+        transfer_all(fd, &length, sizeof(length), 0);
+        size = ntohl(length);
+        transfer_all(fd, &kind, 1, 0);
+        if (kind != 'J' || size < 2 || size > sizeof(bytes) + 1) _exit(119);
+        transfer_all(fd, bytes, size - 1, 0);
+        FILE *output = fopen(temporary, "wb");
+        if (!output || fwrite(bytes, 1, size - 1, output) != size - 1 ||
+            fclose(output) != 0 || rename(temporary, response) != 0) _exit(120);
+    }
+}
+
 static void connect_fixture_peer(void) {
     const char *path = getenv("SVODE_FIXTURE_AGENT_SOCKET");
     const char *end = getenv("SVODE_FIXTURE_PEER_END");
@@ -55,8 +100,12 @@ static void connect_fixture_peer(void) {
         usleep(10000);
     if (getppid() == root && access(end, F_OK) != 0) {
         int late = open_fixture_peer(path);
-        while (getppid() == root && access(end, F_OK) != 0)
-            usleep(10000);
+        const char *exchange = getenv("SVODE_FIXTURE_R2_EXCHANGE");
+        if (exchange)
+            fixture_agent_exchange(late, exchange, end, root);
+        else
+            while (getppid() == root && access(end, F_OK) != 0)
+                usleep(10000);
         close(late);
     }
     close(early);
@@ -85,6 +134,26 @@ static void created(unsigned long long id, int count) {
         _exit(91);
 }
 
+#ifdef NATIVE_TERMINAL_BRIDGE
+int main(int argc, char **argv) {
+    if (argc != 5) return 121;
+    pid_t root = getpid();
+    pid_t child = fork();
+    if (child < 0) return 122;
+    if (child == 0) {
+        while (getppid() == root && access(argv[3], F_OK) != 0 && access(argv[4], F_OK) != 0)
+            usleep(10000);
+        if (getppid() != root || access(argv[3], F_OK) == 0) _exit(0);
+        int peer = open_fixture_peer(argv[1]);
+        fixture_agent_exchange(peer, argv[2], argv[3], root);
+        close(peer);
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child) return 123;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 124;
+}
+#else
 int main(int argc, char **argv) {
     if (argc < 5 || argc > 7)
         return 92;
@@ -227,3 +296,5 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
+
+#endif

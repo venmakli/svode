@@ -48,6 +48,8 @@ pub use current_dispatch::{
 pub(crate) use current_dispatch::{CurrentPropertySelection, CurrentRoutineExecutionCustody};
 mod driver;
 mod ephemeral;
+mod managed_agent;
+pub use managed_agent::ManagedAgentOrigin;
 mod topology;
 pub use driver::{
     StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,

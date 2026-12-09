@@ -115,6 +115,10 @@ impl PreparedLocalMcpRequest {
 pub struct AdmittedLocalMcpRequest {
     request: Arc<PreparedLocalMcpRequest>,
     work: WorkLease,
+    managed_origin: Option<(
+        crate::project_runtime::ManagedAgentOrigin,
+        svode_core::git::version_context::VersionWork,
+    )>,
 }
 
 impl AdmittedLocalMcpRequest {
@@ -128,6 +132,26 @@ impl AdmittedLocalMcpRequest {
 
     pub fn uses_served_index(&self) -> bool {
         self.request.uses_served_index()
+    }
+
+    pub(crate) fn managed_origin(
+        &self,
+    ) -> Option<(
+        &crate::project_runtime::ManagedAgentOrigin,
+        &svode_core::git::version_context::VersionWork,
+    )> {
+        self.managed_origin
+            .as_ref()
+            .map(|(origin, work)| (origin, work))
+    }
+
+    pub(crate) fn bind_managed_origin(
+        &mut self,
+        origin: crate::project_runtime::ManagedAgentOrigin,
+        work: svode_core::git::version_context::VersionWork,
+    ) {
+        debug_assert!(self.managed_origin.is_none());
+        self.managed_origin = Some((origin, work));
     }
 
     pub(crate) fn prepared(&self) -> &PreparedLocalMcpRequest {
@@ -538,7 +562,11 @@ impl ProjectSessions {
         };
         let work = lifecycle.admit_local_mcp_work(&admission)?;
         drop(sessions);
-        Ok(AdmittedLocalMcpRequest { request, work })
+        Ok(AdmittedLocalMcpRequest {
+            request,
+            work,
+            managed_origin: None,
+        })
     }
 
     pub(crate) async fn recheck_protected(

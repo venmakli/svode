@@ -97,8 +97,10 @@ struct Period {
     // with an equivalent effective identity. Durability is independent
     // of the first retained snapshot.
     participant_works: BTreeSet<u64>,
-    /// Running turns by host key, with whether each is wrapped in a version.
-    active: HashMap<String, TurnWrap>,
+    /// Running turns by host key, with their own original admitted Work.
+    /// Late observed turns have no original managed caller context. The
+    /// grouped version still belongs to the existing period work above.
+    active: HashMap<String, Option<VersionWork>>,
     /// At least one turn of the period is wrapped in a version.
     wraps: bool,
     /// Repository-relative paths changed when the period started.
@@ -110,8 +112,8 @@ struct Period {
 }
 
 impl Period {
-    fn join(&mut self, key: &str, wrap: TurnWrap) {
-        self.active.insert(key.to_owned(), wrap);
+    fn join(&mut self, key: &str, wrap: TurnWrap, original: Option<VersionWork>) {
+        self.active.entry(key.to_owned()).or_insert(original);
         self.wraps |= wrap == TurnWrap::Version;
     }
 
@@ -568,6 +570,18 @@ pub fn work_for_turn(key: &str) -> Option<VersionWork> {
         .and_then(|period| period.work.clone())
 }
 
+/// The native managed route already proved the original Work directory.
+/// Reuse that exact repository's current turn, never a coincidental key
+/// in another physical repository or a new author context.
+pub fn work_for_turn_at(key: &str, cwd: &Path) -> Option<VersionWork> {
+    let repository = canonical(&auto::repository_of(cwd)?);
+    periods()
+        .get(&repository)
+        .filter(|period| !period.mixed)
+        .and_then(|period| period.active.get(key))
+        .and_then(Clone::clone)
+}
+
 /// Managed request admission happens before draft promotion, prompt or run
 /// persistence. Close prior groups only before the first turn; a different
 /// live period is never interrupted. The retained Work is the permit used
@@ -682,6 +696,10 @@ pub async fn begin_bound(
             work = None;
         }
     }
+    // The grouped version may have another compatible Work, and the
+    // existing late observer can supply a GitConfig fallback. Neither is
+    // the actual managed caller's original accepted Work.
+    let original = if late { None } else { work.clone() };
     let participant_id = work.as_ref().and_then(VersionWork::participant_work_id);
     let prior = periods()
         .get(&canonical)
@@ -706,7 +724,7 @@ pub async fn begin_bound(
             if period.work.is_none() && !mixed {
                 period.work = work;
             }
-            period.join(key, wrap);
+            period.join(key, wrap, original);
             return if mixed {
                 TurnBegin::Mixed
             } else {
@@ -801,7 +819,7 @@ pub async fn begin_bound(
     periods()
         .get_mut(&canonical)
         .expect("new period")
-        .join(key, wrap);
+        .join(key, wrap, original);
     if mixed {
         stop_mixed(&canonical);
         TurnBegin::Mixed
@@ -872,7 +890,9 @@ pub async fn end(
             return TurnEnd::Unknown;
         }
         if period.active.len() > 1 {
-            period.active.remove(key);
+            let ended = period.active.remove(key);
+            drop(all);
+            drop(ended);
             return TurnEnd::Continuing { repository };
         }
     }

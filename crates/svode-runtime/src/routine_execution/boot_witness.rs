@@ -1021,6 +1021,11 @@ impl StartedLocalRoutineExecution {
         self.accepted.work_id()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn accepted_agent_work(&self) -> &AcceptedHostWorkWitness {
+        &self.accepted
+    }
+
     pub fn connection(&self) -> &ConnectionLease {
         &self.connection
     }
