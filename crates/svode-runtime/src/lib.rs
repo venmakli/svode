@@ -57,7 +57,7 @@ use std::future::Future;
 
 use git::access as repository_access;
 use registry::register_operations;
-pub use registry::{ChannelCapability, ChannelRegistry};
+pub use registry::{ChannelCallContext, ChannelCapability, ChannelRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
@@ -84,7 +84,7 @@ pub struct Connection {
     author_source: AuthorSource,
     device_name: Option<String>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    local_interface: Option<LocalInterfaceAcceptance>,
+    local_interface: Option<std::sync::Arc<LocalInterfaceAcceptance>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -131,12 +131,12 @@ impl Connection {
         stream: &std::sync::Arc<()>,
     ) -> Self {
         let mut connection = host.embedded_connection();
-        connection.local_interface = Some(LocalInterfaceAcceptance {
+        connection.local_interface = Some(std::sync::Arc::new(LocalInterfaceAcceptance {
             host: std::sync::Arc::downgrade(host),
             stream: std::sync::Arc::downgrade(stream),
             generation: host.next_local_interface_generation(),
             publisher_bound: std::sync::atomic::AtomicBool::new(false),
-        });
+        }));
         connection
     }
 
@@ -174,6 +174,19 @@ impl Connection {
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .ok()?;
         Some((generation, accepted.stream.clone()))
+    }
+
+    /// An invocation owns the exact accepting connection information without
+    /// extending the native stream's lifetime or minting a second publisher.
+    pub(crate) fn for_invocation(&self) -> Self {
+        Self {
+            projection: self.projection,
+            identity: self.identity,
+            author_source: self.author_source,
+            device_name: self.device_name.clone(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_interface: self.local_interface.clone(),
+        }
     }
 
     pub(crate) fn with_device_name(mut self, name: Option<String>) -> Self {

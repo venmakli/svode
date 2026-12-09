@@ -347,7 +347,7 @@ pub(in crate::routines) async fn recover_prior_remote(
     observation: LocalBootObservation,
     space: &Path,
     repository: &PreparedRoutineRepository<'_>,
-    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
 ) -> Result<Option<PriorRemoteRecovery>, RoutineStoreError> {
     recheck()?;
     let mut read = pool.begin().await?;
@@ -388,7 +388,7 @@ pub(in crate::routines) async fn recover_prior_remote(
         return Ok(None);
     }
     read.commit().await?;
-    let verify = async || {
+    let verify = || async {
         recheck()?;
         if !repository
             .verify_current(Some(candidate))

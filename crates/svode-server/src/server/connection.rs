@@ -40,6 +40,9 @@ use super::{
     project_host::ProjectPlacement,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod routine_execution;
+
 static NEXT_TERMINAL_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) struct ClientPlacement {
@@ -59,6 +62,34 @@ pub(super) struct ClientPlacement {
 }
 
 impl ClientPlacement {
+    pub(super) fn new(
+        placement: ProjectPlacement,
+        subscriber: Option<Arc<SignalSubscriber>>,
+        lifecycle: Lifecycle,
+        provisioning_access: Option<ProjectAccess>,
+        authority: CallerAuthority,
+        credential_identity: String,
+        source_caller: svode_core::runtime::identity::CallerIdentity,
+    ) -> Self {
+        let client = placement.agents().open_client();
+        Self {
+            placement,
+            client,
+            terminal_connection: NEXT_TERMINAL_CLIENT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
+            authority,
+            credential_identity,
+            source_caller,
+            subscriber,
+            lifecycle,
+            clone_progress: Default::default(),
+            provisioning_access,
+            context_handles: Default::default(),
+            imports: Default::default(),
+        }
+    }
+
     pub(super) fn registry(
         placement: ProjectPlacement,
         subscriber: Option<Arc<SignalSubscriber>>,
@@ -69,23 +100,15 @@ impl ClientPlacement {
         credential_identity: String,
         source_caller: svode_core::runtime::identity::CallerIdentity,
     ) -> ChannelRegistry {
-        let client = placement.agents().open_client();
-        let host = Arc::new(Self {
+        let host = Arc::new(Self::new(
             placement,
-            client,
-            terminal_connection: NEXT_TERMINAL_CLIENT
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
+            subscriber,
+            lifecycle.clone(),
+            provisioning_access.clone(),
             authority,
             credential_identity,
             source_caller,
-            subscriber,
-            lifecycle: lifecycle.clone(),
-            clone_progress: Default::default(),
-            provisioning_access: provisioning_access.clone(),
-            context_handles: Default::default(),
-            imports: Default::default(),
-        });
+        ));
         let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
                 .expect("Pages have a complete channel binding"),

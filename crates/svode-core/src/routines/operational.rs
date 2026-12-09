@@ -970,6 +970,24 @@ pub(super) async fn run_by_key(
     .transpose()
 }
 
+/// OperationOutcome arrives with the original outer Space address and key,
+/// not the caller's old definition parameters. Read boundedly from the same
+/// operational store; multiple matches are ambiguous rather than replayable.
+pub(super) async fn runs_for_space_key(
+    connection: &mut SqliteConnection,
+    key: Uuid,
+) -> Result<Vec<RoutineRunRecord>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE operation_key = ? LIMIT 2"
+    ))
+    .bind(key.to_string())
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(routine_run_from_row)
+    .collect()
+}
+
 pub async fn read_run_by_id(
     pool: &SqlitePool,
     id: &str,

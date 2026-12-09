@@ -130,6 +130,7 @@ impl ChannelRegistry {
                     let Invocation::Channel {
                         params,
                         address: ResolvedAddress::Host,
+                        ..
                     } = invocation
                     else {
                         return Err(RuntimeError::AddressDenied);
@@ -170,6 +171,7 @@ impl ChannelRegistry {
                     })
                 })
             }),
+            routine_outcome: None,
             authorize_outcome: Box::new(|_| {
                 Box::pin(async { Err(RuntimeError::CapabilityUnavailable) })
             }),

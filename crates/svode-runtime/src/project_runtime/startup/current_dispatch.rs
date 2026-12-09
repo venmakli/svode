@@ -1957,7 +1957,12 @@ impl ProjectRuntime {
         Ok(
             match self
                 .lookup_current_manual_key(
-                    lifecycle, caller, operation, address, descriptor, routine_id,
+                    lifecycle,
+                    caller,
+                    operation,
+                    address,
+                    descriptor,
+                    Some(routine_id),
                 )
                 .await?
             {
@@ -1965,6 +1970,36 @@ impl ProjectRuntime {
                 ScopedManualKeyRead::Absent | ScopedManualKeyRead::Mismatch => None,
             },
         )
+    }
+
+    /// Durable R2 Outcome uses its original outer typed Space target and
+    /// key. The existing verified-store boundary is the sole reader.
+    pub async fn read_scoped_manual_outcome_by_key(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        operation: OperationKey,
+        target: &RequestAddress,
+    ) -> Result<Option<RoutineRunRecord>, CurrentManualDispatchError> {
+        let RequestAddress::Space { project, space_id } = target else {
+            return Err(CurrentRoutinePreflightError::SourceUnavailable.into());
+        };
+        let descriptor = RoutineOwnerDescriptor {
+            kind: if space_id.is_some() {
+                RoutineOwnerKind::Space
+            } else {
+                RoutineOwnerKind::Project
+            },
+            space_id: space_id.clone().unwrap_or_else(|| "root".to_owned()),
+            owner_path: ".".to_owned(),
+        };
+        match self
+            .lookup_current_manual_key(lifecycle, caller, operation, project, &descriptor, None)
+            .await?
+        {
+            ScopedManualKeyRead::Existing(record) => Ok(Some(*record)),
+            ScopedManualKeyRead::Absent | ScopedManualKeyRead::Mismatch => Ok(None),
+        }
     }
 
     // The dispatch path must distinguish a present mismatching row from
@@ -1976,7 +2011,7 @@ impl ProjectRuntime {
         operation: OperationKey,
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
-        routine_id: &str,
+        routine_id: Option<&str>,
     ) -> Result<ScopedManualKeyRead, CurrentManualDispatchError> {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self
@@ -2042,22 +2077,40 @@ impl ProjectRuntime {
         }
         .map_err(CurrentRoutinePreflightError::from)?;
         recheck()?;
-        let record = store
-            .read_scoped_manual_run_by_key(
-                descriptor,
-                routine_id,
-                operation.key,
-                &address.project_id,
-                RoutineExecutionOwner {
-                    machine_id: address.machine_id,
-                    instance_id: operation.instance_id,
-                },
-                caller.identity(),
-                manual_projection(caller),
-                &binding,
-            )
-            .await
-            .map_err(CurrentRoutinePreflightError::from)?;
+        let runtime = RoutineExecutionOwner {
+            machine_id: address.machine_id,
+            instance_id: operation.instance_id,
+        };
+        let record = match routine_id {
+            Some(routine_id) => {
+                store
+                    .read_scoped_manual_run_by_key(
+                        descriptor,
+                        routine_id,
+                        operation.key,
+                        &address.project_id,
+                        runtime,
+                        caller.identity(),
+                        manual_projection(caller),
+                        &binding,
+                    )
+                    .await
+            }
+            None => {
+                store
+                    .read_scoped_manual_outcome_by_key(
+                        descriptor,
+                        operation.key,
+                        &address.project_id,
+                        runtime,
+                        caller.identity(),
+                        manual_projection(caller),
+                        &binding,
+                    )
+                    .await
+            }
+        }
+        .map_err(CurrentRoutinePreflightError::from)?;
         recheck()?;
         store
             .recheck_incarnation()
@@ -2179,7 +2232,12 @@ impl ProjectRuntime {
         };
         let lookup = async || match self
             .lookup_current_manual_key(
-                lifecycle, caller, operation, address, descriptor, routine_id,
+                lifecycle,
+                caller,
+                operation,
+                address,
+                descriptor,
+                Some(routine_id),
             )
             .await?
         {

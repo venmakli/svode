@@ -1609,3 +1609,32 @@ async fn a_slow_signal_sink_coalesces_overflow_to_one_refresh() {
             .is_err()
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn invocation_context_retains_only_the_original_weak_interface_acceptance() {
+    let f = Fixture::new();
+    let stream = Arc::new(());
+    let accepted = Connection::accepted_local_interface(&f.runtime, &stream);
+    let key = OperationKey {
+        instance_id: f.runtime.identity().instance_id,
+        key: Uuid::new_v4(),
+    };
+    let context = crate::ChannelCallContext::new(&accepted, RequestAddress::Host, Some(key));
+    assert_eq!(context.key(), Some(key));
+    assert!(matches!(context.target(), RequestAddress::Host));
+    assert_eq!(context.caller().identity(), accepted.identity());
+    assert!(context.caller().is_current_local_interface(&f.runtime));
+    // Taking a publisher through one snapshot consumes the very same
+    // accepting stamp, not a second Arc-local permission.
+    assert!(accepted.take_local_active_publisher(&f.runtime).is_some());
+    assert!(
+        context
+            .caller()
+            .take_local_active_publisher(&f.runtime)
+            .is_none()
+    );
+    drop(stream);
+    assert!(!context.caller().is_current_local_interface(&f.runtime));
+    assert!(!accepted.is_current_local_interface(&f.runtime));
+}

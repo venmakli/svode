@@ -8,17 +8,53 @@ use svode_tools::{
 };
 
 use crate::{
-    Capability, Connection, Kind, Projection, RuntimeError, Scope, channel::ResolvedAddress,
+    Capability, Connection, Kind, Projection, RuntimeError, Scope,
+    channel::{OperationKey, OperationOutcome, RequestAddress, ResolvedAddress},
 };
 
 pub(crate) type OperationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, RuntimeError>> + Send + 'a>>;
+
+/// Authenticated outer channel input. It is not decoded from operation
+/// parameters, and carries only a weak reference to native peer lifetime.
+pub struct ChannelCallContext {
+    caller: Connection,
+    target: RequestAddress,
+    key: Option<OperationKey>,
+}
+
+impl ChannelCallContext {
+    pub(crate) fn new(
+        caller: &Connection,
+        target: RequestAddress,
+        key: Option<OperationKey>,
+    ) -> Self {
+        Self {
+            caller: caller.for_invocation(),
+            target,
+            key,
+        }
+    }
+
+    pub fn caller(&self) -> &Connection {
+        &self.caller
+    }
+
+    pub fn target(&self) -> &RequestAddress {
+        &self.target
+    }
+
+    pub fn key(&self) -> Option<OperationKey> {
+        self.key
+    }
+}
 
 pub(crate) enum Invocation {
     Embedded(Value),
     Channel {
         params: Map<String, Value>,
         address: ResolvedAddress,
+        context: Option<Box<ChannelCallContext>>,
     },
 }
 
@@ -37,12 +73,19 @@ type ChannelAdmission = dyn Fn(ResolvedAddress) -> Pin<Box<dyn Future<Output = R
     + Send
     + Sync;
 
+pub(crate) type ChannelOutcome = dyn Fn(
+        ChannelCallContext,
+    ) -> futures_util::future::BoxFuture<'static, Result<OperationOutcome, RuntimeError>>
+    + Send
+    + Sync;
+
 /// One complete capability with its owner on this byte-channel placement.
 pub struct ChannelCapability {
     pub(crate) capability: Capability,
     pub(crate) select: OperationMembership,
     pub(crate) dispatch: Box<ChannelDispatch>,
     pub(crate) authorize_outcome: Box<ChannelAdmission>,
+    pub(crate) routine_outcome: Option<Box<ChannelOutcome>>,
 }
 
 /// Operation names are local to a projection. Interface membership is its
@@ -107,7 +150,10 @@ impl ChannelCapability {
             capability: Capability::AgentTools,
             select: OperationMembership::Agent(ServedAgentOperations(operations)),
             dispatch: Box::new(move |name, invocation| {
-                let Invocation::Channel { params, address } = invocation else {
+                let Invocation::Channel {
+                    params, address, ..
+                } = invocation
+                else {
                     return Box::pin(async { Err(RuntimeError::ProjectionDenied) });
                 };
                 let invoke = invoke.clone();
@@ -121,6 +167,7 @@ impl ChannelCapability {
                     })
                 })
             }),
+            routine_outcome: None,
             authorize_outcome: Box::new(|_| {
                 Box::pin(async { Err(RuntimeError::ProjectionDenied) })
             }),
@@ -332,14 +379,20 @@ macro_rules! operations {
               $(@stream $stream:ident;)?
               $(@relative [$($relative:literal),+];)?
               $(@contained [$($contained:literal),+];)?
-              $(@channel [$($field:literal => $context:ident),* $(,)?];)?)*
+              $(@channel [$($field:literal => $context:ident),* $(,)?];)?
+              $(@call_context $call_context:ident;)?
+              $(@routine_outcome $routine_outcome:ident;)?)*
         }
     )+) => {
         $(#[allow(clippy::too_many_arguments)]
         pub trait $host {
             $(
-                fn $method(&self, $($param: $ty),*)
+                fn $method(&self, $($param: $ty),* $(, $call_context: Option<&$crate::registry::ChannelCallContext>)?)
                     -> impl std::future::Future<Output = Result<$result, $error>> + Send;
+                $(
+                    fn $routine_outcome(&self, context: $crate::registry::ChannelCallContext)
+                        -> impl std::future::Future<Output = Result<$crate::channel::OperationOutcome, $crate::RuntimeError>> + Send;
+                )?
             )*
         })+
 
@@ -387,6 +440,15 @@ macro_rules! operations {
                     return None;
                 }
                 let admission = host.clone();
+                #[allow(unused_mut, unused_assignments)]
+                let mut routine_outcome: Option<Box<$crate::registry::ChannelOutcome>> = None;
+                $($($(
+                    let outcome_host = host.clone();
+                    routine_outcome = Some(Box::new(move |context| {
+                        let host = outcome_host.clone();
+                        Box::pin(async move { host.$routine_outcome(context).await })
+                    }));
+                )?)*)+
                 Some($crate::ChannelCapability {
                     capability: $crate::Capability::$capability,
                     select: $crate::registry::OperationMembership::Interface(|name| Self::lookup(name)
@@ -400,6 +462,7 @@ macro_rules! operations {
                             Ok($crate::registry::ChannelReply { encoded, stop: None })
                         })
                     }),
+                    routine_outcome,
                     authorize_outcome: Box::new(move |target| {
                         let host = admission.clone();
                         Box::pin(async move {
@@ -469,12 +532,14 @@ macro_rules! operations {
                                     #[serde(rename_all = "camelCase")]
                                     struct Parameters { $($param: $ty),* }
 
-                                    let ($args, bound): (Parameters, Option<$crate::channel::ResolvedAddress>) = match invocation {
+                                    #[allow(unused_variables)]
+                                    let ($args, bound, context): (Parameters, Option<$crate::channel::ResolvedAddress>, Option<Box<$crate::registry::ChannelCallContext>>) = match invocation {
                                         $crate::registry::Invocation::Embedded(params) => (
                                             $crate::registry::decode_parameters(params)?,
                                             None,
+                                            None,
                                         ),
-                                        $crate::registry::Invocation::Channel { params, address } => {
+                                        $crate::registry::Invocation::Channel { params, address, context } => {
                                             $(
                                                 let params = address.document_pair_parameters(params, &[$($relative),+])?;
                                             )?
@@ -491,7 +556,7 @@ macro_rules! operations {
                                                 }
                                             )?
                                             $crate::registry::decode_channel!(
-                                                (params, address), Parameters, [$($param : $ty),*],
+                                                (params, address, context), Parameters, [$($param : $ty),*],
                                                 $([$($field => $context),*])?
                                             )
                                         }
@@ -503,7 +568,8 @@ macro_rules! operations {
                                     }
                                     host.admit_operation(stringify!($method), actual_address).await?;
                                     let Parameters { $($param),* } = $args;
-                                    let result = host.$method($($param),*).await?;
+                                    $(let $call_context = context.as_deref();)?
+                                    let result = host.$method($($param),* $(, $call_context)?).await?;
                                     $crate::registry::encode_result(result, on_channel).await
                                 })
                             }
@@ -572,7 +638,7 @@ pub(crate) fn bind_address_parameter(
 }
 
 macro_rules! decode_channel {
-    (($params:ident, $address:ident), $parameters:ident, [$($name:ident : $ty:ty),*], [$($field:literal => $context:ident),*]) => {{
+    (($params:ident, $address:ident, $call_context:ident), $parameters:ident, [$($name:ident : $ty:ty),*], [$($field:literal => $context:ident),*]) => {{
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct StrictParameters { $($name: $ty),* }
@@ -584,10 +650,10 @@ macro_rules! decode_channel {
         )*
         let StrictParameters { $($name),* } =
             $crate::registry::decode_parameters(serde_json::Value::Object(params))?;
-        ($parameters { $($name),* }, Some($address))
+        ($parameters { $($name),* }, Some($address), $call_context)
     }};
-    (($params:ident, $address:ident), $parameters:ident, [$($name:ident : $ty:ty),*],) => {{
-        let _ = ($params, $address);
+    (($params:ident, $address:ident, $call_context:ident), $parameters:ident, [$($name:ident : $ty:ty),*],) => {{
+        let _ = ($params, $address, $call_context);
         return Err($crate::RuntimeError::CapabilityUnavailable);
     }};
 }

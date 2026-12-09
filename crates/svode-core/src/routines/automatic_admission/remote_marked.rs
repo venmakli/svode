@@ -21,12 +21,14 @@ fn validate_prepared_remote(
 /// The same prepared transaction, granting a definite no-effect observation
 /// only for a distinct proven non-admission (not an existing pending/lost
 /// unknown candidate). A subsequent CAS requires a new committed prepare.
-pub(in crate::routines) async fn prepare_marked_remote(
+pub(in crate::routines) async fn prepare_marked_remote<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     attempt: &RoutineClaimAttempt,
     clearance: operational::clearance_pending::TransactionClearance<'_>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<
     (
         operational::clearance_pending::MarkedWriteResult<PrepareRemoteResult>,
@@ -100,14 +102,16 @@ pub struct MarkedRemoteSubmission {
 }
 
 impl MarkedRemoteSubmission {
-    pub(in crate::routines) async fn permit_new_prepared(
+    pub(in crate::routines) async fn permit_new_prepared<
+        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+    >(
         pool: &SqlitePool,
         request: &AutomaticAdmission,
         attempt: &RoutineClaimAttempt,
         database: DatabaseIncarnation,
         intent_id: uuid::Uuid,
         repository: &PreparedRoutineRepository<'_>,
-        recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+        recheck: impl FnOnce() -> F + Send,
     ) -> Result<Option<Self>, RoutineStoreError> {
         validate_prepared_remote(request, attempt)?;
         if repository.repository_id() != request.repository_id() {
@@ -202,10 +206,12 @@ impl MarkedRemoteSubmitted {
         self.database == database && self.intent_id == intent_id
     }
 
-    pub(in crate::routines) async fn resolve(
+    pub(in crate::routines) async fn resolve<
+        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+    >(
         self,
         pool: &SqlitePool,
-        recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> F + Send + Sync,
     ) -> Result<MarkedRemoteResolved, RoutineStoreError> {
         let (result, loss, property) = resolve_remote_automatic_inner(
             pool,

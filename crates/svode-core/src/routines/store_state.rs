@@ -190,6 +190,57 @@ impl VerifiedDiscoveryStore<'_> {
         projection: super::model::RoutineManualProjection,
         binding: &super::boot_witness::RoutinePhysicalBootBinding,
     ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
+        self.read_bound_manual_key(
+            owner,
+            Some(routine_id),
+            key,
+            project_id,
+            runtime,
+            caller,
+            projection,
+            binding,
+        )
+        .await
+    }
+
+    /// Read the original operation outcome with the authenticated outer
+    /// Space address alone. Do not require today's definition or infer a
+    /// Collection owner from the current filesystem.
+    pub async fn read_scoped_manual_outcome_by_key(
+        &self,
+        space_owner: &super::model::RoutineOwnerDescriptor,
+        key: uuid::Uuid,
+        project_id: &str,
+        runtime: super::model::RoutineExecutionOwner,
+        caller: crate::runtime::identity::CallerIdentity,
+        projection: super::model::RoutineManualProjection,
+        binding: &super::boot_witness::RoutinePhysicalBootBinding,
+    ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
+        self.read_bound_manual_key(
+            space_owner,
+            None,
+            key,
+            project_id,
+            runtime,
+            caller,
+            projection,
+            binding,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_bound_manual_key(
+        &self,
+        owner: &super::model::RoutineOwnerDescriptor,
+        routine_id: Option<&str>,
+        key: uuid::Uuid,
+        project_id: &str,
+        runtime: super::model::RoutineExecutionOwner,
+        caller: crate::runtime::identity::CallerIdentity,
+        projection: super::model::RoutineManualProjection,
+        binding: &super::boot_witness::RoutinePhysicalBootBinding,
+    ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
         use super::model::{RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator};
 
         let _scope = if self.startup_scope.is_none() {
@@ -201,26 +252,47 @@ impl VerifiedDiscoveryStore<'_> {
         // The ordinary history API filters mismatched owners. Admission
         // must distinguish a present mismatching row from actual absence,
         // using the very same SQL query and existing store hold.
-        let record = super::operational::run_by_key(
-            &mut *self.entry.pool.acquire().await?,
-            &owner.owner_path,
-            routine_id,
-            key,
-        )
-        .await?;
+        let (record, ambiguous) = match routine_id {
+            Some(routine_id) => (
+                super::operational::run_by_key(
+                    &mut *self.entry.pool.acquire().await?,
+                    &owner.owner_path,
+                    routine_id,
+                    key,
+                )
+                .await?,
+                false,
+            ),
+            None => {
+                let mut records = super::operational::runs_for_space_key(
+                    &mut *self.entry.pool.acquire().await?,
+                    key,
+                )
+                .await?;
+                let ambiguous = records.len() > 1;
+                (records.pop(), ambiguous)
+            }
+        };
         let _current_scope = if self.startup_scope.is_none() {
             Some(self.store.hold_scope(&self.key, self.space_dir).await?)
         } else {
             None
         };
         self.recheck_incarnation()?;
+        if ambiguous {
+            return Ok(ScopedManualKeyRead::Mismatch);
+        }
         let Some(record) = record else {
             return Ok(ScopedManualKeyRead::Absent);
         };
         super::operational::validate_inventory_admission(&record)?;
         if record.admission.as_ref().is_some_and(|admission| {
             admission.project_id == project_id
-                && &admission.owner == owner
+                && (if routine_id.is_some() {
+                    &admission.owner == owner
+                } else {
+                    admission.owner.space_id == owner.space_id
+                })
                 && admission.runtime == runtime
                 && admission.trigger == RoutineExecutionTrigger::Manual
                 && admission.initiator == RoutineRunInitiator::Explicit { caller }
@@ -436,7 +508,7 @@ impl VerifiedDiscoveryStore<'_> {
         request: &MarkedRoutineAdmission<'_>,
         evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
         current_local_repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
     ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
     {
         self.require_ordinary()?;
@@ -496,7 +568,7 @@ impl VerifiedDiscoveryStore<'_> {
                 request,
                 expires_at,
             } => {
-                let check_automatic = async || {
+                let check_automatic = || async {
                     check()?;
                     if let Some(repository) = current_local_repository
                         && (!repository.is_local()
@@ -578,14 +650,16 @@ impl VerifiedDiscoveryStore<'_> {
 
     /// New exact marked remote preparation and its own existing one-use
     /// CAS permit, each under an independently rechecked SQLite writer.
-    pub async fn prepare_marked_remote(
+    pub async fn prepare_marked_remote<
+        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+    >(
         &self,
         intent_id: uuid::Uuid,
         request: &super::automatic_admission::AutomaticAdmission,
         attempt: &crate::git::access::RoutineClaimAttempt,
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
         evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
-        recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> F + Send + Sync,
     ) -> Result<MarkedRemotePrepareStoreResult, RoutineStoreError> {
         self.require_ordinary()?;
         use super::automatic_admission::{
@@ -600,7 +674,7 @@ impl VerifiedDiscoveryStore<'_> {
             evidence,
             database: self.identity,
         };
-        let check = async || {
+        let check = || async {
             self.recheck_incarnation()?;
             recheck().await?;
             self.recheck_incarnation()
@@ -648,12 +722,14 @@ impl VerifiedDiscoveryStore<'_> {
         })
     }
 
-    pub async fn resolve_marked_remote(
+    pub async fn resolve_marked_remote<
+        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+    >(
         &self,
         intent_id: uuid::Uuid,
         submitted: super::automatic_admission::MarkedRemoteSubmitted,
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
-        recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> F + Send + Sync,
     ) -> Result<MarkedRemoteResolveStoreResult, RoutineStoreError> {
         self.require_ordinary()?;
         use super::automatic_admission::remote_marked::MarkedRemoteResolved;
@@ -663,7 +739,7 @@ impl VerifiedDiscoveryStore<'_> {
         {
             return Err(unavailable_file());
         }
-        let check = async || {
+        let check = || async {
             self.recheck_incarnation()?;
             recheck().await?;
             self.recheck_incarnation()
@@ -689,7 +765,7 @@ impl VerifiedDiscoveryStore<'_> {
         intent_id: uuid::Uuid,
         action: super::automatic_admission::MarkedAdmittedPropertyAction,
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
     ) -> Result<Option<super::automatic_admission::PermittedPropertyAction>, RoutineStoreError>
     {
         self.require_ordinary()?;
@@ -697,7 +773,7 @@ impl VerifiedDiscoveryStore<'_> {
             return Err(unavailable_file());
         }
         let candidate = action.repository_candidate(repository)?;
-        let check = async || {
+        let check = || async {
             self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
                 .await
         };
@@ -1018,7 +1094,7 @@ impl VerifiedDiscoveryStore<'_> {
         expected: &super::operational::DiscoveryRunIdentity<'_>,
         observation: super::boot_witness::LocalBootObservation,
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
     ) -> Result<Option<super::automatic_admission::PriorRemoteRecovery>, RoutineStoreError> {
         self.require_startup()?;
         if intent_id.is_nil() {
@@ -2736,6 +2812,81 @@ mod prepared_tests {
                 .unwrap(),
             ScopedManualKeyRead::Existing(Box::new(accepted.clone())),
         );
+        let space_owner = RoutineOwnerDescriptor {
+            kind: RoutineOwnerKind::Project,
+            space_id: "root".into(),
+            owner_path: ".".into(),
+        };
+        assert_eq!(
+            ordinary
+                .read_scoped_manual_outcome_by_key(
+                    &space_owner,
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical,
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Existing(Box::new(accepted.clone())),
+        );
+        // An outer key is scoped to the original address/instance/caller,
+        // even if multiple historical per-definition keys exist in this Store.
+        let second_scope = RoutineBootScope {
+            routine_id: "second".into(),
+            routine_run_id: "other-row".into(),
+            launch_id: "another-launch".into(),
+            ..boot_scope.clone()
+        };
+        let second_admission = RoutineRunAdmission {
+            boot_witness: RoutineBootWitness::new_bound(
+                second_scope.clone(),
+                boot,
+                physical.clone(),
+            ),
+            execution_scope_id: Some(Uuid::new_v4()),
+            ..admission.clone()
+        };
+        assert!(matches!(
+            admit_run(
+                &pool,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &second_scope.routine_run_id,
+                    routine_id: &second_scope.routine_id,
+                    definition_fingerprint: "fingerprint",
+                    definition: &definition,
+                    admission: &second_admission,
+                    operation_key: Some(operation),
+                    launch_id: Some(&second_scope.launch_id),
+                    accepted_at: "2026-12-05T12:00:00Z".parse().unwrap(),
+                },
+            )
+            .await
+            .unwrap(),
+            RoutineRunAdmitResult::Admitted(_)
+        ));
+        assert_eq!(
+            ordinary
+                .read_scoped_manual_outcome_by_key(
+                    &space_owner,
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical,
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Mismatch,
+        );
+        sqlx::query("DELETE FROM routine_runs WHERE routine_run_id = 'other-row'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
         let wrong_physical = RoutinePhysicalBootBinding::new(
             "p-1-1".into(),
             "p-1-2".into(),
@@ -2788,6 +2939,25 @@ mod prepared_tests {
             ),
             (operation, "project", runtime, caller, &wrong_physical),
         ] {
+            assert_eq!(
+                ordinary
+                    .read_scoped_manual_outcome_by_key(
+                        &space_owner,
+                        candidate_key,
+                        project,
+                        runtime,
+                        caller,
+                        RoutineManualProjection::Interface,
+                        physical,
+                    )
+                    .await
+                    .unwrap(),
+                if candidate_key == operation {
+                    ScopedManualKeyRead::Mismatch
+                } else {
+                    ScopedManualKeyRead::Absent
+                },
+            );
             assert_eq!(
                 ordinary
                     .read_scoped_manual_run_by_key(
@@ -2873,6 +3043,21 @@ mod prepared_tests {
                     caller,
                     RoutineManualProjection::Interface,
                     &physical
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Existing(Box::new(accepted.clone())),
+        );
+        assert_eq!(
+            recovery
+                .read_scoped_manual_outcome_by_key(
+                    &space_owner,
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical,
                 )
                 .await
                 .unwrap(),

@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
-use svode_runtime::routine_execution::RoutineExecutionOperations;
 use svode_runtime::routines::host::{RoutineDefinitionHost, RoutineOwnerInput};
+use svode_runtime::{
+    ChannelCallContext, RuntimeError, routine_execution::RoutineExecutionOperations,
+};
 use tauri::Manager;
 
 use super::{RoutineAcpLaunches, RoutineStoreState, dispatch};
@@ -109,7 +111,9 @@ impl RoutineExecutionOperations for LocalRuntime<'_> {
         owner_path: String,
         owner_kind: RoutineOwnerInputKind,
         routine_id: String,
-    ) -> Result<RoutineManualDispatchResult, AppError> {
+        expected_fingerprint: Option<String>,
+        _context: Option<&ChannelCallContext>,
+    ) -> Result<RoutineManualDispatchResult, RuntimeError> {
         let app = self.app;
         let git_state = self.app.state::<GitState>();
         let access_state = self.app.state::<RepositoryAccessState>();
@@ -128,7 +132,7 @@ impl RoutineExecutionOperations for LocalRuntime<'_> {
             app,
             owner,
             routine_id,
-            None,
+            expected_fingerprint,
             &git_state,
             &access_state,
             &routine_stores,
@@ -137,6 +141,14 @@ impl RoutineExecutionOperations for LocalRuntime<'_> {
         )
         .await
         .map(RoutineManualDispatchResult::from_dispatch)
+        .map_err(RuntimeError::from)
+    }
+
+    async fn routines_manual_outcome_by_key(
+        &self,
+        _context: ChannelCallContext,
+    ) -> Result<svode_runtime::channel::OperationOutcome, RuntimeError> {
+        Err(RuntimeError::CapabilityUnavailable)
     }
 }
 

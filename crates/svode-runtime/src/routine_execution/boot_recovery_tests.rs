@@ -1437,6 +1437,7 @@ async fn assert_retained_stop_refusal(
     let first = (operation.dispatch)(
         STOP_OPERATION,
         Invocation::Channel {
+            context: None,
             params: Default::default(),
             address: ResolvedAddress::Host,
         },
@@ -1453,6 +1454,7 @@ async fn assert_retained_stop_refusal(
     let confirmed = (operation.dispatch)(
         STOP_OPERATION,
         Invocation::Channel {
+            context: None,
             params: serde_json::json!({"confirmation": status.confirmation})
                 .as_object()
                 .unwrap()

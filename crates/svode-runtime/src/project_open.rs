@@ -225,6 +225,7 @@ where
                 project_reply(owner(params.path).await?).await
             })
         }),
+        routine_outcome: None,
         authorize_outcome: Box::new(|address| Box::pin(std::future::ready(admit_host(&address)))),
     }
 }
@@ -319,6 +320,7 @@ impl ChannelRegistry {
                     catalogue_reply(runtime, operation, host_parameters(invocation)?).await
                 })
             }),
+            routine_outcome: None,
             authorize_outcome: Box::new(|address| {
                 Box::pin(std::future::ready(admit_host(&address)))
             }),
@@ -356,6 +358,7 @@ impl ChannelRegistry {
                     project_reply(open(selection).await?).await
                 })
             }),
+            routine_outcome: None,
             authorize_outcome: Box::new(|address| {
                 Box::pin(std::future::ready(admit_host(&address)))
             }),
@@ -432,7 +435,9 @@ async fn catalogue_reply(
 
 fn host_parameters(invocation: Invocation) -> Result<Value, RuntimeError> {
     match invocation {
-        Invocation::Channel { params, address } => {
+        Invocation::Channel {
+            params, address, ..
+        } => {
             admit_host(&address)?;
             Ok(Value::Object(params))
         }

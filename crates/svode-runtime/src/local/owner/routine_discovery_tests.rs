@@ -1664,6 +1664,7 @@ impl StartupFixture {
         let stop = (capability.dispatch)(
             crate::lifecycle::STOP_OPERATION,
             crate::registry::Invocation::Channel {
+                context: None,
                 address: crate::channel::ResolvedAddress::Host,
                 params: serde_json::json!({"confirmation": status.confirmation})
                     .as_object()

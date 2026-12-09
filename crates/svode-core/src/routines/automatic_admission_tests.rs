@@ -34,7 +34,7 @@ async fn admit_marked_local_fixture(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError> + Send,
 ) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
     use operational::clearance_pending::TransactionClearance;
     let (result, no_effect, property) = admit_marked_local_automatic(
@@ -49,11 +49,13 @@ async fn admit_marked_local_fixture(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn prepare_marked_remote_fixture(
+async fn prepare_marked_remote_fixture<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     candidate: &RoutineClaimAttempt,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<(PrepareRemoteResult, bool), RoutineStoreError> {
     use operational::clearance_pending::TransactionClearance;
     let (result, no_effect) = remote_marked::prepare_marked_remote(
@@ -2080,7 +2082,7 @@ async fn admit_marked_local_acp_fixture(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError> + Send,
 ) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
     let (result, no_effect, property) =
         admit_marked_local_fixture(pool, request, expires_at, recheck).await?;

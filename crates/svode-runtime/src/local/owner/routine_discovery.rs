@@ -1319,7 +1319,7 @@ impl LocalOwner {
             current_work,
             async |verified, evidence, check| {
                 let check = check.0;
-                let current = async || {
+                let current = || async {
                     check()?;
                     if !repository
                         .verify_current(Some(candidate))
@@ -1409,7 +1409,7 @@ impl LocalOwner {
             current_work,
             async |verified, _markers, check| {
                 let check = check.0;
-                let current = async || {
+                let current = || async {
                     check()?;
                     if !repository
                         .verify_current(Some(&candidate))

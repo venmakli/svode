@@ -2166,6 +2166,296 @@ async fn actual_manual_dispatch<'a>(
         .await
 }
 
+// Bind the actual existing operation group to its actual prepared server
+// owner. Ordinary ClientPlacement::registry still never advertises it.
+async fn current_routine_r2(
+    config: &Path,
+    listener: &local::LocalListener,
+    host: &Arc<RuntimeHost>,
+    placement: &ProjectPlacement,
+    lifecycle: &svode_runtime::lifecycle::Lifecycle,
+) -> (ChannelClient, tokio::task::JoinHandle<()>) {
+    use svode_runtime::{ChannelRegistry, routine_execution};
+    let io = local::connect(config).await.unwrap();
+    let (accepted_io, caller) = listener.accept().await.unwrap();
+    let host = host.clone();
+    let placement = placement.clone();
+    let lifecycle = lifecycle.clone();
+    let server = tokio::spawn(async move {
+        serve_channel_with_registry(
+            accepted_io,
+            &host,
+            &caller,
+            |subscriber, owner_device| {
+                assert!(owner_device.is_none());
+                let client = Arc::new(ClientPlacement::new(
+                    placement.clone(),
+                    subscriber,
+                    lifecycle.clone(),
+                    None,
+                    CallerAuthority::Local,
+                    caller.identity().device_id.to_string(),
+                    caller.identity(),
+                ));
+                ChannelRegistry::new([routine_execution::Operation::bind_channel(client)
+                    .expect("complete existing RoutineExecution operation group")])
+                .with_lifecycle(lifecycle)
+                .with_git_runtime(placement.git_runtime_handle())
+            },
+            "prepared-routine-r2-fixture",
+            |_, _, entry| placement.serves(Path::new(&entry.path)),
+            ChannelResources {
+                signals: Some(placement.signals()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    });
+    (ChannelClient::connect(io, hello()).await.unwrap(), server)
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
+    use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_runtime::{channel::OperationOutcome, routine_execution::Operation};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    fs::write(program.with_extension("hold-prompt"), "").unwrap();
+    open_clean_current_fixture(&f).await;
+    let (client, server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let (second, second_server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let target = RequestAddress::Space {
+        project: f.host.local_project_address("unopened".into()),
+        space_id: None,
+    };
+    let params = object(json!({
+        "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+        "routineId": routine_id,
+    }));
+    let operation = Operation::DispatchManual.name();
+    assert!(matches!(
+        client.call(target.clone(), operation, params.clone()).await,
+        Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))
+    ));
+    let key = client.operation_key();
+    let mut forged = params.clone();
+    forged.insert("operationKey".into(), json!(key));
+    assert!(matches!(
+        client
+            .call_keyed(target.clone(), operation, forged, client.operation_key())
+            .await,
+        Err(ChannelError::Operation(
+            RuntimeError::InvalidParameters { .. }
+        ))
+    ));
+    let mut wrong_space = params.clone();
+    wrong_space.insert("spaceId".into(), json!("other"));
+    assert!(matches!(
+        client
+            .call_keyed(
+                target.clone(),
+                operation,
+                wrong_space,
+                client.operation_key()
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    let (first, replay) = tokio::join!(
+        client.call_keyed(target.clone(), operation, params.clone(), key),
+        second.call_keyed(target.clone(), operation, params.clone(), key)
+    );
+    let first = first.unwrap();
+    assert_eq!(first["status"], "started", "{first:?}");
+    assert_eq!(first, replay.unwrap());
+    let mut changed = params.clone();
+    changed.insert("expectedFingerprint".into(), json!("changed"));
+    assert!(matches!(
+        second
+            .call_keyed(target.clone(), operation, changed, key)
+            .await,
+        Err(ChannelError::Operation(RuntimeError::OperationKeyMismatch))
+    ));
+    assert!(matches!(
+        second.operation_outcome(target.clone(), operation, key).await.unwrap(),
+        OperationOutcome::Completed { value } if value == first
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !program.with_extension("prompted").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let run = read_run_by_id(&pool, first["routineRunId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.operation_key, Some(key.key));
+    assert_eq!(
+        run.agent_session_id,
+        first["agentSessionId"].as_str().unwrap()
+    );
+    assert_eq!(
+        run.source_session_id.as_deref(),
+        first["sourceSessionId"].as_str()
+    );
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    assert!(matches!(
+        f.lifecycle.status().work[0].work,
+        Work::AgentTurn { .. }
+    ));
+    assert_eq!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(client);
+    drop(second);
+    server.await.unwrap();
+    second_server.await.unwrap();
+    fs::remove_file(program.with_extension("hold-prompt")).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = read_run_by_id(&pool, &run.routine_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.terminal_status.is_some() && !turns::holds(&f.project) {
+                assert!(row.first_prompt_at.is_some());
+                assert!(row.has_unreleased_execution_scope());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let (reconnected, reconnected_server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    assert!(matches!(
+        reconnected.operation_outcome(target, operation, key).await.unwrap(),
+        OperationOutcome::Completed { value } if value == first
+    ));
+    drop(reconnected);
+    reconnected_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_prepared_server_routine_r2_request_hold_refuses_before_admission_when_detached() {
+    use svode_core::routines::operational::read_run_by_key;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let (client, server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let target = RequestAddress::Space {
+        project: f.host.local_project_address("unopened".into()),
+        space_id: None,
+    };
+    let operation = svode_runtime::routine_execution::Operation::DispatchManual.name();
+    let key = client.operation_key();
+    let params = object(json!({
+        "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+        "routineId": routine_id,
+    }));
+    let index_key = IndexKey::Root(f.project.clone());
+    let held = f
+        .placement
+        .projects()
+        .routines()
+        .hold_verified_discovery_store(&index_key, &f.project)
+        .await
+        .unwrap();
+    let call = client.call_keyed(target, operation, params, key);
+    let disconnect = async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let work = f.lifecycle.status().work;
+                if work.len() == 1 && matches!(&work[0].work, Work::Operation { operation: actual, .. } if actual == operation) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        // The common keyed request owns only the short operation hold;
+        // there is no original AgentTurn before the verified read wait.
+        assert!(!f.lifecycle.stop_if_idle());
+        assert!(!program.with_extension("started").exists());
+        assert!(
+            f.listener
+                .owner()
+                .routine_discovery_inventory(&f.host)
+                .unwrap()
+                .is_empty()
+        );
+        client.disconnect();
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .unwrap()
+            .unwrap();
+        // Losing the reader cannot drop this pending accepted request;
+        // it is still waiting on the original store owner.
+        assert_eq!(f.lifecycle.status().work.len(), 1);
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(call, disconnect);
+    assert!(result.is_err());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !f.lifecycle.status().work.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&index_key, &f.project)
+        .await
+        .unwrap();
+    assert!(
+        read_run_by_key(&pool, &current_descriptor(), &routine_id, key.key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!program.with_extension("started").exists());
+}
+
 #[tokio::test]
 #[cfg_attr(
     target_os = "linux",
@@ -5470,6 +5760,33 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
         .unwrap()
         .unwrap();
     assert_eq!(serde_json::to_value(&row).unwrap(), accepted["row"]);
+    let (r2, r2_server) =
+        current_routine_r2(&config, &listener, &host, &placement, &lifecycle).await;
+    let r2_target = RequestAddress::Space {
+        project: address.clone(),
+        space_id: None,
+    };
+    let r2_operation = svode_runtime::routine_execution::Operation::DispatchManual.name();
+    assert!(matches!(
+        r2.operation_outcome(r2_target.clone(), r2_operation, operation).await.unwrap(),
+        svode_runtime::channel::OperationOutcome::Completed { value }
+            if value["status"] == "started" && value["routineRunId"] == row.routine_run_id
+    ));
+    assert!(matches!(
+        r2.operation_outcome(
+            r2_target,
+            r2_operation,
+            OperationKey {
+                key: r2.operation_key().key,
+                ..operation
+            }
+        )
+        .await
+        .unwrap(),
+        svode_runtime::channel::OperationOutcome::Unknown
+    ));
+    drop(r2);
+    r2_server.await.unwrap();
     assert!(row.has_unreleased_execution_scope());
     assert!(row.scope_cessation_at.is_none());
     assert!(matches!(

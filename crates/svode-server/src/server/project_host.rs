@@ -321,10 +321,6 @@ impl ProjectPlacement {
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared scoped prompt/settlement follows later")
-    )]
     pub(super) async fn prepare_current_manual_dispatch<'a>(
         &'a self,
         caller: &svode_runtime::Connection,
@@ -389,10 +385,6 @@ impl ProjectPlacement {
     /// actual acceptance, transfer the lifetime-free handoff to its own
     /// executor in the same continuation, without another await or Work.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared task; not a published server route")
-    )]
     pub(super) async fn start_current_routine_task<'a>(
         &self,
         handoff: Box<PreparedCurrentRoutineExecution<'a>>,
@@ -406,6 +398,8 @@ impl ProjectPlacement {
         ) {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
+        let invalidation =
+            svode_core::routines::model::RoutineInvalidationPayload::from_owner(handoff.owner());
         let mut publication = None;
         match handoff
             .accept_prompt(|producer| {
@@ -417,10 +411,12 @@ impl ProjectPlacement {
             CurrentRoutinePromptResult::Accepted(accepted) => {
                 let publication = publication.expect("actual accepted prompt publication");
                 let git_key = accepted.git_key().to_owned();
+                self.publish_signal(&Signal::routine(invalidation.clone()));
                 let placement = self.clone();
                 let completion = self.executor().spawn(async move {
-                    let _placement = placement;
-                    accepted.follow_terminal().await
+                    let result = accepted.follow_terminal().await;
+                    placement.publish_signal(&Signal::routine(invalidation));
+                    result
                 });
                 Ok(CurrentRoutineTaskStart::Accepted {
                     publication: Box::new(publication),
@@ -429,6 +425,7 @@ impl ProjectPlacement {
                 })
             }
             CurrentRoutinePromptResult::Refused(refusal) => {
+                self.publish_signal(&Signal::routine(invalidation));
                 Ok(CurrentRoutineTaskStart::Refused(refusal))
             }
         }

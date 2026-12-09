@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::identity::{RuntimeHost, scope_version_work};
 use crate::lifecycle::{Work, WorkLease};
 use crate::outcomes;
-use crate::registry::{ChannelReply, Invocation, encode_result};
+use crate::registry::{ChannelCallContext, ChannelReply, Invocation, encode_result};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
@@ -434,6 +434,16 @@ impl Server<'_> {
                     }
                 };
                 if let Some(key) = key {
+                    let routine_manual = group.routine_outcome.is_some()
+                        && operation == crate::routine_execution::Operation::DispatchManual.name();
+                    if routine_manual {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        if !self.caller.is_current_local_interface(self.runtime) {
+                            return Err(RuntimeError::ProjectionDenied);
+                        }
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        return Err(RuntimeError::ProjectionDenied);
+                    }
                     // A session attachment attempt is the durable Send key,
                     // not an independently replayable staging token.
                     if group.capability == Capability::SessionAttachments
@@ -457,6 +467,13 @@ impl Server<'_> {
                         Invocation::Channel {
                             params,
                             address: resolved,
+                            context: routine_manual.then(|| {
+                                Box::new(ChannelCallContext::new(
+                                    self.caller,
+                                    address.clone(),
+                                    Some(key),
+                                ))
+                            }),
                         },
                     );
                     let result = self.runtime.outcomes.accept(
@@ -466,8 +483,15 @@ impl Server<'_> {
                         operation,
                         digest,
                         || {
+                            // Keep the common request hold until its original
+                            // admission or definite refusal. Routine owns its
+                            // separate exact AgentTurn and Git authority.
                             let lease = self.admit_work(work)?;
-                            let version = self.request_version_work(kind)?;
+                            let version = if routine_manual {
+                                None
+                            } else {
+                                self.request_version_work(kind)?
+                            };
                             Ok(Box::pin(async move {
                                 let _lease = lease;
                                 Ok(scope_project_work(project, version, call).await?.encoded)
@@ -506,6 +530,7 @@ impl Server<'_> {
                     Invocation::Channel {
                         params,
                         address: resolved,
+                        context: None,
                     },
                 );
                 let call = scope_project_work(project, self.request_version_work(kind)?, call);
@@ -566,11 +591,40 @@ impl Server<'_> {
                     return Err(RuntimeError::ProjectionDenied);
                 }
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
+                let routine_read = group.routine_outcome.as_ref().filter(|_| {
+                    operation == crate::routine_execution::Operation::DispatchManual.name()
+                });
+                // Routine's durable history is the sole exception to the
+                // instance-local outcome table. Only the actual native
+                // Interface may query an existing registered source not
+                // yet served after recovery. The same protected lookup
+                // must verify physical claim, scope, key and caller.
+                if routine_read.is_some() {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if !self.caller.is_current_local_interface(self.runtime) {
+                        return Err(RuntimeError::ProjectionDenied);
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    return Err(RuntimeError::ProjectionDenied);
+                }
                 let resolved = address
-                    .resolve(scope, self.runtime, self.caller, self.may_serve)
+                    .resolve(
+                        scope,
+                        self.runtime,
+                        self.caller,
+                        |caller, address, entry| {
+                            routine_read.is_some() || (self.may_serve)(caller, address, entry)
+                        },
+                    )
                     .await?;
-                (group.authorize_outcome)(resolved).await?;
-                let outcome = if kind == Kind::Create
+                let authorized = (group.authorize_outcome)(resolved).await;
+                if routine_read.is_none()
+                    && let Err(error) = authorized.as_ref()
+                {
+                    return Err(error.clone());
+                }
+                let mut outcome = if authorized.is_ok()
+                    && kind == Kind::Create
                     && key.instance_id == self.runtime.identity().instance_id
                 {
                     outcomes::snapshot(self.runtime.outcomes.find(
@@ -583,6 +637,17 @@ impl Server<'_> {
                 } else {
                     OperationOutcome::Unknown
                 };
+                if matches!(
+                    outcome,
+                    OperationOutcome::Unknown
+                        | OperationOutcome::Failed {
+                            error: RuntimeError::OperationOutcomeUnknown
+                        }
+                ) && let Some(read) = routine_read
+                {
+                    outcome =
+                        read(ChannelCallContext::new(self.caller, address, Some(key))).await?;
+                }
                 encode_result(outcome, true).await.map(Response::Encoded)
             }
             Request::Interest {

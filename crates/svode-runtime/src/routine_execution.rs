@@ -3,7 +3,7 @@ pub mod boot_witness;
 pub mod dispatch_preflight;
 pub mod property_action;
 
-use crate::{Address, error::AppError, registry::operations};
+use crate::{Address, RuntimeError, error::AppError, registry::operations};
 use svode_core::routines::model::{
     RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult, RoutineOwnerInputKind,
 };
@@ -23,18 +23,26 @@ operations! {
         ResolveLaunches => routines_resolve_launches(project_path: String, launch_ids: Vec<String>,
           session_ids: Vec<String>)
           -> Vec<RoutineLaunchLink>, AppError; Project, Read; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
         GetAutomaticConsent => routines_get_automatic_consent(project_path: String,
           space_path: String, space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind)
           -> RoutineAutomaticConsent, AppError; Space, Read; |p| routine_space!(p);
+          @channel ["projectPath" => project_path, "spacePath" => space_path];
         SetAutomaticConsent => routines_set_automatic_consent(project_path: String,
           space_path: String, space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind,
           enabled: bool)
           -> RoutineAutomaticConsent, AppError; Space, Change; |p| routine_space!(p);
+          @channel ["projectPath" => project_path, "spacePath" => space_path];
         AcknowledgeStorageRecovery => routines_acknowledge_storage_recovery(space_path: String)
           -> (), AppError; Space, Change;
           |p| Address::Space { space: &p.space_path, project: None };
+          @channel ["spacePath" => space_path];
         DispatchManual => routines_dispatch_manual(project_path: String, space_path: String,
-          space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind, routine_id: String)
-          -> RoutineManualDispatchResult, AppError; Space, Create; |p| routine_space!(p);
+          space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind, routine_id: String,
+          expected_fingerprint: Option<String>)
+          -> RoutineManualDispatchResult, RuntimeError; Space, Create; |p| routine_space!(p);
+          @channel ["projectPath" => project_path, "spacePath" => space_path];
+          @call_context context;
+          @routine_outcome routines_manual_outcome_by_key;
     }
 }

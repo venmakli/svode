@@ -847,12 +847,14 @@ fn validate_marked_automatic_request(
 /// verified host recheck after acquiring SQLite's writer. A distinct
 /// definite non-admission may clear only its own marker.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) async fn admit_marked_local_automatic(
+pub(super) async fn admit_marked_local_automatic<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
     clearance: operational::clearance_pending::TransactionClearance<'_>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<
     (
         operational::clearance_pending::MarkedWriteResult<AutomaticAdmitResult>,
@@ -1202,12 +1204,14 @@ pub async fn permit_remote_cas(
     permit_remote_cas_inner(pool, candidate, owner, None, async || Ok(())).await
 }
 
-async fn permit_remote_cas_inner(
+async fn permit_remote_cas_inner<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     candidate: &RoutineClaimAttempt,
     owner: RoutineExecutionOwner,
     expected: Option<&AutomaticAdmission>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<Option<RoutineClaimPermit>, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
@@ -1372,13 +1376,15 @@ pub async fn resolve_remote_automatic(
     Ok(result)
 }
 
-async fn resolve_remote_automatic_inner(
+async fn resolve_remote_automatic_inner<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     proof: &RoutineClaimProof,
     resolver: RemoteClaimResolver,
     observed_at: DateTime<Utc>,
     expected: Option<ExpectedRemoteResolution<'_>>,
-    recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+    recheck: impl Fn() -> F + Send + Sync,
 ) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
@@ -1631,10 +1637,12 @@ impl ExpectedMarkedAutomatic<'_> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) async fn permit_marked_local_automatic_action(
+pub(super) async fn permit_marked_local_automatic_action<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     expected: ExpectedLocalAutomatic<'_>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<bool, RoutineStoreError> {
     validate_marked_local_request(expected.request, expected.expires_at)?;
     if !matches!(
@@ -1709,13 +1717,15 @@ fn scoped_action_pending(record: &RoutineRunRecord) -> bool {
         && record.scope_cessation_at.is_none()
 }
 
-async fn permit_automatic_action_inner(
+async fn permit_automatic_action_inner<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     run_id: &str,
     owner: RoutineExecutionOwner,
     property: Option<&AdmittedPropertyAction>,
     expected: Option<ExpectedMarkedAutomatic<'_>>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
@@ -2246,10 +2256,12 @@ pub async fn permit_admitted_property_action(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) async fn permit_marked_property_action(
+pub(super) async fn permit_marked_property_action<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     expected: MarkedAdmittedPropertyAction,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl FnOnce() -> F + Send,
 ) -> Result<Option<PermittedPropertyAction>, RoutineStoreError> {
     let MarkedAdmittedPropertyAction(action, identity) = expected;
     let permitted = permit_automatic_action_inner(
