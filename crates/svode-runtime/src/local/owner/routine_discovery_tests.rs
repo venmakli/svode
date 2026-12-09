@@ -1736,6 +1736,12 @@ async fn startup_recovery_clean_exact_claim_allows_prepared_admission() {
     assert!(startup.runtime.hold_repository(&startup.project).is_some());
     drop(operation);
     assert!(!startup.lifecycle.has_pending_work());
+    startup
+        .runtime
+        .close_project(&NoEffects, &startup.project, false)
+        .await;
+    assert!(startup.runtime.owns_project(&startup.project));
+    startup.open_clean().await;
     assert!(startup.lifecycle.stop_if_idle());
     startup.runtime.close_all(&NoEffects).await;
     assert!(!startup.runtime.owns_project(&startup.project));

@@ -844,6 +844,25 @@ impl ProjectRuntime {
         }
         if self.sessions.drain_all().await {
             self.routines.close_all().await;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let served_closed = self.served_roots.lock().unwrap().is_empty();
+                if served_closed
+                    && self.index.project_roots().await.is_empty()
+                    && self
+                        .startup
+                        .as_ref()
+                        .is_some_and(|gate| gate.allows_shutdown())
+                {
+                    // Keep the startup claims through every individual close;
+                    // releasing any earlier would invalidate the complete cut.
+                    // Full host shutdown releases them together after draining.
+                    self.claims
+                        .lock()
+                        .unwrap()
+                        .retain(|_, claim| claim.startup_registration.is_none());
+                }
+            }
         }
     }
 
