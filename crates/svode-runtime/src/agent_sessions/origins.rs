@@ -150,19 +150,34 @@ pub async fn begin_session_origin(
 /// The prepared managed start already has an observed exact physical
 /// Project/Space; it must not infer a different origin from folder aliases
 /// or the catalogue. Use the same existing origin owner and pending record.
-pub(super) async fn begin_accepted_work_origin(
+pub(crate) async fn begin_accepted_work_origin(
     host: &RuntimeHost,
     work: &crate::identity::AcceptedHostWorkWitness,
 ) -> Result<PendingSessionOrigin, AppError> {
     let origins = SessionOrigins::for_host(host);
-    let origin = SessionOrigin {
-        project_id: work.project().project_id.clone(),
-        space_id: work.space_id().map(str::to_owned),
-    };
+    let origin = accepted_work_origin(work);
     super::executor()
         .spawn_blocking(move || origins.store.begin(origin).map_err(origin_error))
         .await
         .map_err(|error| AppError::General(error.to_string()))?
+}
+
+fn accepted_work_origin(work: &crate::identity::AcceptedHostWorkWitness) -> SessionOrigin {
+    SessionOrigin {
+        project_id: work.project().project_id.clone(),
+        space_id: work.space_id().map(str::to_owned),
+    }
+}
+
+/// The same durable binding must read back for the exact original launch
+/// Space as well as Project. This is catalogue attribution, not authority.
+pub(crate) fn matches_accepted_work_origin(
+    host: &RuntimeHost,
+    work: &crate::identity::AcceptedHostWorkWitness,
+    session: &SessionKey,
+) -> Result<bool, AppError> {
+    Ok(SessionOrigins::for_host(host).lookup(session)?.as_ref()
+        == Some(&accepted_work_origin(work)))
 }
 
 /// Bind a separately attributed launch, such as a Routine, as soon as

@@ -747,11 +747,28 @@ async fn physical_recovery_rejects_a_copied_installation_even_with_the_same_logi
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_denies_replay() {
+    assert_prepared_local_scope_origin(false).await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn prepared_local_execution_origin_uses_launch_space_not_definition_owner() {
+    assert_prepared_local_scope_origin(true).await;
+}
+
+async fn assert_prepared_local_scope_origin(different_definition_owner: bool) {
     use std::collections::BTreeMap;
     use svode_agents::{AgentRuntime, host::AgentSetupHost};
 
     let (f, host, owner, lease) = Fixture::new(true).await;
-    let scope = f.scope(&host, "scope-run");
+    let mut scope = f.scope(&host, "scope-run");
+    if different_definition_owner {
+        scope.owner.kind = RoutineOwnerKind::Project;
+        scope.owner.space_id = "root".into();
+    }
     let observation = boot(&host);
     let prepared = PreparedLocalRoutineExecution::prepare_with_boot(
         &host,
@@ -861,7 +878,7 @@ done
 "#.into()],
         environment: None,
         env: BTreeMap::from([
-            ("SVODE_DB".into(), storage::database_path(&f.space).to_string_lossy().into_owned()),
+            ("SVODE_DB".into(), storage::database_path(&source.space_path).to_string_lossy().into_owned()),
             ("SVODE_EXPECTED_SCOPE".into(), scope_id.to_string()),
             ("SVODE_MARKER".into(), marker.to_string_lossy().into_owned()),
         ]),
@@ -931,6 +948,19 @@ done
     assert_eq!(witness.observation().id, scope_id);
     assert_eq!(fs::read_to_string(&marker).unwrap(), scope_id.to_string());
     assert_eq!(session.session_id, "actual-scoped-session");
+    let origin = svode_core::runtime::session_origin::SessionOriginStore::new(
+        &f.config,
+        host.identity().machine.id,
+        host.embedded_connection().identity().participant_id,
+    )
+    .lookup(&session.origin_storage_key())
+    .unwrap()
+    .unwrap();
+    assert_eq!(origin.project_id, f.project_id);
+    assert_eq!(origin.space_id.as_deref(), Some("space"));
+    if different_definition_owner {
+        assert_eq!(scope.owner.space_id, "root");
+    }
     let bound = read_run_by_id(&pool, "scope-run").await.unwrap().unwrap();
     assert_eq!(bound.execution_scope.as_ref(), Some(witness.observation()));
     assert_eq!(bound.admission.as_ref(), Some(&admission));

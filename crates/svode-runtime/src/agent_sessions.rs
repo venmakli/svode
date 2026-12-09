@@ -28,6 +28,7 @@ pub use live_status::external_liveness;
 pub use origins::{
     CatalogOwner, begin_session_origin, bind_session_origin, session_origin_project,
 };
+pub(crate) use origins::{begin_accepted_work_origin, matches_accepted_work_origin};
 pub use reentry_types::*;
 pub use scope::{normalize_project_path, resolve_safe_cwd};
 pub use terminal_outcomes::{SavedTerminalOutcome, read_terminal_outcomes, save_terminal_outcome};

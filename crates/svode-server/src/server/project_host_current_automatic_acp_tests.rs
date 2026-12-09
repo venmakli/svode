@@ -306,6 +306,7 @@ impl AutomaticRoutineFixture {
         assert!(metadata.boot_witness.is_some());
         assert!(metadata.execution_scope_id.is_some());
         assert_eq!(handoff.session().session_id, "current-fixture-session");
+        assert_current_scoped_origin(&self.f, &handoff.session());
 
         let row = read_run_by_id(&self.pool, &admitted.routine_run_id)
             .await

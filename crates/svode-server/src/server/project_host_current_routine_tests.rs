@@ -77,7 +77,16 @@ while IFS= read -r line; do
     id=${line#'{"id":'}; id=${id%%,*}
     case "$line" in
         *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
-        *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
+        *'"method":"session/new"'*)
+            if [ -f "$0.hold-new" ]; then
+                printf 'new\n' > "$0.new-waiting"
+                i=0
+                while [ -f "$0.hold-new" ] && [ "$i" -lt 500 ]; do
+                    sleep 0.02; i=$((i+1))
+                done
+                [ ! -f "$0.hold-new" ] || exit 74
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
         *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"
             # Only a test that needs a live publication at the actual
             # provider boundary creates this bounded fixture marker.
@@ -2248,6 +2257,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
         assert!(metadata.boot_witness.is_some());
         assert!(metadata.execution_scope_id.is_some());
         assert_eq!(handoff.session().session_id, "current-fixture-session");
+        assert_current_scoped_origin(&f, &handoff.session());
         // The original row preceded real scoped exec, and remains the only
         // admitted attempt. Start did not send or settle a prompt.
         let pool = f
@@ -3726,6 +3736,7 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         "repository",
         "caller",
         "db",
+        "origin",
     ] {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
         let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
@@ -3790,6 +3801,21 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
                 let db = database_path(&f.project);
                 fs::rename(&db, f.config.join("old-routines.db")).unwrap();
             }
+            "origin" => {
+                let bound = f
+                    .config
+                    .join("session-origins")
+                    .join(f.host.identity().machine.id.to_string())
+                    .join(
+                        f.host
+                            .embedded_connection()
+                            .identity()
+                            .participant_id
+                            .to_string(),
+                    )
+                    .join("bound");
+                fs::remove_dir_all(bound).unwrap();
+            }
             _ => unreachable!(),
         }
         let CurrentRoutinePromptResult::Refused(refusal) = handoff
@@ -3810,7 +3836,7 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         assert_eq!(bound.admission, record.admission);
         assert!(bound.first_prompt_at.is_none());
         assert!(bound.scope_cessation_at.is_none());
-        if changed == "db" {
+        if matches!(changed, "db" | "origin") {
             assert!(bound.terminal_status.is_none(), "{changed}");
             assert!(refusal.settle_no_send_refusal().await.is_err());
         } else {
@@ -5477,4 +5503,501 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
     assert!(!placement.serves(&project));
     assert!(!placement.projects().index().is_project_open(&project).await);
+}
+
+fn current_origin_store(
+    f: &RecoveryClaimFixture,
+) -> svode_core::runtime::session_origin::SessionOriginStore {
+    svode_core::runtime::session_origin::SessionOriginStore::new(
+        &f.config,
+        f.host.identity().machine.id,
+        f.host.embedded_connection().identity().participant_id,
+    )
+}
+
+fn assert_current_scoped_origin(
+    f: &RecoveryClaimFixture,
+    session: &svode_agents::identity::SessionKey,
+) {
+    use svode_core::runtime::session_origin::SessionOrigin;
+    assert_eq!(
+        current_origin_store(f)
+            .lookup(&session.origin_storage_key())
+            .unwrap(),
+        Some(SessionOrigin {
+            project_id: "unopened".into(),
+            space_id: None
+        }),
+    );
+    assert_eq!(
+        svode_runtime::agent_sessions::session_origin_project(&f.host, session).unwrap(),
+        Some("unopened".into()),
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_scoped_origin_conflict_does_not_link_or_prompt() {
+    use svode_agents::identity::SessionKey;
+    use svode_core::{
+        routines::operational::read_run_by_id, runtime::session_origin::SessionOrigin,
+    };
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
+    let session = SessionKey::from_acp(agent.as_str(), "current-fixture-session", false);
+    let original = SessionOrigin {
+        project_id: "other".into(),
+        space_id: Some("other-space".into()),
+    };
+    let store = current_origin_store(&f);
+    store
+        .begin(original.clone())
+        .unwrap()
+        .bind(&session.origin_storage_key())
+        .unwrap();
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal } =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("conflicting origin must refuse original start");
+    };
+    assert!(refusal.left.is_none());
+    assert!(program.with_extension("started").exists());
+    assert!(!program.with_extension("prompted").exists());
+    assert_eq!(
+        store.lookup(&session.origin_storage_key()).unwrap(),
+        Some(original)
+    );
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.source_session_id.is_none());
+    assert!(row.first_prompt_at.is_none());
+    assert!(row.terminal_status.is_none());
+    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_scoped_origin_pending_failure_precedes_provider() {
+    use svode_core::routines::operational::read_run_by_id;
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    // An existing non-directory prevents only the normal origin store.
+    fs::write(f.config.join("session-origins"), "not a directory").unwrap();
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal } =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("unreadable origin store must prevent scoped exec");
+    };
+    assert!(refusal.left.is_none());
+    assert!(!program.with_extension("started").exists());
+    assert!(!program.with_extension("prompted").exists());
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.execution_scope.is_none());
+    assert!(row.source_session_id.is_none());
+    assert!(row.first_prompt_at.is_none());
+    assert!(row.terminal_status.is_none());
+    assert!(row.scope_cessation_at.is_none());
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    assert_eq!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_scoped_origin_refusal_binds_actual_left_session() {
+    use svode_core::{agent_actors::AgentSettingValue, routines::operational::read_run_by_id};
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    let mut default = f.placement.setup().default_agent().unwrap().unwrap();
+    // The actual ACP fixture creates a session, but declares no settings.
+    // Custom adapters keep such a session (DraftSession::Unsupported).
+    default.settings = vec![AgentSettingValue {
+        setting: "not-declared".into(),
+        value: "fixture".into(),
+    }];
+    f.placement
+        .setup()
+        .set_default_agent(Some(&default))
+        .unwrap();
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal } =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("actual launch values must refuse before prompt");
+    };
+    let left = refusal.left.expect("actual retained provider session");
+    assert_eq!(left.agent, default.agent.as_str());
+    assert_eq!(left.session_id, "current-fixture-session");
+    assert_current_scoped_origin(&f, &left);
+    assert!(program.with_extension("started").exists());
+    assert!(!program.with_extension("prompted").exists());
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.source_session_id.is_none());
+    assert!(row.first_prompt_at.is_none());
+    assert!(row.terminal_status.is_none());
+    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
+async fn actual_prepared_server_scoped_origin_existing_interface_cancel_exact_session() {
+    use svode_agents::{activity::ConnectionState, custom::CustomAgentDefinition};
+    use svode_core::{
+        default_agent::DefaultAgent,
+        routines::{
+            model::RoutineRunTerminalStatus,
+            operational::{RoutineRunChangeResult, read_run_by_id},
+        },
+    };
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, _, routine_id) = seed_current_fixture(&f).await;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../svode-agents/tests/fixtures/native_connection_root.c");
+    let program = f.config.join("native-cancel");
+    #[cfg(target_os = "macos")]
+    let compiler = "/usr/bin/clang";
+    #[cfg(target_os = "linux")]
+    let compiler = "/usr/bin/cc";
+    assert!(
+        std::process::Command::new(compiler)
+            .arg("-O2")
+            .arg(source)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "--identifier",
+                "app.svode.qa.routine-cancel"
+            ])
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (custom, _) = f
+        .placement
+        .setup()
+        .add_custom_agent(
+            CustomAgentDefinition {
+                name: "Native cancellation fixture".into(),
+                command: program.to_str().unwrap().into(),
+                args: vec![program.to_str().unwrap().into(), "unique-sessions".into()],
+                env: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    f.placement
+        .setup()
+        .set_default_agent(Some(&DefaultAgent {
+            agent: custom.id.agent_id().clone(),
+            settings: vec![],
+        }))
+        .unwrap();
+
+    // Prepare a real, separately registered and served copy. Wrong-copy
+    // refusal must reach ordinary session authorization, not merely fail
+    // channel address resolution or omit the wrong project's claim.
+    registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
+    let cli = f.placement.git_runtime().require_cli().unwrap();
+    assert_eq!(
+        cli.exec_redacted(&f.replacement, &["init"])
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.replacement.clone()), &f.replacement)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    open_clean_current_fixture(&f).await;
+    let copy_claim = f.listener.owner().claim_project(&f.replacement).unwrap();
+    f.placement
+        .projects()
+        .open_claimed_project(&f.placement, &f.replacement, copy_claim)
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&f.replacement));
+    let (session, record, publication, completion) = {
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("actual scoped session");
+        };
+        let session = handoff.session().clone();
+        let record = handoff.record().clone();
+        assert_current_scoped_origin(&f, &session);
+        let CurrentRoutineTaskStart::Accepted {
+            publication,
+            completion,
+            ..
+        } = f
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("actual original prompt");
+        };
+        (session, record, publication, completion)
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !f.project.join(&session.session_id).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let owner = f.listener.owner().clone();
+    let access = ProjectAccess::new(f.placement.clone(), owner);
+    let io = local::connect(&f.config).await.unwrap();
+    let (accepted_io, caller) = f.listener.accept().await.unwrap();
+    let server = tokio::spawn({
+        let placement = f.placement.clone();
+        let lifecycle = f.lifecycle.clone();
+        let host = f.host.clone();
+        async move {
+            serve_channel_with_registry(
+                accepted_io,
+                &host,
+                &caller,
+                |subscriber, owner_device| {
+                    assert!(owner_device.is_none());
+                    ClientPlacement::registry(
+                        placement.clone(),
+                        subscriber,
+                        lifecycle,
+                        Some(access.clone()),
+                        Some(access),
+                        CallerAuthority::Local,
+                        caller.identity().device_id.to_string(),
+                        caller.identity(),
+                    )
+                    .with_project_catalogue(host.clone())
+                },
+                "prepared-scoped-cancel-fixture",
+                |_, _, entry| placement.serves(Path::new(&entry.path)),
+                ChannelResources {
+                    signals: Some(placement.signals()),
+                    streams: Some(&placement),
+                    allow_owner_devices: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let client = ChannelClient::connect(io, hello()).await.unwrap();
+    let wrong = RequestAddress::Project {
+        project: f.host.local_project_address("second".into()),
+    };
+    let exact = RequestAddress::Project {
+        project: f.host.local_project_address("unopened".into()),
+    };
+    let params = object(json!({"session": session}));
+    let denied = client
+        .call(wrong.clone(), "agent_runtime_cancel", params.clone())
+        .await;
+    assert!(
+        matches!(denied, Err(ChannelError::Operation(_))),
+        "{denied:?}"
+    );
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    assert!(
+        read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal_status
+            .is_none()
+    );
+    client
+        .call(exact, "agent_runtime_cancel", params)
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(20), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome.ordinary,
+        Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
+    ));
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.terminal_status, Some(RoutineRunTerminalStatus::Stopped));
+    assert!(row.first_prompt_at.is_some());
+    assert_eq!(
+        row.source_session_id.as_deref(),
+        Some(session.session_id.as_str())
+    );
+    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert_current_scoped_origin(&f, &session);
+    let runtime = f.placement.agents().runtime();
+    assert_eq!(
+        runtime.watch(&session).unwrap().snapshot.connection,
+        ConnectionState::Closed
+    );
+    let pid = session
+        .session_id
+        .strip_prefix('s')
+        .unwrap()
+        .split('-')
+        .next()
+        .unwrap();
+    let trace = fs::read_to_string(f.project.join(format!("wire-{pid}"))).unwrap();
+    assert_eq!(trace.matches("\"method\":\"session/prompt\"").count(), 1);
+    assert_eq!(trace.matches("\"method\":\"session/cancel\"").count(), 1);
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_not_bind() {
+    use svode_agents::identity::SessionKey;
+    use svode_core::routines::operational::read_run_by_id;
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
+    // Bounded test-only pause at the actual provider session/new response.
+    fs::write(program.with_extension("hold-new"), "").unwrap();
+    open_clean_current_fixture(&f).await;
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let dispatch = actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None);
+    let retarget = async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !program.with_extension("new-waiting").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::remove_file(&f.alias).unwrap();
+        std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+        fs::remove_file(program.with_extension("hold-new")).unwrap();
+    };
+    let (result, ()) = tokio::join!(dispatch, retarget);
+    let PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal } = result.unwrap()
+    else {
+        panic!("retargeted source must not attribute or hand off the original session");
+    };
+    assert!(refusal.left.is_none());
+    assert!(!program.with_extension("prompted").exists());
+    let session = SessionKey::from_acp(agent.as_str(), "current-fixture-session", false);
+    assert!(
+        current_origin_store(&f)
+            .lookup(&session.origin_storage_key())
+            .unwrap()
+            .is_none()
+    );
+    // The original store is already open. Read the original row only after
+    // restoring the fixture alias; the new source never received authority.
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let row = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.source_session_id.is_none());
+    assert!(row.first_prompt_at.is_none());
+    assert!(row.terminal_status.is_none());
+    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+    assert!(!f.placement.serves(&f.replacement));
 }

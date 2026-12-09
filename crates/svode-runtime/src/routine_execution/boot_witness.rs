@@ -48,6 +48,9 @@ use svode_core::{
 };
 
 use crate::{
+    agent_sessions::{
+        begin_accepted_work_origin, bind_session_origin, matches_accepted_work_origin,
+    },
     identity::{AcceptedHostWorkWitness, ProjectAddressError, RuntimeHost},
     lifecycle::{Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease},
     local::{LocalError, LocalOwner, ProjectLease, ProjectLeaseWitness},
@@ -466,31 +469,8 @@ impl PreparedLocalRoutineExecution {
         let marker = retained_marker.as_ref();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let bind_automatic = marked_automatic.as_ref();
-        let bind = |witness: ExecutionScopeWitness| async move {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if let Some(marker) = marker {
-                owner
-                    .verify_routine_discovery(host, lease, project_runtime, marker)
-                    .await
-                    .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
-            }
-            let current = observe().map_err(|error| refuse(error).error)?;
-            if !protected.matches(lease, bind_scope, launch_scope_id)
-                || host
-                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted_work)
-                    .is_err()
-                || bind_source.index_key != current.index_key
-                || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
-                || same_file::Handle::from_path(bind_cwd).ok().as_ref() != Some(&launch_folder)
-            {
-                return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
-            }
-            project_runtime
-                .routines()
-                .reopen_current_verified(&current.index_key, &current.space_path)
-                .await
-                .map_err(|error| refuse(error.into()).error)?;
-            let current = observe().map_err(|error| refuse(error).error)?;
+        let verify_source = || {
+            let current = observe()?;
             if !protected.matches(lease, bind_scope, launch_scope_id)
                 || host
                     .validate_accepted_agent_work(lifecycle, owner, lease, accepted_work)
@@ -500,8 +480,79 @@ impl PreparedLocalRoutineExecution {
                 || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
                 || same_file::Handle::from_path(bind_cwd).ok().as_ref() != Some(&launch_folder)
             {
-                return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
+                return Err(RoutineBootRecoveryError::WrongScope);
             }
+            Ok(current)
+        };
+        // Keep the same protected source and exact row across pending-origin
+        // preparation, the native launch, and its durable attribution.
+        let verify_origin_source = async |bound: bool| {
+            let current = verify_source()?;
+            project_runtime
+                .routines()
+                .reopen_current_verified(&current.index_key, &current.space_path)
+                .await?;
+            verify_source()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(marker) = marker {
+                owner
+                    .verify_routine_discovery(host, lease, project_runtime, marker)
+                    .await
+                    .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
+            }
+            verify_source()?;
+            let current_record = read_run_by_id(bind_pool, &bind_scope.routine_run_id)
+                .await?
+                .ok_or(RoutineBootRecoveryError::UnboundExecution)?;
+            verify_source()?;
+            if !same_admitted_identity(admitted, &current_record)
+                || current_record.terminal_status.is_some()
+                || current_record.first_prompt_at.is_some()
+                || current_record.source_session_id.is_some()
+                || current_record.scope_cessation_at.is_some()
+                || if bound {
+                    !current_record
+                        .execution_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.id == launch_scope_id && scope.valid())
+                } else {
+                    !current_record.matches_unbound_execution_scope(
+                        bind_scope,
+                        bind_boot,
+                        launch_scope_id,
+                    )
+                }
+            {
+                return Err(RoutineBootRecoveryError::UnboundExecution);
+            }
+            Ok::<_, RoutineBootRecoveryError>(current_record)
+        };
+        verify_origin_source(false).await.map_err(refuse)?;
+        let origin_failure = |error: crate::error::AppError| LaunchRefused {
+            error: AgentRuntimeError::Spawn {
+                message: error.to_string(),
+            },
+            left: None,
+        };
+        let origin = begin_accepted_work_origin(host, accepted_work)
+            .await
+            .map_err(origin_failure)?;
+        verify_origin_source(false).await.map_err(refuse)?;
+        let bind = |witness: ExecutionScopeWitness| async move {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(marker) = marker {
+                owner
+                    .verify_routine_discovery(host, lease, project_runtime, marker)
+                    .await
+                    .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
+            }
+            let current = verify_source().map_err(|error| refuse(error).error)?;
+            project_runtime
+                .routines()
+                .reopen_current_verified(&current.index_key, &current.space_path)
+                .await
+                .map_err(|error| refuse(error.into()).error)?;
+            verify_source().map_err(|error| refuse(error).error)?;
             let current_record = read_run_by_id(bind_pool, &bind_scope.routine_run_id)
                 .await
                 .map_err(|err| refuse(err.into()).error)?;
@@ -574,23 +625,77 @@ impl PreparedLocalRoutineExecution {
                     .verify_routine_discovery(host, lease, project_runtime, marker)
                     .await
                     .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
-                let current = observe().map_err(|error| refuse(error).error)?;
-                if !protected.matches(lease, bind_scope, launch_scope_id)
-                    || host
-                        .validate_accepted_agent_work(lifecycle, owner, lease, accepted_work)
-                        .is_err()
-                    || bind_source.index_key != current.index_key
-                    || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
-                    || same_file::Handle::from_path(bind_cwd).ok().as_ref() != Some(&launch_folder)
-                {
-                    return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
-                }
+                verify_source().map_err(|error| refuse(error).error)?;
             }
             Ok(())
         };
-        let (session, connection) = agents
+        let (session, connection) = match agents
             .launch_prepared_session(&scope.launch_id, launch, &cwd, values, plan, bind)
-            .await?;
+            .await
+        {
+            Ok(started) => started,
+            Err(refused) => {
+                // The existing native refusal may leave one actual session.
+                // Attribute only that exact result, never an inferred key.
+                if let Some(left) = &refused.left {
+                    if left.agent != agent {
+                        return Err(refuse(RoutineBootRecoveryError::WrongScope));
+                    }
+                    verify_origin_source(true).await.map_err(refuse)?;
+                    bind_session_origin(Some(origin), left)
+                        .await
+                        .map_err(origin_failure)?;
+                    verify_origin_source(true).await.map_err(refuse)?;
+                    if !matches_accepted_work_origin(host, accepted_work, left)
+                        .map_err(origin_failure)?
+                    {
+                        return Err(refuse(RoutineBootRecoveryError::WrongScope));
+                    }
+                }
+                return Err(refused);
+            }
+        };
+        let attribution = async {
+            let verify = async || {
+                let record = verify_origin_source(true).await.map_err(refuse)?;
+                if session.agent != agent
+                    || !connection.is_open()
+                    || !connection.execution_scope().is_some_and(|witness| {
+                        !witness.awaiting_activation()
+                            && record.execution_scope.as_ref() == Some(witness.observation())
+                    })
+                    || !agents
+                        .runtime()
+                        .session_workdir(&session)
+                        .is_ok_and(|path| accepted_work.matches_workdir(&path))
+                {
+                    return Err(refuse(RoutineBootRecoveryError::WrongScope));
+                }
+                Ok(())
+            };
+            verify().await?;
+            bind_session_origin(Some(origin), &session)
+                .await
+                .map_err(origin_failure)?;
+            verify().await?;
+            if !matches_accepted_work_origin(host, accepted_work, &session)
+                .map_err(origin_failure)?
+            {
+                return Err(refuse(RoutineBootRecoveryError::WrongScope));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(refused) = attribution {
+            // No origin or no current attribution cannot make a Ready
+            // session. Close only the exact scoped connection; without an
+            // attributable session there is no canonical no-send link.
+            let _ = agents
+                .runtime()
+                .close_connection(connection.connection())
+                .await;
+            return Err(refused);
+        }
         Ok(ScopedStartHandoff {
             execution: StartedLocalRoutineExecution {
                 scope,
@@ -1019,6 +1124,30 @@ impl StartedLocalRoutineExecution {
         ))
     }
 
+    fn require_session_origin(&self, host: &RuntimeHost) -> Result<(), RoutineBootRecoveryError> {
+        if matches_accepted_work_origin(host, &self.accepted, &self.session).unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(RoutineBootRecoveryError::WrongScope)
+        }
+    }
+
+    async fn require_origin_before_prompt(
+        &mut self,
+        host: &RuntimeHost,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        if let Err(error) = self.require_session_origin(host) {
+            self.turn = LocalRoutineTurn::Consumed;
+            self.protected.deactivate_producer();
+            let _ = self
+                .agents
+                .close_connection(self.connection.connection())
+                .await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn require_link(
         &self,
         record: &RoutineRunRecord,
@@ -1127,6 +1256,13 @@ impl StartedLocalRoutineExecution {
         let before = self
             .verified_record(host, owner, lease, project_runtime)
             .await?;
+        if let Err(error) = self.require_session_origin(host) {
+            let _ = self
+                .agents
+                .close_connection(self.connection.connection())
+                .await;
+            return Err(error);
+        }
         let cwd = self.observe_original_workdir(host, owner, lease)?;
         let catalog_id = self.catalog_session_id()?;
         if before.terminal_status.is_some()
@@ -1200,8 +1336,10 @@ impl StartedLocalRoutineExecution {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         }
         let current = || {
-            self.observe_binding(host, owner, lease, project_runtime)
-                .is_ok()
+            self.require_session_origin(host).is_ok()
+                && self
+                    .observe_binding(host, owner, lease, project_runtime)
+                    .is_ok()
                 && self
                     .observe_original_workdir(host, owner, lease)
                     .is_ok_and(|cwd| cwd == refusal.proof.workdir())
@@ -1323,6 +1461,7 @@ impl StartedLocalRoutineExecution {
         if record.source_session_id.is_some() {
             self.require_link(&record, &self.catalog_session_id()?)?;
         }
+        self.require_session_origin(host)?;
         self.observe_actionable_source(host, owner, lease, &record)?;
         Ok(())
     }
@@ -1482,6 +1621,7 @@ impl StartedLocalRoutineExecution {
         if !self.connection.is_open() {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
+        self.require_origin_before_prompt(host).await?;
         let linking = change_admitted_run(
             &self.pool,
             &self.scope.routine_run_id,
@@ -1525,6 +1665,7 @@ impl StartedLocalRoutineExecution {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
         recheck(&self.pool, &record).await?;
+        self.require_origin_before_prompt(host).await?;
         let (cwd, scope_id, generation) =
             self.observe_actionable_source(host, owner, lease, &record)?;
         // Once the actual acceptance is attempted nothing here retries
