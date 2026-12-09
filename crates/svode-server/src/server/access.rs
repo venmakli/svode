@@ -383,6 +383,42 @@ impl ProjectAccess {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn register_existing_protected_source(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<(), AppError> {
+        let config = self.placement.identity().config_dir();
+        if matches!(
+            registry::find_by_path(config, path),
+            Err(registry::RegistryError::NotRegistered)
+        ) && let Some(mut topology) = self
+            .placement
+            .projects()
+            .begin_protected_topology(path)
+            .await?
+        {
+            topology.claim_existing_root()?;
+            let original = self.owner.claim_project(path)?;
+            let id = registry::register(config, path)?;
+            if let Err(error) = topology.finish().await {
+                // No ordinary scaffold/file write has happened. Undo only
+                // this exact registration if it still names the same root.
+                registry::mutate(config, |registry| {
+                    if original.validate(path).is_ok() {
+                        registry.spaces.retain(|entry| {
+                            entry.id != id
+                                || Path::new(&entry.path).canonicalize().ok().as_deref()
+                                    != Some(path)
+                        });
+                    }
+                })?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn open_folder(
         &self,
         path: PathBuf,
@@ -396,6 +432,14 @@ impl ProjectAccess {
         let path = path.canonicalize()?;
         let config = self.placement.identity().config_dir();
         let (_preparing, _lease) = self.prepare_path(&path)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.register_existing_protected_source(&path).await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let topology = self
+            .placement
+            .projects()
+            .begin_protected_topology(&path)
+            .await?;
         // A selected alias is the existing physical registration, not a new
         // spelling that can create a second registry ID.
         let chosen = match registry::find_by_path(config, &path) {
@@ -406,14 +450,19 @@ impl ProjectAccess {
         let claim = self.owner.claim_project(&path)?;
         claim.validate(&chosen)?;
         let _claim = self.placement.projects().preparation_claim(&path, claim)?;
-        svode_runtime::project_provisioning::open_folder(
+        let project = svode_runtime::project_provisioning::open_folder(
             self.placement.git_runtime(),
             self.placement.git_service(),
             config,
             &chosen,
             || {},
         )
-        .await
+        .await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(topology) = topology {
+            topology.finish().await?;
+        }
+        Ok(project)
     }
 
     pub(super) async fn create_project(
@@ -425,6 +474,16 @@ impl ProjectAccess {
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
         let _gate = self.provisioning.lock().await;
         let (_preparing, _lease) = self.prepare_path(&path)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut topology = self
+            .placement
+            .projects()
+            .begin_protected_topology(&admission_path(&path))
+            .await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(topology) = topology.as_mut() {
+            topology.reserve_new_root()?;
+        }
         // Existing folders can be initialized, as in Desktop. Respect any
         // other runtime's existing claim before touching their files.
         let (path, claim) = if path.is_dir() {
@@ -451,6 +510,10 @@ impl ProjectAccess {
         )
         .await?;
         drop(claim);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(topology) = topology {
+            topology.finish().await?;
+        }
         Ok(project)
     }
 
@@ -463,7 +526,17 @@ impl ProjectAccess {
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
         let _gate = self.provisioning.lock().await;
         let (preparing, lease) = self.prepare_path(path)?;
-        let project = svode_runtime::project_provisioning::clone(
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut topology = self
+            .placement
+            .projects()
+            .begin_protected_topology(&admission_path(path))
+            .await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(topology) = topology.as_mut() {
+            topology.reserve_new_root()?;
+        }
+        let (project, cloned_children) = svode_runtime::project_provisioning::clone(
             self.placement.git_runtime(),
             self.placement.git_service(),
             self.placement.identity().config_dir(),
@@ -475,6 +548,10 @@ impl ProjectAccess {
             } else {
                 svode_runtime::project_provisioning::CloneRegistration::AfterRepairs
             },
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            topology.as_ref().and_then(|change| change.reserved_root()),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            None,
             || {
                 let claim = self.owner.claim_project(path)?;
                 let preparation = if authority.is_local() {
@@ -491,6 +568,13 @@ impl ProjectAccess {
             || {},
         )
         .await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(mut topology) = topology {
+            topology.accept_cloned_children(cloned_children)?;
+            topology.finish().await?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = cloned_children;
         drop(lease);
         drop(preparing);
         drop(_gate);
@@ -546,9 +630,17 @@ impl ProjectAccess {
             if let Some(id) = expected {
                 check_registration(config, &path, Some(id))?;
             } else {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                self.register_existing_protected_source(&path).await?;
                 registered(config, &path)?;
             }
             if prepare {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let topology = self
+                    .placement
+                    .projects()
+                    .begin_protected_topology(&path)
+                    .await?;
                 let _preparation = self
                     .placement
                     .projects()
@@ -559,6 +651,10 @@ impl ProjectAccess {
                     &path,
                 )
                 .await?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(topology) = topology {
+                    topology.finish().await?;
+                }
             }
             self.open_claimed(&path, claim).await?;
         }
@@ -649,6 +745,16 @@ impl ProjectAccess {
         if delete_files && project.exists() {
             self.placement.authorize_repository(&project).await?;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // Preflight complete cut before touching selection/service or index
+        // resources. Closing the project's current service consumes its
+        // lifecycle gate, so reacquire exact topology after the close.
+        drop(
+            self.placement
+                .projects()
+                .begin_protected_topology(&project)
+                .await?,
+        );
         #[cfg(unix)]
         let previous = service::remove_selection(&_startup, host, &id)
             .map_err(|error| AppError::Storage(error.to_string()))?;
@@ -665,6 +771,23 @@ impl ProjectAccess {
                 .close_project(&self.placement, &project, false)
                 .await;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let topology = match self
+            .placement
+            .projects()
+            .begin_protected_topology(&project)
+            .await
+        {
+            Ok(topology) => topology,
+            Err(error) => {
+                if let Some(previous) = previous
+                    && let Err(restore) = service::restore_selection(&_startup, previous)
+                {
+                    tracing::warn!(%restore, "could not restore project approval after topology refusal");
+                }
+                return Err(error);
+            }
+        };
         let config = host.config_dir().to_path_buf();
         let id_owned = id.clone();
         let expected_project = project.clone();
@@ -701,6 +824,10 @@ impl ProjectAccess {
             // Re-open is an explicit user action on failure; do not resume
             // writers while the failed filesystem operation may be partial.
             return Err(error);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(topology) = topology {
+            topology.finish().await?;
         }
         hosted.remove(&id);
         retirement.commit();

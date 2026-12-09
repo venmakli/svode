@@ -629,8 +629,34 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
         panic!("fixture real admission");
     };
     let row = admitted.record().clone();
-    let after_admit = f.lifecycle.status();
+    let original_work = f.lifecycle.status().work;
     let markers = owner.routine_discovery_inventory(&f.host).unwrap();
+    // The same actual protected topology owner must not consume an
+    // admitted original mark when an unrelated project is created.
+    // The marked root itself remains unavailable for source-changing
+    // operations, without clearing its live Work or rewriting its row.
+    let access = ProjectAccess::new(f.placement.clone(), owner.clone());
+    assert!(access.open_folder(f.project.clone()).await.is_err());
+    let unrelated = f.project.parent().unwrap().join("unrelated-while-marked");
+    let created = access
+        .create_project("Unrelated".into(), "".into(), None, unrelated.clone())
+        .await
+        .unwrap();
+    assert!(database_path(&unrelated).exists());
+    let unrelated_address = f.host.local_project_address(created.id);
+    let probe = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "fixture_readback".into(),
+            address: RequestAddress::Project {
+                project: unrelated_address,
+            },
+        })
+        .unwrap();
+    drop(probe);
+    let after_admit = f.lifecycle.status();
+    assert_eq!(after_admit.work, original_work);
+    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
     assert!(matches!(
         current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
         CurrentRoutineDispatch::AlreadyRunning(record) if *record == row
@@ -6372,4 +6398,92 @@ async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_
     assert!(row.terminal_status.is_none());
     assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
     assert!(!f.placement.serves(&f.replacement));
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_protected_topology_native_orphan_prior_survives_new_project() {
+    // Reuse the real previous-process admission fixture that has an
+    // unresolved native execution, then remove only its registry entry
+    // before the replacement owner recovers. No fake marker/catalogue.
+    let parent = tempfile::Builder::new()
+        .prefix("sv-key-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let original_test = format!(
+        "{}::actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart",
+        module_path!().split_once("::").unwrap().1,
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &original_test,
+            "--include-ignored",
+            "--nocapture",
+        ])
+        .env("SVODE_MANUAL_KEY_READBACK_FIXTURE_PARENT", parent.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let accepted: Value =
+        serde_json::from_slice(&fs::read(parent.path().join("accepted.json")).unwrap()).unwrap();
+    let fixture = PathBuf::from(accepted["fixture"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        fixture.parent(),
+        Some(parent.path().canonicalize().unwrap().as_path())
+    );
+    let config = fixture.join("config");
+    let old_project = fixture.join("project");
+    registry::remove(&config, "unopened").unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap() else {
+        panic!("previous isolated owner exited");
+    };
+    let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+        &listener,
+        host.clone(),
+        &fixture.join("data"),
+        foreground_spec(vec![]).guarantees,
+    )
+    .unwrap();
+    let report = placement.recover_prepared_startup().await.unwrap();
+    let prior = report.prior.unwrap();
+    assert_eq!(prior.len(), 1);
+    assert!(prior[0].affected_projects.is_empty());
+    let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert!(lifecycle.has_pending_work());
+    let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
+    let fresh = fixture.join("fresh-while-orphan");
+    let created = access
+        .create_project("Fresh".into(), "".into(), None, fresh.clone())
+        .await
+        .unwrap();
+    assert!(database_path(&fresh).exists());
+    let probe = lifecycle
+        .admit(Work::Operation {
+            operation: "fixture_readback".into(),
+            address: RequestAddress::Project {
+                project: host.local_project_address(created.id),
+            },
+        })
+        .unwrap();
+    drop(probe);
+    let before = fs::read(registry::file(&config)).unwrap();
+    assert!(access.open(old_project.clone()).await.is_err());
+    assert_eq!(fs::read(registry::file(&config)).unwrap(), before);
+    assert!(!placement.projects().owns_project(&old_project));
+    assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
+    assert!(lifecycle.has_pending_work());
+    assert!(!lifecycle.stop_if_idle());
 }

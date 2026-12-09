@@ -1343,3 +1343,642 @@ async fn prepared_tool_host_short_mutation_projects_publish_index_and_routine_ev
         assert!(f.lifecycle.status().work.is_empty());
     }
 }
+
+// The real native Interface and existing provisioning/Space operation
+// table drive these changes on the anchored protected placement. No
+// alternate test topology writer or fixture-only initial store is used.
+async fn protected_topology_client(
+    f: &RecoveryClaimFixture,
+) -> (ChannelClient, tokio::task::JoinHandle<()>) {
+    let io = local::connect(&f.config).await.unwrap();
+    let (accepted_io, caller) = f.listener.accept().await.unwrap();
+    let placement = f.placement.clone();
+    let lifecycle = f.lifecycle.clone();
+    let access = ProjectAccess::new(placement.clone(), f.listener.owner().clone());
+    let host = f.host.clone();
+    let server = tokio::spawn(async move {
+        serve_channel_with_registry(
+            accepted_io,
+            &host,
+            &caller,
+            |subscriber, owner_device| {
+                assert!(owner_device.is_none());
+                ClientPlacement::registry(
+                    placement.clone(),
+                    subscriber,
+                    lifecycle,
+                    Some(access.clone()),
+                    Some(access),
+                    CallerAuthority::Local,
+                    caller.identity().device_id.to_string(),
+                    caller.identity(),
+                )
+            },
+            "protected-topology-fixture",
+            |_, _, entry| placement.serves(Path::new(&entry.path)),
+            ChannelResources {
+                signals: Some(placement.signals()),
+                streams: Some(&placement),
+                allow_owner_devices: false,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let client = ChannelClient::connect(io, hello()).await.unwrap();
+    (client, server)
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_project_space_create_close_remove() {
+    use svode_runtime::channel::RequestAddress;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let (client, server) = protected_topology_client(&f).await;
+    let root = f.project.parent().unwrap().join("new-project");
+    let project = client
+        .call_keyed(
+            RequestAddress::Host,
+            "create_project",
+            object(json!({"name":"New Project","icon":"", "path":root, "description":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap().to_owned();
+    let address = f.host.local_project_address(id);
+    let target = RequestAddress::Project {
+        project: address.clone(),
+    };
+    let owner = f.listener.owner();
+    assert!(database_path(&root).exists());
+    assert!(svode_core::routines::authority::storage_was_created(&root).unwrap());
+    assert_eq!(owner.project_owner(&root).unwrap(), Some(owner.identity()));
+    assert!(!f.placement.serves(&root));
+    client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_OPERATION,
+            object(json!({"path":root})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&root));
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["config", key, value])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // Actual inline child creation in the existing core owner produces
+    // one native fresh store, then the same index reconciler consumes it.
+    let child = client
+        .call_keyed(
+            target.clone(),
+            "create_space",
+            object(json!({"name":"Child","icon":"","folderName":"child","gitType":"inline"})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let child_id = child["id"].as_str().unwrap();
+    assert!(database_path(&root.join("child")).exists());
+    assert!(svode_core::routines::authority::storage_was_created(&root.join("child")).unwrap());
+    // Retarget the same logical Space only to an independently verified
+    // existing physical store. Do not replace/reinitialize the old data.
+    use std::os::unix::fs::MetadataExt;
+    let old_inode = fs::metadata(database_path(&root.join("child")))
+        .unwrap()
+        .ino();
+    let other = client
+        .call_keyed(
+            target.clone(),
+            "create_space",
+            object(json!({"name":"Second","icon":"","folderName":"second","gitType":"inline"})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            target.clone(),
+            "delete_space",
+            object(json!({
+                "spaceId":other["id"],"deleteFiles":false
+            })),
+        )
+        .await
+        .unwrap();
+    let new_inode = fs::metadata(database_path(&root.join("second")))
+        .unwrap()
+        .ino();
+    let mut cfg = svode_core::space_config::read(&root).unwrap();
+    cfg.spaces
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|space| space.id == child_id)
+        .unwrap()
+        .path = "second".into();
+    client
+        .call(
+            RequestAddress::Space {
+                project: address.clone(),
+                space_id: None,
+            },
+            "save_space_config",
+            object(json!({"configData":cfg})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(database_path(&root.join("child")))
+            .unwrap()
+            .ino(),
+        old_inode
+    );
+    assert_eq!(
+        fs::metadata(database_path(&root.join("second")))
+            .unwrap()
+            .ino(),
+        new_inode
+    );
+    assert_eq!(
+        svode_core::page::registered_spaces(&root).unwrap()[0].path,
+        "second"
+    );
+    let work = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "fixture_readback".into(),
+            address: target.clone(),
+        })
+        .unwrap();
+    drop(work);
+    client
+        .call(
+            target.clone(),
+            "delete_space",
+            object(json!({
+                "spaceId":child_id, "deleteFiles":false,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(database_path(&root.join("child")).exists());
+    assert!(
+        svode_core::page::registered_spaces(&root)
+            .unwrap()
+            .is_empty()
+    );
+    f.placement
+        .projects()
+        .close_project(&f.placement, &root, false)
+        .await;
+    assert!(!f.placement.serves(&root));
+    assert_eq!(owner.project_owner(&root).unwrap(), Some(owner.identity()));
+    client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_OPERATION,
+            object(json!({"path":root})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&root));
+    let removing = object(json!({
+        "id":address.project_id,"hostAddress":address,"deleteFiles":false
+    }));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match client
+                .call(RequestAddress::Host, "delete_project", removing.clone())
+                .await
+            {
+                Ok(_) => break,
+                Err(ChannelError::Operation(RuntimeError::Operation { code, evidence }))
+                    if code == "project_live_work"
+                        && evidence["work"].as_array().is_some_and(|work| {
+                            !work.is_empty()
+                                && work
+                                    .iter()
+                                    .all(|item| item["operation"] == "background_index")
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                other => panic!("exact protected removal: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(database_path(&root).exists());
+    assert!(!f.placement.serves(&root));
+    assert!(owner.project_owner(&root).unwrap().is_none());
+    assert!(
+        registry::read_existing(&f.config)
+            .unwrap()
+            .spaces
+            .is_empty()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_unknown_existing_and_external_retarget_refuse() {
+    use svode_core::index::IndexKey;
+    use svode_core::routines::store_state::RoutineStoreState;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let (client, server) = protected_topology_client(&f).await;
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    // An existing source without verified local storage is never fresh,
+    // even when its surrounding namespace/registry is otherwise clean.
+    assert!(
+        client
+            .call_keyed(
+                RequestAddress::Host,
+                OPEN_OPERATION,
+                object(json!({"path":f.replacement})),
+                client.operation_key()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!database_path(&f.replacement).exists());
+    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    // Physical alias selects the original retained registration rather
+    // than creating a second owner or registry entry.
+    client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_OPERATION,
+            object(json!({"path":f.alias})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&f.project));
+    assert_eq!(registry::read_existing(&f.config).unwrap().spaces.len(), 1);
+    let old_database = fs::metadata(database_path(&f.project)).unwrap();
+    let replacement = f.project.join("external-child");
+    scaffold::scaffold(
+        &replacement,
+        "External",
+        "",
+        "",
+        scaffold::Storage::Inherited,
+    )
+    .unwrap();
+    let mut config = svode_core::space_config::read(&f.project).unwrap();
+    config.spaces = Some(vec![svode_core::space_config::SpaceRef {
+        id: "external".into(),
+        path: "external-child".into(),
+        repo: None,
+        extensions: Default::default(),
+    }]);
+    svode_core::space_config::write(&f.project, &config).unwrap();
+    // External topology cannot silently replace the operational source.
+    assert!(
+        f.placement
+            .projects()
+            .reconcile_spaces(&f.placement, &f.project, true)
+            .await
+            .is_err()
+    );
+    assert!(!database_path(&replacement).exists());
+    let candidate = f.project.parent().unwrap().join("refused-fresh");
+    assert!(
+        client
+            .call_keyed(
+                RequestAddress::Host,
+                "create_project",
+                object(json!({"name":"Refused","icon":"","path":candidate,"description":null})),
+                client.operation_key()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!candidate.exists());
+    assert_eq!(
+        fs::metadata(database_path(&f.project)).unwrap().len(),
+        old_database.len()
+    );
+    assert!(f.placement.projects().owns_project(&f.project));
+    assert!(f.lifecycle.has_pending_work());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_clone_and_independent_child_handoff() {
+    use std::os::unix::fs::MetadataExt;
+    const ISOLATED: &str = "SVODE_PROTECTED_TOPOLOGY_CLONE_FIXTURE";
+    const URL: &str = "https://example.invalid/svode-topology-fixture";
+    let git = |directory: &Path, args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    if let Some(path) = std::env::var_os(ISOLATED) {
+        let source = PathBuf::from(path).canonicalize().unwrap();
+        assert!(source.is_dir());
+        assert!(
+            source
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("sv-topology-clone-")
+        );
+    } else {
+        // The existing child clone contract intentionally permits only
+        // HTTP(S)/SSH. As in local_process.rs, a process-local Git rewrite
+        // keeps the actual clone entirely inside this isolated fixture.
+        let parent = tempfile::Builder::new()
+            .prefix("sv-topology-clone-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let source = parent.path().join("origin");
+        fs::create_dir(&source).unwrap();
+        let mut source_config =
+            scaffold::scaffold(&source, "Clone source", "", "", scaffold::Storage::Own).unwrap();
+        let tracked = source.join("tracked");
+        scaffold::scaffold(
+            &tracked,
+            "Tracked child",
+            "",
+            "",
+            scaffold::Storage::Inherited,
+        )
+        .unwrap();
+        source_config.spaces = Some(vec![svode_core::space_config::SpaceRef {
+            id: "tracked".into(),
+            path: "tracked".into(),
+            repo: None,
+            extensions: Default::default(),
+        }]);
+        svode_core::space_config::write(&source, &source_config).unwrap();
+        git(&source, &["init", "-q"]);
+        git(&source, &["config", "user.name", "Fixture"]);
+        git(
+            &source,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        git(
+            &source,
+            &[
+                "add",
+                "README.md",
+                ".svode/config.json",
+                "tracked/README.md",
+                "tracked/.svode/config.json",
+            ],
+        );
+        git(&source, &["commit", "-qm", "fixture"]);
+        let source = source.canonicalize().unwrap();
+        let exact = format!(
+            "{}::actual_protected_topology_native_clone_and_independent_child_handoff",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &exact, "--nocapture"])
+            .env(ISOLATED, &source)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.file://{}.insteadOf", source.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", URL)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let url = URL.to_owned();
+    let (client, server) = protected_topology_client(&f).await;
+    let root = f.project.parent().unwrap().join("cloned");
+    let project = client
+        .call_keyed(
+            RequestAddress::Host,
+            "project_clone",
+            object(json!({"url":url,"targetPath":root,"progressId":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let address = f
+        .host
+        .local_project_address(project["id"].as_str().unwrap().to_owned());
+    let target = RequestAddress::Project {
+        project: address.clone(),
+    };
+    assert!(f.placement.serves(&root));
+    assert!(database_path(&root).exists());
+    assert!(database_path(&root.join("tracked")).exists());
+    // The remaining mutations exercise the Local repository policy.
+    // The clone already proved the process-local URL rewrite; do not ask
+    // this isolated fixture to establish unrelated remote write authority.
+    git(&root, &["remote", "remove", "origin"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    let child = root.join("independent");
+    client
+        .call_keyed(
+            target.clone(),
+            "git_clone_space",
+            object(json!({"url":url,"targetPath":"independent","gitType":"independent","progressId":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    // The physical creator opened the verified store while its exact
+    // claim/creation identity was held. No prospective child ID or
+    // receipt/extra pool is required by the later registration.
+    let registered = svode_core::page::registered_spaces(&root).unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].id, "tracked");
+    let inode = fs::metadata(database_path(&child)).unwrap().ino();
+    git(&child, &["remote", "remove", "origin"]);
+    git(&child, &["config", "user.name", "Fixture"]);
+    git(&child, &["config", "user.email", "fixture@example.invalid"]);
+    client
+        .call_keyed(
+            target.clone(),
+            "register_cloned_space",
+            object(
+                json!({"folderName":"independent","fallbackName":"Child","fallbackIcon":"",
+            "url":url,"gitType":"independent"}),
+            ),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::metadata(database_path(&child)).unwrap().ino(), inode);
+    // A genuinely missing registered independent child is likewise
+    // materialized through the exclusive native creator, not a generic
+    // recreation of a missing existing database.
+    let mut config = svode_core::space_config::read(&root).unwrap();
+    config
+        .spaces
+        .get_or_insert_default()
+        .push(svode_core::space_config::SpaceRef {
+            id: "missing".into(),
+            path: "pending".into(),
+            repo: Some(url.clone()),
+            extensions: Default::default(),
+        });
+    let root_scope = RequestAddress::Space {
+        project: address.clone(),
+        space_id: None,
+    };
+    client
+        .call(
+            root_scope,
+            "save_space_config",
+            object(json!({"configData":config})),
+        )
+        .await
+        .unwrap();
+    assert!(!root.join("pending").exists());
+    client
+        .call_keyed(
+            target.clone(),
+            "clone_missing_space",
+            object(json!({"spaceId":"missing","progressId":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(database_path(&root.join("pending")).exists());
+    assert!(svode_core::routines::authority::storage_was_created(&root.join("pending")).unwrap());
+    let refused = root.join("unproven-submodule");
+    assert!(
+        client
+            .call_keyed(
+                target.clone(),
+                "git_clone_space",
+                object(
+                    json!({"url":url,"targetPath":"unproven-submodule","gitType":"submodule","progressId":null})
+                ),
+                client.operation_key()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!refused.exists());
+    let work = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "fixture_readback".into(),
+            address: target,
+        })
+        .unwrap();
+    drop(work);
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_existing_verified_registration_preserves_db() {
+    use std::os::unix::fs::MetadataExt;
+    use svode_core::{index::IndexKey, routines::store_state::RoutineStoreState};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    // Existing local bytes/authority from the isolated previous source,
+    // not initialized by the accepting topology operation.
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.replacement.clone()), &f.replacement)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    let inode = fs::metadata(database_path(&f.replacement)).unwrap().ino();
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let (client, server) = protected_topology_client(&f).await;
+    let selected = client
+        .call_keyed(
+            RequestAddress::Host,
+            svode_runtime::project_open::OPEN_FOLDER_OPERATION,
+            object(json!({"path":f.replacement})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(database_path(&f.replacement)).unwrap().ino(),
+        inode
+    );
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(f.placement.projects().owns_project(&f.replacement));
+    client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_OPERATION,
+            object(json!({"path":f.replacement})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&f.replacement));
+    assert_eq!(
+        fs::metadata(database_path(&f.replacement)).unwrap().ino(),
+        inode
+    );
+    assert_eq!(
+        registry::find_by_path(&f.config, &f.replacement)
+            .unwrap()
+            .id,
+        selected["id"].as_str().unwrap()
+    );
+    client.close().await.unwrap();
+    server.await.unwrap();
+}

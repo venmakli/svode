@@ -279,16 +279,84 @@ pub async fn clone<G: Send>(
     path: &Path,
     progress: Option<&Stream>,
     registration: CloneRegistration,
+    reserved: Option<&same_file::Handle>,
     claim: impl FnOnce() -> Result<G, AppError> + Send,
     registered: impl FnOnce() + Send,
-) -> Result<SpaceInfo, AppError> {
+) -> Result<(SpaceInfo, Vec<(PathBuf, std::sync::Arc<same_file::Handle>)>), AppError> {
     if !valid_clone_url(url) {
         return Err(AppError::General("Invalid repository URL".into()));
     }
     let cli = runtime.require_cli()?;
     let lock = runtime.get_lock(path).await;
     let guard = lock.lock().await;
-    crate::git::clone::clone_with_progress(&cli, progress, url, path).await?;
+    crate::git::clone::clone_with_progress(&cli, progress, url, path, reserved).await?;
+    // Capture checkout-created ready child directories immediately,
+    // with the original exclusive empty-root reservation still held.
+    // A tracked child config in this actual checkout distinguishes
+    // children created by this clone from later imported/attached paths.
+    let mut cloned_children = Vec::new();
+    if let Some(root_identity) = reserved {
+        let root = path.canonicalize()?;
+        if same_file::Handle::from_path(&root)? != *root_identity {
+            return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+                path,
+            )));
+        }
+        if let Ok(spaces) = svode_core::page::registered_spaces(&root) {
+            for space in spaces {
+                if svode_core::page::space_reference_status(
+                    &root,
+                    &space.path,
+                    space.repo.as_deref(),
+                ) != svode_core::page::SpaceReadiness::Ready
+                {
+                    continue;
+                }
+                let folder = svode_core::git::path::normalize_space_folder(&space.path)?;
+                let child = root.join(&folder);
+                if !child.symlink_metadata()?.is_dir()
+                    || child.canonicalize()? != child
+                    || !child.join(".svode").symlink_metadata()?.is_dir()
+                    || !child
+                        .join(".svode/config.json")
+                        .symlink_metadata()?
+                        .is_file()
+                {
+                    return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+                        &child,
+                    )));
+                }
+                let config_path = format!("{folder}/.svode/config.json");
+                let tracked = cli
+                    .exec(&root, &["ls-files", "--error-unmatch", "--", &config_path])
+                    .await?;
+                if tracked.exit_code != 0 {
+                    // No creation proof for this source. Later strict
+                    // topology verification may admit an existing DB,
+                    // but never initialize merely because it appeared.
+                    continue;
+                }
+                let identity = std::sync::Arc::new(same_file::Handle::from_path(&child)?);
+                if *identity == *root_identity
+                    || cloned_children.iter().any(
+                        |(_, prior): &(PathBuf, std::sync::Arc<same_file::Handle>)| {
+                            **prior == *identity
+                        },
+                    )
+                {
+                    return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+                        &child,
+                    )));
+                }
+                cloned_children.push((child, identity));
+            }
+        }
+        if same_file::Handle::from_path(&root)? != *root_identity {
+            return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+                path,
+            )));
+        }
+    }
     drop(guard);
 
     let svode_existed_before = path.join(".svode/config.json").exists();
@@ -359,7 +427,10 @@ pub async fn clone<G: Send>(
         Some(id) => id,
         None => svode_core::project::registry::register(config_dir, path)?,
     };
-    Ok(root_project_info(id, path, &cfg, None, config_unreadable))
+    Ok((
+        root_project_info(id, path, &cfg, None, config_unreadable),
+        cloned_children,
+    ))
 }
 
 pub async fn import_existing_submodules_if_possible(

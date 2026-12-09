@@ -1990,6 +1990,96 @@ impl RoutineStoreState {
         Ok(store)
     }
 
+    /// An exact, positively created topology source uses the same strict
+    /// initializer as the current guarded source owner. The caller retains
+    /// its native creation evidence and verifies topology through the guard.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn prepare_verified_topology_initial(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<(), RoutineStoreError> {
+        let store = self.hold_current_short_source(source).await?;
+        store.recheck().await
+    }
+
+    /// The actual native creator of a not-yet-registered child can
+    /// initialize its verified database before the separate registration
+    /// call. This uses the same owner/key lock and initializer, closes the
+    /// candidate pool before returning, and publishes no extra cache key.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn prepare_verified_detached_topology_initial(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<(), RoutineStoreError> {
+        if !self.startup_existing_only
+            || !self.is_protected()
+            || source.key() != &IndexKey::Root(source.space_dir().to_path_buf())
+        {
+            return Err(unavailable_file());
+        }
+        source.recheck().await?;
+        let _guard = self.key_lock(source.key()).await.lock_owned().await;
+        source.recheck().await?;
+        if self.cached(source.key()).await.is_some() {
+            return Err(unavailable_file());
+        }
+        let dir = source.space_dir();
+        verify_initialization_paths(dir)?;
+        let (pool, identity) = if let Some(identity) = inspect_database_file(dir)? {
+            let (pool, _) = Self::open_existing_verified(dir, identity).await?;
+            (pool, identity)
+        } else {
+            create_verified_initial_pool(dir, Some(source)).await?
+        };
+        pool.close().await;
+        source.recheck().await?;
+        if !identity.matches_existing_recovery_store(dir) {
+            return Err(unavailable_file());
+        }
+        Ok(())
+    }
+
+    /// Verify an existing physical child before the registry refers to
+    /// it. Unlike fresh creation, this never creates a file or changes
+    /// local authority. The unpublished inspection pool closes before the
+    /// actual registered key consumes the exact same incarnation.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn observe_verified_detached_topology_existing(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<DatabaseIncarnation, RoutineStoreError> {
+        if !self.startup_existing_only
+            || !self.is_protected()
+            || source.key() != &IndexKey::Root(source.space_dir().to_path_buf())
+        {
+            return Err(unavailable_file());
+        }
+        source.recheck().await?;
+        let _guard = self.key_lock(source.key()).await.lock_owned().await;
+        source.recheck().await?;
+        if self.cached(source.key()).await.is_some() {
+            return Err(unavailable_file());
+        }
+        let dir = source.space_dir();
+        let identity = inspect_database_file(dir)?.ok_or_else(unavailable_file)?;
+        let (pool, _) = Self::open_existing_verified(dir, identity).await?;
+        let result = async {
+            let runs = super::operational::read_recovery_blockers(&pool).await?;
+            let pending = super::automatic_admission::pending_remote_claims(&pool).await?;
+            source.recheck().await?;
+            if !runs.is_empty()
+                || !pending.is_empty()
+                || !identity.matches_existing_recovery_store(dir)
+            {
+                return Err(unavailable_file());
+            }
+            Ok(identity)
+        }
+        .await;
+        pool.close().await;
+        result
+    }
+
     async fn open_locked(
         &self,
         key: &IndexKey,

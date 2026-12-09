@@ -44,8 +44,8 @@ pub use startup::{
     PreparedCurrentAutomaticAcpDispatch, PreparedCurrentAutomaticDispatch,
     PreparedCurrentAutomaticIntent, PreparedCurrentAutomaticPropertyDispatch,
     PreparedCurrentManualDispatch, PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
-    PreparedLocalMcpClaim, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
-    StartupRecoveryState,
+    PreparedLocalMcpClaim, ProtectedTopology, StartupRecoveryMarker, StartupRecoveryProject,
+    StartupRecoveryReport, StartupRecoveryState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};
@@ -188,6 +188,14 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
                     "Routines source is not a claimed, ready standalone Project or Space".into(),
                 )
             };
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if self
+                .startup
+                .upgrade()
+                .is_some_and(|gate| gate.topology_blocks_store(key.project()))
+            {
+                return Err(denied());
+            }
             let claims = self.claims.upgrade().ok_or_else(denied)?;
             let claim = claims
                 .lock()
@@ -232,6 +240,14 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
                             .lease
                             .matches_generation(&claim.observe_generation())
                     })
+            {
+                return Err(denied());
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if self
+                .startup
+                .upgrade()
+                .is_some_and(|gate| gate.topology_blocks_store(key.project()))
             {
                 return Err(denied());
             }
@@ -558,6 +574,15 @@ impl ProjectRuntime {
     ) -> Result<PreparationClaim<'_>, crate::error::AppError> {
         let path = project.canonicalize()?;
         if !self.startup_allows_path(&path) {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if !self
+                .startup
+                .as_ref()
+                .is_some_and(|gate| gate.allows_preparation(&path, &claim))
+            {
+                return Err(crate::local::LocalError::UnknownOwner(path).into());
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             return Err(crate::local::LocalError::UnknownOwner(path).into());
         }
         claim.validate(&path)?;
@@ -754,7 +779,17 @@ impl ProjectRuntime {
             self.close_routine_stores(project).await;
         }
         if self.startup_allows_path(project) {
-            self.claims.lock().unwrap().remove(project);
+            let mut claims = self.claims.lock().unwrap();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if claims
+                .get(project)
+                .is_some_and(|claim| claim.startup_registration.is_some())
+            {
+                // The clean cut is a retained recovery claim, not a served
+                // window. Losing the last reader must not invalidate it.
+                return;
+            }
+            claims.remove(project);
         }
     }
 
@@ -910,7 +945,17 @@ impl ProjectRuntime {
             .filter(|(root, claim)| path.starts_with(root) && claim.lease.validate(root).is_ok())
             .max_by_key(|(root, _)| root.components().count())
             .map(|(root, _)| root.clone())?;
-        self.startup_allows_path(&root).then_some(root)
+        if self.startup_allows_path(&root) {
+            return Some(root);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(gate) = &self.startup {
+            let claim = self.claims.lock().unwrap().get(&root)?.lease.clone();
+            if gate.allows_preparation(&root, &claim) {
+                return Some(root);
+            }
+        }
+        None
     }
 
     pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
@@ -1018,6 +1063,11 @@ impl ProjectRuntime {
         project: &Path,
         external: bool,
     ) -> Result<SpacesChange, PageSourceError> {
+        if !self.startup_allows_path(project) {
+            // An external or partial topology is not a writer handover.
+            // Keep the original index and operational store owners intact.
+            return Err(PageSourceError::Access(project.display().to_string()));
+        }
         let mut change = self.index.spaces_change(project).await?;
         if change.is_empty() {
             return Ok(change);

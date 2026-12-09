@@ -48,11 +48,13 @@ pub use current_dispatch::{
 pub(crate) use current_dispatch::{CurrentPropertySelection, CurrentRoutineExecutionCustody};
 mod driver;
 mod ephemeral;
+mod topology;
 pub use driver::{
     StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 pub(super) use ephemeral::EphemeralClaimEntry;
 pub use ephemeral::PreparedLocalMcpClaim;
+pub use topology::ProtectedTopology;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Registration {
@@ -176,6 +178,12 @@ struct Inventory {
     anchor: Option<Arc<RoutineDiscoveryCut>>,
     prior: Vec<RoutineDiscoveryMarker>,
     clean: HashMap<ProjectAddress, CleanProject>,
+    // A provisioning claim is visible only to the existing preparation
+    // Git host, never to ordinary Work, stores or service open.
+    preparation: Option<(PathBuf, crate::local::ProjectLeaseWitness)>,
+    // The existing topology scan owns this exact native root until
+    // publication. New Work cannot enter a changing source.
+    changing: Option<PathBuf>,
 }
 
 /// One in-memory startup protection shared by the existing Lifecycle and
@@ -586,7 +594,8 @@ impl StartupGate {
     }
 
     pub(crate) fn allows_project(&self, address: &ProjectAddress) -> bool {
-        self.allows_locked(&self.inventory.lock().unwrap(), address)
+        let inventory = self.inventory.lock().unwrap();
+        !Self::changing_project(&inventory, address) && self.allows_locked(&inventory, address)
     }
 
     pub(crate) fn allows_project_at_discovery_cut(
@@ -594,11 +603,25 @@ impl StartupGate {
         address: &ProjectAddress,
         held: &HeldRoutineDiscovery<'_>,
     ) -> bool {
-        self.allows_locked_at(&self.inventory.lock().unwrap(), address, Some(held))
+        let inventory = self.inventory.lock().unwrap();
+        !Self::changing_project(&inventory, address)
+            && self.allows_locked_at(&inventory, address, Some(held))
     }
 
     pub(crate) fn allows_work(&self, work: &Work, project: Option<&ProjectAddress>) -> bool {
-        let Some(project) = project else { return false };
+        let Some(project) = project else {
+            let idle = self.inventory.lock().unwrap().changing.is_none();
+            return matches!(work, Work::Operation {
+                operation, address: RequestAddress::Host
+            } if matches!(operation.as_str(),
+                "create_project" | "project_clone" |
+                crate::project_open::OPEN_OPERATION |
+                crate::project_open::OPEN_FOLDER_OPERATION |
+                crate::project_open::LOCAL_SELECT_OPERATION |
+                crate::project_open::SELECT_OPERATION))
+                && idle
+                && self.topology_current();
+        };
         if let Work::Operation { address, .. } = work {
             if !matches!(address,
                 RequestAddress::Project { project: addressed } |
@@ -608,7 +631,7 @@ impl StartupGate {
             }
         }
         let inventory = self.inventory.lock().unwrap();
-        if !self.allows_locked(&inventory, project) {
+        if Self::changing_project(&inventory, project) || !self.allows_locked(&inventory, project) {
             return false;
         }
         if let Work::AgentTurn { cwd, .. } = work {
@@ -643,7 +666,8 @@ impl StartupGate {
         let Some(registrations) = &inventory.registrations else {
             return false;
         };
-        inventory.prior.is_empty()
+        inventory.changing.is_none()
+            && inventory.prior.is_empty()
             && self
                 .registrations()
                 .is_ok_and(|current| &current == registrations)

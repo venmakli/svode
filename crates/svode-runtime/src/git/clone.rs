@@ -10,11 +10,14 @@ use crate::error::AppError;
 use svode_core::git::cli::{self as git_cli, GitCli};
 
 /// Clone a repository and stream Git progress to the calling operation.
-pub async fn clone_with_progress(
+/// Only the actual exclusive creation owner may supply a retained native
+/// empty destination. Ordinary callers continue to require absence.
+pub(crate) async fn clone_with_progress(
     cli: &GitCli,
     progress: Option<&Stream>,
     url: &str,
     target_dir: &Path,
+    reserved: Option<&same_file::Handle>,
 ) -> Result<(), AppError> {
     let target_str = target_dir
         .to_str()
@@ -22,7 +25,13 @@ pub async fn clone_with_progress(
 
     // Fail early: git clone would error out anyway, and this gives us a
     // clean, user-friendly error instead of raw git stderr.
-    if target_dir.exists() {
+    if let Some(identity) = reserved {
+        if same_file::Handle::from_path(target_dir).ok().as_ref() != Some(identity)
+            || std::fs::read_dir(target_dir)?.next().is_some()
+        {
+            return Err(AppError::FileAlreadyExists(target_str.to_string()));
+        }
+    } else if target_dir.exists() {
         return Err(AppError::FileAlreadyExists(target_str.to_string()));
     }
 
@@ -79,6 +88,11 @@ pub async fn clone_with_progress(
         return Err(AppError::GitCommandFailed("git clone failed".into()));
     }
 
+    if reserved.is_some_and(|identity| {
+        same_file::Handle::from_path(target_dir).ok().as_ref() != Some(identity)
+    }) {
+        return Err(AppError::PathNotAccessible(target_str.to_owned()));
+    }
     let config_out = cli
         .exec(target_dir, &["config", "core.quotePath", "false"])
         .await?;

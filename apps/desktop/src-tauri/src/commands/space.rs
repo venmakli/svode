@@ -448,6 +448,7 @@ impl ProjectProvisioningOperations for LocalRuntime<'_> {
             &path,
             self.stream.as_ref(),
             project_provisioning::CloneRegistration::BeforeRepairs,
+            None,
             || Ok(()),
             || {
                 refresh_recent_projects_menu(app);
@@ -460,7 +461,7 @@ impl ProjectProvisioningOperations for LocalRuntime<'_> {
                 .credentials()
                 .clone_refused(self.window_label, credential_target);
         }
-        let result = result?;
+        let (result, _) = result?;
         crate::storage::lfs::download_in_background(app, IndexKey::Root(path.clone()));
         Ok(result)
     }

@@ -1526,6 +1526,18 @@ impl Lifecycle {
             }
             RequestAddress::Host => return Err(RuntimeError::AddressDenied),
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| gate.topology_blocks_observation(&project))
+        {
+            return Err(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            ));
+        }
         let mut state = self.0.state.lock().unwrap();
         let id = state.admit(Some(&project))?;
         state
