@@ -2485,7 +2485,7 @@ async fn live_marked_protocol_outcome_checks_original_row_and_rolls_back_both_fa
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_retains_fence() {
+async fn live_exact_prepared_scope_releases_fence_only_after_confirmed_cessation() {
     use crate::process::execution_scope::ExecutionScopePlan;
     use std::ffi::OsStr;
     for (outcome, status, reason) in [
@@ -2736,7 +2736,9 @@ async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_r
         );
         assert_eq!(record(&db, "live").await, terminal);
         tree.kill().await;
-        assert!(witness.confirmed_cessation().is_none());
+        let proof = witness
+            .confirmed_cessation()
+            .expect("the original native process group has ended");
         let mut next = admission.clone();
         next.boot_witness = None;
         next.execution_scope_id = None;
@@ -2746,15 +2748,14 @@ async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_r
                 .unwrap(),
             RoutineRunAdmitResult::Fenced(terminal.clone())
         );
-        let changed =
-            LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4());
         assert_eq!(
-            release_admitted_scope_after_boot(
+            release_admitted_scope_after_process_cessation(
                 &db,
-                &scope,
-                &physical_binding(),
-                changed,
-                time(RELEASED)
+                "live",
+                admission.runtime,
+                time(RELEASED),
+                &witness,
+                &proof,
             )
             .await
             .unwrap(),

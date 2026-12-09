@@ -20,6 +20,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_svode-mcp");
 const COMMIT_DATE: &str = "2020-01-02T03:04:05Z";
 /// Caller token a Routine launch of the desktop app passes to its processes.
 const ROUTINE_CALLER_TOKEN: &str = "SVODE_MCP_ROUTINE_CALLER_TOKEN";
+const MANAGED_AGENT_TOKEN: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
 
 /// Tools a standalone process serves in this build.
 const SERVED: [&str; 60] = [
@@ -195,6 +196,7 @@ fn spawn_with(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Child {
         .env("SVODE_PRODUCT_IDENTIFIER", "app.svode.desktop.test")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove(ROUTINE_CALLER_TOKEN)
+        .env_remove(MANAGED_AGENT_TOKEN)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1840,6 +1842,23 @@ fn a_process_started_from_a_routine_launch_keeps_the_routine_origin() {
     enabled["definition"] = on_created("External automation");
     enabled["confirmAutomaticExecution"] = json!(true);
     live.ok("create_routine", enabled);
+    live.finish();
+
+    // A nonempty new managed credential is still a restrictive claim,
+    // even when it is not a valid launch credential.
+    let mut live = Live::start_with(fixture.temp.path(), &args, &[(MANAGED_AGENT_TOKEN, " ")]);
+    let mut enabled = tasks.clone();
+    enabled["definition"] = on_created("Unverified managed automation");
+    enabled["confirmAutomaticExecution"] = json!(true);
+    assert_eq!(
+        business_code(&live.call("create_routine", enabled)),
+        "ROUTINE_RECURSION_GUARD"
+    );
+    assert!(
+        !routine_files(&project.join("tasks"))
+            .iter()
+            .any(|name| name == "Unverified managed automation.md")
+    );
     live.finish();
 }
 

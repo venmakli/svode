@@ -1869,7 +1869,9 @@ async fn terminal_scope_fences_local_and_remote_automatic_admission_until_exact_
         Some(RoutineRunTerminalStatus::Done)
     );
     tree.kill().await;
-    assert!(witness.confirmed_cessation().is_none());
+    assert!(witness.confirmed_cessation().is_some());
+    // A live scope observation does not edit the durable fence by itself.
+    // Exercise the prior-owner recovery path without publishing that proof.
 
     // A later event is pending and otherwise current. Neither a local
     // lease nor a shared CAS intent may be created while the preceding
