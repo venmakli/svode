@@ -159,23 +159,17 @@ async fn startup_remote_property_prepared_lost_won_exact_event_and_no_action_or_
         remote.forbid_new_writes();
         let startup = StartupFixture::restart(f, id).await;
         startup.assert_fenced().await;
-        // Same actual boot is insufficient even for prepared without CAS.
+        // Native exact old lock is released. Recover the existing remote
+        // journal on this same boot without acquiring a new claim or action.
         let access = RepositoryAccessState::new();
         assert!(
-            !startup
+            startup
                 .runtime
                 .recover_startup_property_project_with_remote(
                     &startup.address,
                     &access,
                     &remote.cli
                 )
-                .await
-                .unwrap()
-        );
-        assert!(marker.exists());
-        let changed = fixture_boot(startup.host.identity().machine.id);
-        assert!(
-            recover_property(&startup, &remote, &|| Ok(changed))
                 .await
                 .unwrap(),
             "{mode}"

@@ -15,6 +15,8 @@ use super::ProcessTree;
 
 #[cfg(any(target_os = "linux", test))]
 mod linux_scope;
+#[cfg(target_os = "linux")]
+pub(super) use linux_scope::LinuxScopeHandle;
 
 /// A one-shot plan generated before admission. The accepting host can bind
 /// this identity to its durable work record before preparing the process.
@@ -44,6 +46,21 @@ impl ExecutionScopePlan {
     pub fn command(self, program: &OsStr, args: &[String]) -> PreparedExecutionCommand {
         #[cfg(target_os = "linux")]
         {
+            // A host without a systemd user manager uses the same pre-exec
+            // gate in a native process group. Select before starting any
+            // process; a failed attempted scope launch is never retried.
+            if !linux_scope::manager_available() {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .args(["-c", UNIX_GATE, "svode-execution-scope"])
+                    .arg(program)
+                    .args(args);
+                return PreparedExecutionCommand {
+                    plan: self,
+                    command,
+                    systemd: false,
+                };
+            }
             let mut command = Command::new("/usr/bin/systemd-run");
             // The scope launcher must pass the gate and agent argv
             // verbatim; systemd's default environment expansion would
@@ -73,6 +90,7 @@ impl ExecutionScopePlan {
             PreparedExecutionCommand {
                 plan: self,
                 command,
+                systemd: true,
             }
         }
         #[cfg(all(unix, not(target_os = "linux")))]
@@ -102,6 +120,8 @@ impl ExecutionScopePlan {
 pub struct PreparedExecutionCommand {
     plan: ExecutionScopePlan,
     command: Command,
+    #[cfg(target_os = "linux")]
+    systemd: bool,
 }
 
 impl PreparedExecutionCommand {
@@ -119,12 +139,19 @@ impl PreparedExecutionCommand {
         self.command.stdin(Stdio::piped());
         let mut tree = ProcessTree::start(&mut self.command, false, true)?;
         #[cfg(target_os = "linux")]
-        let kind = match linux_scope::observe_live(self.plan.id(), &mut tree).await {
-            Ok(scope) => ExecutionScopeKind::LinuxSystemd(scope),
-            Err(error) => {
-                tree.kill().await;
-                return Err(error);
+        let kind = if self.systemd {
+            match linux_scope::observe_live(self.plan.id(), &mut tree).await {
+                Ok((scope, handle)) => {
+                    tree.linux_scope = Some(handle);
+                    ExecutionScopeKind::LinuxSystemd(scope)
+                }
+                Err(error) => {
+                    tree.kill().await;
+                    return Err(error);
+                }
             }
+        } else {
+            ExecutionScopeKind::UnixBootOnly
         };
         #[cfg(all(unix, not(target_os = "linux")))]
         let kind = ExecutionScopeKind::UnixBootOnly;
@@ -174,8 +201,8 @@ impl ExecutionScopeObservation {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionScopeKind {
     WindowsJob,
-    /// Group supervision alone does not prove cessation of detached
-    /// descendants. The host must use independently bound boot evidence.
+    /// Native Unix process group. Its live owner can confirm group cessation;
+    /// after owner loss this durable kind still requires bound boot evidence.
     UnixBootOnly,
     LinuxSystemd(LinuxScopeObservation),
 }
@@ -245,18 +272,18 @@ impl ExecutionScopeWitness {
         Arc::ptr_eq(&self.0, &proof.0)
     }
 
-    #[cfg(windows)]
     pub(super) fn confirm(&self) {
         self.0.confirmed.store(true, Ordering::Release);
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn stop_linux_scope(&self) {
-        if let ExecutionScopeKind::LinuxSystemd(scope) = &self.observation().kind {
-            // Even an acknowledged stop is not whole-tree cessation proof:
-            // the native evidence does not exclude a migrated descendant.
-            linux_scope::stop_exact(scope).await;
+    pub(super) async fn stop_linux_scope(&self, handle: Option<&LinuxScopeHandle>) -> bool {
+        if let (ExecutionScopeKind::LinuxSystemd(scope), Some(handle)) =
+            (&self.observation().kind, handle)
+        {
+            return linux_scope::stop_exact(scope, handle).await;
         }
+        false
     }
 }
 
@@ -362,10 +389,26 @@ mod tests {
             std::fs::read_to_string(marker).unwrap(),
             "not shell; executed"
         );
-        assert!(
-            witness.confirmed_cessation().is_none(),
-            "Unix group exit is not full scope proof"
-        );
+        assert!(witness.confirmed_cessation().is_some());
+    }
+
+    #[tokio::test]
+    async fn active_group_and_unobserved_drop_do_not_prove_cessation() {
+        let plan = ExecutionScopePlan::new();
+        let prepared = plan
+            .command(OsStr::new("/bin/sleep"), &["30".into()])
+            .prepare()
+            .await
+            .unwrap();
+        let witness = prepared.witness().clone();
+        let mut tree = prepared.activate().await.unwrap();
+        let group = tree.child().id().unwrap();
+        assert!(!super::super::unix::group_absent(group).unwrap());
+        assert!(witness.confirmed_cessation().is_none());
+        // ProcessTree drop signals cleanup but has not reaped and observed
+        // the original group after root exit.
+        drop(tree);
+        assert!(witness.confirmed_cessation().is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -383,7 +426,7 @@ mod tests {
         let witness = prepared.witness().clone();
         prepared.abort().await;
         assert!(!marker.exists());
-        assert!(witness.confirmed_cessation().is_none());
+        assert!(witness.confirmed_cessation().is_some());
     }
 }
 
@@ -436,7 +479,8 @@ mod native_linux_tests {
 
     #[tokio::test]
     #[ignore = "requires an ordinary native Linux account and live systemd user manager"]
-    async fn native_gated_scope_has_an_exact_live_invocation_and_does_not_claim_full_cessation() {
+    async fn native_gated_scope_has_an_exact_live_invocation_and_confirms_controlled_scope_cessation()
+     {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("started");
         let plan = ExecutionScopePlan::new();
@@ -471,6 +515,6 @@ mod native_linux_tests {
         }
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), literal);
         tree.kill().await;
-        assert!(witness.confirmed_cessation().is_none());
+        assert!(witness.confirmed_cessation().is_some());
     }
 }

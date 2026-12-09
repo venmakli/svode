@@ -980,7 +980,7 @@ done
         .close_connection(connection.connection())
         .await
         .unwrap();
-    assert!(witness.confirmed_cessation().is_none());
+    assert!(witness.confirmed_cessation().is_some());
     assert_eq!(
         svode_core::routines::operational::change_admitted_run(
             &pool,
@@ -1008,9 +1008,8 @@ done
             .is_none()
     );
 
-    // Same-boot group exit remains unknown, with no automatic dispatch.
-    // The persisted witness stays exact on store reopen, independent of
-    // the ended in-memory connection.
+    // A closed group does not by itself supply a terminal receipt.
+    // The persisted witness and unresolved row survive store reopen.
     runtime.routines().close_key(&source.index_key).await;
     let reopened = runtime
         .routines()
@@ -1552,9 +1551,6 @@ async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_re
                 .is_err()
         );
         assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
-        if terminal.is_some() {
-            x.close_connection().await;
-        }
         sqlx::query("UPDATE routine_runs SET definition_fingerprint='different-row' WHERE routine_run_id='receipt-run'").execute(&x.pool).await.unwrap();
         assert!(
             x.execution
@@ -1625,6 +1621,9 @@ async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_re
                 .await
                 .is_err()
         );
+        x.close_connection().await;
+        // Deliberately omit the live-owner release to test retained
+        // protection when the settlement consumer disappears.
         let original = x.lease.observe_generation();
         let ScopedReceiptFixture {
             f,
@@ -1665,7 +1664,7 @@ async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_re
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
-async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fence() {
+async fn scoped_receipt_records_normal_protocol_mapping_then_releases_verified_scope() {
     let cases = [
         (
             "complete",
@@ -1705,7 +1704,7 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
         ),
     ];
     // The native Linux acceptance exercises one representative exact
-    // normal outcome and unknown whole-scope cessation, without repeating
+    // normal outcome and controlled scope cessation, without repeating
     // the established macOS protocol mapping matrix.
     let count = if cfg!(target_os = "linux") {
         1
@@ -1804,9 +1803,6 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
                 .await,
             Err(RoutineBootRecoveryError::TurnUnavailable)
         ));
-        x.close_connection().await;
-        // Root/connection end on macOS or a stopped systemd invocation
-        // on Linux does not establish positive whole-scope cessation.
         assert_eq!(
             x.execution
                 .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
@@ -1815,6 +1811,18 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
             RoutineRunChangeResult::InvalidTransition
         );
         assert_eq!(x.record().await, terminal);
+        x.close_connection().await;
+        assert_eq!(
+            x.execution
+                .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let released = x.record().await;
+        assert!(released.scope_cessation_at.is_some());
+        assert_eq!(released.terminal_status, terminal.terminal_status);
+        assert!(x.lifecycle.status().work.is_empty());
     }
 }
 

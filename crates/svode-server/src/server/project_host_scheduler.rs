@@ -22,11 +22,12 @@ use crate::server::{access::ProjectAccess, service};
 impl ProjectPlacement {
     /// One loop of the existing server placement, not a per-window task or
     /// a future-slot Work. Activation remains the protected cutover's job.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared scheduler, not selected by serve yet")
-    )]
-    pub(in crate::server) async fn run_prepared_scheduler(&self, access: &ProjectAccess) {
+    pub(in crate::server) async fn run_prepared_scheduler(
+        &self,
+        access: &ProjectAccess,
+        stop: impl Future<Output = ()>,
+    ) {
+        tokio::pin!(stop);
         if !self.projects().routines().is_protected() {
             return;
         }
@@ -40,6 +41,10 @@ impl ProjectPlacement {
         loop {
             tokio::select! {
                 biased;
+                _ = &mut stop => {
+                    while ticks.next().await.is_some() {}
+                    return;
+                }
                 _ = self.0.lifecycle.until_shutdown() => {
                     // Admission is now closed. Do not abandon an existing
                     // original handoff/settlement by dropping its future.

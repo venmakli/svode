@@ -159,6 +159,13 @@ impl ClientPlacement {
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if authority.is_local() && host.placement.projects().routines().is_protected() {
+            capabilities.push(
+                svode_runtime::routine_execution::Operation::bind_channel(host.clone())
+                    .expect("Routines execution has a complete channel binding"),
+            );
+        }
         if authority.is_local() {
             capabilities.push(
                 svode_runtime::navigation_expansion::Operation::bind_channel(host.clone())
@@ -659,10 +666,16 @@ impl svode_runtime::routines::host::RoutineDefinitionHost for ClientPlacement {
         self.placement.projects().routines().as_ref()
     }
     fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
-        svode_core::routines::model::RoutineLiveEvidence::default()
+        svode_core::routines::model::RoutineLiveEvidence::new(
+            self.lifecycle
+                .accepted_routine_prompts()
+                .into_iter()
+                .map(|producer| producer.scope().routine_run_id.clone())
+                .collect(),
+        )
     }
     fn defines_only(&self) -> bool {
-        true
+        !self.authority.is_local() || !self.placement.projects().routines().is_protected()
     }
     fn emit_routine_invalidation(&self, owner: &svode_core::routines::model::ResolvedRoutineOwner) {
         self.placement.signals().publish(&Signal::routine(

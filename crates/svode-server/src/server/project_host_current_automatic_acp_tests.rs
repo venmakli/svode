@@ -1288,7 +1288,7 @@ async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&x.f, &x.pool, &record, &publication, &git_key).await;
     assert!(!matches().await);
-    assert_current_task_scope_fence(&x.f, &row, publication.work_id());
+    assert_current_task_scope_released(&x.f, &row);
     assert_eq!(
         fs::read_to_string(trace)
             .unwrap()
@@ -1418,6 +1418,8 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
                     .await
                     .unwrap()
                 && row.terminal_status.is_some()
+                && !row.has_unreleased_execution_scope()
+                && x.f.lifecycle.status().work.is_empty()
             {
                 break row;
             }
@@ -1448,9 +1450,10 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
     scheduler_home_hold(&x.home, true).await;
     scheduler.tick_current_automation(&access).await;
     assert_eq!(x.run_count().await, 1);
-    // macOS/Linux retain their original scope fence; terminal is not
-    // positive cessation and scheduler does not clear that protection.
-    assert!(!x.f.lifecycle.stop_if_idle());
+    // A future schedule alone is not live Work. The original admitted
+    // scope has actually ceased and its durable fence is gone.
+    scheduler_home_hold(&x.home, false).await;
+    assert!(x.f.lifecycle.stop_if_idle());
 }
 
 #[tokio::test]
@@ -1524,7 +1527,11 @@ async fn prepared_scheduler_home_checks_unopened_registered_project_without_reco
     // Actual prepared periodic scheduler's initial tick and shutdown,
     // with no future-slot Work retaining the on-demand placement.
     tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(f.placement.run_prepared_scheduler(&access), check);
+        tokio::join!(
+            f.placement
+                .run_prepared_scheduler(&access, std::future::pending()),
+            check
+        );
     })
     .await
     .unwrap();

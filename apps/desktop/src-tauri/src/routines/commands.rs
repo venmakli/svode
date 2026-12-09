@@ -89,6 +89,17 @@ impl RoutineExecutionOperations for LocalRuntime<'_> {
             .map_err(|error| RuntimeError::from(AppError::from(error)))
     }
 
+    async fn routines_stop_run(
+        &self,
+        _project_path: String,
+        _routine_run_id: String,
+        _context: Option<&ChannelCallContext>,
+    ) -> Result<(), RuntimeError> {
+        // Existing embedded UI cancels through its session command. The
+        // server-only Run operation is used by Client Only routes.
+        Err(RuntimeError::CapabilityUnavailable)
+    }
+
     async fn routines_get_automatic_consent(
         &self,
         project_path: String,

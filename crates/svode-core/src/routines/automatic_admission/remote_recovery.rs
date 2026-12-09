@@ -62,7 +62,7 @@ fn matches_prior(
                     == expected.property_owner_boot_witness
                 && expected.property_owner_boot_witness.is_some_and(|witness| {
                     witness.matches_intent(intent_id)
-                        && witness.matches_prior_boot(expected.physical, observation)
+                        && witness.matches_prior_owner(expected.physical, observation)
                 })
         }
     }

@@ -303,7 +303,10 @@ export function deleteRoutine(
 }
 
 export function dispatchManualRoutine(
-  input: RoutineOwnerCommandInput & { routineId: string },
+  input: RoutineOwnerCommandInput & {
+    routineId: string;
+    expectedFingerprint: string;
+  },
 ) {
   return invokeRuntime<RoutineManualDispatchResultDto>(
     "routines_dispatch_manual",

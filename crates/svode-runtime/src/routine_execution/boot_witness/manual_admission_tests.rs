@@ -361,14 +361,8 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
     drop(next_work);
     assert_eq!(x.lifecycle.status().work, retained);
     assert_eq!(x.marker_ids(), vec!["manual-real"]);
-    agents
-        .runtime()
-        .close_connection(started.connection().connection())
-        .await
-        .unwrap();
-    // Native Unix close/group exit does not establish whole-scope
-    // cessation. The actual marked release route must retain the exact
-    // terminal row, marker and Work, even with a fabricated durable time.
+    // An ordinary receipt with the original process still running must
+    // retain the exact row, marker and Work even with a fabricated time.
     assert!(
         started
             .scope_witness()
@@ -432,9 +426,38 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
     );
     assert_eq!(fs::read(&marker_path).unwrap(), marker_bytes);
     assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &retained).await;
+    agents
+        .runtime()
+        .close_connection(started.connection().connection())
+        .await
+        .unwrap();
+    assert!(
+        started
+            .scope_witness()
+            .unwrap()
+            .confirmed_cessation()
+            .is_some()
+    );
+    assert_eq!(
+        started
+            .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .scope_cessation_at
+            .is_some()
+    );
+    assert!(!marker_path.exists());
     drop(started);
     drop(work);
-    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &retained).await;
+    assert!(x.lifecycle.status().work.is_empty());
 }
 
 #[tokio::test]

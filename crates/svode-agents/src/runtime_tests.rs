@@ -7165,8 +7165,8 @@ async fn prepared_connection_requires_binding_before_agent_exec_and_is_not_reuse
     assert_tree_ended(original).await;
     assert!(ordinary.is_open());
     assert!(
-        witness.confirmed_cessation().is_none(),
-        "group termination is not whole-scope proof"
+        witness.confirmed_cessation().is_some(),
+        "reaped root and empty controlled group prove live-owner cessation"
     );
     runtime
         .close_connection(ordinary.connection())

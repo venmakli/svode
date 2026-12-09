@@ -61,6 +61,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+// Prepared common serving path. The isolated cutover build selects this
+// before startup; production activation and removal of the former path
+// remain the single atomic cutover. Never choose by missing anchor.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const PROTECTED_SERVE_PREPARED: bool = false;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LaunchSpec {
@@ -373,6 +379,8 @@ async fn run_placement(
                 data,
                 spec,
                 managed,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                PROTECTED_SERVE_PREPARED,
                 #[cfg(unix)]
                 restart,
             )
@@ -579,6 +587,7 @@ async fn serve(
     data: PathBuf,
     spec: LaunchSpec,
     managed: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))] protected_prepared: bool,
     #[cfg(unix)] restart: &mut Option<update::Restart>,
 ) -> Result<()> {
     #[cfg(unix)]
@@ -590,7 +599,6 @@ async fn serve(
         }
         handoff.enrolled();
     }
-    let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
     #[cfg(unix)]
     let mut terminated = signal(SignalKind::terminate())?;
     #[cfg(unix)]
@@ -623,6 +631,29 @@ async fn serve(
     if permanent {
         windows_service::receipt(runtime.config_dir(), "construct common placement");
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (placement, lifecycle) = if protected_prepared {
+        let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+            &listener,
+            runtime.clone(),
+            &data,
+            spec.guarantees,
+        )?;
+        let report = placement.recover_prepared_startup().await?;
+        if report.prior.is_none() {
+            return Err("Protected startup inventory could not be verified".into());
+        }
+        (placement, lifecycle)
+    } else {
+        let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
+        (
+            ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone()),
+            lifecycle,
+        )
+    };
+    #[cfg(windows)]
+    let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
+    #[cfg(windows)]
     let placement = ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
@@ -672,6 +703,9 @@ async fn serve(
                 },
             )
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        if placement.projects().routines().is_protected() && !missing.is_empty() {
+            return Err("Protected startup cannot create unverified project registrations".into());
+        }
         for path in missing {
             registry::register(runtime.config_dir(), path)?;
         }
@@ -718,6 +752,21 @@ async fn serve(
             "common placement enters Interface loop",
         );
     }
+    // A single scheduler runs as another branch of this serving loop.
+    // The original protected dispatch borrows its real owner and is
+    // polled here; no second scheduler/runtime or independent detached
+    // admission task is needed.
+    let (stop_scheduler, stopped) = tokio::sync::oneshot::channel();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let scheduler = placement.run_prepared_scheduler(&access, async {
+        let _ = stopped.await;
+    });
+    #[cfg(windows)]
+    let scheduler = async {
+        let _ = stopped.await;
+    };
+    tokio::pin!(scheduler);
+    let mut scheduler_done = false;
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -737,6 +786,9 @@ async fn serve(
             biased;
             _ = &mut shutdown => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
+            _ = &mut scheduler, if !scheduler_done => {
+                scheduler_done = true;
+            },
             _ = update_check.tick(), if check_updates => {
                 #[cfg(windows)]
                 match windows_service::reserve(runtime.config_dir(), &lifecycle).await {
@@ -867,6 +919,10 @@ async fn serve(
     };
     clients.shutdown().await;
     lifecycle.drain_observations().await;
+    let _ = stop_scheduler.send(());
+    if !scheduler_done {
+        scheduler.await;
+    }
     placement.shutdown().await;
     #[cfg(unix)]
     if let (Some(installed), Some(id)) = (installed, replacement) {

@@ -2358,7 +2358,7 @@ impl LocalOwner {
                         return Ok((result, false));
                     }
                     // The distinct startup writer has already re-read the
-                    // exact positive terminal snapshot and changed boot.
+                    // exact positive terminal snapshot and ended owner lock.
                     // The ordinary property clearance predicate remains strict.
                     check()?;
                     Ok((

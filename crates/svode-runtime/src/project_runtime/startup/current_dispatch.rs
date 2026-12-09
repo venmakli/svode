@@ -2179,6 +2179,48 @@ impl ProjectRuntime {
         Ok(record)
     }
 
+    /// Stop the exact accepted Routine Work, not a session found later by
+    /// its native id. Terminal or unknown runs never cancel replacement work.
+    pub async fn stop_current_routine_run(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        address: &ProjectAddress,
+        routine_run_id: &str,
+    ) -> Result<(), RuntimeError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .filter(|gate| caller.is_current_local_interface(&gate.host))
+            .ok_or(RuntimeError::AddressDenied)?;
+        if address.machine_id != gate.host.identity().machine.id {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut matches = lifecycle
+            .accepted_routine_prompts()
+            .into_iter()
+            .filter(|producer| {
+                producer.scope().project_id == address.project_id
+                    && producer.scope().routine_run_id == routine_run_id
+            });
+        let producer = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or(RuntimeError::AddressDenied)?;
+        let (custody, claim) = lifecycle
+            .current_routine_custody(&producer)
+            .ok_or(RuntimeError::AddressDenied)?;
+        let custody = custody.lock().await;
+        if !caller.is_current_local_interface(&gate.host) {
+            return Err(RuntimeError::ProjectionDenied);
+        }
+        producer
+            .cancel_current(&custody.execution, &gate.host, &gate.owner, &claim, self)
+            .await
+            .map_err(|_| RuntimeError::AddressDenied)
+    }
+
     /// Read one exact machine-owned Routine history. Existing retained
     /// recovery and ordinary sources share their verified database hold.
     /// No source or definition is created, opened as a writer, or restored.

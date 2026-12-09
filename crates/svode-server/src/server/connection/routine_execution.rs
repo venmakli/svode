@@ -253,6 +253,22 @@ impl RoutineExecutionOperations for ClientPlacement {
             })
     }
 
+    async fn routines_stop_run(
+        &self,
+        _project_path: String,
+        routine_run_id: String,
+        context: Option<&ChannelCallContext>,
+    ) -> Result<(), RuntimeError> {
+        let context = self.routine_context(context)?;
+        let RequestAddress::Project { project } = context.target() else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        self.placement
+            .projects()
+            .stop_current_routine_run(&self.lifecycle, context.caller(), project, &routine_run_id)
+            .await
+    }
+
     async fn routines_get_automatic_consent(
         &self,
         project_path: String,

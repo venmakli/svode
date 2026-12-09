@@ -53,7 +53,7 @@ async fn snapshot(
         || expected.execution_scope_id.is_some()
         || !expected
             .property_owner_boot_witness
-            .is_some_and(|witness| witness.matches_prior_boot(expected.physical, observation))
+            .is_some_and(|witness| witness.matches_prior_owner(expected.physical, observation))
         || record.terminal_exit_code.is_some()
         || record.scope_cessation_at.is_some()
         || record.launch_refusal.is_some()
@@ -121,7 +121,7 @@ async fn snapshot(
 
 /// Interrupted is *not* an ordinary definitive property settlement. It
 /// qualifies only in this startup transaction after the exact bound old
-/// witness, changed boot, owner and source, and permitted failed event
+/// witness, ended owner and source, and permitted failed event
 /// snapshot have been independently checked.
 async fn definitive_prior_settlement(
     connection: &mut SqliteConnection,

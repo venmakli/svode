@@ -123,6 +123,7 @@ export async function dispatchManualRoutine(
   const result = await dispatchManualRoutineCommand({
     ...owner,
     routineId: requireRoutineId(item),
+    expectedFingerprint: item.fingerprint,
   });
   if (result.status === "blocked" || result.status === "failed") {
     return { ...result, refusal: normalizeRefusal(result.refusal) };

@@ -508,8 +508,9 @@ impl Server<'_> {
                     cancellable.store(false, Ordering::Relaxed);
                     return outcomes::wait(result).await.map(Response::Encoded);
                 }
-                let history_context = (group.capability == Capability::Routines
-                    && operation == crate::routine_execution::Operation::ReadHistory.name())
+                let routine_context = (group.capability == Capability::Routines
+                    && (operation == crate::routine_execution::Operation::ReadHistory.name()
+                        || operation == crate::routine_execution::Operation::StopRun.name()))
                 .then(|| Box::new(ChannelCallContext::new(self.caller, address.clone(), None)));
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the
@@ -540,7 +541,7 @@ impl Server<'_> {
                     Invocation::Channel {
                         params,
                         address: resolved,
-                        context: history_context,
+                        context: routine_context,
                     },
                 );
                 let call = scope_project_work(project, self.request_version_work(kind)?, call);

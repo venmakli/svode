@@ -275,8 +275,8 @@ async fn verify_recovered(startup: &Startup, cut: PriorCut) {
     let event = startup.queue().await;
     let pages = startup.pages();
     let journal: (String, String, Option<String>, Option<String>) = sqlx::query_as("SELECT phase,run_key,attempt_json,intent_json FROM routine_automatic_admissions WHERE routine_run_id='run'").fetch_one(&startup.pool).await.unwrap();
-    let changed = startup.changed_boot();
-    assert!(startup.recover(changed).await.unwrap());
+    let current = observe_local_boot_session(&startup.host).unwrap();
+    assert!(startup.recover(current).await.unwrap());
     let after = startup.record().await;
     if cut == PriorCut::BeforePermit {
         assert_eq!(
@@ -311,7 +311,7 @@ async fn verify_recovered(startup: &Startup, cut: PriorCut) {
     startup.cleared();
     // New current action is never produced by this recovery, and a
     // completed clean cut cannot be used again as a recovery credential.
-    assert!(startup.recover(changed).await.is_err());
+    assert!(startup.recover(current).await.is_err());
     assert_eq!(startup.record().await, after);
 }
 
@@ -483,15 +483,7 @@ async fn startup_property_recovery_native_preserves_actual_normal_terminal_lost_
             .await
             .is_err()
     );
-    assert!(
-        !startup
-            .runtime
-            .recover_startup_property_project(&startup.address)
-            .await
-            .unwrap()
-    );
-    startup.retained();
-    assert!(startup.recover(startup.changed_boot()).await.unwrap());
+    assert!(startup.runtime.recover_startup_property_project(&startup.address).await.unwrap());
     assert_eq!(startup.record().await, before);
     assert_eq!(startup.pages().0, item);
     assert_eq!(startup.queue().await.0, "completed");
@@ -534,15 +526,7 @@ async fn startup_property_recovery_native_preserves_actual_remote_terminal_lost_
             .await
             .is_err()
     );
-    assert!(
-        !startup
-            .runtime
-            .recover_startup_property_project(&startup.address)
-            .await
-            .unwrap()
-    );
-    startup.retained();
-    assert!(startup.recover(startup.changed_boot()).await.unwrap());
+    assert!(startup.runtime.recover_startup_property_project(&startup.address).await.unwrap());
     assert_eq!(startup.record().await, before);
     assert_eq!(startup.pages().0, item);
     assert_eq!(startup.queue().await.0, "failed");
@@ -564,7 +548,7 @@ async fn startup_property_recovery_native_preserves_actual_remote_terminal_lost_
 }
 
 #[tokio::test]
-async fn startup_property_recovery_native_same_boot_old_live_and_missing_observation_refuse() {
+async fn startup_property_recovery_native_same_boot_ended_owner_recovers_old_live_refuses() {
     for live in [false, true] {
         let f = Fixture::new().await;
         let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
@@ -593,13 +577,6 @@ async fn startup_property_recovery_native_same_boot_old_live_and_missing_observa
                 Err(RoutineDiscoveryError::Source(_))
             ));
         } else {
-            assert!(
-                !startup
-                    .runtime
-                    .recover_startup_property_project(&startup.address)
-                    .await
-                    .unwrap()
-            );
             let machine = startup.host.identity().machine.id;
             #[cfg(target_os = "macos")]
             let foreign_platform =
@@ -621,6 +598,13 @@ async fn startup_property_recovery_native_same_boot_old_live_and_missing_observa
         startup.retained();
         assert_eq!(startup.record().await, before);
         assert_eq!(startup.queue().await, queue);
+        if !live {
+            assert!(startup.runtime.recover_startup_property_project(&startup.address).await.unwrap());
+            let settled = startup.record().await;
+            assert_eq!(settled.terminal_status, Some(RoutineRunTerminalStatus::Failed));
+            assert_eq!(startup.queue().await.0, "failed");
+            startup.cleared();
+        }
         drop(old_live);
     }
 }
@@ -741,15 +725,7 @@ async fn startup_property_recovery_native_post_commit_retry_reproves_boot_and_in
         .unwrap();
     assert!(!verified.read_exact_settlement(&exact).await.unwrap());
     drop(verified);
-    assert!(
-        !startup
-            .runtime
-            .recover_startup_property_project(&startup.address)
-            .await
-            .unwrap()
-    );
-    startup.retained();
-    assert!(startup.recover(changed).await.unwrap());
+    assert!(startup.runtime.recover_startup_property_project(&startup.address).await.unwrap());
     assert_eq!(startup.record().await, settled);
     startup.cleared();
 }

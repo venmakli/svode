@@ -98,16 +98,8 @@ impl ProjectPlacement {
     }
 
     /// Prepare the existing server placement with the elected listener's
-    /// owner and one matched startup-protected runtime/lifecycle. Production
-    /// startup still selects `new` until the recovery and bootstrap gates.
+    /// owner and one matched startup-protected runtime/lifecycle.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "prepared startup composition; not yet selected by serve"
-        )
-    )]
     pub(super) fn prepared_startup_recovery(
         listener: &svode_runtime::local::LocalListener,
         identity: Arc<RuntimeHost>,
@@ -130,10 +122,6 @@ impl ProjectPlacement {
     /// project owner and existing Git/access state; ordinary serve remains
     /// unchanged, and an unavailable Git cannot prove a remote claim lost.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared startup driver; not selected by serve")
-    )]
     pub(super) async fn recover_prepared_startup(
         &self,
     ) -> Result<
@@ -221,13 +209,6 @@ impl ProjectPlacement {
     /// Actual automatic ACP dispatch at this elected accepting placement.
     /// This prepared path is not a scheduler tick or published route.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "actual scoped prompt/settlement and scheduler follow later"
-        )
-    )]
     pub(super) async fn prepare_current_automatic_acp_dispatch<'a>(
         &'a self,
         address: &svode_runtime::identity::ProjectAddress,
@@ -256,13 +237,6 @@ impl ProjectPlacement {
     /// Actual automatic property handoff at this elected placement,
     /// before the existing one-use Page action permit or any mutation.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "actual property mutation/settlement and scheduler follow later"
-        )
-    )]
     pub(super) async fn prepare_current_automatic_property_dispatch<'a>(
         &'a self,
         address: &svode_runtime::identity::ProjectAddress,
@@ -289,13 +263,6 @@ impl ProjectPlacement {
     /// Consume the actual original current property action through this
     /// placement's existing nonce, index, Git and discovery owners.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "prepared property action; scheduler follows later"
-        )
-    )]
     pub(super) async fn execute_current_property_dispatch(
         &self,
         handoff: Box<

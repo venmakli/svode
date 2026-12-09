@@ -841,6 +841,24 @@ impl RoutinePromptProducer {
         Ok(())
     }
 
+    /// Request cancellation from the original accepted producer only
+    /// after revalidating its exact Work, store and current scoped turn.
+    pub(crate) async fn cancel_current(
+        &self,
+        execution: &StartedLocalRoutineExecution,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        self.validate(execution, host, owner, lease, project_runtime)
+            .await?;
+        if !execution.agents.cancel_current_scoped_turn(&self.turn) {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        Ok(())
+    }
+
     /// Revalidate the original optional sample with its own actual scoped
     /// connection/turn and verified source/row before and after native
     /// observation. Even a live scoped root is not cessation evidence.

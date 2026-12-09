@@ -4122,6 +4122,19 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// Cancel only the original active scoped turn. A terminal or resumed
+    /// session with the same native id is not this invocation.
+    pub fn cancel_current_scoped_turn(&self, witness: &SessionTurnWitness) -> bool {
+        if witness.execution_scope().is_none() || !self.is_current_session_turn(witness) {
+            return false;
+        }
+        witness
+            .writer
+            .session
+            .upgrade()
+            .is_some_and(|session| session.cancel_expected(Some(witness.turn_id())))
+    }
+
     /// Answers the pending interaction `interaction` once. Any other call —
     /// a repeat, a stale surface, an unknown id — gets `not_pending` with the
     /// interaction's state and sends nothing. An answer that does not fit
@@ -4624,10 +4637,16 @@ impl Session {
     /// `cancelled` and keeps the turn `cancelling` until the agent answers
     /// the prompt or the connection drops. No-op without an active turn.
     fn cancel(&self) {
+        self.cancel_expected(None);
+    }
+
+    fn cancel_expected(&self, expected: Option<&str>) -> bool {
         let mut interactions = self.interactions.lock().unwrap();
         let mut projection = self.projection.lock().unwrap();
-        if !projection.turn_active() {
-            return;
+        if !projection.turn_active()
+            || expected.is_some_and(|turn_id| !projection.is_active_turn(turn_id))
+        {
+            return false;
         }
         projection.cancelling();
         if let Some(open) = interactions.close(InteractionState::Cancelled) {
@@ -4641,6 +4660,7 @@ impl Session {
         self.connection
             .rpc
             .notify(acp::SESSION_CANCEL, acp::cancel_notification(&self.acp_id));
+        true
     }
 
     /// Resolves once no turn is active.

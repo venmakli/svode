@@ -240,7 +240,7 @@ async fn complete_startup_native_mixed_admitted_and_unopened_clean_sources_publi
 }
 
 #[tokio::test]
-async fn complete_startup_native_retained_same_boot_and_unbound_marker_do_not_preempt_other_recovery()
+async fn complete_startup_native_same_boot_property_recovery_and_unbound_marker_do_not_preempt_other_recovery()
  {
     for unbound in [false, true] {
         let mut f = Fixture::new().await;
@@ -298,25 +298,46 @@ async fn complete_startup_native_retained_same_boot_and_unbound_marker_do_not_pr
             .recover_complete_startup(&RepositoryAccessState::new(), None)
             .await
             .unwrap();
-        assert_eq!(report.state, StartupRecoveryState::Blocked);
-        assert_eq!(state(&report, "mixed"), StartupRecoveryState::Blocked);
+        let expected = if unbound {
+            StartupRecoveryState::Blocked
+        } else {
+            StartupRecoveryState::Clean
+        };
+        assert_eq!(report.state, expected);
+        assert_eq!(state(&report, "mixed"), expected);
         assert_eq!(state(&report, "clean"), StartupRecoveryState::Clean);
         let prior = report.prior.unwrap();
-        assert_eq!(prior.len(), 1);
-        assert_eq!(prior[0].intent_id, blocked.id());
-        assert_eq!(
-            prior[0].affected_projects,
-            vec![startup.host.local_project_address("mixed".into())]
-        );
-        assert_eq!(fs::read(&blocked_path).unwrap(), bytes);
-        assert!(!eligible_path.exists());
-        assert_eq!(
-            read_run_by_id(&startup.inspect(&project).await, blocked_run)
+        if unbound {
+            assert_eq!(prior.len(), 1);
+            assert_eq!(prior[0].intent_id, blocked.id());
+            assert_eq!(
+                prior[0].affected_projects,
+                vec![startup.host.local_project_address("mixed".into())]
+            );
+            assert_eq!(fs::read(&blocked_path).unwrap(), bytes);
+            assert_eq!(
+                read_run_by_id(&startup.inspect(&project).await, blocked_run)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            assert!(startup.lifecycle.admit(startup.work("mixed")).is_err());
+        } else {
+            assert!(prior.is_empty());
+            assert!(!blocked_path.exists());
+            let after = read_run_by_id(&startup.inspect(&project).await, blocked_run)
                 .await
                 .unwrap()
-                .unwrap(),
-            before
-        );
+                .unwrap();
+            assert_eq!(
+                after.terminal_status,
+                Some(svode_core::routines::model::RoutineRunTerminalStatus::Failed)
+            );
+            assert_eq!(after.admission, before.admission);
+            drop(startup.lifecycle.admit(startup.work("mixed")).unwrap());
+        }
+        assert!(!eligible_path.exists());
         assert!(
             read_run_by_id(&startup.inspect(&project).await, eligible_run)
                 .await
@@ -325,10 +346,9 @@ async fn complete_startup_native_retained_same_boot_and_unbound_marker_do_not_pr
                 .terminal_status
                 .is_some()
         );
-        assert!(startup.lifecycle.admit(startup.work("mixed")).is_err());
         drop(startup.lifecycle.admit(startup.work("clean")).unwrap());
         assert!(startup.runtime.owns_project(&clean));
-        assert!(startup.lifecycle.has_pending_work());
+        assert_eq!(startup.lifecycle.has_pending_work(), unbound);
         startup.assert_no_ordinary_open().await;
     }
 }

@@ -31,6 +31,10 @@ operations! {
           -> RoutineHistoryPage, RuntimeError; Space, Read; |p| routine_space!(p);
           @channel ["projectPath" => project_path, "spacePath" => space_path];
           @call_context context;
+        StopRun => routines_stop_run(project_path: String, routine_run_id: String)
+          -> (), RuntimeError; Project, Change; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
+          @call_context context;
         GetAutomaticConsent => routines_get_automatic_consent(project_path: String,
           space_path: String, space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind)
           -> RoutineAutomaticConsent, AppError; Space, Read; |p| routine_space!(p);

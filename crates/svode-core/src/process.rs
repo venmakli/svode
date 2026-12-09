@@ -27,6 +27,8 @@ pub struct ProcessTree {
     child: Child,
     signal: Arc<TreeSignal>,
     execution_scope: Option<ExecutionScopeWitness>,
+    #[cfg(target_os = "linux")]
+    linux_scope: Option<execution_scope::LinuxScopeHandle>,
 }
 
 /// Kills every process of one tree at once: its group, while the unreaped
@@ -158,6 +160,8 @@ impl ProcessTree {
                 child,
                 signal,
                 execution_scope: None,
+                #[cfg(target_os = "linux")]
+                linux_scope: None,
             })
         }
         #[cfg(windows)]
@@ -291,22 +295,61 @@ impl ProcessTree {
         if let Some(scope) = &self.execution_scope {
             scope.end_preparation();
         }
-        self.stop_execution_scope().await;
+        let group = self.child.id();
+        let scope_empty = self.stop_execution_scope().await;
         self.kill_descendants();
         let _ = self.child.start_kill();
-        if self.child.wait().await.is_ok() {
-            self.observe_execution_cessation().await;
+        let reaped = if self.execution_scope.is_some() {
+            // Closing a scoped provider must not hang indefinitely on a
+            // kernel-stalled process. Timeout leaves its witness unknown.
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait())
+                .await
+                .is_ok_and(|result| result.is_ok())
+        } else {
+            self.child.wait().await.is_ok()
+        };
+        if reaped {
+            self.observe_execution_cessation(group, scope_empty).await;
         }
     }
 
-    async fn stop_execution_scope(&self) {
+    async fn stop_execution_scope(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(scope) = &self.execution_scope {
-            scope.stop_linux_scope().await;
+            return scope.stop_linux_scope(self.linux_scope.as_ref()).await;
         }
+        false
     }
 
-    async fn observe_execution_cessation(&self) {
+    async fn observe_execution_cessation(&self, _group: Option<u32>, _scope_empty: bool) {
+        #[cfg(unix)]
+        if let Some(scope) = &self.execution_scope {
+            use execution_scope::ExecutionScopeKind;
+            let confirmed = match scope.observation().kind {
+                ExecutionScopeKind::UnixBootOnly => {
+                    if let Some(group) = _group {
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                        loop {
+                            match unix::group_absent(group) {
+                                Ok(true) => break true,
+                                Ok(false) if tokio::time::Instant::now() < deadline => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                }
+                                _ => break false,
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                ExecutionScopeKind::LinuxSystemd(_) => _scope_empty,
+                ExecutionScopeKind::WindowsJob => false,
+            };
+            if confirmed {
+                scope.confirm();
+            }
+        }
         #[cfg(windows)]
         if self.execution_scope.is_some() {
             // TerminateJobObject is asynchronous. Root exit alone cannot
@@ -340,11 +383,12 @@ impl ProcessTree {
     /// collects the root's status. Dropped before that, it leaves the tree
     /// whole to its owner.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let group = self.child.id();
         self.root_exit().await;
-        self.stop_execution_scope().await;
+        let scope_empty = self.stop_execution_scope().await;
         self.kill_descendants();
         let status = self.child.wait().await?;
-        self.observe_execution_cessation().await;
+        self.observe_execution_cessation(group, scope_empty).await;
         Ok(status)
     }
 
@@ -383,6 +427,25 @@ mod unix {
         // unreaped leader does.
         unsafe {
             libc::killpg(group as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    /// A read-only check after the exact owned root has been reaped.
+    /// Permission errors and other unknown observations do not prove absence.
+    pub(super) fn group_absent(group: u32) -> io::Result<bool> {
+        let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
+        if group <= 1 {
+            return Err(io::Error::other("invalid process group"));
+        }
+        // SAFETY: signal zero only queries the named process group.
+        if unsafe { libc::kill(-group, 0) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(true)
+        } else {
+            Err(error)
         }
     }
 

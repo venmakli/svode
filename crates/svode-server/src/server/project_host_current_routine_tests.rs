@@ -2203,7 +2203,6 @@ async fn current_routine_r2(
     placement: &ProjectPlacement,
     lifecycle: &svode_runtime::lifecycle::Lifecycle,
 ) -> (ChannelClient, tokio::task::JoinHandle<()>) {
-    use svode_runtime::{ChannelRegistry, routine_execution};
     let io = local::connect(config).await.unwrap();
     let (accepted_io, caller) = listener.accept().await.unwrap();
     let host = host.clone();
@@ -2216,19 +2215,16 @@ async fn current_routine_r2(
             &caller,
             |subscriber, owner_device| {
                 assert!(owner_device.is_none());
-                let client = Arc::new(ClientPlacement::new(
+                ClientPlacement::registry(
                     placement.clone(),
                     subscriber,
                     lifecycle.clone(),
                     None,
+                    None,
                     CallerAuthority::Local,
                     caller.identity().device_id.to_string(),
                     caller.identity(),
-                ));
-                ChannelRegistry::new([routine_execution::Operation::bind_channel(client)
-                    .expect("complete existing RoutineExecution operation group")])
-                .with_lifecycle(lifecycle)
-                .with_git_runtime(placement.git_runtime_handle())
+                )
             },
             "prepared-routine-r2-fixture",
             |_, _, entry| placement.serves(Path::new(&entry.path)),
@@ -2435,6 +2431,7 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(program.with_extension("hold-prompt"), "").unwrap();
     open_clean_current_fixture(&f).await;
+    f.placement.follow_agents();
     let (client, server) =
         current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
     let (second, second_server) =
@@ -2554,6 +2551,43 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         Some(svode_core::routines::model::RoutineRunLiveState::Running)
     );
     assert!(running.entries[0].outcome.is_none());
+    let project_target = RequestAddress::Project {
+        project: f.host.local_project_address("unopened".into()),
+    };
+    // The same registry exposes existing launch-link and session catalogue
+    // consumers, not an execution-only fixture dispatch.
+    let links = second
+        .call(
+            project_target.clone(),
+            Operation::ResolveLaunches.name(),
+            object(json!({"launchIds": [run.launch_id], "sessionIds": []})),
+        )
+        .await
+        .unwrap();
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|link| link["launchId"] == run.launch_id)
+    );
+    let now: svode_runtime::agent_sessions::catalog::AgentSessionsListResult =
+        serde_json::from_value(
+            second
+                .call(
+                    project_target,
+                    "agent_sessions_list",
+                    serde_json::Map::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        now.sessions
+            .iter()
+            .any(|session| session.id == run.agent_session_id)
+    );
     assert_eq!(
         running.entries[0]
             .session
@@ -2573,9 +2607,12 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
                 .await
                 .unwrap()
                 .unwrap();
-            if row.terminal_status.is_some() && !turns::holds(&f.project) {
+            if row.terminal_status.is_some()
+                && !row.has_unreleased_execution_scope()
+                && !turns::holds(&f.project)
+                && f.lifecycle.status().work.is_empty()
+            {
                 assert!(row.first_prompt_at.is_some());
-                assert!(row.has_unreleased_execution_scope());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2591,6 +2628,13 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         1
     );
 
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
     let (reconnected, reconnected_server) =
         current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
     assert!(matches!(
@@ -4831,6 +4875,22 @@ async fn await_current_task_close(
     .unwrap()
 }
 
+fn assert_current_task_scope_released(
+    f: &RecoveryClaimFixture,
+    record: &svode_core::routines::model::RoutineRunRecord,
+) {
+    assert!(record.scope_cessation_at.is_some());
+    assert!(!record.has_unreleased_execution_scope());
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn assert_current_task_scope_fence(
     f: &RecoveryClaimFixture,
     record: &svode_core::routines::model::RoutineRunRecord,
@@ -4841,8 +4901,8 @@ fn assert_current_task_scope_fence(
         .owner()
         .routine_discovery_inventory(&f.host)
         .unwrap();
-    // Both Unix process owners deliberately leave cessation unconfirmed
-    // (root/group or exact systemd stop cannot rule out migrated children).
+    // Missing ordinary receipt or unknown scope/row clearance retains the
+    // fence. Closing or dropping the owner alone is never proof.
     assert!(record.has_unreleased_execution_scope());
     assert_eq!(f.lifecycle.status().work[0].id, work_id);
     assert_eq!(marks.len(), 1);
@@ -5053,7 +5113,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
             .await
             .is_err()
     );
-    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert_current_task_scope_released(&f, &row);
     f.placement.agents().shutdown().await;
 }
 
@@ -5265,10 +5325,12 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
     assert!(matches!(
         outcome.cessation,
-        Some(Ok(RoutineRunChangeResult::InvalidTransition))
+        Some(Ok(
+            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+        ))
     ));
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
-    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert_current_task_scope_released(&f, &row);
     assert!(!matches().await);
     assert!(
         f.placement
@@ -5728,6 +5790,10 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
     assert!(turns::work_for_turn(&git_key).is_some());
 
+    // A confirmed ordinary outcome must survive an unconfirmed durable
+    // scope release and owner loss. Refuse only clearance in this fixture.
+    sqlx::query("CREATE TRIGGER fixture_scope_clearance BEFORE UPDATE OF scope_cessation_at ON routine_runs WHEN NEW.scope_cessation_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture retained clearance'); END")
+        .execute(&pool).await.unwrap();
     fs::remove_file(program.with_extension("hold-prompt")).unwrap();
     tokio::time::timeout(Duration::from_secs(20), completion)
         .await
@@ -5736,6 +5802,10 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .unwrap();
     let terminal = await_current_task_close(&f, &pool, &original, &publication, &git_key).await;
     assert_current_task_scope_fence(&f, &terminal, publication.work_id());
+    sqlx::query("DROP TRIGGER fixture_scope_clearance")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         read_fixture_manual_key(&f, &caller, operation, &routine_id)
             .await
@@ -6346,6 +6416,12 @@ async fn actual_prepared_server_scoped_origin_refusal_binds_actual_left_session(
 #[tokio::test]
 #[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
 async fn actual_prepared_server_scoped_origin_existing_interface_cancel_exact_session() {
+    for stop_by_run in [false, true] {
+        assert_scoped_cancel_surface(stop_by_run).await;
+    }
+}
+
+async fn assert_scoped_cancel_surface(stop_by_run: bool) {
     use svode_agents::{activity::ConnectionState, custom::CustomAgentDefinition};
     use svode_core::{
         default_agent::DefaultAgent,
@@ -6539,10 +6615,24 @@ async fn actual_prepared_server_scoped_origin_existing_interface_cancel_exact_se
             .terminal_status
             .is_none()
     );
-    client
-        .call(exact, "agent_runtime_cancel", params)
-        .await
-        .unwrap();
+    let run_params = object(json!({"routineRunId": record.routine_run_id}));
+    assert!(
+        client
+            .call(wrong, "routines_stop_run", run_params.clone())
+            .await
+            .is_err()
+    );
+    if stop_by_run {
+        client
+            .call(exact, "routines_stop_run", run_params)
+            .await
+            .unwrap();
+    } else {
+        client
+            .call(exact, "agent_runtime_cancel", params)
+            .await
+            .unwrap();
+    }
     let outcome = tokio::time::timeout(Duration::from_secs(20), completion)
         .await
         .unwrap()
@@ -6562,7 +6652,19 @@ async fn actual_prepared_server_scoped_origin_existing_interface_cancel_exact_se
         row.source_session_id.as_deref(),
         Some(session.session_id.as_str())
     );
-    assert_current_task_scope_fence(&f, &row, publication.work_id());
+    assert!(matches!(
+        outcome.cessation,
+        Some(Ok(
+            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+        ))
+    ));
+    assert_current_task_scope_released(&f, &row);
+    assert!(
+        f.lifecycle
+            .accepted_routine_prompts()
+            .iter()
+            .all(|current| current.work_id() != publication.work_id())
+    );
     assert_current_scoped_origin(&f, &session);
     let runtime = f.placement.agents().runtime();
     assert_eq!(
@@ -7739,4 +7841,159 @@ async fn actual_prepared_native_agent_detach_preserves_admitted_source_custody()
         .await
         .unwrap();
     f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires a native Linux user scope and local socket"
+)]
+async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
+    use svode_runtime::lifecycle::StopOutcome;
+    use svode_runtime::local::control::{request_stop, status};
+    use svode_runtime::routine_execution::Operation;
+
+    const CHILD: &str = "SVODE_PROTECTED_SERVE_FIXTURE_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}::actual_protected_serve_local_routine_detach_rejoin_and_idle_stop",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--include-ignored", "--nocapture"])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("CFFIXED_USER_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    fs::write(provider.with_extension("hold-prompt"), "").unwrap();
+    let RecoveryClaimFixture {
+        _fixture,
+        config,
+        project,
+        listener,
+        host,
+        placement,
+        lifecycle,
+        access,
+        ..
+    } = f;
+    // The strict fixture supplied one prior anchor and real local config;
+    // serving must select and recover a new composition using the actual
+    // listener owner, not reuse this fixture's inactive prepared handles.
+    drop((placement, lifecycle, access));
+    let instance = host.identity().instance_id;
+    let address = host.local_project_address("unopened".into());
+    let data = _fixture.path().join("data");
+    let target = RequestAddress::Space {
+        project: address,
+        space_id: None,
+    };
+    let mut restart = None;
+    let serving = crate::server::serve(
+        listener,
+        host,
+        data,
+        foreground_spec(vec![project]),
+        false,
+        true,
+        &mut restart,
+    );
+
+    let smoke = async {
+        let io = local::connect(&config).await.unwrap();
+        let client = ChannelClient::connect(io, hello()).await.unwrap();
+        let key = client.operation_key();
+        let operation = Operation::DispatchManual.name();
+        let mut params = object(json!({
+            "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+            "routineId": routine_id,
+        }));
+        let launched = client
+            .call_keyed(target.clone(), operation, params.clone(), key)
+            .await
+            .unwrap();
+        assert_eq!(launched["status"], "started");
+        let live = status(&client).await.unwrap();
+        assert_eq!(live.instance_id, instance);
+        assert_eq!(live.work.len(), 1);
+        assert!(matches!(
+            request_stop(&client, None).await.unwrap(),
+            StopOutcome::NeedsConfirmation { .. }
+        ));
+        assert!(
+            request_stop(&client, Some(live.confirmation))
+                .await
+                .is_err()
+        );
+        client.close().await.unwrap();
+
+        let io = local::connect(&config).await.unwrap();
+        let second = ChannelClient::connect(io, hello()).await.unwrap();
+        let rejoined = status(&second).await.unwrap();
+        assert_eq!(rejoined.instance_id, instance);
+        assert_eq!(rejoined.work, live.work);
+        let outcome = second
+            .operation_outcome(target.clone(), operation, key)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, svode_runtime::channel::OperationOutcome::Completed { value } if value == launched)
+        );
+        fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
+        loop {
+            if status(&second).await.unwrap().work.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        params.insert("limit".into(), json!(10));
+        let history: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
+            second
+                .call(target, Operation::ReadHistory.name(), params)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            history.entries[0].routine_run_id,
+            launched["routineRunId"].as_str().unwrap()
+        );
+        assert_eq!(
+            history.entries[0].outcome,
+            Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
+        );
+        assert_eq!(
+            fs::read_to_string(provider.with_extension("prompted"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(matches!(
+            request_stop(&second, None).await.unwrap(),
+            StopOutcome::Stopping
+        ));
+        // The acknowledged server Stop owns transport closure; no
+        // second client close handshake is required after that receipt.
+        drop(second);
+    };
+    let (served, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(serving, smoke)
+    })
+    .await
+    .unwrap();
+    served.unwrap();
 }

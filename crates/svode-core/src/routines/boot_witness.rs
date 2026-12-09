@@ -319,7 +319,10 @@ impl RoutineBootWitness {
         matches!(
             (&self.boot, &scope.kind),
             (BootSession::MacOs(_), ExecutionScopeKind::UnixBootOnly)
-                | (BootSession::Linux(_), ExecutionScopeKind::LinuxSystemd(_))
+                | (
+                    BootSession::Linux(_),
+                    ExecutionScopeKind::UnixBootOnly | ExecutionScopeKind::LinuxSystemd(_)
+                )
         ) && self
             .physical_binding
             .as_ref()

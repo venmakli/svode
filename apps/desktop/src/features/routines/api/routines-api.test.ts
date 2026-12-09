@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 import type { RoutineItem } from "../model/types";
-import { createRoutine, updateRoutine } from "./routines-api";
+import { createRoutine, dispatchManualRoutine, updateRoutine } from "./routines-api";
 
 test("desktop create sends one full definition mutation and preserves applied warnings", async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -135,7 +135,7 @@ test("desktop create sends one full definition mutation and preserves applied wa
   }
 });
 
-test("desktop update forwards filename materialization intent", async () => {
+test("desktop update and manual dispatch preserve the selected definition identity", async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", {
     url: "http://localhost/",
   });
@@ -198,6 +198,21 @@ test("desktop update forwards filename materialization intent", async () => {
     expect(calls.length).toBe(1);
     expect(calls[0]?.command).toBe("routines_update");
     expect(calls[0]?.args.materializeFilename).toBe(false);
+
+    await dispatchManualRoutine(
+      {
+        ownerKind: "registered_space",
+        ownerPath: ".",
+        projectPath: "/project",
+        spaceId: "root",
+        spacePath: "/project",
+      },
+      item,
+    );
+    expect(calls.length).toBe(2);
+    expect(calls[1]?.command).toBe("routines_dispatch_manual");
+    expect(calls[1]?.args.routineId).toBe(item.routineId);
+    expect(calls[1]?.args.expectedFingerprint).toBe(item.fingerprint);
   } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {
