@@ -464,6 +464,7 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
                 machine_id: f.host.identity().machine.id,
                 instance_id: f.host.identity().instance_id,
             },
+            manual_request: None,
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,
@@ -574,6 +575,7 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
             caller: f.host.identity().owner(),
         },
         runtime,
+        manual_request: None,
         boot_witness: None,
         execution_scope_id: None,
         property_owner_boot_witness: None,
@@ -805,6 +807,7 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
             machine_id: ready.address.machine_id,
             instance_id: f.host.identity().instance_id,
         },
+        manual_request: None,
         boot_witness: None,
         execution_scope_id: None,
         property_owner_boot_witness: None,
@@ -1759,6 +1762,7 @@ impl CurrentClearanceCandidate {
                 caller: f.host.identity().owner(),
             },
             runtime,
+            manual_request: None,
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,
@@ -2161,12 +2165,14 @@ async fn actual_manual_dispatch<'a>(
 async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_without_prompt() {
     use svode_core::routines::{
         model::{
-            MissedRuns, RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator,
-            RoutineTimeBasis,
+            MissedRuns, RoutineExecutionAgent, RoutineExecutionTrigger, RoutineManualProjection,
+            RoutineManualRequest, RoutineRunInitiator, RoutineTimeBasis,
         },
         operational::{latest_run_record, read_run_by_id, read_run_by_key},
     };
-    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    use svode_runtime::project_runtime::{
+        CurrentManualDispatchError, PreparedCurrentManualDispatch,
+    };
 
     for explicit_schedule in [false, true] {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -2226,6 +2232,13 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             }
         );
         assert_eq!(metadata.trigger, RoutineExecutionTrigger::Manual);
+        assert_eq!(
+            metadata.manual_request,
+            Some(RoutineManualRequest {
+                projection: RoutineManualProjection::Interface,
+                expected_fingerprint: Some(neutral.fingerprint.clone()),
+            })
+        );
         assert!(matches!(
             &metadata.executor, RoutineExecutionAgent::Agent { actor_id, agent: Some(agent) }
                 if actor_id == &format!("agent:{CURRENT_ACTOR_ID}")
@@ -2287,22 +2300,47 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
 
         // Neither replay nor loss of this handoff creates another Work,
         // start, terminal outcome or clearance.
+        for wrong in [None, Some("changed-request")] {
+            assert!(matches!(
+                actual_manual_dispatch(&f, &caller, operation, &routine_id, wrong).await,
+                Err(CurrentManualDispatchError::Work(
+                    RuntimeError::OperationKeyMismatch
+                ))
+            ));
+        }
         assert!(matches!(
-            actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
-            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::AlreadyRunning(old))
-                if old.routine_run_id == row.routine_run_id
+            actual_manual_dispatch(&f, &caller, operation, &routine_id, Some(&neutral.fingerprint))
+                .await.unwrap(),
+            PreparedCurrentManualDispatch::Existing(old) if *old == row
         ));
         assert_eq!(f.lifecycle.status(), work);
         drop(handoff);
         assert_eq!(f.lifecycle.status().work.len(), 1);
         assert!(matches!(
-            actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
-                .await
-                .unwrap(),
-            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(
-                CurrentRoutineFence::Unknown
-            ))
+            actual_manual_dispatch(&f, &caller, operation, &routine_id, Some(&neutral.fingerprint))
+                .await.unwrap(),
+            PreparedCurrentManualDispatch::Existing(old) if *old == row
         ));
+        // Replaying the explicit original source fingerprint must not
+        // re-select a changed or removed definition on today's catalog.
+        let path = f.project.join(".routines/review.md");
+        for remove in [false, true] {
+            if remove {
+                fs::remove_file(&path).unwrap();
+            } else {
+                definition.body = "Changed after original explicit acceptance".into();
+                fs::write(
+                    &path,
+                    parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                actual_manual_dispatch(&f, &caller, operation, &routine_id, Some(&neutral.fingerprint))
+                    .await.unwrap(),
+                PreparedCurrentManualDispatch::Existing(old) if *old == row
+            ));
+        }
         assert_eq!(
             read_run_by_id(&pool, &row.routine_run_id).await.unwrap(),
             Some(row)
@@ -2320,6 +2358,87 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
         );
         assert!(!program.with_extension("prompted").exists());
     }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_original_record() {
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let (_client_a, _server_a, caller_a) = accepted_manual_fixture_caller(&f).await;
+    let (_client_b, _server_b, caller_b) = accepted_manual_fixture_caller(&f).await;
+    let operation = manual_operation(&f);
+    let lock = f.placement.git_runtime().get_lock(&f.project).await;
+    let guard = lock.lock().await;
+    let mut a = Box::pin(actual_manual_dispatch(
+        &f,
+        &caller_a,
+        operation,
+        &routine_id,
+        None,
+    ));
+    let mut b = Box::pin(actual_manual_dispatch(
+        &f,
+        &caller_b,
+        operation,
+        &routine_id,
+        None,
+    ));
+    for waiting in [&mut a, &mut b] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), waiting)
+                .await
+                .is_err()
+        );
+    }
+    assert!(f.lifecycle.status().work.is_empty());
+    drop(guard);
+    let (a, b) = tokio::join!(a, b);
+    let (handoff, previous) = match (a.unwrap(), b.unwrap()) {
+        (
+            PreparedCurrentManualDispatch::ScopePrepared(handoff),
+            PreparedCurrentManualDispatch::Existing(previous),
+        )
+        | (
+            PreparedCurrentManualDispatch::Existing(previous),
+            PreparedCurrentManualDispatch::ScopePrepared(handoff),
+        ) => (handoff, previous),
+        _ => panic!("two actual first requests must return one scope and one original record"),
+    };
+    assert_eq!(handoff.record().routine_run_id, previous.routine_run_id);
+    assert_eq!(handoff.record().admission, previous.admission);
+    assert_eq!(previous.operation_key, Some(operation.key));
+    let work = f.lifecycle.status();
+    let marks = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    assert_eq!(work.work.len(), 1);
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].routine_run_id(), previous.routine_run_id);
+    assert_eq!(
+        fs::read_to_string(program.with_extension("started")).unwrap(),
+        "entered\n"
+    );
+    assert!(!program.with_extension("prompted").exists());
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller_b, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if record.routine_run_id == previous.routine_run_id
+    ));
+    assert_eq!(f.lifecycle.status(), work);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == marks
+    );
 }
 
 #[tokio::test]
@@ -2440,7 +2559,7 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
 }
 
 #[tokio::test]
-async fn actual_prepared_server_manual_dispatch_replays_only_typed_original_key_refusal() {
+async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_before_work() {
     use svode_core::routines::{
         model::{RoutineRunReasonCode, RoutineRunTerminalStatus},
         operational::{
@@ -2448,9 +2567,7 @@ async fn actual_prepared_server_manual_dispatch_replays_only_typed_original_key_
             admit_run, change_admitted_run, latest_run_record, read_run_by_id, read_run_by_key,
         },
     };
-    use svode_runtime::project_runtime::{
-        CurrentManualAdmissionRefusal, PreparedCurrentManualDispatch,
-    };
+    use svode_runtime::project_runtime::CurrentManualDispatchError;
 
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
@@ -2502,15 +2619,11 @@ async fn actual_prepared_server_manual_dispatch_replays_only_typed_original_key_
     drop(candidate.work);
     let original = read_run_by_id(&pool, "old-key").await.unwrap().unwrap();
     assert!(original.terminal_status.is_some());
-    let result = actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
-        .await
-        .unwrap();
     assert!(matches!(
-        result,
-        PreparedCurrentManualDispatch::Refused {
-            refusal: CurrentManualAdmissionRefusal::Ordinary(row),
-            never_started_cleared: true,
-        } if matches!(*row, RoutineRunAdmitResult::Existing(ref previous) if previous == &original)
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await,
+        Err(CurrentManualDispatchError::Work(
+            RuntimeError::OperationKeyMismatch
+        ))
     ));
     assert!(f.lifecycle.status().work.is_empty());
     assert!(
@@ -2527,11 +2640,10 @@ async fn actual_prepared_server_manual_dispatch_replays_only_typed_original_key_
     )
     .unwrap();
     assert!(matches!(
-        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
-        PreparedCurrentManualDispatch::Refused {
-            refusal: CurrentManualAdmissionRefusal::Ordinary(row),
-            never_started_cleared: true,
-        } if matches!(*row, RoutineRunAdmitResult::KeyMismatch)
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await,
+        Err(CurrentManualDispatchError::Work(
+            RuntimeError::OperationKeyMismatch
+        ))
     ));
     assert!(f.lifecycle.status().work.is_empty());
     assert!(
@@ -2643,23 +2755,25 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_
         // A genuine exact pre-row marker is not a blanket latch for
         // independent contenders. The original retained Work, however,
         // keeps this accepted operation key even when no row was written.
-        let retry =
-            actual_manual_dispatch(&f, &replacement_caller, operation, &routine_id, None).await;
-        assert!(if change_definition {
-            matches!(
-                retry,
-                Err(CurrentManualDispatchError::Work(
-                    RuntimeError::OperationKeyMismatch
-                ))
+        assert!(matches!(
+            actual_manual_dispatch(&f, &replacement_caller, operation, &routine_id, None).await,
+            Err(CurrentManualDispatchError::Work(
+                RuntimeError::OperationOutcomeUnknown
+            ))
+        ));
+        assert!(matches!(
+            actual_manual_dispatch(
+                &f,
+                &replacement_caller,
+                operation,
+                &routine_id,
+                Some("new-parameter")
             )
-        } else {
-            matches!(
-                retry,
-                Err(CurrentManualDispatchError::Work(
-                    RuntimeError::OperationOutcomeUnknown
-                ))
-            )
-        });
+            .await,
+            Err(CurrentManualDispatchError::Work(
+                RuntimeError::OperationKeyMismatch
+            ))
+        ));
         assert_eq!(f.lifecycle.status().work.len(), 1);
         assert!(
             f.listener
@@ -2731,9 +2845,7 @@ exit 61
         actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
             .await
             .unwrap(),
-        PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(
-            CurrentRoutineFence::Unknown
-        ))
+        PreparedCurrentManualDispatch::Existing(record) if *record == admitted
     ));
     assert_eq!(f.lifecycle.status(), retained);
     assert!(
@@ -4837,6 +4949,16 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             .unwrap(),
         Some(pending.clone()),
     );
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if *record == pending
+    ));
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, Some("new-parameter")).await,
+        Err(CurrentManualDispatchError::Work(
+            RuntimeError::OperationKeyMismatch
+        ))
+    ));
 
     for fake in [
         old_caller,
@@ -4975,6 +5097,55 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             .unwrap(),
         Some(terminal.clone()),
     );
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if *record == terminal
+    ));
+
+    // Actual fixture only: a different projection on this same durable
+    // row or a legacy unbound request is never a missing key. Corrupt
+    // typed projection refuses without interpreting it as legacy.
+    let original_metadata = serde_json::to_value(terminal.admission.as_ref().unwrap()).unwrap();
+    for projection in [Some("agent"), None, Some("corrupt-projection")] {
+        let mut altered = original_metadata.clone();
+        if let Some(projection) = projection {
+            altered["manualRequest"]["projection"] = json!(projection);
+        } else {
+            altered.as_object_mut().unwrap().remove("manualRequest");
+        }
+        sqlx::query("UPDATE routine_runs SET admission_json=? WHERE routine_run_id=?")
+            .bind(serde_json::to_string(&altered).unwrap())
+            .bind(&terminal.routine_run_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replay = actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await;
+        if projection == Some("corrupt-projection") {
+            assert!(matches!(
+                replay,
+                Err(CurrentManualDispatchError::Preflight(_))
+            ));
+        } else {
+            assert!(matches!(
+                replay,
+                Err(CurrentManualDispatchError::Work(
+                    RuntimeError::OperationKeyMismatch
+                ))
+            ));
+            assert!(
+                read_fixture_manual_key(&f, &caller, operation, &routine_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    sqlx::query("UPDATE routine_runs SET admission_json=? WHERE routine_run_id=?")
+        .bind(serde_json::to_string(&original_metadata).unwrap())
+        .bind(&terminal.routine_run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // A definition edited or removed today does not change the original
     // stored receipt. No new selection or dispatch is needed to read it.
@@ -4991,6 +5162,10 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             .unwrap(),
         Some(terminal.clone()),
     );
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if *record == terminal
+    ));
     fs::remove_file(path).unwrap();
     assert_eq!(
         read_fixture_manual_key(&f, &caller, operation, &routine_id)
@@ -4998,6 +5173,10 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             .unwrap(),
         Some(terminal.clone()),
     );
+    assert!(matches!(
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if *record == terminal
+    ));
 
     // Native retained registry/claim must be reobserved after waiting for
     // the existing store key lock. A retargeted alias carries no authority.
@@ -5100,7 +5279,10 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart() {
-    use svode_runtime::channel::OperationKey;
+    use svode_runtime::{
+        channel::OperationKey,
+        project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
+    };
     const CHILD: &str = "SVODE_MANUAL_KEY_READBACK_FIXTURE_PARENT";
     let test_name = format!(
         "{}::actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart",
@@ -5209,6 +5391,55 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     assert_eq!(serde_json::to_value(&row).unwrap(), accepted["row"]);
     assert!(row.has_unreleased_execution_scope());
     assert!(row.scope_cessation_at.is_none());
+    assert!(matches!(
+        placement.prepare_current_manual_dispatch(
+            &caller, operation, &address, &current_descriptor(), routine_id, None
+        ).await.unwrap(),
+        PreparedCurrentManualDispatch::Existing(record) if *record == row
+    ));
+    for (supplied, expected) in [
+        (operation, Some("changed-parameter")),
+        (
+            OperationKey {
+                instance_id: host.identity().instance_id,
+                ..operation
+            },
+            None,
+        ),
+    ] {
+        assert!(matches!(
+            placement
+                .prepare_current_manual_dispatch(
+                    &caller,
+                    supplied,
+                    &address,
+                    &current_descriptor(),
+                    routine_id,
+                    expected
+                )
+                .await,
+            Err(CurrentManualDispatchError::Work(
+                RuntimeError::OperationKeyMismatch
+            ))
+        ));
+    }
+    let missing_prior = OperationKey {
+        key: "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+        ..operation
+    };
+    assert!(matches!(
+        placement
+            .prepare_current_manual_dispatch(
+                &caller,
+                missing_prior,
+                &address,
+                &current_descriptor(),
+                routine_id,
+                None
+            )
+            .await,
+        Err(CurrentManualDispatchError::InvalidOperationKey)
+    ));
     assert!(
         placement
             .read_current_manual_run_by_key(

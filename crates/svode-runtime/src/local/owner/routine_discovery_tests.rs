@@ -143,6 +143,7 @@ impl Fixture {
                 machine_id: self.host.identity().machine.id,
                 instance_id: self.host.identity().instance_id,
             },
+            manual_request: None,
             boot_witness: None,
             execution_scope_id: scoped.then(Uuid::new_v4),
             property_owner_boot_witness: None,

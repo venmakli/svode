@@ -1943,6 +1943,7 @@ mod tests {
                     participant_id: self.host.identity().owner().participant_id,
                 },
                 runtime: self.writer(),
+                manual_request: None,
                 boot_witness: None,
                 execution_scope_id: None,
                 property_owner_boot_witness: None,

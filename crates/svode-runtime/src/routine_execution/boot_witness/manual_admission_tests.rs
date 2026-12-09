@@ -87,6 +87,7 @@ impl AdmissionFixture {
             initiator: RoutineRunInitiator::Explicit {
                 caller: self.host.identity().owner(),
             },
+            manual_request: None,
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,

@@ -121,6 +121,16 @@ fn verify_marked_property_intent(
     Ok(())
 }
 
+/// A read of the existing exact key scope, not an admission permit. A
+/// mismatching or unbound row can never be treated as an absent row.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScopedManualKeyRead {
+    Absent,
+    Existing(Box<super::model::RoutineRunRecord>),
+    Mismatch,
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl VerifiedDiscoveryStore<'_> {
     pub fn incarnation(&self) -> DatabaseIncarnation {
@@ -177,8 +187,9 @@ impl VerifiedDiscoveryStore<'_> {
         project_id: &str,
         runtime: super::model::RoutineExecutionOwner,
         caller: crate::runtime::identity::CallerIdentity,
+        projection: super::model::RoutineManualProjection,
         binding: &super::boot_witness::RoutinePhysicalBootBinding,
-    ) -> Result<Option<super::model::RoutineRunRecord>, RoutineStoreError> {
+    ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
         use super::model::{RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator};
 
         let _scope = if self.startup_scope.is_none() {
@@ -187,8 +198,16 @@ impl VerifiedDiscoveryStore<'_> {
             None
         };
         self.recheck_incarnation()?;
-        let record =
-            super::operational::read_run_by_key(&self.entry.pool, owner, routine_id, key).await?;
+        // The ordinary history API filters mismatched owners. Admission
+        // must distinguish a present mismatching row from actual absence,
+        // using the very same SQL query and existing store hold.
+        let record = super::operational::run_by_key(
+            &mut *self.entry.pool.acquire().await?,
+            &owner.owner_path,
+            routine_id,
+            key,
+        )
+        .await?;
         let _current_scope = if self.startup_scope.is_none() {
             Some(self.store.hold_scope(&self.key, self.space_dir).await?)
         } else {
@@ -196,28 +215,33 @@ impl VerifiedDiscoveryStore<'_> {
         };
         self.recheck_incarnation()?;
         let Some(record) = record else {
-            return Ok(None);
+            return Ok(ScopedManualKeyRead::Absent);
         };
         super::operational::validate_inventory_admission(&record)?;
-        Ok(record
-            .admission
-            .as_ref()
-            .is_some_and(|admission| {
-                admission.project_id == project_id
-                    && admission.runtime == runtime
-                    && admission.trigger == RoutineExecutionTrigger::Manual
-                    && admission.initiator == RoutineRunInitiator::Explicit { caller }
-                    && matches!(
-                        &admission.executor,
-                        RoutineExecutionAgent::Agent { agent: Some(_), .. }
-                    )
-                    && admission.execution_scope_id.is_some()
-                    && admission
-                        .boot_witness
-                        .as_ref()
-                        .is_some_and(|witness| witness.matches_physical(binding))
-            })
-            .then_some(record))
+        if record.admission.as_ref().is_some_and(|admission| {
+            admission.project_id == project_id
+                && &admission.owner == owner
+                && admission.runtime == runtime
+                && admission.trigger == RoutineExecutionTrigger::Manual
+                && admission.initiator == RoutineRunInitiator::Explicit { caller }
+                && admission
+                    .manual_request
+                    .as_ref()
+                    .is_some_and(|request| request.projection == projection)
+                && matches!(
+                    &admission.executor,
+                    RoutineExecutionAgent::Agent { agent: Some(_), .. }
+                )
+                && admission.execution_scope_id.is_some()
+                && admission
+                    .boot_witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.matches_physical(binding))
+        }) {
+            Ok(ScopedManualKeyRead::Existing(Box::new(record)))
+        } else {
+            Ok(ScopedManualKeyRead::Mismatch)
+        }
     }
 
     /// A neutral current-source observation of the same admission
@@ -2510,8 +2534,9 @@ mod prepared_tests {
             },
             model::{
                 RoutineAction, RoutineDefinition, RoutineExecutionAgent, RoutineExecutionOwner,
-                RoutineExecutionTrigger, RoutineOwnerDescriptor, RoutineOwnerKind,
-                RoutineRunAdmission, RoutineRunInitiator, RoutineTrigger,
+                RoutineExecutionTrigger, RoutineManualProjection, RoutineManualRequest,
+                RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunAdmission, RoutineRunInitiator,
+                RoutineTrigger,
             },
             operational::{
                 NewAdmittedRoutineRun, RoutineRunAdmitResult, admit_run, read_run_by_id,
@@ -2571,6 +2596,10 @@ mod prepared_tests {
             },
             trigger: RoutineExecutionTrigger::Manual,
             initiator: RoutineRunInitiator::Explicit { caller },
+            manual_request: Some(RoutineManualRequest {
+                projection: RoutineManualProjection::Interface,
+                expected_fingerprint: None,
+            }),
             boot_witness: RoutineBootWitness::new_bound(boot_scope.clone(), boot, physical.clone()),
             execution_scope_id: Some(Uuid::new_v4()),
             property_owner_boot_witness: None,
@@ -2609,11 +2638,18 @@ mod prepared_tests {
         assert_eq!(
             ordinary
                 .read_scoped_manual_run_by_key(
-                    &owner, "routine", operation, "project", runtime, caller, &physical
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
                 )
                 .await
                 .unwrap(),
-            Some(accepted.clone()),
+            ScopedManualKeyRead::Existing(Box::new(accepted.clone())),
         );
         let wrong_physical = RoutinePhysicalBootBinding::new(
             "p-1-1".into(),
@@ -2622,7 +2658,7 @@ mod prepared_tests {
             "p-1-4".into(),
         )
         .unwrap();
-        for (operation, project, runtime, caller, physical) in [
+        for (candidate_key, project, runtime, caller, physical) in [
             (Uuid::new_v4(), "project", runtime, caller, &physical),
             (operation, "other-project", runtime, caller, &physical),
             (
@@ -2667,16 +2703,63 @@ mod prepared_tests {
             ),
             (operation, "project", runtime, caller, &wrong_physical),
         ] {
-            assert!(
+            assert_eq!(
                 ordinary
                     .read_scoped_manual_run_by_key(
-                        &owner, "routine", operation, project, runtime, caller, physical
+                        &owner,
+                        "routine",
+                        candidate_key,
+                        project,
+                        runtime,
+                        caller,
+                        RoutineManualProjection::Interface,
+                        physical
                     )
                     .await
-                    .unwrap()
-                    .is_none()
+                    .unwrap(),
+                if candidate_key == operation {
+                    ScopedManualKeyRead::Mismatch
+                } else {
+                    ScopedManualKeyRead::Absent
+                }
             );
         }
+        assert_eq!(
+            ordinary
+                .read_scoped_manual_run_by_key(
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Agent,
+                    &physical
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Mismatch,
+        );
+        let other_owner = RoutineOwnerDescriptor {
+            space_id: "another-space".into(),
+            ..owner.clone()
+        };
+        assert_eq!(
+            ordinary
+                .read_scoped_manual_run_by_key(
+                    &other_owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Mismatch,
+        );
         assert_eq!(
             read_run_by_id(&pool, "accepted").await.unwrap(),
             Some(accepted.clone())
@@ -2697,40 +2780,125 @@ mod prepared_tests {
         assert_eq!(
             recovery
                 .read_scoped_manual_run_by_key(
-                    &owner, "routine", operation, "project", runtime, caller, &physical
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
                 )
                 .await
                 .unwrap(),
-            Some(accepted.clone()),
+            ScopedManualKeyRead::Existing(Box::new(accepted.clone())),
         );
         scope.current.store(false, SeqCst);
         assert!(
             recovery
                 .read_scoped_manual_run_by_key(
-                    &owner, "routine", operation, "project", runtime, caller, &physical
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
                 )
                 .await
                 .is_err()
         );
         scope.current.store(true, SeqCst);
 
-        // Fixture-only row changes: old unbound metadata is not exact
-        // source proof, and a corrupt definition cannot establish history.
+        // Fixture-only row changes: a previously bound physical admission
+        // without original request metadata remains readable as history,
+        // but is neither an absent key nor exact replay authority.
         let pool = &recovery.entry.pool;
-        admission.boot_witness = RoutineBootWitness::new(boot_scope, boot);
+        let original_request = admission.manual_request.take().unwrap();
         sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
             .bind(serde_json::to_string(&admission).unwrap())
             .execute(pool)
             .await
             .unwrap();
         assert!(
-            recovery
-                .read_scoped_manual_run_by_key(
-                    &owner, "routine", operation, "project", runtime, caller, &physical
-                )
+            read_run_by_id(pool, "accepted")
                 .await
                 .unwrap()
+                .unwrap()
+                .admission
+                .unwrap()
+                .manual_request
                 .is_none()
+        );
+        assert_eq!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Mismatch,
+        );
+        // A corrupt bound request is not legacy and cannot establish
+        // history. Neither a wrong projection nor invalid shape is absence.
+        let mut corrupted = serde_json::to_value(&admission).unwrap();
+        corrupted["manualRequest"] = serde_json::json!({
+            "projection": "unexpected",
+            "expectedFingerprint": null,
+        });
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
+            .bind(serde_json::to_string(&corrupted).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
+                )
+                .await
+                .is_err()
+        );
+
+        // A missing physical binding is likewise refused, even with an
+        // exact original request.
+        admission.manual_request = Some(original_request);
+        admission.boot_witness = RoutineBootWitness::new(boot_scope, boot);
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
+            .bind(serde_json::to_string(&admission).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
+                )
+                .await
+                .unwrap(),
+            ScopedManualKeyRead::Mismatch,
         );
         sqlx::query("UPDATE routine_runs SET admission_json = ?, definition_json = 'invalid' WHERE routine_run_id = 'accepted'")
             .bind(serde_json::to_string(&accepted.admission).unwrap())
@@ -2738,7 +2906,14 @@ mod prepared_tests {
         assert!(
             recovery
                 .read_scoped_manual_run_by_key(
-                    &owner, "routine", operation, "project", runtime, caller, &physical
+                    &owner,
+                    "routine",
+                    operation,
+                    "project",
+                    runtime,
+                    caller,
+                    RoutineManualProjection::Interface,
+                    &physical
                 )
                 .await
                 .is_err()

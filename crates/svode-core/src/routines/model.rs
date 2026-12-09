@@ -672,6 +672,28 @@ pub enum RoutineExecutionAgent {
     Runtime,
 }
 
+/// Domain invocation source of a keyed manual Routine request. The accepting
+/// host maps its authenticated projection; a request cannot name this source.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineManualProjection {
+    Interface,
+    Agent,
+}
+
+/// Original manual parameters not already bound by the row and admission.
+/// The optional expected fingerprint is the source fingerprint supplied by
+/// the caller, not the accepted definition's effective execution fingerprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutineManualRequest {
+    pub projection: RoutineManualProjection,
+    // Bound metadata must contain the original optional parameter,
+    // including explicit null. Only the outer value may be absent.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected_fingerprint: Option<String>,
+}
+
 /// New, durably admitted records carry this metadata. Its absence denotes a
 /// legacy row, not a failed or reconstructed admission.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -683,6 +705,9 @@ pub struct RoutineRunAdmission {
     pub trigger: RoutineExecutionTrigger,
     pub initiator: RoutineRunInitiator,
     pub runtime: RoutineExecutionOwner,
+    /// Missing metadata is legacy history, not a bound manual key replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_request: Option<RoutineManualRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_witness: Option<super::boot_witness::RoutineBootWitness>,
     /// One-shot host-generated intent, committed before an OS execution

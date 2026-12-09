@@ -510,6 +510,20 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String, RoutineStoreErro
     serde_json::to_string(value).map_err(|error| RoutineStoreError::General(error.to_string()))
 }
 
+fn valid_manual_request(admission: &RoutineRunAdmission, operation_key: Option<Uuid>) -> bool {
+    admission.manual_request.as_ref().is_none_or(|request| {
+        matches!(admission.trigger, RoutineExecutionTrigger::Manual)
+            && matches!(admission.initiator, RoutineRunInitiator::Explicit { .. })
+            && operation_key.is_some_and(|key| !key.is_nil())
+            && request
+                .expected_fingerprint
+                .as_ref()
+                .is_none_or(|fingerprint| {
+                    !fingerprint.is_empty() && fingerprint.trim() == fingerprint
+                })
+    })
+}
+
 /// The same pure admission validation used inside the atomic store
 /// transaction. Prepared discovery may check it before recording an
 /// intended admission, but that check does not grant dispatch permission.
@@ -588,6 +602,7 @@ pub fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), Routine
     if !(valid_owner
         && valid_identity
         && valid_trigger
+        && valid_manual_request(metadata, run.operation_key)
         && valid_action
         && valid_boot_witness
         && valid_property_owner_boot
@@ -750,6 +765,16 @@ async fn read_run_admission_refusal(
         if let Some(previous) =
             run_by_key(&mut *transaction, owner_path, run.routine_id, key).await?
         {
+            if run.admission.manual_request.is_some() {
+                validate_admission(run)?;
+            }
+            if previous
+                .admission
+                .as_ref()
+                .is_some_and(|metadata| metadata.manual_request.is_some())
+            {
+                validate_inventory_admission(&previous)?;
+            }
             let same_request = previous.admission.as_ref().is_some_and(|metadata| {
                 metadata.project_id == run.admission.project_id
                     && metadata.owner == run.admission.owner
@@ -757,7 +782,18 @@ async fn read_run_admission_refusal(
                     && metadata.initiator.participant_id()
                         == run.admission.initiator.participant_id()
                     && metadata.trigger == run.admission.trigger
-                    && previous.definition_fingerprint == run.definition_fingerprint
+                    && match (&metadata.manual_request, &run.admission.manual_request) {
+                        (Some(original), Some(request)) => {
+                            metadata.runtime.instance_id == run.admission.runtime.instance_id
+                                && original == request
+                        }
+                        // Retain historical core callers' old comparison;
+                        // bound requests never acquire authority from it.
+                        (None, None) => {
+                            previous.definition_fingerprint == run.definition_fingerprint
+                        }
+                        _ => false,
+                    }
             });
             return Ok(Some(if same_request {
                 Existing(previous)
@@ -916,7 +952,7 @@ pub async fn read_run_by_key(
     }))
 }
 
-async fn run_by_key(
+pub(super) async fn run_by_key(
     connection: &mut SqliteConnection,
     owner_path: &str,
     routine_id: &str,
@@ -2557,7 +2593,8 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
     };
     if let Some(metadata) = &record.admission {
         let valid_scope = metadata.owner.owner_path == record.owner_path
-            && metadata.trigger.as_str() == record.trigger_type;
+            && metadata.trigger.as_str() == record.trigger_type
+            && valid_manual_request(metadata, record.operation_key);
         let valid_lifecycle = match record.terminal_status {
             Some(status) => {
                 valid_settlement(

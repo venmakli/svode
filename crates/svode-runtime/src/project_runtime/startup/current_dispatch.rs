@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::{
-    Connection, RuntimeError,
+    Connection, Projection, RuntimeError,
     channel::{OperationKey, RequestAddress},
     error::AppError,
     git::service::GitService,
@@ -59,8 +59,9 @@ use svode_core::{
         model::{
             ResolvedRoutineOwner, RoutineAction, RoutineCatalogSnapshot, RoutineDefinition,
             RoutineDispatchBlockedCode, RoutineExecutionAgent, RoutineExecutionOwner,
-            RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerInputKind,
-            RoutineRunAdmission, RoutineRunInitiator, RoutineRunRecord, RoutineTrigger,
+            RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineManualProjection,
+            RoutineManualRequest, RoutineOwnerInputKind, RoutineRunAdmission, RoutineRunInitiator,
+            RoutineRunRecord, RoutineTrigger,
         },
         observation::CollectionEventPayload,
         operational::{
@@ -69,8 +70,18 @@ use svode_core::{
             clearance_pending::{RoutineClearanceBlocker, RoutineClearanceSource},
         },
         service,
+        store_state::ScopedManualKeyRead,
     },
 };
+
+// Only the actual accepting host maps its authenticated projection into
+// the immutable, transport-free Routine request metadata.
+fn manual_projection(caller: &Connection) -> RoutineManualProjection {
+    match caller.projection() {
+        Projection::Interface => RoutineManualProjection::Interface,
+        Projection::Agent => RoutineManualProjection::Agent,
+    }
+}
 
 /// For a concrete queued event the caller supplies its observed event, not
 /// an invented fingerprint or a claim/permission for that event.
@@ -218,6 +229,8 @@ enum LockedCurrentRoutineDispatch {
 /// positive marked admission and a real scoped ACP start yield a handoff.
 /// Neither a terminal outcome nor a public launched result is implied.
 pub enum PreparedCurrentManualDispatch<'a> {
+    /// The exact original durable record; no new action was prepared.
+    Existing(Box<RoutineRunRecord>),
     NotReady(CurrentRoutineDispatch),
     Refused {
         refusal: CurrentManualAdmissionRefusal,
@@ -294,6 +307,18 @@ impl CurrentAcpOrigin<'_> {
                                 == RoutineRunInitiator::Explicit {
                                     caller: caller.identity(),
                                 }
+                            && admission.manual_request.as_ref().is_some_and(|request| {
+                                request.projection == manual_projection(caller)
+                                    && request.expected_fingerprint.as_ref().is_none_or(
+                                        |expected| {
+                                            source.catalog.routines.iter().any(|item| {
+                                                item.routine_id.as_deref()
+                                                    == Some(&record.routine_id)
+                                                    && &item.fingerprint == expected
+                                            })
+                                        },
+                                    )
+                            })
                     })
             }
             Self::Automatic(_) => authority::read_key(
@@ -1003,7 +1028,7 @@ pub enum CurrentManualDispatchError {
     InvalidOperationKey,
     #[error(transparent)]
     Preflight(#[from] CurrentRoutinePreflightError),
-    #[error("Manual Routine Work refused: {0:?}")]
+    #[error("Manual Routine operation refused: {0:?}")]
     Work(RuntimeError),
     #[error(transparent)]
     Preparation(#[from] RoutineBootRecoveryError),
@@ -1585,6 +1610,30 @@ impl ProjectRuntime {
         descriptor: &RoutineOwnerDescriptor,
         routine_id: &str,
     ) -> Result<Option<RoutineRunRecord>, CurrentManualDispatchError> {
+        Ok(
+            match self
+                .lookup_current_manual_key(
+                    lifecycle, caller, operation, address, descriptor, routine_id,
+                )
+                .await?
+            {
+                ScopedManualKeyRead::Existing(record) => Some(*record),
+                ScopedManualKeyRead::Absent | ScopedManualKeyRead::Mismatch => None,
+            },
+        )
+    }
+
+    // The dispatch path must distinguish a present mismatching row from
+    // absence, while ordinary result lookup still returns no foreign row.
+    async fn lookup_current_manual_key(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        operation: OperationKey,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        routine_id: &str,
+    ) -> Result<ScopedManualKeyRead, CurrentManualDispatchError> {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self
             .startup
@@ -1660,6 +1709,7 @@ impl ProjectRuntime {
                     instance_id: operation.instance_id,
                 },
                 caller.identity(),
+                manual_projection(caller),
                 &binding,
             )
             .await
@@ -1776,8 +1826,54 @@ impl ProjectRuntime {
         if !current_caller() {
             return Err(CurrentManualDispatchError::CallerUnavailable);
         }
-        if operation.instance_id != gate.host.identity().instance_id || operation.key.is_nil() {
+        if operation.instance_id.is_nil() || operation.key.is_nil() {
             return Err(CurrentManualDispatchError::InvalidOperationKey);
+        }
+        let request = RoutineManualRequest {
+            projection: manual_projection(caller),
+            expected_fingerprint: expected_fingerprint.map(str::to_owned),
+        };
+        let lookup = async || match self
+            .lookup_current_manual_key(
+                lifecycle, caller, operation, address, descriptor, routine_id,
+            )
+            .await?
+        {
+            ScopedManualKeyRead::Existing(record)
+                if record
+                    .admission
+                    .as_ref()
+                    .and_then(|admission| admission.manual_request.as_ref())
+                    == Some(&request) =>
+            {
+                Ok(Some(record))
+            }
+            ScopedManualKeyRead::Absent => Ok(None),
+            ScopedManualKeyRead::Existing(_) | ScopedManualKeyRead::Mismatch => Err(
+                CurrentManualDispatchError::Work(RuntimeError::OperationKeyMismatch),
+            ),
+        };
+        if let Some(record) = lookup().await? {
+            return Ok(PreparedCurrentManualDispatch::Existing(record));
+        }
+        // A prior instance key is history only. Even actual absence in
+        // today's store cannot authorize repeating it.
+        if operation.instance_id != gate.host.identity().instance_id {
+            return Err(CurrentManualDispatchError::InvalidOperationKey);
+        }
+        let manual_operation = CurrentManualOperation {
+            key: operation,
+            participant: caller.identity().participant_id,
+            project: address.clone(),
+            owner: descriptor.clone(),
+            routine_id: routine_id.to_owned(),
+            request: request.clone(),
+        };
+        if let Err(error) = lifecycle.check_current_manual_operation(&manual_operation) {
+            if let Some(record) = lookup().await? {
+                return Ok(PreparedCurrentManualDispatch::Existing(record));
+            }
+            return Err(CurrentManualDispatchError::Work(error));
         }
 
         let locked = Box::pin(self.select_current_routine(
@@ -1792,11 +1888,24 @@ impl ProjectRuntime {
                 expected_fingerprint,
             }),
         ))
-        .await?;
+        .await;
         if !current_caller() {
             return Err(CurrentManualDispatchError::CallerUnavailable);
         }
-        let locked = match locked {
+        // A concurrent first request may have accepted its row while we
+        // waited for the actual project/repository guards. If ready, both
+        // original guards are still held. A neutral refusal is not an
+        // authoritative answer about this original key either.
+        if let Some(record) = lookup().await? {
+            return Ok(PreparedCurrentManualDispatch::Existing(record));
+        }
+        if let Err(error) = lifecycle.check_current_manual_operation(&manual_operation) {
+            if let Some(record) = lookup().await? {
+                return Ok(PreparedCurrentManualDispatch::Existing(record));
+            }
+            return Err(CurrentManualDispatchError::Work(error));
+        }
+        let locked = match locked? {
             LockedCurrentRoutineDispatch::Ready(locked) => locked,
             LockedCurrentRoutineDispatch::NotReady(result) => {
                 return Ok(PreparedCurrentManualDispatch::NotReady(result));
@@ -1853,6 +1962,7 @@ impl ProjectRuntime {
             initiator: RoutineRunInitiator::Explicit {
                 caller: caller.identity(),
             },
+            manual_request: Some(request.clone()),
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,
@@ -1867,19 +1977,21 @@ impl ProjectRuntime {
             &selected.common.source.lease,
             scope.clone(),
         )?;
-        let work = lifecycle
-            .admit_current_manual_work(
-                selected.provisional_work(),
-                CurrentManualOperation {
-                    key: operation,
-                    participant: caller.identity().participant_id,
-                    project: selected.common.address.clone(),
-                    owner: scope.owner.clone(),
-                    routine_id: scope.routine_id.clone(),
-                    definition_fingerprint: selected.common.candidate.execution_fingerprint.clone(),
-                },
-            )
-            .map_err(CurrentManualDispatchError::Work)?;
+        let work = match lifecycle
+            .admit_current_manual_work(selected.provisional_work(), manual_operation)
+        {
+            Ok(work) => work,
+            Err(
+                error
+                @ (RuntimeError::OperationOutcomeUnknown | RuntimeError::OperationKeyMismatch),
+            ) => {
+                if let Some(record) = lookup().await? {
+                    return Ok(PreparedCurrentManualDispatch::Existing(record));
+                }
+                return Err(CurrentManualDispatchError::Work(error));
+            }
+            Err(error) => return Err(CurrentManualDispatchError::Work(error)),
+        };
         let result = Box::pin(prepared.admit_current_manual(
             &gate.host,
             &gate.owner,
@@ -1907,6 +2019,19 @@ impl ProjectRuntime {
                 result,
                 never_started_cleared,
             } => {
+                if matches!(*result, RoutineRunAdmitResult::Existing(_)) {
+                    // The store transaction is the final key comparator.
+                    // Only the same verified original record is returnable,
+                    // and a failed own no-effect clearance stays unknown.
+                    if let Some(record) = lookup().await? {
+                        if never_started_cleared {
+                            return Ok(PreparedCurrentManualDispatch::Existing(record));
+                        }
+                    }
+                    return Err(CurrentManualDispatchError::Work(
+                        RuntimeError::OperationOutcomeUnknown,
+                    ));
+                }
                 return Ok(PreparedCurrentManualDispatch::Refused {
                     refusal: CurrentManualAdmissionRefusal::Ordinary(result),
                     never_started_cleared,
@@ -2805,6 +2930,7 @@ impl ProjectRuntime {
                 initiator: RoutineRunInitiator::Automatic {
                     participant_id: gate.host.identity().owner().participant_id,
                 },
+                manual_request: None,
                 boot_witness: None,
                 execution_scope_id: None,
                 property_owner_boot_witness: None,

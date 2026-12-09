@@ -12,8 +12,8 @@ use svode_core::routines::{
     automatic_admission::AutomaticAdmission,
     boot_witness::RoutinePhysicalBootBinding,
     model::{
-        RoutineExecutionAgent, RoutineExecutionTrigger, RoutineOwnerDescriptor,
-        RoutineRunAdmission, RoutineRunInitiator,
+        RoutineExecutionAgent, RoutineExecutionTrigger, RoutineManualRequest,
+        RoutineOwnerDescriptor, RoutineRunAdmission, RoutineRunInitiator,
     },
     operational::{
         NewAdmittedRoutineRun, QueuedRoutineEvent,
@@ -220,7 +220,7 @@ pub(crate) struct CurrentManualOperation {
     pub project: ProjectAddress,
     pub owner: RoutineOwnerDescriptor,
     pub routine_id: String,
-    pub definition_fingerprint: String,
+    pub request: RoutineManualRequest,
 }
 
 /// The existing automatic claim key protects a still-retained pre-row
@@ -343,6 +343,28 @@ impl RetainedRoutineWork {
 }
 
 impl State {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn check_manual_operation(
+        &self,
+        operation: &CurrentManualOperation,
+    ) -> Result<(), RuntimeError> {
+        if let Some(previous) = self
+            .work
+            .values()
+            .filter_map(|entry| entry.manual_operation.as_ref())
+            .find(|previous| {
+                previous.key == operation.key && previous.participant == operation.participant
+            })
+        {
+            return Err(if previous == operation {
+                RuntimeError::OperationOutcomeUnknown
+            } else {
+                RuntimeError::OperationKeyMismatch
+            });
+        }
+        Ok(())
+    }
+
     fn check_admission(&self, project: Option<&ProjectAddress>) -> Result<(), RuntimeError> {
         if self.stopping {
             return Err(RuntimeError::RuntimeUnavailable);
@@ -662,6 +684,20 @@ impl Lifecycle {
         self.admit_work_entry(WorkEntry::ordinary(work), project)
     }
 
+    /// Check the existing Work's exact original request when the durable
+    /// lookup has no row yet. The atomic admission repeats the same check.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn check_current_manual_operation(
+        &self,
+        operation: &CurrentManualOperation,
+    ) -> Result<(), RuntimeError> {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .check_manual_operation(operation)
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn admit_current_manual_work(
         &self,
@@ -750,20 +786,8 @@ impl Lifecycle {
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(operation) = &entry.manual_operation
-            && let Some(previous) = state
-                .work
-                .values()
-                .filter_map(|entry| entry.manual_operation.as_ref())
-                .find(|previous| {
-                    previous.key == operation.key && previous.participant == operation.participant
-                })
-        {
-            return Err(if previous == operation {
-                RuntimeError::OperationOutcomeUnknown
-            } else {
-                RuntimeError::OperationKeyMismatch
-            });
+        if let Some(operation) = &entry.manual_operation {
+            state.check_manual_operation(operation)?;
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(operation) = &entry.automatic_operation

@@ -100,6 +100,7 @@ mod run_admission {
                 machine_id: MACHINE,
                 instance_id: Uuid::from_u128(instance),
             },
+            manual_request: None,
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,

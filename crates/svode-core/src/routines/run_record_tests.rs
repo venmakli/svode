@@ -66,6 +66,7 @@ fn metadata() -> RoutineRunAdmission {
             machine_id: Uuid::new_v4(),
             instance_id: Uuid::new_v4(),
         },
+        manual_request: None,
         boot_witness: None,
         execution_scope_id: None,
         property_owner_boot_witness: None,
@@ -183,6 +184,183 @@ async fn durable_key_returns_original_attempt_after_restart_and_rejects_mismatch
         .unwrap(),
         RoutineRunAdmitResult::KeyMismatch
     );
+}
+
+#[tokio::test]
+async fn bound_manual_key_compares_original_parameters_not_today_definition() {
+    use crate::routines::model::{RoutineManualProjection, RoutineManualRequest};
+    for expected_fingerprint in [None, Some("source-fingerprint".to_owned())] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let left = pool(&path).await;
+        let right = pool(&path).await;
+        let def = definition();
+        let mut admission = metadata();
+        admission.manual_request = Some(RoutineManualRequest {
+            projection: RoutineManualProjection::Interface,
+            expected_fingerprint: expected_fingerprint.clone(),
+        });
+        let key = Uuid::new_v4();
+        // Both native SQLite connections contest one key. The original
+        // request, not a freshly selected effective fingerprint, binds it.
+        let changed = RoutineDefinition {
+            body: "Changed".into(),
+            ..def.clone()
+        };
+        let different_today = NewAdmittedRoutineRun {
+            definition_fingerprint: "different-execution-fingerprint",
+            ..run("right", &changed, &admission, Some(key))
+        };
+        // An explicit source fingerprint cannot have been accepted against
+        // two different definitions by the real selector. Exercise changed
+        // effective selection during the first race only for omitted input.
+        let contender = if expected_fingerprint.is_none() {
+            different_today.clone()
+        } else {
+            run("right", &def, &admission, Some(key))
+        };
+        let (first, second) = tokio::join!(
+            admit_run(&left, run("left", &def, &admission, Some(key))),
+            admit_run(&right, contender)
+        );
+        let accepted = match (first.unwrap(), second.unwrap()) {
+            (RoutineRunAdmitResult::Admitted(a), RoutineRunAdmitResult::Existing(b))
+            | (RoutineRunAdmitResult::Existing(b), RoutineRunAdmitResult::Admitted(a)) => {
+                assert_eq!(a, b);
+                a
+            }
+            _ => panic!("one exact bound key admission"),
+        };
+        assert_eq!(
+            admit_run(&right, different_today.clone()).await.unwrap(),
+            RoutineRunAdmitResult::Existing(accepted.clone()),
+        );
+        let mut wrong_expected = admission.clone();
+        wrong_expected
+            .manual_request
+            .as_mut()
+            .unwrap()
+            .expected_fingerprint = if expected_fingerprint.is_some() {
+            None
+        } else {
+            Some("source-fingerprint".into())
+        };
+        let mut wrong_projection = admission.clone();
+        wrong_projection.manual_request.as_mut().unwrap().projection =
+            RoutineManualProjection::Agent;
+        let mut unbound = admission.clone();
+        unbound.manual_request = None;
+        let mut wrong_instance = admission.clone();
+        wrong_instance.runtime.instance_id = Uuid::new_v4();
+        let mut wrong_participant = admission.clone();
+        let RoutineRunInitiator::Explicit { caller } = &mut wrong_participant.initiator else {
+            unreachable!();
+        };
+        caller.participant_id = Uuid::new_v4();
+        for wrong in [
+            &wrong_expected,
+            &wrong_projection,
+            &unbound,
+            &wrong_instance,
+            &wrong_participant,
+        ] {
+            assert_eq!(
+                admit_run(&right, run("mismatch", &def, wrong, Some(key)))
+                    .await
+                    .unwrap(),
+                RoutineRunAdmitResult::KeyMismatch,
+            );
+        }
+        assert!(read_run_by_id(&right, "mismatch").await.unwrap().is_none());
+        assert_eq!(record(&right, &accepted.routine_run_id).await, accepted);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
+            .fetch_one(&right)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let encoded = serde_json::to_value(&admission).unwrap();
+        assert_eq!(encoded["manualRequest"]["projection"], "interface");
+        assert_eq!(
+            encoded["manualRequest"]["expectedFingerprint"],
+            serde_json::to_value(expected_fingerprint).unwrap(),
+        );
+        assert_eq!(
+            serde_json::from_value::<RoutineRunAdmission>(encoded).unwrap(),
+            admission,
+        );
+    }
+}
+
+#[tokio::test]
+async fn bound_manual_key_never_acquires_authority_from_legacy_or_invalid_metadata() {
+    use crate::routines::model::{RoutineManualProjection, RoutineManualRequest};
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    let def = definition();
+    let legacy = metadata();
+    let key = Uuid::new_v4();
+    let RoutineRunAdmitResult::Admitted(original) =
+        admit_run(&db, run("legacy", &def, &legacy, Some(key)))
+            .await
+            .unwrap()
+    else {
+        panic!("legacy row");
+    };
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded.get("manualRequest").is_none());
+    assert_eq!(
+        serde_json::from_value::<RoutineRunAdmission>(encoded).unwrap(),
+        legacy
+    );
+    for incomplete in [
+        serde_json::json!({"projection": "interface"}),
+        serde_json::json!({"expectedFingerprint": null}),
+        serde_json::json!({"projection": "other", "expectedFingerprint": null}),
+    ] {
+        assert!(serde_json::from_value::<RoutineManualRequest>(incomplete).is_err());
+    }
+    let mut bound = legacy.clone();
+    bound.manual_request = Some(RoutineManualRequest {
+        projection: RoutineManualProjection::Interface,
+        expected_fingerprint: None,
+    });
+    assert_eq!(
+        admit_run(&db, run("new", &def, &bound, Some(key)))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::KeyMismatch,
+    );
+    assert!(validate_admission(&run("no-key", &def, &bound, None)).is_err());
+    for invalid in ["", " ", " source"] {
+        bound.manual_request.as_mut().unwrap().expected_fingerprint = Some(invalid.into());
+        assert!(validate_admission(&run("invalid", &def, &bound, Some(key))).is_err());
+    }
+    use crate::routines::model::{MissedRuns, RoutineTimeBasis};
+    let schedule = RoutineDefinition {
+        trigger: RoutineTrigger::Schedule {
+            cron: "0 8 * * *".into(),
+            time_basis: RoutineTimeBasis::Local,
+            missed_runs: MissedRuns::Skip,
+        },
+        ..def.clone()
+    };
+    let mut automatic = legacy.clone();
+    automatic.trigger = RoutineExecutionTrigger::Schedule {
+        nominal_civil_time: "2026-12-05T12:00".into(),
+        due_at: ACCEPTED.into(),
+    };
+    automatic.initiator = RoutineRunInitiator::Automatic {
+        participant_id: legacy.initiator.participant_id(),
+    };
+    assert!(validate_admission(&run("automatic", &schedule, &automatic, None)).is_ok());
+    automatic.manual_request = Some(RoutineManualRequest {
+        projection: RoutineManualProjection::Interface,
+        expected_fingerprint: None,
+    });
+    assert!(validate_admission(&run("automatic", &schedule, &automatic, None)).is_err());
+    assert_eq!(record(&db, "legacy").await, original);
+    assert!(read_run_by_id(&db, "new").await.unwrap().is_none());
 }
 
 #[tokio::test]
