@@ -70,9 +70,13 @@ export function CollectionItemPeek<Target, Item>({
     if (gone) void close();
   }, [close, gone]);
 
+  // After a committed leave there is no object screen to animate out.
+  // Unmount the modal itself rather than waiting for exit animation events.
+  if (target === null) return null;
+
   return (
     <PeekSheet
-      open={target !== null}
+      open
       title={screen?.identity.name ?? ""}
       onRequestClose={() => void close()}
       data-collection-item-peek
@@ -87,7 +91,7 @@ export function CollectionItemPeek<Target, Item>({
         <UserEditScope mainArea={false}>
           <CollectionItemPeekFrame
             screen={screen}
-            onExpand={target !== null ? (expand?.(target) ?? null) : null}
+            onExpand={expand?.(target) ?? null}
             onClose={() => void close()}
           />
         </UserEditScope>

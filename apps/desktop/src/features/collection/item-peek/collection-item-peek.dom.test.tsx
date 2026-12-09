@@ -311,6 +311,102 @@ if (process.env.SVODE_COLLECTION_ITEM_PEEK_DOM !== "1") {
     await env.unmount();
   });
 
+  test("a committed close removes the modal even without an exit animation event", async () => {
+    const { closeTopPeek } = await import("@/shared/lib/peek-stack");
+    const animated = "[data-collection-item-peek], [data-slot=sheet-overlay]";
+    const style = doc.createElement("style");
+    style.textContent = `
+      :is(${animated})[data-state="open"] {
+        display: block;
+        animation-name: enter;
+        animation-duration: 0.2s;
+      }
+      :is(${animated})[data-state="closed"] {
+        display: block;
+        animation-name: exit;
+        animation-duration: 0.2s;
+      }
+    `;
+    doc.head.appendChild(style);
+    const getComputedStyle = globalThis.getComputedStyle;
+    // Browsers expose a live animation name on the computed style retained
+    // by Presence, whereas JSDOM returns a snapshot. JSDOM never completes
+    // the exit animation; reproduce the pending native modal without events.
+    globalThis.getComputedStyle = (element, pseudoElement) => {
+      const computed = getComputedStyle(element, pseudoElement);
+      if (element.matches(animated)) {
+        Object.defineProperty(computed, "animationName", {
+          get: () => getComputedStyle(element, pseudoElement).animationName,
+        });
+      }
+      return computed;
+    };
+
+    let finishGuard!: (allow: boolean) => void;
+    const initialPointerEvents = doc.body.style.pointerEvents;
+    const env = await setup(
+      [
+        { id: "ada", name: "Ada" },
+        { id: "grace", name: "Grace" },
+      ],
+      {
+        guard: () =>
+          new Promise<boolean>((resolve) => {
+            finishGuard = resolve;
+          }),
+      },
+    );
+    try {
+      await env.open("ada");
+      const content = doc.querySelector("[data-collection-item-peek]")!;
+      expect(getComputedStyle(content).animationName).toBe("enter");
+      expect(doc.body.style.pointerEvents).toBe("none");
+      await act(async () => {
+        doc.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click();
+      });
+      await settle();
+      expect(env.guardCalls).toBe(1);
+      expect(doc.querySelector("[data-collection-item-peek]")).toBe(content);
+      expect(identity()).toBe("Ada");
+      // Only an accepted guard commits the close.
+      await act(async () => finishGuard(true));
+      await settle();
+      expect(
+        doc
+          .querySelector("[data-collection-item-peek]")
+          ?.getAttribute("data-state") ?? null,
+      ).toBeNull();
+      expect(doc.querySelectorAll("[data-slot=sheet-overlay]")).toHaveLength(0);
+      expect(doc.body.style.pointerEvents).toBe(initialPointerEvents);
+      expect(doc.activeElement?.id).toBe("row-ada");
+      expect(closeTopPeek()).toBe(false);
+
+      await env.open("grace", false);
+      expect(identity()).toBe("Grace");
+      expect(doc.querySelectorAll("[data-slot=sheet-overlay]")).toHaveLength(1);
+      await act(async () => {
+        expect(closeTopPeek()).toBe(true);
+      });
+      await settle();
+      expect(env.guardCalls).toBe(2);
+      await act(async () => finishGuard(true));
+      await settle();
+      expect(
+        doc
+          .querySelector("[data-collection-item-peek]")
+          ?.getAttribute("data-state") ?? null,
+      ).toBeNull();
+      expect(doc.querySelectorAll("[data-slot=sheet-overlay]")).toHaveLength(0);
+      expect(doc.body.style.pointerEvents).toBe(initialPointerEvents);
+      expect(doc.activeElement?.id).toBe("fallback");
+      expect(closeTopPeek()).toBe(false);
+    } finally {
+      await env.unmount();
+      globalThis.getComputedStyle = getComputedStyle;
+      style.remove();
+    }
+  });
+
   test("Expand is in the top bar of an item that opens in the main area only", async () => {
     const expanded: string[] = [];
     const env = await setup(
