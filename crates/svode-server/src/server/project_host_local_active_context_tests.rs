@@ -119,7 +119,7 @@ async fn accepted_interface_with_provenance(
     (io, server)
 }
 
-async fn connect_interface(f: &RecoveryClaimFixture) -> (ChannelClient, JoinHandle<()>) {
+pub(super) async fn connect_interface(f: &RecoveryClaimFixture) -> (ChannelClient, JoinHandle<()>) {
     let (io, server) = accepted_interface(f).await;
     let client = ChannelClient::connect(io, desktop_hello()).await.unwrap();
     assert_eq!(client.hello().projection, Projection::Interface);

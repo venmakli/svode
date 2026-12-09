@@ -1569,6 +1569,348 @@ impl StartupGate {
     }
 }
 
+/// Candidates from one exact scheduler owner. They are not admission
+/// tokens: the original protected dispatcher reselects the same pending
+/// head or saved schedule under its own current-source locks.
+pub struct CurrentSchedulerDispatches {
+    pub event: Option<(QueuedRoutineEvent, RoutineAction)>,
+    pub schedules: Vec<String>,
+    pub invalidation: Option<svode_core::routines::model::RoutineInvalidationPayload>,
+}
+
+impl ProjectRuntime {
+    /// Discover the same project/Space/Collection owners the embedded
+    /// scheduler did, using the exact clean registered project and its
+    /// shared ordinary stores. No watcher is acquired by this observation.
+    pub async fn current_scheduler_owners(
+        &self,
+        lifecycle: &Lifecycle,
+        address: &ProjectAddress,
+        service_approved: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<RoutineOwnerDescriptor>, CurrentRoutinePreflightError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self.startup.as_ref().ok_or_else(denied)?;
+        let root = RoutineOwnerDescriptor {
+            kind: RoutineOwnerKind::Project,
+            space_id: "root".into(),
+            owner_path: ".".into(),
+        };
+        let source = gate.current_source(lifecycle, address, &root, None)?;
+        lifecycle
+            .check_automatic_project(address, service_approved)
+            .map_err(CurrentRoutinePreflightError::Admission)?;
+        let _project = self
+            .lifecycle_gate(&source.owner.project_path)
+            .lock_owned()
+            .await;
+        if !source.matches(&gate.current_source(lifecycle, address, &root, None)?) {
+            return Err(denied());
+        }
+        let discovered =
+            service::discover_project_owners(self.routines(), &source.owner.project_path)
+                .await
+                .map_err(AppError::from)?;
+        lifecycle
+            .check_automatic_project(address, service_approved)
+            .map_err(CurrentRoutinePreflightError::Admission)?;
+        if !source.matches(&gate.current_source(lifecycle, address, &root, None)?) {
+            return Err(denied());
+        }
+        for excluded in discovered.excluded_spaces {
+            tracing::debug!(space = %excluded.space_id, reason = %excluded.reason, "routine scheduler excludes Space");
+        }
+        Ok(discovered
+            .owners
+            .into_iter()
+            .map(|owner| owner.descriptor)
+            .collect())
+    }
+
+    /// Maintain only non-claim schedule transitions and invalid pending
+    /// events. Both actual automatic action families still enter through
+    /// the marked admission owner, which advances the original checkpoint
+    /// or queue atomically with the accepted attempt.
+    pub async fn check_current_scheduler_owner(
+        &self,
+        lifecycle: &Lifecycle,
+        git: &GitRuntime,
+        access: &RepositoryAccessState,
+        setup: &AgentSetupHost,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        service_approved: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CurrentSchedulerDispatches, CurrentRoutinePreflightError> {
+        use chrono::{SecondsFormat, Utc};
+        use svode_core::routines::{
+            dispatch::schedule_candidates,
+            model::RoutineInvalidationPayload,
+            operational::RoutineScheduleState,
+            schedule::{self, SavedScheduleCheck},
+        };
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self.startup.as_ref().ok_or_else(denied)?;
+        let original = gate.current_source(lifecycle, address, descriptor, None)?;
+        let _project = self
+            .lifecycle_gate(&original.owner.project_path)
+            .lock_owned()
+            .await;
+        let current_at =
+            |held: Option<&HeldRoutineDiscovery<'_>>| -> Result<(), CurrentRoutinePreflightError> {
+                lifecycle
+                    .check_automatic_project(address, service_approved)
+                    .map_err(CurrentRoutinePreflightError::Admission)?;
+                let source = gate.current_source(lifecycle, address, descriptor, held)?;
+                if !original.matches(&source) {
+                    return Err(denied());
+                }
+                Ok(())
+            };
+        current_at(None)?;
+        let _maintenance = lifecycle
+            .admit_project_maintenance(address.clone(), "routine_scheduler_tick")
+            .map_err(CurrentRoutinePreflightError::Admission)?;
+        let owner = &original.owner;
+        let repository = mutation_repository(git, owner).await?;
+        let _repository = git.get_lock(&repository).await.lock_owned().await;
+        let access_path = gate.host.config_dir().join(ACCESS_STORE_FILE);
+        let target = RoutineMutationRuntime::new(git, access, &access_path, false);
+        let resolved = service::revalidate_owner(&target, owner, &repository).await?;
+        if resolved.owner_root != owner.owner_root {
+            return Err(denied());
+        }
+        current_at(None)?;
+        let store = self
+            .routines()
+            .hold_verified_discovery_store(&owner.index_key, &owner.space_path)
+            .await?;
+        let catalog = service::discover_owner(owner)
+            .await
+            .map_err(AppError::from)?;
+        let consent = || authority::read_key(&owner.space_path, &owner.identity()).unwrap_or(false);
+        let recheck = |requires_consent: bool| -> Result<(), RoutineStoreError> {
+            if current_at(None).is_err()
+                || !service::matches_dispatch_catalog(owner, &catalog)
+                || (requires_consent && !consent())
+                || !svode_core::git::access::local_repository_root(&owner.owner_root)
+                    .is_ok_and(|root| root == repository)
+            {
+                return Err(RoutineStoreError::General(
+                    "scheduler source changed".into(),
+                ));
+            }
+            store.recheck_incarnation()
+        };
+        let blocker = async |routine_id: &str| {
+            gate.owner
+                .current_routine_clearance_blocker(
+                    &gate.host,
+                    lifecycle,
+                    &original.lease,
+                    &owner.project_path,
+                    RoutineClearanceSource {
+                        project_id: &address.project_id,
+                        owner: descriptor,
+                        routine_id,
+                        runtime: RoutineExecutionOwner {
+                            machine_id: address.machine_id,
+                            instance_id: gate.host.identity().instance_id,
+                        },
+                        physical: &original.binding,
+                    },
+                    &store,
+                    |held| current_at(Some(held)).is_ok(),
+                )
+                .await
+                .map_err(|error| match error {
+                    RoutineDiscoveryError::Store(store) => {
+                        CurrentRoutinePreflightError::Store(store)
+                    }
+                    _ => denied(),
+                })
+        };
+        let mut plan = CurrentSchedulerDispatches {
+            event: None,
+            schedules: Vec::new(),
+            invalidation: None,
+        };
+        if consent()
+            && let Some(event) = store
+                .next_pending_automatic_event(&descriptor.owner_path)
+                .await?
+            && blocker(&event.routine_id).await?.is_none()
+        {
+            let selection = select_dispatch_candidate(
+                &catalog,
+                &RoutineDispatchRequest::Event {
+                    routine_id: &event.routine_id,
+                    definition_fingerprint: &event.definition_fingerprint,
+                },
+            );
+            match selection {
+                RoutineDispatchSelection::Ready(candidate) => {
+                    if matches!(
+                        &candidate.definition.action,
+                        RoutineAction::UpdateProperties { .. }
+                    ) && property_dispatch_paths(owner, &event, &candidate.definition).is_none()
+                    {
+                        if store
+                            .retire_invalid_scheduler_event(&event, || recheck(true))
+                            .await?
+                        {
+                            plan.invalidation = Some(RoutineInvalidationPayload::from_owner(owner));
+                        }
+                    } else {
+                        plan.event = Some((event, candidate.definition.action.clone()));
+                    }
+                }
+                RoutineDispatchSelection::Blocked { .. } => {
+                    if store
+                        .retire_invalid_scheduler_event(&event, || recheck(true))
+                        .await?
+                    {
+                        plan.invalidation = Some(RoutineInvalidationPayload::from_owner(owner));
+                    }
+                }
+            }
+        }
+
+        let now = Utc::now();
+        for candidate in schedule_candidates(&catalog) {
+            let routine_id = &candidate.routine_id;
+            let expected = store
+                .automatic_schedule_state(&descriptor.owner_path, routine_id)
+                .await?;
+            let check = match schedule::check_saved(
+                &candidate.cron,
+                &candidate.time_basis,
+                candidate.missed_runs,
+                &candidate.execution_fingerprint,
+                expected.as_ref(),
+                now,
+            ) {
+                Ok(check) => check,
+                Err(error) => {
+                    tracing::warn!(routine_id, %error, "routine schedule failed closed");
+                    continue;
+                }
+            };
+            let active = match blocker(routine_id).await? {
+                None => None,
+                Some(RoutineClearanceBlocker::Existing(RoutineAdmissionBlocker::Nonterminal(
+                    row,
+                ))) if lifecycle.has_current_routine_work(address, &row, &original.lease) => {
+                    Some(row)
+                }
+                _ => continue,
+            };
+            let mut skip_authority = None;
+            let (checkpoint, next_at, requires_consent) = match check {
+                SavedScheduleCheck::Baseline { next_at } => (
+                    now.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    next_at,
+                    false,
+                ),
+                SavedScheduleCheck::Existing { evaluation } if !evaluation.had_occurrence => (
+                    expected
+                        .as_ref()
+                        .expect("evaluated saved state")
+                        .checkpoint_at
+                        .clone(),
+                    evaluation.next_at,
+                    false,
+                ),
+                SavedScheduleCheck::Existing { evaluation } => {
+                    if !consent() {
+                        continue;
+                    }
+                    if active.is_some() {
+                        (
+                            now.to_rfc3339_opts(SecondsFormat::Secs, true),
+                            evaluation.next_at,
+                            true,
+                        )
+                    } else if evaluation.due.is_some() {
+                        // Admission checks exact readiness and access before
+                        // committing its claim/checkpoint; never advance it here.
+                        plan.schedules.push(routine_id.clone());
+                        continue;
+                    } else {
+                        let RoutineAction::RunAgent { executor } = &candidate.definition.action
+                        else {
+                            continue;
+                        };
+                        let Readiness::Ready(ready) =
+                            executor_readiness(setup, owner, Some(executor), Default::default())
+                                .await
+                        else {
+                            continue;
+                        };
+                        let Ok(authorized) = VersionWork::unscoped(authorize_mutation_snapshot(
+                            git,
+                            access,
+                            &access_path,
+                            &repository,
+                        ))
+                        .await
+                        else {
+                            continue;
+                        };
+                        skip_authority = Some((executor, ready.executor, authorized));
+                        (
+                            now.to_rfc3339_opts(SecondsFormat::Secs, true),
+                            evaluation.next_at,
+                            true,
+                        )
+                    }
+                }
+            };
+            let next = RoutineScheduleState {
+                definition_fingerprint: candidate.execution_fingerprint,
+                checkpoint_at: checkpoint,
+                next_run_at: next_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            };
+            if expected.as_ref() == Some(&next) {
+                continue;
+            }
+            if store
+                .compare_scheduler_schedule(
+                    &descriptor.owner_path,
+                    routine_id,
+                    expected.as_ref(),
+                    &next,
+                    active.as_deref(),
+                    || {
+                        recheck(requires_consent)?;
+                        if let Some((executor, resolved, authorized)) = &skip_authority
+                            && (resolve_current_executor(setup, owner, Some(executor))
+                                != ExecutorResolution::Resolved(resolved.clone())
+                                || !access
+                                    .routine_access_is_current(&repository, authorized)
+                                    .unwrap_or(false))
+                        {
+                            return Err(RoutineStoreError::General(
+                                "scheduler skip authority changed".into(),
+                            ));
+                        }
+                        if active.as_ref().is_some_and(|row| {
+                            !lifecycle.has_current_routine_work(address, row, &original.lease)
+                        }) {
+                            return Err(RoutineStoreError::General(
+                                "scheduler's observed active run changed".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .await?
+            {
+                plan.invalidation = Some(RoutineInvalidationPayload::from_owner(owner));
+            }
+        }
+        Ok(plan)
+    }
+}
+
 impl ProjectRuntime {
     /// Explicit receipt-only retry for an original publication already
     /// observed at acceptance. The retained Work may now be nonactionable;
@@ -2094,6 +2436,7 @@ impl ProjectRuntime {
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
         request: CurrentAutomaticRoutineRequest<'_>,
+        service_approved: &(dyn Fn() -> bool + Sync),
     ) -> Result<PreparedCurrentAutomaticAcpDispatch<'a>, CurrentAutomaticDispatchError> {
         let git = git_service.runtime().as_ref();
         let host = CurrentAcpHost {
@@ -2194,6 +2537,7 @@ impl ProjectRuntime {
                 selected.provisional_work(),
                 &selected.common.address,
                 intent,
+                service_approved,
             )
             .map_err(CurrentAutomaticDispatchError::Work)?;
         let admitted = match selected.common.access.status {
@@ -2323,6 +2667,7 @@ impl ProjectRuntime {
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
         request: CurrentAutomaticRoutineRequest<'_>,
+        service_approved: &(dyn Fn() -> bool + Sync),
     ) -> Result<PreparedCurrentAutomaticPropertyDispatch<'a>, CurrentAutomaticDispatchError> {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self.startup.as_ref().ok_or_else(denied)?;
@@ -2413,6 +2758,7 @@ impl ProjectRuntime {
                 },
                 selected.project(),
                 selected.intent(),
+                service_approved,
             )
             .map_err(CurrentAutomaticDispatchError::Work)?;
         let result = Box::pin(admit_current_property_action(

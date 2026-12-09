@@ -1070,3 +1070,38 @@ async fn actual_property_effect_rechecks_after_real_page_publication_wait() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn prepared_scheduler_consumes_current_property_event_once() {
+    let x = AutomaticRoutineFixture::new_property().await;
+    let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
+    scheduler_home_hold(&x.home, false).await;
+    x.f.placement.tick_current_automation(&access).await;
+    x.assert_no_property_effect().await;
+    x.assert_original_coordination().await;
+    assert_eq!(x.run_count().await, 0);
+
+    scheduler_home_hold(&x.home, true).await;
+    x.f.placement.tick_current_automation(&access).await;
+    assert_eq!(x.run_count().await, 1);
+    assert!(
+        fs::read_to_string(x.f.project.join("tasks/item.md"))
+            .unwrap()
+            .contains("reviewed: true")
+    );
+    let row = svode_core::routines::operational::latest_run_record(&x.pool, "tasks", &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.terminal_status,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
+    );
+    assert_eq!(x.event_state().await.0, "completed");
+    scheduler_home_hold(&x.home, false).await;
+    x.f.placement.tick_current_automation(&access).await;
+    scheduler_home_hold(&x.home, true).await;
+    x.f.placement.tick_current_automation(&access).await;
+    assert_eq!(x.run_count().await, 1);
+    assert!(!x.program.with_extension("started").exists());
+}

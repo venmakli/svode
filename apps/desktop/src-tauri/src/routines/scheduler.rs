@@ -528,52 +528,15 @@ async fn tick_owner<H: SchedulerHost>(
         let missed_runs = &candidate.missed_runs;
 
         let state = schedule_state(&pool, &owner.descriptor.owner_path, routine_id).await?;
-        let Some(state) =
-            state.filter(|state| state.definition_fingerprint == candidate.execution_fingerprint)
-        else {
-            if let Err(error) = write_baseline(
-                host,
-                &pool,
-                owner,
-                routine_id,
-                &candidate.execution_fingerprint,
-                cron,
-                time_basis,
-                now,
-            )
-            .await
-            {
-                tracing::warn!(
-                    routine_id,
-                    "routine schedule baseline failed closed: {error}"
-                );
-            }
-            continue;
-        };
-        let Ok(checkpoint) = DateTime::parse_from_rfc3339(&state.checkpoint_at)
-            .map(|value| value.with_timezone(&Utc))
-        else {
-            if let Err(error) = write_baseline(
-                host,
-                &pool,
-                owner,
-                routine_id,
-                &candidate.execution_fingerprint,
-                cron,
-                time_basis,
-                now,
-            )
-            .await
-            {
-                tracing::warn!(
-                    routine_id,
-                    "routine schedule baseline failed closed: {error}"
-                );
-            }
-            continue;
-        };
-        let evaluation = match schedule::evaluate(cron, time_basis, checkpoint, now, *missed_runs) {
-            Ok(evaluation) => evaluation,
+        let check = match schedule::check_saved(
+            cron,
+            time_basis,
+            *missed_runs,
+            &candidate.execution_fingerprint,
+            state.as_ref(),
+            now,
+        ) {
+            Ok(check) => check,
             Err(error) => {
                 tracing::warn!(
                     routine_id,
@@ -582,6 +545,29 @@ async fn tick_owner<H: SchedulerHost>(
                 continue;
             }
         };
+        let evaluation = match check {
+            schedule::SavedScheduleCheck::Baseline { next_at } => {
+                if let Err(error) = advance_checkpoint(
+                    host,
+                    &pool,
+                    owner,
+                    routine_id,
+                    &candidate.execution_fingerprint,
+                    now,
+                    next_at,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        routine_id,
+                        "routine schedule baseline failed closed: {error}"
+                    );
+                }
+                continue;
+            }
+            schedule::SavedScheduleCheck::Existing { evaluation } => evaluation,
+        };
+        let state = state.expect("existing saved schedule");
         if !evaluation.had_occurrence {
             let next = evaluation
                 .next_at
@@ -865,21 +851,6 @@ async fn dispatch_next_event<H: SchedulerHost>(
     };
     finish_event(pool, &event.queue_key, state).await?;
     result.map(|_| ())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_baseline<H: SchedulerHost>(
-    host: &H,
-    pool: &sqlx::SqlitePool,
-    owner: &ResolvedRoutineOwner,
-    routine_id: &str,
-    fingerprint: &str,
-    cron: &str,
-    time_basis: &svode_core::routines::model::RoutineTimeBasis,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
-    let next = schedule::next_after(cron, time_basis, now).map_err(AppError::General)?;
-    advance_checkpoint(host, pool, owner, routine_id, fingerprint, now, next).await
 }
 
 async fn advance_checkpoint<H: SchedulerHost>(

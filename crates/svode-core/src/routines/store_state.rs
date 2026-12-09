@@ -285,6 +285,91 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(state)
     }
 
+    /// Scheduler-only maintenance of an already verified ordinary store.
+    /// A claim-bearing transition belongs exclusively to automatic admission.
+    /// The caller retains the exact current source and rechecks it after the
+    /// SQLite writer wait; the saved row and any known running blocker are
+    /// compared in the same transaction.
+    pub async fn compare_scheduler_schedule(
+        &self,
+        owner_path: &str,
+        routine_id: &str,
+        expected: Option<&super::operational::RoutineScheduleState>,
+        next: &super::operational::RoutineScheduleState,
+        active: Option<&super::model::RoutineRunRecord>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<bool, RoutineStoreError> {
+        use super::operational::{self, RoutineAdmissionBlocker};
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        let mut transaction = self.entry.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.recheck_incarnation()?;
+        recheck()?;
+        let state =
+            operational::schedule_state_on(&mut transaction, owner_path, routine_id).await?;
+        let blocker =
+            operational::read_admission_blocker(&mut transaction, owner_path, routine_id).await?;
+        let blocker_matches = match (blocker, active) {
+            (None, None) => true,
+            (Some(RoutineAdmissionBlocker::Nonterminal(record)), Some(active)) => {
+                &*record == active
+            }
+            _ => false,
+        };
+        if state.as_ref() != expected || !blocker_matches {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        operational::write_schedule_state_on(
+            &mut transaction,
+            owner_path,
+            routine_id,
+            &next.definition_fingerprint,
+            &next.checkpoint_at,
+            &next.next_run_at,
+        )
+        .await?;
+        self.recheck_incarnation()?;
+        recheck()?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    /// Discard only the exact unaccepted pending head after its definition
+    /// has become invalid. Never finish an accepted event or a possible CAS.
+    pub async fn retire_invalid_scheduler_event(
+        &self,
+        event: &super::operational::QueuedRoutineEvent,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<bool, RoutineStoreError> {
+        use super::operational;
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        let mut transaction = self.entry.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.recheck_incarnation()?;
+        recheck()?;
+        if operational::next_pending_event_on(&mut transaction, &event.owner_path)
+            .await?
+            .as_ref()
+            != Some(event)
+            || operational::read_admission_blocker(
+                &mut transaction,
+                &event.owner_path,
+                &event.routine_id,
+            )
+            .await?
+            .is_some()
+        {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        operational::finish_event_on(&mut transaction, &event.queue_key, "failed").await?;
+        self.recheck_incarnation()?;
+        recheck()?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
     /// Observe the actual pending head using the existing queue selector,
     /// not a request-provided payload, key or execution fingerprint.
     pub async fn next_pending_automatic_event(
@@ -3159,6 +3244,79 @@ mod prepared_tests {
                 .is_err()
         );
         ordinary.close_key(&key).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn scheduler_maintenance_compares_original_row_and_rechecks_before_commit() {
+        use crate::routines::operational::RoutineScheduleState;
+        let (root, key) = fixture();
+        let store = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+        store
+            .prepare_verified_initial(&key, root.path())
+            .await
+            .unwrap();
+        let verified = store
+            .hold_verified_discovery_store(&key, root.path())
+            .await
+            .unwrap();
+        let baseline = RoutineScheduleState {
+            definition_fingerprint: "initial".into(),
+            checkpoint_at: "2026-08-01T00:00:00Z".into(),
+            next_run_at: "2026-08-01T09:00:00Z".into(),
+        };
+        assert!(
+            verified
+                .compare_scheduler_schedule(".", "id", None, &baseline, None, || Ok(()))
+                .await
+                .unwrap()
+        );
+        let next = RoutineScheduleState {
+            checkpoint_at: "2026-08-02T00:00:00Z".into(),
+            next_run_at: "2026-08-02T09:00:00Z".into(),
+            ..baseline.clone()
+        };
+        assert!(
+            !verified
+                .compare_scheduler_schedule(".", "id", None, &next, None, || Ok(()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            verified.automatic_schedule_state(".", "id").await.unwrap(),
+            Some(baseline.clone())
+        );
+        // Fail the repeated real pre-commit source check after the state
+        // update, proving rollback instead of a partial checkpoint change.
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            verified
+                .compare_scheduler_schedule(".", "id", Some(&baseline), &next, None, || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        Err(RoutineStoreError::General("changed source".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.get(), 2);
+        assert_eq!(
+            verified.automatic_schedule_state(".", "id").await.unwrap(),
+            Some(baseline.clone())
+        );
+        assert!(
+            verified
+                .compare_scheduler_schedule(".", "id", Some(&baseline), &next, None, || Ok(()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            verified.automatic_schedule_state(".", "id").await.unwrap(),
+            Some(next)
+        );
     }
 
     #[tokio::test]

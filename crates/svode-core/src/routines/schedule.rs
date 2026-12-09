@@ -23,6 +23,35 @@ pub struct ScheduleEvaluation {
     pub next_at: DateTime<Utc>,
 }
 
+/// Initialization and ordinary evaluation of the same saved schedule. It
+/// deliberately makes no readiness, consent, claim, or skip decision.
+pub enum SavedScheduleCheck {
+    Baseline { next_at: DateTime<Utc> },
+    Existing { evaluation: ScheduleEvaluation },
+}
+
+pub fn check_saved(
+    cron: &str,
+    time_basis: &RoutineTimeBasis,
+    missed_runs: MissedRuns,
+    fingerprint: &str,
+    state: Option<&super::operational::RoutineScheduleState>,
+    now: DateTime<Utc>,
+) -> Result<SavedScheduleCheck, String> {
+    let checkpoint = state
+        .filter(|state| state.definition_fingerprint == fingerprint)
+        .and_then(|state| DateTime::parse_from_rfc3339(&state.checkpoint_at).ok())
+        .map(|value| value.with_timezone(&Utc));
+    match checkpoint {
+        Some(checkpoint) => Ok(SavedScheduleCheck::Existing {
+            evaluation: evaluate(cron, time_basis, checkpoint, now, missed_runs)?,
+        }),
+        None => Ok(SavedScheduleCheck::Baseline {
+            next_at: next_after(cron, time_basis, now)?,
+        }),
+    }
+}
+
 pub fn validate_cron(value: &str) -> Result<(), String> {
     if value.split_whitespace().count() != 5 {
         return Err("schedule cron must contain exactly five fields".into());
@@ -170,6 +199,56 @@ mod tests {
         RoutineTimeBasis::Fixed {
             timezone: timezone.to_string(),
         }
+    }
+
+    #[test]
+    fn saved_scheduler_baseline_and_evaluation_share_existing_calendar_rules() {
+        use crate::routines::operational::RoutineScheduleState;
+        let now = utc(2026, 8, 7, 12, 0);
+        let state = RoutineScheduleState {
+            definition_fingerprint: "same".into(),
+            checkpoint_at: "2026-08-01T00:00:00Z".into(),
+            next_run_at: "2026-08-01T09:00:00Z".into(),
+        };
+        let invalid = RoutineScheduleState {
+            checkpoint_at: "broken".into(),
+            ..state.clone()
+        };
+        for (fingerprint, expected) in [
+            ("same", None),
+            ("other", Some(&state)),
+            ("same", Some(&invalid)),
+        ] {
+            assert!(matches!(
+                check_saved("0 9 * * *", &fixed("UTC"), MissedRuns::RunOnce, fingerprint, expected, now).unwrap(),
+                SavedScheduleCheck::Baseline { next_at } if next_at == utc(2026, 8, 8, 9, 0)
+            ));
+        }
+        let SavedScheduleCheck::Existing { evaluation } = check_saved(
+            "0 9 * * *",
+            &fixed("UTC"),
+            MissedRuns::RunOnce,
+            "same",
+            Some(&state),
+            now,
+        )
+        .unwrap() else {
+            panic!("existing expected schedule")
+        };
+        assert_eq!(evaluation.due.unwrap().due_at, utc(2026, 8, 7, 9, 0));
+        let SavedScheduleCheck::Existing { evaluation } = check_saved(
+            "0 9 * * *",
+            &fixed("UTC"),
+            MissedRuns::Skip,
+            "same",
+            Some(&state),
+            now,
+        )
+        .unwrap() else {
+            panic!("existing expected schedule")
+        };
+        assert!(evaluation.had_occurrence);
+        assert!(evaluation.due.is_none());
     }
 
     #[test]

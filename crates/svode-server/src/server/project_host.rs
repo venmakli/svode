@@ -78,6 +78,10 @@ struct Installation {
     lifecycle: svode_runtime::lifecycle::Lifecycle,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "project_host_scheduler.rs"]
+mod scheduler;
+
 struct Repositories {
     cli: Arc<GitRuntime>,
     access: Arc<RepositoryAccessState>,
@@ -205,6 +209,15 @@ impl ProjectPlacement {
             .await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn service_automation_approved(
+        &self,
+        address: &svode_runtime::identity::ProjectAddress,
+    ) -> bool {
+        super::service::Config::read(self.identity().config_dir())
+            .is_ok_and(|config| config.enabled() && config.projects.contains(&address.project_id))
+    }
+
     /// Actual automatic ACP dispatch at this elected accepting placement.
     /// This prepared path is not a scheduler tick or published route.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -235,6 +248,7 @@ impl ProjectPlacement {
                 address,
                 descriptor,
                 request,
+                &|| self.service_automation_approved(address),
             )
             .await
     }
@@ -267,6 +281,7 @@ impl ProjectPlacement {
                 address,
                 descriptor,
                 request,
+                &|| self.service_automation_approved(address),
             )
             .await
     }

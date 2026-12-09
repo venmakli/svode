@@ -27,6 +27,8 @@ use svode_runtime::{
 };
 
 struct AutomaticRoutineFixture {
+    home: ChannelClient,
+    _home_task: tokio::task::JoinHandle<()>,
     f: RecoveryClaimFixture,
     program: PathBuf,
     definition: RoutineDefinition,
@@ -57,6 +59,14 @@ impl AutomaticRoutineFixture {
 
     async fn new_action(event: bool, property: bool, field_change: bool) -> Self {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let (home, home_task) = super::super::local_active_context::connect_interface(&f).await;
+        home.call(
+            RequestAddress::Host,
+            svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+            object(json!({"enabled": true})),
+        )
+        .await
+        .unwrap();
         let (mut definition, program, _) = seed_current_fixture(&f).await;
         definition.enabled = Some(true);
         let (kind, owner_path) = if event {
@@ -191,6 +201,8 @@ impl AutomaticRoutineFixture {
             AutomaticInput::Schedule(expected)
         };
         Self {
+            home,
+            _home_task: home_task,
             f,
             program,
             definition,
@@ -1292,4 +1304,408 @@ async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
             .is_err()
     );
     x.f.placement.agents().shutdown().await;
+}
+
+async fn scheduler_home_hold(client: &ChannelClient, enabled: bool) {
+    client
+        .call(
+            RequestAddress::Host,
+            svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+            object(json!({"enabled": enabled})),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() {
+    let x = AutomaticRoutineFixture::new(false).await;
+    let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
+    let scheduler = &x.f.placement;
+    authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
+    sqlx::query("DELETE FROM routine_schedule_state")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    scheduler.tick_current_automation(&access).await;
+    let baseline = schedule_state(&x.pool, ".", &x.routine_id)
+        .await
+        .unwrap()
+        .expect("scheduler sets a baseline without a run");
+    assert_eq!(baseline.definition_fingerprint, x.fingerprint);
+    x.assert_no_start().await;
+    assert!(x.f.lifecycle.status().work.is_empty());
+
+    let AutomaticInput::Schedule(previous) = &x.input else {
+        panic!("schedule");
+    };
+    write_schedule_state(
+        &x.pool,
+        ".",
+        &x.routine_id,
+        &x.fingerprint,
+        &previous.checkpoint_at,
+        &previous.next_run_at,
+    )
+    .await
+    .unwrap();
+    authority::set_key(&x.f.project, &x.owner.identity(), true).unwrap();
+    scheduler_home_hold(&x.home, false).await;
+    scheduler.tick_current_automation(&access).await;
+    x.assert_no_start().await;
+    x.assert_original_coordination().await;
+    assert!(matches!(
+        x.dispatch().await,
+        Err(CurrentAutomaticDispatchError::Work(_))
+    ));
+    x.assert_no_start().await;
+    x.assert_original_coordination().await;
+
+    scheduler_home_hold(&x.home, true).await;
+    fs::write(x.program.with_extension("hold-prompt"), b"hold").unwrap();
+    scheduler.tick_current_automation(&access).await;
+    // A due occurrence while the original run is genuinely live is
+    // skipped without another admission/claim. Seed the next due checkpoint
+    // in the fixture rather than wait for a wall-clock next day.
+    write_schedule_state(
+        &x.pool,
+        ".",
+        &x.routine_id,
+        &x.fingerprint,
+        &previous.checkpoint_at,
+        &previous.next_run_at,
+    )
+    .await
+    .unwrap();
+    scheduler.tick_current_automation(&access).await;
+    assert_eq!(x.run_count().await, 1);
+    assert_ne!(
+        schedule_state(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        *previous
+    );
+    // The accepted task owns the same Work independently of the next tick
+    // or the last Home hold. Exactly one marked admission advances state.
+    scheduler_home_hold(&x.home, false).await;
+    assert_eq!(x.run_count().await, 1);
+    assert_eq!(x.f.lifecycle.status().work.len(), 1);
+    fs::remove_file(x.program.with_extension("hold-prompt")).unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(row) =
+                svode_core::routines::operational::latest_run_record(&x.pool, ".", &x.routine_id)
+                    .await
+                    .unwrap()
+                && row.terminal_status.is_some()
+            {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        row.terminal_status,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Done),
+    );
+    assert!(row.first_prompt_at.is_some());
+    assert_eq!(
+        fs::read_to_string(x.program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+    );
+    assert_ne!(
+        schedule_state(&x.pool, ".", &x.routine_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        *previous,
+    );
+    scheduler_home_hold(&x.home, true).await;
+    scheduler.tick_current_automation(&access).await;
+    assert_eq!(x.run_count().await, 1);
+    // macOS/Linux retain their original scope fence; terminal is not
+    // positive cessation and scheduler does not clear that protection.
+    assert!(!x.f.lifecycle.stop_if_idle());
+}
+
+#[tokio::test]
+async fn prepared_scheduler_home_checks_unopened_registered_project_without_recording_open() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (mut definition, program, _) = seed_current_fixture(&f).await;
+    definition.enabled = Some(true);
+    definition.trigger = RoutineTrigger::Schedule {
+        cron: "0 0 * * *".into(),
+        time_basis: RoutineTimeBasis::Fixed {
+            timezone: "UTC".into(),
+        },
+        missed_runs: MissedRuns::RunOnce,
+    };
+    fs::write(
+        f.project.join(".routines/review.md"),
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    assert!(!f.placement.serves(&f.project));
+    let registry = fs::read(registry::file(&f.config)).unwrap();
+    let (home, server) = super::super::local_active_context::connect_interface(&f).await;
+    scheduler_home_hold(&home, true).await;
+    let access = ProjectAccess::new(f.placement.clone(), f.listener.owner().clone());
+    let check = async {
+        let owner = service::resolve_owner(
+            &f.project,
+            &f.project,
+            "root",
+            ".",
+            RoutineOwnerInputKind::RegisteredSpace,
+        )
+        .unwrap();
+        let item = service::discover_owner(&owner)
+            .await
+            .unwrap()
+            .routines
+            .remove(0);
+        loop {
+            if f.placement.serves(&f.project)
+                && let Ok(pool) = f
+                    .placement
+                    .projects()
+                    .routines()
+                    .reopen_current_verified(&owner.index_key, &f.project)
+                    .await
+                && schedule_state(&pool, ".", item.routine_id.as_deref().unwrap())
+                    .await
+                    .unwrap()
+                    .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read(registry::file(&f.config)).unwrap(), registry);
+        assert!(!program.with_extension("started").exists());
+        scheduler_home_hold(&home, false).await;
+        home.close().await.unwrap();
+        server.await.unwrap();
+        loop {
+            if f.lifecycle.stop_if_idle() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(f.lifecycle.status().work.is_empty());
+    };
+    // Actual prepared periodic scheduler's initial tick and shutdown,
+    // with no future-slot Work retaining the on-demand placement.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(f.placement.run_prepared_scheduler(&access), check);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prepared_scheduler_preserves_missed_skip_without_claim() {
+    let mut x = AutomaticRoutineFixture::new(false).await;
+    let RoutineTrigger::Schedule {
+        missed_runs, cron, ..
+    } = &mut x.definition.trigger
+    else {
+        panic!("schedule");
+    };
+    *missed_runs = MissedRuns::Skip;
+    // Use the existing fixed UTC schedule, choosing the opposite daily
+    // nominal time whenever the epoch clock is close to UTC midnight.
+    let second_of_day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 86_400;
+    let next = if second_of_day < 120 || second_of_day > 86_280 {
+        *cron = "0 12 * * *".into();
+        "2025-01-02T12:00:00Z"
+    } else {
+        "2025-01-02T00:00:00Z"
+    };
+    fs::write(
+        x.owner.owner_root.join(".routines/review.md"),
+        parser::serialize_definition(&x.definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    let snapshot = service::discover_owner(&x.owner).await.unwrap();
+    let fingerprint = &snapshot.routines[0].execution_fingerprint;
+    write_schedule_state(
+        &x.pool,
+        ".",
+        &x.routine_id,
+        fingerprint,
+        "2025-01-01T23:59:00Z",
+        next,
+    )
+    .await
+    .unwrap();
+    let before = schedule_state(&x.pool, ".", &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
+    x.f.placement.tick_current_automation(&access).await;
+    let after = schedule_state(&x.pool, ".", &x.routine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(before, after, "confirmed missed slot advances checkpoint");
+    x.assert_no_start().await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0,
+    );
+}
+
+#[tokio::test]
+async fn prepared_scheduler_permanent_approved_project_without_home() {
+    use svode_runtime::lifecycle::RuntimeMode;
+    let mut guarantees = foreground_spec(vec![]).guarantees;
+    guarantees.mode = RuntimeMode::Permanent;
+    let f = RecoveryClaimFixture::new_with_guarantees(Path::new("/tmp"), true, guarantees).await;
+    let (mut definition, program, _) = seed_current_fixture(&f).await;
+    definition.enabled = Some(true);
+    definition.trigger = RoutineTrigger::Schedule {
+        cron: "0 0 * * *".into(),
+        time_basis: RoutineTimeBasis::Fixed {
+            timezone: "UTC".into(),
+        },
+        missed_runs: MissedRuns::RunOnce,
+    };
+    fs::write(
+        f.project.join(".routines/review.md"),
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )
+    .unwrap();
+    authority::set_key(&f.project, &owner.identity(), true).unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    let access = ProjectAccess::new(f.placement.clone(), f.listener.owner().clone());
+    f.placement.tick_current_automation(&access).await;
+    assert!(!f.placement.serves(&f.project));
+    // Fixture uses the existing service registration; neither an actual
+    // OS service setup nor a synthetic per-dispatch approval boolean.
+    let service_path = f.config.join(".rt/service.json");
+    let set_service = |projects: Vec<&str>| {
+        fs::write(
+            &service_path,
+            serde_json::to_vec(&json!({
+                "enabled": true, "supervisor": null, "projects": projects,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    set_service(vec!["unopened"]);
+    f.placement.tick_current_automation(&access).await;
+    assert!(f.placement.serves(&f.project));
+    let snapshot = service::discover_owner(&owner).await.unwrap();
+    let item = &snapshot.routines[0];
+    let routine_id = item.routine_id.as_deref().unwrap();
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&owner.index_key, &f.project)
+        .await
+        .unwrap();
+    assert!(
+        schedule_state(&pool, ".", routine_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    write_schedule_state(
+        &pool,
+        ".",
+        routine_id,
+        &item.execution_fingerprint,
+        "2025-01-01T23:59:00Z",
+        "2025-01-02T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    set_service(vec![]);
+    f.placement.tick_current_automation(&access).await;
+    assert!(!program.with_extension("started").exists());
+    assert_eq!(
+        schedule_state(&pool, ".", routine_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint_at,
+        "2025-01-01T23:59:00Z",
+    );
+    set_service(vec!["unopened"]);
+    f.placement.tick_current_automation(&access).await;
+    let row = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(row) =
+                svode_core::routines::operational::latest_run_record(&pool, ".", routine_id)
+                    .await
+                    .unwrap()
+                && row.terminal_status.is_some()
+            {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        row.terminal_status,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
+    );
+    assert!(row.first_prompt_at.is_some());
+    assert_eq!(
+        fs::read_to_string(program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+    );
+}
+
+#[tokio::test]
+async fn prepared_scheduler_retires_only_invalid_pending_event_without_claim() {
+    let x = AutomaticRoutineFixture::new(true).await;
+    std::fs::remove_file(x.owner.owner_root.join(".routines/review.md")).unwrap();
+    let access = ProjectAccess::new(x.f.placement.clone(), x.f.listener.owner().clone());
+    x.f.placement.tick_current_automation(&access).await;
+    x.assert_no_start().await;
+    assert_eq!(x.event_state().await, ("failed".into(), None));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0,
+    );
+    x.f.placement.tick_current_automation(&access).await;
+    assert_eq!(x.event_state().await, ("failed".into(), None));
+    assert!(x.f.lifecycle.status().work.is_empty());
 }

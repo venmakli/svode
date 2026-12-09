@@ -121,6 +121,30 @@ impl ProjectAccess {
         self.claim_registered_project(path, path, None)
     }
 
+    /// Automation may open only an existing, exact clean registration.
+    /// Unlike explicit user selection, this never registers/records opening
+    /// a folder and does not acquire a watcher. The ordinary project owner
+    /// consumes the same startup-held physical claim.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) async fn open_automation_project(
+        &self,
+        candidate: &svode_runtime::project_open::KnownProject,
+    ) -> std::result::Result<(), AppError> {
+        let _gate = self.provisioning.lock().await;
+        let host = self.placement.identity();
+        let entry = host
+            .resolve_project(&candidate.address)
+            .map_err(|error| AppError::General(error.to_string()))?;
+        if entry.path != candidate.path {
+            return Err(AppError::PathNotAccessible(candidate.path.clone()));
+        }
+        let path = PathBuf::from(&entry.path);
+        let (_preparing, _lease) = self.prepare_path(&path)?;
+        self.open_project(path, Some(&entry.id), false, |_| Ok(()))
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn open(
         &self,
         path: PathBuf,

@@ -206,6 +206,14 @@ impl RecoveryClaimFixture {
     // The process-restart test retains its isolated fixture under an
     // outer test-owned temporary directory across the old owner's exit.
     async fn new_with_anchor_in(parent: &Path, seed_anchor: bool) -> Self {
+        Self::new_with_guarantees(parent, seed_anchor, foreground_spec(vec![]).guarantees).await
+    }
+
+    async fn new_with_guarantees(
+        parent: &Path,
+        seed_anchor: bool,
+        guarantees: svode_runtime::lifecycle::Guarantees,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::Builder::new()
@@ -253,13 +261,9 @@ impl RecoveryClaimFixture {
         else {
             panic!("fresh isolated installation must elect the real listener");
         };
-        let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
-            &listener,
-            host.clone(),
-            &data,
-            foreground_spec(vec![]).guarantees,
-        )
-        .unwrap();
+        let (placement, lifecycle) =
+            ProjectPlacement::prepared_startup_recovery(&listener, host.clone(), &data, guarantees)
+                .unwrap();
         Self {
             _fixture: fixture,
             config,

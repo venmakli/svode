@@ -681,7 +681,7 @@ impl Lifecycle {
         work: Work,
         project: Option<ProjectAddress>,
     ) -> Result<WorkLease, RuntimeError> {
-        self.admit_work_entry(WorkEntry::ordinary(work), project)
+        self.admit_work_entry(WorkEntry::ordinary(work), project, None)
     }
 
     /// Check the existing Work's exact original request when the durable
@@ -714,7 +714,7 @@ impl Lifecycle {
         let project = operation.project.clone();
         let mut entry = WorkEntry::ordinary(work);
         entry.manual_operation = Some(operation);
-        self.admit_work_entry(entry, Some(project))
+        self.admit_work_entry(entry, Some(project), None)
     }
 
     /// Accept one exact current automatic intent into the same Work map.
@@ -726,6 +726,7 @@ impl Lifecycle {
         work: Work,
         project: &ProjectAddress,
         intent: &AutomaticAdmission,
+        service_approved: &(dyn Fn() -> bool + Sync),
     ) -> Result<WorkLease, RuntimeError> {
         let run = intent.run().map_err(|_| RuntimeError::AddressDenied)?;
         let admission = run.admission;
@@ -776,15 +777,45 @@ impl Lifecycle {
         };
         let mut entry = WorkEntry::ordinary(work);
         entry.automatic_operation = Some(operation);
-        self.admit_work_entry(entry, Some(project.clone()))
+        self.admit_work_entry(entry, Some(project.clone()), Some(service_approved))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn check_automatic_project(
+        &self,
+        project: &ProjectAddress,
+        service_approved: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RuntimeError> {
+        let service = self.0.guarantees.mode == RuntimeMode::Permanent && service_approved();
+        let state = self.0.state.lock().unwrap();
+        self.automatic_project_allowed(&state, service)?;
+        state.check_admission(Some(project))
+    }
+
+    fn automatic_project_allowed(
+        &self,
+        state: &State,
+        service_approved: bool,
+    ) -> Result<(), RuntimeError> {
+        if state.local_automation_clients != 0 || service_approved {
+            Ok(())
+        } else {
+            Err(RuntimeError::RuntimeUnavailable)
+        }
     }
 
     fn admit_work_entry(
         &self,
         entry: WorkEntry,
         project: Option<ProjectAddress>,
+        automatic_service_approval: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<WorkLease, RuntimeError> {
+        let automatic_service = automatic_service_approval
+            .map(|approved| self.0.guarantees.mode == RuntimeMode::Permanent && approved());
         let mut state = self.0.state.lock().unwrap();
+        if let Some(approved) = automatic_service {
+            self.automatic_project_allowed(&state, approved)?;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(operation) = &entry.manual_operation {
             state.check_manual_operation(operation)?;
