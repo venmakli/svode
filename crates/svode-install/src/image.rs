@@ -1,19 +1,40 @@
 //! Content identity of a copied Desktop runtime generation, independent of
 //! the mutable bundle path. Source and copy must describe the same image.
 
-use std::fs::{self, File, Metadata};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::{InstallError, PAYLOAD, RUNTIME_BINARIES, layout};
+#[cfg(unix)]
+use crate::layout;
+use crate::{InstallError, PAYLOAD, RUNTIME_BINARIES};
+
+#[cfg(windows)]
+#[path = "image/windows.rs"]
+mod platform;
+#[cfg(windows)]
+pub(crate) use platform::{Metadata, metadata, open_file};
+#[cfg(windows)]
+use platform::{image_mode, observed_file};
 
 pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallError> {
     let bin = directory(binaries)?;
     let mut digest = Sha256::new();
     for name in RUNTIME_BINARIES {
+        #[cfg(windows)]
+        let name = format!("{name}.exe");
+        #[cfg(unix)]
+        let name = Path::new(name);
+        #[cfg(windows)]
+        let name = Path::new(&name);
         hash_file(
             &mut digest,
             &binaries.join(name),
@@ -27,6 +48,7 @@ pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallE
 
 /// Build only inside the existing generation staging directory. Neither a
 /// partial copy nor a source changed since observation can be published.
+#[cfg(unix)]
 pub(crate) fn fill(
     target: &Path,
     binaries: &Path,
@@ -69,14 +91,8 @@ fn hash_file(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), Instal
     if !before.is_file() {
         return Err(not_regular(path));
     }
-    let mut file = File::open(path).map_err(|error| InstallError::io(path, error))?;
-    require_same(
-        path,
-        &before,
-        &file
-            .metadata()
-            .map_err(|error| InstallError::io(path, error))?,
-    )?;
+    let mut file = open_file(path)?;
+    require_same(path, &before, &observed_file(path, &file)?)?;
     let mut content = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -88,17 +104,11 @@ fn hash_file(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), Instal
         }
         content.update(&buffer[..size]);
     }
-    require_same(
-        path,
-        &before,
-        &file
-            .metadata()
-            .map_err(|error| InstallError::io(path, error))?,
-    )?;
+    require_same(path, &before, &observed_file(path, &file)?)?;
     require_same(path, &before, &metadata(path)?)?;
     field(digest, b"file");
     field(digest, name.as_os_str().as_encoded_bytes());
-    field(digest, &(before.mode() & 0o7777).to_le_bytes());
+    field(digest, &image_mode(&before).to_le_bytes());
     field(digest, &content.finalize());
     Ok(())
 }
@@ -108,6 +118,7 @@ fn field(digest: &mut Sha256, value: &[u8]) {
     digest.update(value);
 }
 
+#[cfg(unix)]
 fn metadata(path: &Path) -> Result<Metadata, InstallError> {
     fs::symlink_metadata(path).map_err(|error| InstallError::io(path, error))
 }
@@ -120,6 +131,7 @@ fn directory(path: &Path) -> Result<Metadata, InstallError> {
     Ok(meta)
 }
 
+#[cfg(unix)]
 fn require_same(path: &Path, before: &Metadata, after: &Metadata) -> Result<(), InstallError> {
     if (
         before.dev(),
@@ -145,6 +157,30 @@ fn require_same(path: &Path, before: &Metadata, after: &Metadata) -> Result<(), 
     Ok(())
 }
 
+#[cfg(windows)]
+fn require_same(path: &Path, before: &Metadata, after: &Metadata) -> Result<(), InstallError> {
+    if before != after {
+        return Err(changed(path));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_file(path: &Path) -> Result<File, InstallError> {
+    File::open(path).map_err(|error| InstallError::io(path, error))
+}
+
+#[cfg(unix)]
+fn observed_file(path: &Path, file: &File) -> Result<Metadata, InstallError> {
+    file.metadata()
+        .map_err(|error| InstallError::io(path, error))
+}
+
+#[cfg(unix)]
+fn image_mode(meta: &Metadata) -> u32 {
+    meta.mode() & 0o7777
+}
+
 fn not_regular(path: &Path) -> InstallError {
     InstallError::new(
         "INVALID_RUNTIME",
@@ -165,7 +201,7 @@ fn changed(path: &Path) -> InstallError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

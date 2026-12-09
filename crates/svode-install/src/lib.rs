@@ -33,7 +33,7 @@ pub mod diagnostic;
 mod directory_scan;
 mod error;
 pub mod host_inspection;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod image;
 #[cfg(unix)]
 mod layout;
@@ -50,6 +50,8 @@ pub mod shell_path;
 mod update;
 #[cfg(any(windows, test))]
 pub mod windows_fixture;
+#[cfg(windows)]
+pub mod windows_installed;
 
 #[cfg(unix)]
 pub(crate) use descriptor::ObservedIdentity;

@@ -3779,9 +3779,16 @@ fn make_project(root: &Path, name: &str, child: Option<&str>) -> Option<String> 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn installed_process_keeps_accepted_work_and_restarts_with_the_staged_bundle() {
-    timeout(Duration::from_secs(40), exercise_installation_update())
+    timeout(Duration::from_secs(40), exercise_installation_update(false))
         .await
         .expect("installation update finishes within its process budget");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn immutable_desktop_generation_keeps_live_work_across_bundle_replacement() {
+    timeout(Duration::from_secs(60), exercise_installation_update(true))
+        .await
+        .expect("Desktop generation update finishes within its process budget");
 }
 
 /// Run with two real product archives on the same native target. CI's usual
@@ -3984,7 +3991,7 @@ async fn check_installed_bridge(command: Command, direct: &ChannelClient) {
     );
 }
 
-async fn exercise_installation_update() {
+async fn exercise_installation_update(desktop: bool) {
     // Use a short private HOME because of the Unix socket address limit.
     let fixture = tempfile::Builder::new()
         .prefix("svode-up-")
@@ -4013,6 +4020,49 @@ async fn exercise_installation_update() {
         }
         path
     };
+    // Exercise the same native process handoff for both installation kinds.
+    // A Desktop package replacement reuses its original mutable source path,
+    // whereas the selected serving generation is an immutable copy.
+    let source = home.join("DesktopBundle");
+    let install = |path: &Path, version: &str| -> bool {
+        if !desktop {
+            return matches!(
+                install_standalone(&layout, path, version).unwrap(),
+                StandaloneInstall::Pending { .. }
+            );
+        }
+        if source.exists() {
+            fs::remove_dir_all(&source).unwrap();
+        }
+        // Copy instead of renaming the source fixture so the same candidate
+        // can be used for both a deferred and an explicitly confirmed update.
+        fs::create_dir_all(source.join("bin")).unwrap();
+        for name in RUNTIME_BINARIES {
+            fs::copy(path.join("bin").join(name), source.join("bin").join(name)).unwrap();
+        }
+        let payload = source.join(PAYLOAD);
+        fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+        fs::copy(
+            path.join(PAYLOAD).join(".claude-plugin/plugin.json"),
+            payload.join(".claude-plugin/plugin.json"),
+        )
+        .unwrap();
+        let binaries = source.join("bin");
+        let runtime = svode_install::DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version,
+        };
+        matches!(
+            svode_install::prepare_immutable_desktop_ownership(
+                &layout,
+                &runtime,
+                &runtime.immutable_image_sha256().unwrap(),
+            )
+            .unwrap(),
+            svode_install::Ownership::Pending { .. }
+        )
+    };
     let command = || {
         let mut cmd = AsyncCommand::new(layout.active_binary(SERVER_BINARY));
         cmd.env("HOME", home)
@@ -4029,7 +4079,19 @@ async fn exercise_installation_update() {
     let agent = acp::install(&installation.data, installation.config(), home, &release);
     let host = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "update-project", &host);
-    install_standalone(&layout, &archive("first", true), "1.0.0").unwrap();
+    assert!(!install(&archive("first", true), "1.0.0"));
+    let first_generation = layout.active().unwrap();
+    let first_image = fs::read(first_generation.binary("svode-mcp")).unwrap();
+    if desktop {
+        assert_eq!(
+            first_generation.record.kind,
+            svode_install::RuntimeKind::Desktop
+        );
+        assert_eq!(
+            svode_install::select_installed_server(&layout).unwrap(),
+            first_generation.server_binary().canonicalize().unwrap()
+        );
+    }
     let update = archive("second", true);
     let mut process = command()
         .arg("--project")
@@ -4049,10 +4111,19 @@ async fn exercise_installation_update() {
         first.operation_key(),
     ).await.unwrap();
     assert_eq!(turn["outcome"], "started");
-    assert!(matches!(
-        install_standalone(&layout, &update, "1.1.0").unwrap(),
-        StandaloneInstall::Pending { .. }
-    ));
+    assert!(install(&update, "1.1.0"));
+    if desktop {
+        assert_eq!(layout.active().unwrap().dir, first_generation.dir);
+        assert_eq!(
+            fs::read(first_generation.binary("svode-mcp")).unwrap(),
+            first_image
+        );
+        assert_ne!(fs::read(source.join("bin/svode-mcp")).unwrap(), first_image);
+        assert_eq!(
+            svode_install::select_installed_server(&layout).unwrap(),
+            first_generation.server_binary().canonicalize().unwrap()
+        );
+    }
     wait_for_file(&release.with_extension("entered")).await;
     let status = command().arg("update").output().await.unwrap();
     assert_eq!(status.status.code(), Some(2), "{status:?}");
@@ -4076,10 +4147,7 @@ async fn exercise_installation_update() {
     drop(second);
 
     let invalid = archive("invalid", false);
-    assert!(matches!(
-        install_standalone(&layout, &invalid, "1.2.0").unwrap(),
-        StandaloneInstall::Pending { .. }
-    ));
+    assert!(install(&invalid, "1.2.0"));
     wait_for_installation(&layout, "1.1.0", true).await;
     let recovered = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(recovered.hello().instance_id, current);
@@ -4100,10 +4168,7 @@ async fn exercise_installation_update() {
         .unwrap();
     assert_eq!(turn["outcome"], "started");
     wait_for_file(&release.with_extension("entered")).await;
-    assert!(matches!(
-        install_standalone(&layout, &update, "1.3.0").unwrap(),
-        StandaloneInstall::Pending { .. }
-    ));
+    assert!(install(&update, "1.3.0"));
     let stale = command()
         .args(["update", "--confirm", first_confirmation])
         .output()

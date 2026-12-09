@@ -16,8 +16,9 @@ use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::identity::RuntimeHost;
+use svode_runtime::local::control::LocalControl;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::local::{LocalError, LocalOwner, Placement, control::LocalControl};
+use svode_runtime::local::{LocalError, LocalOwner, Placement};
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::signals::SignalScope;
 use svode_runtime::{Address, Capability, OperationRouting, RuntimeError};
@@ -74,7 +75,6 @@ pub(crate) struct RemoteRoutes {
     separate: Mutex<HashMap<PathBuf, PathBuf>>,
     // Prepared Client Only composition; the production Default remains the
     // transitional placement until the atomic 7.6 cutover.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_control: Option<Arc<LocalControl>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
@@ -96,10 +96,7 @@ pub(crate) struct RemoteRoutes {
 
 impl RemoteRoutes {
     pub(crate) fn is_client_only(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return self.local_control.is_some();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        false
+        self.local_control.is_some()
     }
 
     // Only the transitional placement may read an embedded viewer source.
@@ -1720,3 +1717,28 @@ fn external_channel_open_error(error: ChannelError) -> RuntimeError {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+
+// The placement predicate follows the prepared controller on every platform;
+// it is never inferred from the OS or availability of an executable. Creating
+// the Windows production controller still requires its own verified installed
+// source/launch and routing gates.
+#[cfg(test)]
+mod prepared_placement_tests {
+    use super::*;
+
+    #[test]
+    fn client_only_predicate_uses_the_controller_not_the_platform() {
+        let embedded = RemoteRoutes::default();
+        assert!(!embedded.is_client_only());
+        assert!(embedded.allows_embedded_content("home"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let routes = RemoteRoutes {
+            local_control: Some(Arc::new(LocalControl::new(temp.path(), "fixture"))),
+            ..RemoteRoutes::default()
+        };
+        assert!(routes.is_client_only());
+        assert!(!routes.allows_embedded_content("home"));
+        assert!(!temp.path().join(".rt").exists());
+    }
+}

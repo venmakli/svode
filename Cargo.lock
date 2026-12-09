@@ -5309,6 +5309,7 @@ dependencies = [
  "sha2 0.10.9",
  "svode-testkit",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
