@@ -172,6 +172,25 @@ pub fn mutate<T>(
     Ok(result)
 }
 
+/// The native first-open owner has positively created the configuration
+/// scope. Initialize an actual empty registry exactly once; unlike a
+/// normal read, an absent registry is not evidence of an empty one.
+pub fn initialize_new_registry(dir: &Path) -> Result<(), RegistryError> {
+    let _lock = lock(dir)?;
+    match std::fs::symlink_metadata(file(dir)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "The project registry already exists",
+            )
+            .into());
+        }
+    }
+    persist(dir, &ProjectRegistry::default())
+}
+
 /// Replace the whole list. Only for the paths that rewrite it on purpose,
 /// such as a test fixture; the list keeps unknown keys only from `registry`.
 pub fn write(dir: &Path, registry: &ProjectRegistry) -> Result<(), RegistryError> {

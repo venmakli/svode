@@ -2069,6 +2069,104 @@ impl RoutineStoreState {
         result
     }
 
+    /// Inspect an exact retained predecessor source without authorizing an
+    /// ordinary pool, initializing an absent file or altering authority.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn inspect_controlled_legacy_existing(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+    ) -> Result<DatabaseIncarnation, RoutineStoreError> {
+        if !self.startup_existing_only || !self.is_protected() {
+            return Err(unavailable_file());
+        }
+        source.recheck().await?;
+        let dir = source.space_dir();
+        let scope = self
+            .protected_scope
+            .as_ref()
+            .ok_or_else(unavailable_file)?
+            .hold_startup(source.key(), dir)?;
+        scope.recheck()?;
+        let _guard = self.key_lock(source.key()).await.lock_owned().await;
+        scope.recheck()?;
+        source.recheck().await?;
+        verify_initialization_paths(dir)?;
+        if self.cached(source.key()).await.is_some()
+            || !authority::storage_was_created(dir)?
+            || authority::recovery_required(dir)?
+        {
+            return Err(unavailable_file());
+        }
+        let identity = inspect_database_file(dir)?.ok_or_else(unavailable_file)?;
+        if !identity.is_complete_for_discovery() {
+            return Err(unavailable_file());
+        }
+        storage::inspect_controlled_legacy_pool(&storage::database_path(dir)).await?;
+        scope.recheck()?;
+        source.recheck().await?;
+        require_same_incarnation(dir, identity)?;
+        Ok(identity)
+    }
+
+    /// Add only the existing current schema to the exact inspected
+    /// predecessor. Ordinary startup cannot call this implicitly.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn migrate_controlled_legacy_existing(
+        &self,
+        source: &dyn CurrentShortSourceGuard,
+        identity: DatabaseIncarnation,
+    ) -> Result<(), RoutineStoreError> {
+        if !self.startup_existing_only || !self.is_protected() {
+            return Err(unavailable_file());
+        }
+        source.recheck().await?;
+        let dir = source.space_dir();
+        let scope = self
+            .protected_scope
+            .as_ref()
+            .ok_or_else(unavailable_file)?
+            .hold_startup(source.key(), dir)?;
+        scope.recheck()?;
+        let _guard = self.key_lock(source.key()).await.lock_owned().await;
+        scope.recheck()?;
+        source.recheck().await?;
+        verify_initialization_paths(dir)?;
+        if self.cached(source.key()).await.is_some()
+            || !authority::storage_was_created(dir)?
+            || authority::recovery_required(dir)?
+        {
+            return Err(unavailable_file());
+        }
+        require_same_incarnation(dir, identity)?;
+        storage::migrate_controlled_legacy_pool(&storage::database_path(dir), async || {
+            scope.recheck()?;
+            source.recheck().await?;
+            require_same_incarnation(dir, identity)
+        })
+        .await?;
+        scope.recheck()?;
+        source.recheck().await?;
+        let (pool, _) = Self::open_existing_verified(dir, identity).await?;
+        let result = async {
+            if !super::operational::read_recovery_blockers(&pool)
+                .await?
+                .is_empty()
+                || !super::automatic_admission::pending_remote_claims(&pool)
+                    .await?
+                    .is_empty()
+            {
+                return Err(unavailable_file());
+            }
+            scope.recheck()?;
+            source.recheck().await?;
+            require_same_incarnation(dir, identity)?;
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        result
+    }
+
     async fn open_locked(
         &self,
         key: &IndexKey,

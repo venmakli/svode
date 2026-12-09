@@ -79,13 +79,29 @@ pub fn observe_known_live_sources(
 ) -> Result<NoObservedLiveSource, NativeSourceProcessError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        native::observe(current_source, supported_locations)
+        native::observe(current_source, supported_locations, None)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (current_source, supported_locations);
         Err(NativeSourceProcessError::UnsupportedPlatform)
     }
+}
+
+/// First opening from the exact current native Desktop client can have
+/// one legitimate live installed source: the direct parent which actually
+/// launched this selected server. The accepting host supplies its retained
+/// package-derived source and native parent observation. This repeats those
+/// facts around the same negative scan; no pathname or arbitrary PID
+/// exclusion is possible and no serving authority follows from success.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn observe_known_live_sources_with_target_parent(
+    current_source: &Path,
+    supported_locations: &[PathBuf],
+    parent: &NativeProcessObservation,
+    source: &NativeExecutableSource,
+) -> Result<NoObservedLiveSource, NativeSourceProcessError> {
+    native::observe(current_source, supported_locations, Some((parent, source)))
 }
 
 /// A sampled, same-account native process generation and relationship.

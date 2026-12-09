@@ -217,21 +217,33 @@ mod owned_config {
         directory: ObservedIdentity,
     }
 
-    /// Read-only physical observation of the exact app config directory.
-    struct OwnedAppConfigDirectory {
+    /// The held physical app configuration scope, shared by read-only
+    /// observation and the qualified native first-opening owner.
+    pub struct OwnedAppConfigDirectory {
         path: PathBuf,
         parent: File,
         directory: File,
     }
 
     impl OwnedAppConfigDirectory {
-        fn open(path: &Path) -> Result<Self, InstallError> {
+        pub fn open(path: &Path) -> Result<Self, InstallError> {
+            Self::open_or_create(path, false)
+        }
+
+        /// Positive, exclusive creation of this native configuration leaf.
+        /// An existing directory (even an empty one) is never fresh.
+        pub fn create_new(path: &Path) -> Result<Self, InstallError> {
+            Self::open_or_create(path, true)
+        }
+
+        fn open_or_create(path: &Path, create: bool) -> Result<Self, InstallError> {
             // Only the exact installation-specific product config, selected
             // by the trusted native resolver, never a dev ID or arbitrary leaf.
             if !path.is_absolute()
                 || path.file_name().and_then(|name| name.to_str()) != Some("app.svode.desktop")
                 || path.components().any(|c| matches!(c, Component::ParentDir))
-                || fs::canonicalize(path).map_err(|e| InstallError::io(path, e))? != path
+                || (!create
+                    && fs::canonicalize(path).map_err(|e| InstallError::io(path, e))? != path)
             {
                 return Err(config_changed());
             }
@@ -242,6 +254,16 @@ mod owned_config {
                 .open(parent_path)
                 .map_err(|e| InstallError::io(parent_path, e))?;
             safe_owned_parent(parent_path, &parent)?;
+            if create {
+                // SAFETY: exact fixed native leaf name under the verified
+                // open parent; mkdirat never adopts an existing leaf.
+                if unsafe {
+                    libc::mkdirat(parent.as_raw_fd(), c"app.svode.desktop".as_ptr(), 0o700)
+                } != 0
+                {
+                    return Err(InstallError::io(path, std::io::Error::last_os_error()));
+                }
+            }
             let directory = crate::update::open_at(
                 &parent,
                 c"app.svode.desktop",
@@ -254,8 +276,45 @@ mod owned_config {
                 parent,
                 directory,
             };
-            result.observe()?;
+            let mode = result.verify()?;
+            if create {
+                if mode != 0o700 {
+                    return Err(config_changed());
+                }
+                result
+                    .parent
+                    .sync_all()
+                    .map_err(|e| InstallError::io(parent_path, e))?;
+            }
             Ok(result)
+        }
+
+        pub fn verify(&self) -> Result<u32, InstallError> {
+            Ok(self.observe()?.directory.mode & 0o7777)
+        }
+
+        /// Only the documented controlled transition may correct the
+        /// demonstrated legacy mode; no recursive or guessed permission
+        /// repair. The original physical descriptor remains held.
+        pub fn normalize_controlled_legacy(&self) -> Result<(), InstallError> {
+            let before = self.observe()?;
+            let mode = before.directory.mode & 0o7777;
+            if mode == 0o775 {
+                use std::os::unix::fs::PermissionsExt;
+                self.directory
+                    .set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|e| InstallError::io(&self.path, e))?;
+                let after = self.observe()?;
+                if after.directory.device != before.directory.device
+                    || after.directory.inode != before.directory.inode
+                    || after.directory.uid != before.directory.uid
+                    || after.directory.gid != before.directory.gid
+                    || after.directory.mode & 0o7777 != 0o755
+                {
+                    return Err(config_changed());
+                }
+            }
+            Ok(())
         }
 
         fn observe(&self) -> Result<OwnedAppConfigObservation, InstallError> {
@@ -326,7 +385,7 @@ mod owned_config {
     }
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use owned_config::observe_owned_app_config;
+pub use owned_config::{OwnedAppConfigDirectory, observe_owned_app_config};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn no_link_acl(path: &Path) -> Result<(), InstallError> {
@@ -393,5 +452,40 @@ mod tests {
         fs::rename(&config, &moved).unwrap();
         symlink(&moved, &config).unwrap();
         assert!(observe_owned_app_config(&config).is_err());
+    }
+
+    #[test]
+    fn first_open_config_is_exclusive_and_retains_the_native_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("app.svode.desktop");
+        let directory = OwnedAppConfigDirectory::create_new(&config).unwrap();
+        assert_eq!(directory.verify().unwrap(), 0o700);
+        assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
+        let prior = config.with_extension("prior");
+        fs::rename(&config, &prior).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert!(directory.verify().is_err());
+        assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
+    }
+
+    #[test]
+    fn controlled_config_normalization_preserves_existing_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("app.svode.desktop");
+        fs::create_dir(&config).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(config.join("data"), b"original").unwrap();
+        let directory = OwnedAppConfigDirectory::open(&config).unwrap();
+        directory.normalize_controlled_legacy().unwrap();
+        assert_eq!(directory.verify().unwrap(), 0o755);
+        assert_eq!(fs::read(config.join("data")).unwrap(), b"original");
     }
 }

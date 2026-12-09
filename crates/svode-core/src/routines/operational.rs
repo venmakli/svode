@@ -1257,6 +1257,37 @@ pub async fn read_run_by_id(
 pub async fn read_recovery_blockers(
     pool: &SqlitePool,
 ) -> Result<Vec<RoutineRunRecord>, RoutineStoreError> {
+    read_recovery_blockers_with_projection(pool, &recovery_inventory_projection()).await
+}
+
+/// Decode the original v0.0.11 run inventory through the existing bounded
+/// historical row decoder before any additive schema write. The caller has
+/// already checked the exact predecessor schema and settled old status.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn verify_controlled_legacy_run_inventory(
+    pool: &SqlitePool,
+) -> Result<(), RoutineStoreError> {
+    let (legacy, _) = RUN_PROJECTION
+        .split_once(", admission_json, ")
+        .ok_or_else(|| RoutineStoreError::General("Unknown predecessor run projection".into()))?;
+    let projection = format!(
+        "{legacy}, NULL AS admission_json, NULL AS operation_key, NULL AS first_prompt_at, NULL AS reason_code_json, NULL AS execution_scope_json, NULL AS scope_cessation_at, typeof(routine_run_id) AS recovery_key_type, 0 AS recovery_blocker"
+    );
+    if !read_recovery_blockers_with_projection(pool, &projection)
+        .await?
+        .is_empty()
+    {
+        return Err(RoutineStoreError::General(
+            "Unexpected predecessor run blocker".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn read_recovery_blockers_with_projection(
+    pool: &SqlitePool,
+    projection: &str,
+) -> Result<Vec<RoutineRunRecord>, RoutineStoreError> {
     // Decode the complete snapshot, not just SQL-selected blockers: malformed
     // admission or orphaned/invalid scope evidence on a row that superficially
     // looks closed must not disappear from the recovery preflight. Legacy
@@ -1264,7 +1295,6 @@ pub async fn read_recovery_blockers(
     // Use bounded keyset pages so a large settled history is not retained.
     const PAGE: i64 = 128;
     let mut transaction = pool.begin().await?;
-    let projection = recovery_inventory_projection();
     let first = format!("SELECT {projection} FROM routine_runs ORDER BY routine_run_id LIMIT ?");
     let later = format!(
         "SELECT {projection} FROM routine_runs WHERE routine_run_id > ? ORDER BY routine_run_id LIMIT ?"

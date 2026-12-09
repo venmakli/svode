@@ -1004,6 +1004,112 @@ impl ProjectRuntime {
         Ok((projects, lifecycle))
     }
 
+    /// Before the first controlled anchor only: retain the same recovery
+    /// claims and exact registered Project/Space inventory used by the
+    /// protected startup driver. Inspect all predecessor stores before
+    /// changing any schema; never infer an absent old file is fresh.
+    pub(crate) async fn prepare_controlled_legacy_sources(
+        &self,
+        lifecycle: &Lifecycle,
+        startup: &crate::local::LocalStartup,
+        recheck_installation: &(dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
+    ) -> Result<(), RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let _scan = gate.scan.lock().await;
+        recheck_installation()?;
+        let registrations = gate.registrations()?;
+        let mut targets = Vec::new();
+        let mut physical = HashSet::new();
+        for registration in &registrations {
+            recheck_installation()?;
+            let address = gate.host.local_project_address(registration.id.clone());
+            gate.retain_registered_claim_locked(&address, registration.clone())
+                .await?;
+            let lease = gate
+                .recovery_claim(registration)
+                .ok_or(RoutineDiscoveryError::Unverified)?;
+            let target = gate.target(&address, &registrations, &lease)?;
+            if target
+                .spaces
+                .iter()
+                .any(|space| space.readiness == SpaceReadiness::Broken)
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            for source in &target.stores {
+                if !physical.insert(LocalOwner::physical_directory_key(&source.dir)?) {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+            }
+            targets.push((address, lease, target));
+        }
+        let recheck = || {
+            recheck_installation()?;
+            if gate.registrations()? != registrations {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            for (address, lease, target) in &targets {
+                if !gate
+                    .recovery_claim(&target.registration)
+                    .is_some_and(|current| current.matches_generation(&lease.observe_generation()))
+                    || gate.target(address, &registrations, lease)? != *target
+                {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+            }
+            Ok(())
+        };
+        recheck()?;
+        // The existing source guard is a borrow of this actual complete
+        // registration and its original claims, not independent authority.
+        let mut inspected = Vec::new();
+        for (_, _, target) in &targets {
+            for source in &target.stores {
+                let guard = topology::TopologySourceGuard {
+                    key: &source.key,
+                    dir: &source.dir,
+                    check: &recheck,
+                };
+                inspected.push((
+                    source,
+                    self.routines()
+                        .inspect_controlled_legacy_existing(&guard)
+                        .await?,
+                ));
+            }
+        }
+        recheck()?;
+        for (source, identity) in &inspected {
+            let guard = topology::TopologySourceGuard {
+                key: &source.key,
+                dir: &source.dir,
+                check: &recheck,
+            };
+            self.routines()
+                .migrate_controlled_legacy_existing(&guard, *identity)
+                .await?;
+        }
+        recheck()?;
+        if inspected
+            .iter()
+            .any(|(source, identity)| !identity.matches_existing_recovery_store(&source.dir))
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        gate.owner.initialize_first_owned_discovery(
+            &gate.host,
+            startup,
+            registrations
+                .iter()
+                .map(|registration| registration.physical.clone()),
+        )?;
+        Ok(())
+    }
+
     /// Prepared native Agent accept observation using this real existing
     /// placement's protected owner and exact Lifecycle. The listener
     /// remains dormant to normal server startup; no second registry,

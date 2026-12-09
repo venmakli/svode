@@ -370,3 +370,74 @@ async fn native_owned_root_generation_rejects_foreign_exec_and_exit() {
     tree.kill().await;
     assert!(observed.tree.upgrade().is_none());
 }
+
+#[test]
+#[ignore = "requires native Unix compiler and own-account process observation"]
+fn native_target_parent_is_exact_and_never_exempts_another_loaded_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let code = root.join("parent.c");
+    let parent = root.join("parent");
+    std::fs::write(
+        &code,
+        b"#include <stdio.h>\n#include <unistd.h>\n#include <sys/wait.h>\nint main(int n, char **a) { if (n == 1) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; while (fgetc(stdin) != EOF) {} return 0; } pid_t p=fork(); if (p < 0) return 2; if (!p) { execl(a[1],a[1],\"--exact\",a[2],\"--ignored\",\"--nocapture\",(char *)0); _exit(3); } int status; if (waitpid(p,&status,0) != p || !WIFEXITED(status)) return 4; return WEXITSTATUS(status); }\n",
+    ).unwrap();
+    make_fixture(&code, &parent, b'P');
+    let current = std::env::current_exe().unwrap().canonicalize().unwrap();
+    // The observer must be a different physical executable from this
+    // outer test process, which remains live during the native scan.
+    let child = root.join("child-test");
+    std::fs::copy(current, &child).unwrap();
+    let run = |case| {
+        let output = Command::new(&parent)
+            .arg(&child)
+            .arg("process::native_sources::native::tests::native_target_parent_child")
+            .env("SVODE_NATIVE_PARENT_FIXTURE_CASE", case)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("verified native target parent fixture"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run("exact");
+    let mut other = FixtureChild::spawn(&parent, b'P');
+    run("conflict");
+    assert!(other.still_live());
+}
+
+#[test]
+#[ignore = "only invoked by the exact native parent fixture"]
+fn native_target_parent_child() {
+    let Ok(case) = std::env::var("SVODE_NATIVE_PARENT_FIXTURE_CASE") else {
+        return; // fixture-only child entry; the parent requires its marker
+    };
+    // SAFETY: actual native observing child and native parent.
+    let (pid, ppid) = unsafe { (libc::getpid(), libc::getppid()) };
+    let child = observe_same_account_process(pid).unwrap();
+    let parent = observe_same_account_process(ppid).unwrap();
+    let source = observe_loaded_executable(&parent).unwrap();
+    assert!(child.is_direct_child_of(&parent));
+    let current = observe_current_native_source().unwrap();
+    let locations = [source.path.clone()];
+    assert_eq!(
+        observe_known_live_sources(current.path(), &locations),
+        Err(NativeSourceProcessError::KnownLiveSource)
+    );
+    let result =
+        observe_known_live_sources_with_target_parent(current.path(), &locations, &parent, &source);
+    match case.as_str() {
+        "exact" => assert!(result.is_ok(), "{result:?}"),
+        "conflict" => assert_eq!(result, Err(NativeSourceProcessError::KnownLiveSource)),
+        _ => panic!("unknown test fixture case"),
+    }
+    // Even a current loaded source cannot exempt the observer itself or
+    // another arbitrary generation instead of its actual native parent.
+    assert_eq!(
+        observe_known_live_sources_with_target_parent(current.path(), &locations, &child, &source,),
+        Err(NativeSourceProcessError::GenerationUnverified),
+    );
+    println!("verified native target parent fixture");
+}

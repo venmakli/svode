@@ -142,6 +142,24 @@ impl RuntimeIdentity {
         )
     }
 
+    /// First protected opening must preserve a locally bound identity.
+    /// A foreign existing identity is never rebound as startup repair.
+    pub fn load_preserving_binding(config_dir: &Path) -> Result<Self, IdentityError> {
+        let platform = platform::identity().map_err(IdentityError::Platform)?;
+        let stored = Self::load_stored(config_dir, &platform, false)?;
+        Ok(Self {
+            machine: MachineIdentity {
+                id: stored.machine_id,
+                name: platform.hostname,
+            },
+            instance_id: Uuid::new_v4(),
+            owner: CallerIdentity {
+                participant_id: stored.owner_id,
+                device_id: stored.device_id,
+            },
+        })
+    }
+
     /// Observe the existing machine identity without initializing or changing
     /// an installation. A copied identity file is not evidence of this machine.
     pub fn read_machine(config_dir: &Path) -> Result<MachineIdentity, IdentityError> {

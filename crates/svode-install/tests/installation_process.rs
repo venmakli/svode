@@ -2496,3 +2496,57 @@ fn ordinary_removal_actual_installer_disconnects_with_guarded_real_cli() {
     assert!(preserved.contains("model = \"keep-me\""), "{preserved}");
     assert!(!preserved.contains("mcp_servers.svode"), "{preserved}");
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generation() {
+    let machine = Machine::new();
+    let layout = Layout::at(machine.home.canonicalize().unwrap().join(".svode"));
+    let (bin, payload) = machine.desktop("A");
+    let bin = bin.canonicalize().unwrap();
+    let payload = payload.canonicalize().unwrap();
+    let desktop = DesktopRuntime {
+        binaries: &bin,
+        payload: &payload,
+        version: svode_install::VERSION,
+    };
+    let image = desktop.immutable_image_sha256().unwrap();
+    // The first-open-specific prepared selection is still the same
+    // immutable installation owner; fixture scripts only stand in for the
+    // package image, not native source/retirement admission.
+    svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).unwrap();
+    let executable = svode_install::select_installed_server(&layout).unwrap();
+    let lease = layout
+        .acquire_first_open_lease(&executable, &bin, &image)
+        .unwrap();
+    layout
+        .verify_first_open_lease(&lease, &executable, &bin, &image)
+        .unwrap();
+    assert!(
+        layout
+            .acquire_first_open_lease(&executable, &bin, &image)
+            .is_err()
+    );
+    assert!(
+        svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).is_err()
+    );
+    drop(lease);
+
+    // Ordinary update recovery can collect incomplete staging dirs; first
+    // admission must refuse rather than erasing unknown evidence.
+    let partial = layout.root().join("runtimes/.staging-prior");
+    fs::create_dir(&partial).unwrap();
+    assert!(
+        layout
+            .acquire_first_open_lease(&executable, &bin, &image)
+            .is_err()
+    );
+    assert!(
+        svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).is_err()
+    );
+    assert!(partial.is_dir());
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        executable
+    );
+}

@@ -8,6 +8,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -821,6 +822,78 @@ impl LocalOwner {
     ) -> Result<(), RoutineDiscoveryError> {
         self.recheck_discovery_namespace(host, transaction, namespace)?;
         namespace.recheck_continuity(anchor)
+    }
+
+    /// Read-only precondition for the installed prepared client route.
+    /// Full continuity verification remains the elected startup owner's job.
+    pub(crate) fn require_existing_discovery_anchor(
+        config: &Path,
+    ) -> Result<(), RoutineDiscoveryError> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = config.join(std::ffi::OsStr::from_bytes(
+            continuity::ANCHOR_NAME.to_bytes(),
+        ));
+        let metadata = std::fs::symlink_metadata(&path)?;
+        // SAFETY: effective OS account; no pointer arguments.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7077 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_initial_anchor_absent(
+        config: &Path,
+    ) -> Result<(), RoutineDiscoveryError> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = config.join(std::ffi::OsStr::from_bytes(
+            continuity::ANCHOR_NAME.to_bytes(),
+        ));
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(RoutineDiscoveryError::Unverified),
+        }
+    }
+
+    /// Only the explicit first-open operation calls this with the actual
+    /// startup transaction and complete held native project claims.
+    pub(crate) fn initialize_first_owned_discovery(
+        &self,
+        host: &RuntimeHost,
+        startup: &super::LocalStartup,
+        project_keys: impl IntoIterator<Item = String>,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        if startup.dir.physical_folder()? != namespace.identity
+            || !namespace.dir.matches_lock("start", &startup._lock)?
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let mut expected = BTreeSet::from([
+            "start".to_owned(),
+            "d".to_owned(),
+            "p".to_owned(),
+            super::instance_file(self.identity().instance_id),
+        ]);
+        expected.extend(project_keys);
+        let actual = std::fs::read_dir(namespace.dir.directory())?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| io::Error::other("unknown owner evidence"))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if actual != expected {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let anchor = namespace.initialize_fresh()?;
+        self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)
     }
 
     /// Isolated fresh fixture only (including the server dev-dependency).

@@ -25,6 +25,13 @@ pub use routine_discovery::{
     RoutineDiscoveryMarker,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod bootstrap;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use bootstrap::{
+    FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
+};
+
 /// An acquired OS lock, including temporary inspection/transaction locks.
 /// On Unix a child between fork and exec can inherit the file description.
 /// Explicitly unlock instead of depending on closing the parent descriptor.

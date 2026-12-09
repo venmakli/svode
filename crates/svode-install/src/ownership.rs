@@ -43,7 +43,7 @@ pub fn take_desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, None)
+    desktop_ownership(layout, desktop, None, false)
 }
 
 /// Prepare a copied, content-verified generation using the same installation
@@ -56,7 +56,20 @@ pub fn prepare_immutable_desktop_ownership(
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, Some(verified_image))
+    desktop_ownership(layout, desktop, Some(verified_image), false)
+}
+
+/// Explicit offline preparation for the first protected opening, after
+/// the old supported launch paths have been retired. Reuse the immutable
+/// installation owner, but do not queue a pending update, recover an old
+/// candidate or replace an active different generation.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn prepare_immutable_desktop_first_open(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+    verified_image: &str,
+) -> Result<Ownership, InstallError> {
+    desktop_ownership(layout, desktop, Some(verified_image), true)
 }
 
 /// Select the exact physical generation, not a mutable package companion
@@ -80,11 +93,26 @@ fn desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
     image: Option<&str>,
+    first_open: bool,
 ) -> Result<Ownership, InstallError> {
     let immutable = image.is_some();
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if first_open {
+        layout.guard_offline_first_open_selection()?;
+        if let Some(active) = prepared_previous(layout)?
+            && !desktop_matches(&active, &desktop_record(desktop), image)
+        {
+            return Err(InstallError::new(
+                "INSTALL_FIRST_OPEN_UNVERIFIED",
+                "The previous installed launch selection has not been retired",
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = first_open;
     if let Some(expected) = image {
         layout.guard_ordinary_pending()?;
         prepared_previous(layout)?;
@@ -129,6 +157,23 @@ fn desktop_ownership(
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if first_open {
+        // A clean installation root must not inherit a group-writable
+        // umask. Existing roots were already checked, never chmod here.
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::symlink_metadata(layout.root()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(layout.root())
+                    .map_err(|error| InstallError::io(layout.root(), error))?;
+            }
+            Ok(_) => {}
+            Err(error) => return Err(InstallError::io(layout.root(), error)),
+        }
+        layout.guard_offline_first_open_selection()?;
+    }
     let runtime = create_desktop_runtime(layout, desktop, &record, image)?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {

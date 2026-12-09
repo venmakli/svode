@@ -54,11 +54,13 @@ pub mod windows_fixture;
 #[cfg(unix)]
 pub(crate) use descriptor::ObservedIdentity;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use descriptor::observe_owned_app_config;
+pub use descriptor::{OwnedAppConfigDirectory, observe_owned_app_config};
 pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
 pub use layout::{Layout, Runtime};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use ownership::prepare_immutable_desktop_first_open;
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,

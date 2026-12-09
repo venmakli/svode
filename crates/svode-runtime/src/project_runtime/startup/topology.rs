@@ -975,10 +975,10 @@ impl Drop for ProtectedTopology<'_> {
     }
 }
 
-struct TopologySourceGuard<'a> {
-    key: &'a IndexKey,
-    dir: &'a Path,
-    check: &'a (dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
+pub(super) struct TopologySourceGuard<'a> {
+    pub(super) key: &'a IndexKey,
+    pub(super) dir: &'a Path,
+    pub(super) check: &'a (dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
 }
 
 impl CurrentShortSourceGuard for TopologySourceGuard<'_> {
@@ -993,7 +993,7 @@ impl CurrentShortSourceGuard for TopologySourceGuard<'_> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), IndexError>> + Send + '_>>
     {
         Box::pin(async move {
-            (self.check)().map_err(|_| IndexError::Index("Fresh topology source changed".into()))
+            (self.check)().map_err(|_| IndexError::Index("Retained source changed".into()))
         })
     }
 }

@@ -194,6 +194,117 @@ pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, R
     Ok(pool)
 }
 
+/// Controlled, offline v0.0.11 compatibility check. No ordinary recovery
+/// or quarantine is permitted. The supported predecessor has precisely
+/// the base v1 schema with the four legacy launch columns and none of
+/// the protected admission/skip schema. A partial former migration is
+/// unknown, not a fresh predecessor.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn verify_controlled_legacy_schema(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+    let unavailable = || {
+        RoutineStoreError::General(
+            "The existing database is not an exact settled v0.0.11 Routines store".into(),
+        )
+    };
+    if schema_status(pool).await? != SchemaStatus::Current
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM schema_version")
+            .fetch_one(pool)
+            .await?
+            != 1
+        || sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+            .fetch_one(pool)
+            .await?
+            != "wal"
+        || sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+            .fetch_all(pool)
+            .await?
+            != ["ok"]
+    {
+        return Err(unavailable());
+    }
+    let normalize = |sql: &str| {
+        let mut literal = false;
+        sql.chars()
+            .filter(|ch| {
+                if *ch == '\'' {
+                    literal = !literal;
+                }
+                literal || !ch.is_ascii_whitespace()
+            })
+            .collect::<String>()
+    };
+    let mut expected = BASE_SCHEMA_DDL
+        .iter()
+        .map(|sql| normalize(sql))
+        .collect::<Vec<_>>();
+    let runs = expected
+        .iter_mut()
+        .find(|sql| sql.starts_with("CREATETABLEroutine_runs("))
+        .ok_or_else(unavailable)?;
+    let suffix = runs.find(",admission_jsonTEXT").ok_or_else(unavailable)?;
+    runs.truncate(suffix);
+    runs.push(')');
+    let mut actual =
+        sqlx::query_scalar::<_, String>("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|sql| normalize(sql))
+            .collect::<Vec<_>>();
+    actual.sort();
+    expected.sort();
+    if actual != expected {
+        return Err(unavailable());
+    }
+    // Do not manufacture terminal evidence for legacy work. Old
+    // explicitly final session statuses are retained unchanged.
+    if sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE typeof(routine_run_id) != 'text'
+            OR (COALESCE(terminal_status, '') NOT IN ('done', 'failed', 'stopped')
+                AND COALESCE(session_status, '') NOT IN ('done', 'failed', 'stopped'))
+            OR (session_status IS NOT NULL AND session_status NOT IN ('done', 'failed', 'stopped')))"
+    ).fetch_one(pool).await? != 0 {
+        return Err(unavailable());
+    }
+    super::operational::verify_controlled_legacy_run_inventory(pool).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn inspect_controlled_legacy_pool(
+    db_path: &Path,
+) -> Result<(), RoutineStoreError> {
+    let pool = connect_with(connect_options(db_path, false).read_only(true)).await?;
+    let result = verify_controlled_legacy_schema(&pool).await;
+    pool.close().await;
+    result
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn migrate_controlled_legacy_pool(
+    db_path: &Path,
+    recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+) -> Result<(), RoutineStoreError> {
+    // Retain the existing additive schema owner; never call open_pool's
+    // missing/corrupt replacement or assign a different journal mode.
+    let pool = connect_with(connect_options(db_path, false)).await?;
+    let result = async {
+        recheck().await?;
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        recheck().await?;
+        // Re-observe after the actual writer lock wait. The write
+        // transaction excludes any other schema-changing connection.
+        verify_controlled_legacy_schema(&pool).await?;
+        recheck().await?;
+        add_run_columns_in(&mut transaction).await?;
+        recheck().await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 async fn replace_unreadable(
     db_path: &Path,
     previously_created: bool,
@@ -348,6 +459,14 @@ pub(super) const LATEST_SKIP_DDL: &str = r#"CREATE TABLE IF NOT EXISTS routine_l
 async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     // Serialise additive migration across independent processes.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    add_run_columns_in(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn add_run_columns_in(
+    transaction: &mut sqlx::SqliteConnection,
+) -> Result<(), RoutineStoreError> {
     let present =
         sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('routine_runs')")
             .fetch_all(&mut *transaction)
@@ -379,7 +498,6 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     sqlx::query(LATEST_SKIP_DDL)
         .execute(&mut *transaction)
         .await?;
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -520,6 +638,126 @@ pub fn database_path(space_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn controlled_legacy_fixture(path: &Path) -> SqlitePool {
+        // v0.0.11 uses exactly the shared base schema minus the protected
+        // columns. Use its original predecessor DDL, not a current DB with
+        // rows removed, so both catalog and additive compatibility are tested.
+        let pool = connect(path, true).await.unwrap();
+        for ddl in BASE_SCHEMA_DDL {
+            let predecessor;
+            let ddl = if let Some((old, _)) = ddl.split_once(",\n            admission_json TEXT") {
+                predecessor = format!("{old}\n        )");
+                predecessor.as_str()
+            } else {
+                ddl
+            };
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO schema_version VALUES (1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn controlled_legacy_additive_open_retains_original_rows_and_refuses_repeat() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let old = controlled_legacy_fixture(&path).await;
+        sqlx::query("INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,terminal_status,updated_at) VALUES ('old-run','r','.','schedule','fp','{}','old-launch','agent','session','old','done','old')")
+            .execute(&old).await.unwrap();
+        sqlx::query("INSERT INTO routine_schedule_state VALUES ('.', 'r', 'fp', 'old', 'next')")
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+        inspect_controlled_legacy_pool(&path).await.unwrap();
+        assert!(reopen_existing_pool(&path).await.is_err());
+        migrate_controlled_legacy_pool(&path, async || Ok(()))
+            .await
+            .unwrap();
+        let current = reopen_existing_pool(&path).await.unwrap();
+        let row: (String, String) = sqlx::query_as(
+            "SELECT checkpoint_at, next_run_at FROM routine_schedule_state WHERE routine_id='r'",
+        )
+        .fetch_one(&current)
+        .await
+        .unwrap();
+        assert_eq!(row, ("old".to_owned(), "next".to_owned()));
+        let old_run = super::super::operational::read_run_by_id(&current, "old-run")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_run.launch_id, "old-launch");
+        assert!(old_run.admission.is_none());
+        assert!(
+            super::super::operational::read_recovery_blockers(&current)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        current.close().await;
+        assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn controlled_legacy_refuses_unknown_schema_and_rolls_back_changed_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let old = controlled_legacy_fixture(&path).await;
+        old.close().await;
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            migrate_controlled_legacy_pool(&path, async || {
+                if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+                    Ok(())
+                } else {
+                    Err(RoutineStoreError::General(
+                        "fixture physical source changed".into(),
+                    ))
+                }
+            })
+            .await
+            .is_err()
+        );
+        inspect_controlled_legacy_pool(&path).await.unwrap();
+        let old = connect_with(connect_options(&path, false)).await.unwrap();
+        sqlx::query("INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,updated_at) VALUES ('unsettled','r','.','schedule','fp','{}','launch','agent','session','old','old')")
+            .execute(&old).await.unwrap();
+        old.close().await;
+        assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+        assert!(
+            migrate_controlled_legacy_pool(&path, async || Ok(()))
+                .await
+                .is_err()
+        );
+        let old = connect_with(connect_options(&path, false)).await.unwrap();
+        sqlx::query(
+            "UPDATE routine_runs SET terminal_status='done' WHERE routine_run_id='unsettled'",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+        inspect_controlled_legacy_pool(&path).await.unwrap();
+        let old = connect_with(connect_options(&path, false)).await.unwrap();
+        sqlx::query("CREATE TABLE unknown_legacy_state (value TEXT)")
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+        assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+        assert!(
+            migrate_controlled_legacy_pool(&path, async || Ok(()))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn latest_confirmed_skip_is_additive_atomic_monotonic_and_survives_reopen() {

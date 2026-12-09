@@ -98,6 +98,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-server service status
   svode-server service disable [--confirm <token>]
   svode-server --project <folder> [--project <folder> ...]
+  svode-server prepare-protected-startup [--confirm-offline-retirement]
+  svode-server prepare-protected-generation --confirm-offline-retirement
   svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
@@ -107,6 +109,19 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             // installation effects. A refusal is not a failed ordinary
             // restart: return before entering the rollback-coupled handoff.
             svode_install::guard_effective_account_ingress()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if matches!(
+                command,
+                Some("prepare-protected-startup" | "prepare-protected-generation")
+            ) {
+                // A maintenance/fresh preparation is not part of restart
+                // handoff, and must never trigger rollback or start serving.
+                update::refuse_preparation_restart()?;
+                let executor = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                return executor.block_on(prepare_protected_startup(args));
+            }
             let mut restart = update::Restart::from_environment()?;
             if command == Some("stdio-bridge") {
                 bridge::run(args.skip(1))?;
@@ -122,6 +137,32 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             return result;
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn prepare_protected_startup(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    use svode_runtime::local::{
+        FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
+    };
+    let args = args.collect::<Vec<_>>();
+    let offline =
+        |args: &[OsString]| matches!(args, [confirm] if confirm == "--confirm-offline-retirement");
+    match args.split_first() {
+        Some((command, rest)) if command == "prepare-protected-generation" && offline(rest) => {
+            prepare_controlled_installed_generation().await?;
+        }
+        Some((command, rest)) if command == "prepare-protected-startup" => {
+            let mode = match rest {
+                [] => FirstOpenMode::Fresh,
+                _ if offline(rest) => FirstOpenMode::ControlledLegacyAfterOfflineVerification,
+                _ => return Err("Invalid first-open preparation arguments".into()),
+            };
+            prepare_installed_first_open(mode, foreground_spec(Vec::new()).guarantees).await?;
+        }
+        _ => return Err("Controlled legacy preparation requires separately verified offline retirement or reboot and --confirm-offline-retirement".into()),
+    }
+    print_json(&json!({"outcome": "prepared_not_serving"}))?;
     Ok(ExitCode::SUCCESS)
 }
 

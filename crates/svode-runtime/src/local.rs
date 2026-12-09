@@ -72,6 +72,11 @@ pub use owner::{
     RoutineDiscoveryMarker,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use owner::{
+    FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
+};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 

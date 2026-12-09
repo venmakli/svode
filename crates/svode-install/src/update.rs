@@ -88,6 +88,139 @@ impl Layout {
         }
     }
 
+    /// Called under the existing installation transaction. No pending or
+    /// standalone fallback may participate in a controlled first-generation
+    /// preparation; the actual native old-source proof remains separate.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn guard_offline_first_open_selection(&self) -> Result<(), InstallError> {
+        let refusal = || {
+            InstallError::new(
+                "INSTALL_FIRST_OPEN_UNVERIFIED",
+                "The known installed selection is not retired for first opening",
+            )
+        };
+        if self.read_pending()?.is_some() {
+            return Err(refusal());
+        }
+        match fs::symlink_metadata(self.root().join(layout::STANDALONE)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return Err(refusal()),
+        }
+        match fs::symlink_metadata(self.root()) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(metadata) if metadata.is_dir() => {
+                let idle = self.try_idle_installation()?.ok_or_else(refusal)?;
+                self.verify_first_open_root(&idle)?;
+                self.verify_first_open_generations()
+            }
+            _ => Err(refusal()),
+        }
+    }
+
+    /// First protected admission is not the ordinary idle-update path:
+    /// no restart recovery, replacement, legacy link-only or pending
+    /// generation may authorize creation of the discovery anchor.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn acquire_first_open_lease(
+        &self,
+        executable: &Path,
+        binaries: &Path,
+        image: &str,
+    ) -> Result<RuntimeLease, InstallError> {
+        let _transaction = self.installation_lock()?;
+        let lease = RuntimeLease(
+            self.try_idle_installation()?
+                .ok_or_else(update_in_progress)?,
+        );
+        self.verify_first_open_lease(&lease, executable, binaries, image)?;
+        Ok(lease)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn verify_first_open_lease(
+        &self,
+        lease: &RuntimeLease,
+        executable: &Path,
+        binaries: &Path,
+        image: &str,
+    ) -> Result<(), InstallError> {
+        let refusal = || {
+            InstallError::new(
+                "INSTALL_FIRST_OPEN_UNVERIFIED",
+                "The exact selected immutable installation is not available for first protected admission",
+            )
+        };
+        self.verify_first_open_root(&lease.0)?;
+        self.verify_first_open_generations()?;
+        if self.read_pending()?.is_some()
+            || !fs::symlink_metadata(self.root().join(layout::STANDALONE))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            return Err(refusal());
+        }
+        let active = self.active().ok_or_else(refusal)?;
+        if active.record.kind != RuntimeKind::Desktop
+            || active.record.version != crate::VERSION
+            || active.record.binaries.as_deref() != Some(binaries)
+            || active.image_sha256.as_deref() != Some(image)
+            || fs::canonicalize(&active.server_binary()).ok().as_deref() != Some(executable)
+            || !layout::is_owned_executable(executable)
+        {
+            return Err(refusal());
+        }
+        layout::check_installed(&active)?;
+        crate::descriptor::require_same_open(self.root(), &lease.0)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn verify_first_open_root(&self, file: &File) -> Result<(), InstallError> {
+        let metadata = crate::descriptor::require_same_open(self.root(), file)?;
+        if !metadata.is_dir()
+            || !crate::descriptor::observable_mode(&metadata)
+            || metadata.mode() & 0o7022 != 0
+            || self.root().canonicalize().ok().as_deref() != Some(self.root())
+        {
+            return Err(crate::descriptor::changed());
+        }
+        crate::descriptor::require_plain_mode_filesystem(self.root(), file)?;
+        crate::descriptor::no_acl(self.root(), file)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn verify_first_open_generations(&self) -> Result<(), InstallError> {
+        let refusal = || {
+            InstallError::new(
+                "INSTALL_FIRST_OPEN_UNVERIFIED",
+                "Prior or partial runtime generation remains in the installation",
+            )
+        };
+        let path = self.root().join(layout::RUNTIMES);
+        let active = self.active();
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound && active.is_none() => return Ok(()),
+            Ok(info) if info.is_dir() && path.canonicalize().ok().as_ref() == Some(&path) => {}
+            _ => return Err(refusal()),
+        }
+        let mut entries = fs::read_dir(&path).map_err(|_| refusal())?;
+        match active {
+            None if entries.next().is_none() => Ok(()),
+            Some(active) => {
+                let entry = entries.next().ok_or_else(refusal)?.map_err(|_| refusal())?;
+                if entries.next().is_some()
+                    || entry.path() != active.dir
+                    || !entry.file_type().map_err(|_| refusal())?.is_dir()
+                    || entry.path().canonicalize().ok() != Some(entry.path())
+                {
+                    return Err(refusal());
+                }
+                Ok(())
+            }
+            None => Err(refusal()),
+        }
+    }
+
     /// Called by the elected runtime before it admits any work.
     pub fn serving_bundle(
         &self,

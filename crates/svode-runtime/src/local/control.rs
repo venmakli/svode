@@ -285,7 +285,27 @@ impl LocalControl {
         // authorize changing the active installation. Hold a compatible
         // proved serving channel while preparing its update.
         let before = self.wait_existing().await?;
-        let startup = super::lock_startup(&self.config).await?;
+        // The initial native leaf creation must happen in the selected
+        // server, before any startup lock (which creates config/.rt).
+        // An existing scope without its anchor is never this fresh case.
+        let fresh = match std::fs::symlink_metadata(&self.config) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(ControlError::Bootstrap(error)),
+            Ok(_) => {
+                svode_install::OwnedAppConfigDirectory::open(&self.config)?;
+                super::LocalOwner::require_existing_discovery_anchor(&self.config)
+                    .map_err(|_| ControlError::InvalidBootstrap)?;
+                false
+            }
+        };
+        if fresh && before.is_some() {
+            return Err(ControlError::InvalidBootstrap);
+        }
+        let startup = if fresh {
+            None
+        } else {
+            Some(super::lock_startup(&self.config).await?)
+        };
         let incumbent = self.wait_existing().await?;
         drop(before);
         let layout_after = self.installed_layout()?;
@@ -294,12 +314,29 @@ impl LocalControl {
         }
         let executable = tokio::task::spawn_blocking(move || {
             svode_install::guard_effective_account_ingress()?;
-            source.prepare(&layout).map_err(ControlError::from)
+            source.prepare(&layout, fresh).map_err(ControlError::from)
         })
         .await
         .map_err(LocalError::Task)??;
         // The server's existing bootstrap owns the startup lock itself.
         drop(startup);
+        if fresh {
+            let mut child = Command::new(&executable)
+                .arg("prepare-protected-startup")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(ControlError::Bootstrap)?;
+            // Native package verification and source readback have their own
+            // bounded operations. Never fall back if first admission fails.
+            let status = timeout(Duration::from_secs(180), child.wait())
+                .await?
+                .map_err(ControlError::Bootstrap)?;
+            if !status.success() {
+                return Err(ControlError::InvalidBootstrap);
+            }
+        }
         let result = self.start_or_join_selected(&executable).await;
         drop(incumbent);
         result

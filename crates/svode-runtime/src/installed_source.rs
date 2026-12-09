@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use svode_core::process::native_sources::{CurrentNativeSource, observe_current_native_source};
+use svode_core::process::native_sources::{
+    CurrentNativeSource, NativeExecutableSource, NativeProcessObservation,
+    observe_current_native_source, observe_same_account_process,
+};
 use tokio::{io::AsyncReadExt, process::Command};
 
 #[cfg(target_os = "linux")]
@@ -66,21 +69,23 @@ pub(crate) struct VerifiedDesktopSource {
 
 impl VerifiedDesktopSource {
     pub(crate) fn prepare(
-        self,
+        &self,
         layout: &svode_install::Layout,
+        first_open: bool,
     ) -> Result<PathBuf, svode_install::InstallError> {
         self.installation.require_current().map_err(|error| {
             svode_install::InstallError::new("INSTALL_SOURCE_UNVERIFIED", error.to_string())
         })?;
-        svode_install::prepare_immutable_desktop_ownership(
-            layout,
-            &svode_install::DesktopRuntime {
-                binaries: &self.binaries,
-                payload: &self.payload,
-                version: svode_install::VERSION,
-            },
-            &self.image,
-        )?;
+        let runtime = svode_install::DesktopRuntime {
+            binaries: &self.binaries,
+            payload: &self.payload,
+            version: svode_install::VERSION,
+        };
+        if first_open {
+            svode_install::prepare_immutable_desktop_first_open(layout, &runtime, &self.image)?;
+        } else {
+            svode_install::prepare_immutable_desktop_ownership(layout, &runtime, &self.image)?;
+        }
         svode_install::select_installed_server(layout)
     }
 }
@@ -90,8 +95,14 @@ impl VerifiedDesktopSource {
 /// image bytes under its existing transaction before preparing a generation.
 pub(crate) async fn observe_current_installed_desktop()
 -> Result<VerifiedDesktopSource, InstalledSourceError> {
+    observe_current_installed_component("svode-desktop").await
+}
+
+async fn observe_current_installed_component(
+    executable: &str,
+) -> Result<VerifiedDesktopSource, InstalledSourceError> {
     let installation = NativeInstallation::current()?;
-    if installation.current.path().file_name() != Some(OsStr::new("svode-desktop")) {
+    if installation.current.path().file_name() != Some(OsStr::new(executable)) {
         return Err(InstalledSourceError::UnverifiedSource);
     }
     let binaries = installation.root.root.join(platform::BINARIES);
@@ -108,6 +119,222 @@ pub(crate) async fn observe_current_installed_desktop()
         payload,
         image,
     })
+}
+
+/// Non-persisted admission proof of the actual installed server image.
+/// This narrows the existing install/runtime lease to first admission;
+/// it is never a legacy retirement receipt or a subsequent launch flag.
+pub(crate) struct InstalledFirstOpen {
+    layout: svode_install::Layout,
+    lease: svode_install::RuntimeLease,
+    current: CurrentNativeSource,
+    origin: NativeRoot,
+    binaries: PathBuf,
+    payload: PathBuf,
+    image: String,
+    config: PathBuf,
+    target_parent: Option<(NativeProcessObservation, NativeExecutableSource)>,
+}
+
+impl InstalledFirstOpen {
+    pub(crate) async fn acquire(fresh: bool) -> Result<Self, Box<dyn std::error::Error>> {
+        use svode_core::runtime::device;
+        svode_install::guard_effective_account_ingress()?;
+        let home = svode_install::effective_home()?;
+        let config = device::installed_config_dir(&home)
+            .filter(|path| Some(path) == device::config_dir().as_ref())
+            .ok_or(InstalledSourceError::UnverifiedSource)?;
+        let layout = svode_install::Layout::user()?;
+        if layout.root() != home.join(".svode") {
+            return Err(InstalledSourceError::UnverifiedSource.into());
+        }
+        let current = current_source()?;
+        if current.path() != svode_install::select_installed_server(&layout)? {
+            return Err(InstalledSourceError::UnverifiedSource.into());
+        }
+        let binaries = layout
+            .active()
+            .and_then(|runtime| runtime.record.binaries)
+            .ok_or(InstalledSourceError::UnverifiedSource)?;
+        let origin = platform::resolve(&binaries.join("svode-desktop"))?;
+        if binaries != origin.root.join(platform::BINARIES) {
+            return Err(InstalledSourceError::UnverifiedSource.into());
+        }
+        let payload = origin.root.join(platform::RUNTIME_PAYLOAD);
+        let image = image_digest(&binaries, &payload).await?;
+        platform::verify_declared_package(&origin, svode_install::VERSION).await?;
+        if image_digest(&binaries, &payload).await? != image || current_source()? != current {
+            return Err(InstalledSourceError::UnverifiedPackage.into());
+        }
+        let lease = layout.acquire_first_open_lease(current.path(), &binaries, &image)?;
+        let target_parent = if fresh {
+            // Only this actual direct caller can be the target client.
+            // A stale loaded image at its old path is not an exemption.
+            let source = NativeExecutableSource::observe(&binaries.join("svode-desktop"))
+                .ok_or(InstalledSourceError::UnverifiedSource)?;
+            // SAFETY: actual native relationship, never a caller PID.
+            let (pid, ppid) = unsafe { (libc::getpid(), libc::getppid()) };
+            observe_same_account_process(pid)
+                .zip(observe_same_account_process(ppid))
+                .filter(|(child, parent)| {
+                    child.is_direct_child_of(parent) && source.matches_loaded(parent)
+                })
+                .map(|(_, parent)| (parent, source))
+        } else {
+            None
+        };
+        let proof = Self {
+            layout,
+            lease,
+            current,
+            origin,
+            binaries,
+            payload,
+            image,
+            config,
+            target_parent,
+        };
+        proof.require_no_known_live_source()?;
+        Ok(proof)
+    }
+
+    pub(crate) fn config(&self) -> &Path {
+        &self.config
+    }
+
+    pub(crate) fn recheck(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let home = svode_install::effective_home()?;
+        if current_source()? != self.current
+            || self.layout.root() != home.join(".svode")
+            || svode_core::runtime::device::installed_config_dir(&home).as_ref()
+                != Some(&self.config)
+            || svode_core::runtime::device::config_dir().as_ref() != Some(&self.config)
+            || platform::resolve(&self.binaries.join("svode-desktop"))? != self.origin
+        {
+            return Err(InstalledSourceError::UnverifiedSource.into());
+        }
+        self.layout.verify_first_open_lease(
+            &self.lease,
+            self.current.path(),
+            &self.binaries,
+            &self.image,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_native_package(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.recheck()?;
+        platform::verify_declared_package(&self.origin, svode_install::VERSION).await?;
+        if image_digest(&self.binaries, &self.payload).await? != self.image {
+            return Err(InstalledSourceError::UnverifiedPackage.into());
+        }
+        self.recheck()
+    }
+
+    /// A negative sample of known installed paths supplements the user's
+    /// separately checked offline retirement. It never proves historical
+    /// drain or the absence of an arbitrary uninstalled legacy image.
+    pub(crate) fn require_no_known_live_source(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.recheck()?;
+        require_no_known_live_source(
+            &self.layout,
+            &self.binaries,
+            self.current.path(),
+            self.target_parent.as_ref(),
+        )?;
+        self.recheck()
+    }
+}
+
+fn require_no_known_live_source(
+    layout: &svode_install::Layout,
+    binaries: &Path,
+    current: &Path,
+    target_parent: Option<&(NativeProcessObservation, NativeExecutableSource)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use svode_core::process::native_sources::{
+        observe_known_live_sources, observe_known_live_sources_with_target_parent,
+    };
+    let names = svode_install::RUNTIME_BINARIES.into_iter().chain([
+        "svode-desktop",
+        "svode-speech",
+        svode_install::LEGACY_SERVER_BINARY,
+    ]);
+    let mut bins = vec![binaries.to_owned(), layout.root().join("bin")];
+    #[cfg(target_os = "macos")]
+    {
+        bins.push(PathBuf::from("/Applications/Svode.app/Contents/MacOS"));
+        bins.push(svode_install::effective_home()?.join("Applications/Svode.app/Contents/MacOS"));
+    }
+    #[cfg(target_os = "linux")]
+    bins.push(PathBuf::from("/usr/bin"));
+    // Known retained generations are in the bounded installation
+    // scope, not user-supplied paths. Refuse any uncertain directory.
+    let mut generations = 0;
+    let entries = match std::fs::read_dir(layout.root().join("runtimes")) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries.into_iter().flatten() {
+        let entry = entry?;
+        generations += 1;
+        if generations > 128
+            || !entry.file_type()?.is_dir()
+            || entry.path().canonicalize()? != entry.path()
+        {
+            return Err(InstalledSourceError::UnverifiedSource.into());
+        }
+        bins.push(entry.path().join("bin"));
+    }
+    let names: Vec<_> = names.collect();
+    let locations: Vec<_> = bins
+        .iter()
+        .flat_map(|bin| names.iter().map(move |name| bin.join(name)))
+        .collect();
+    if let Some((parent, source)) = target_parent {
+        observe_known_live_sources_with_target_parent(current, &locations, parent, source)?;
+    } else {
+        observe_known_live_sources(current, &locations)?;
+    }
+    Ok(())
+}
+
+/// The maintainer can prepare the immutable candidate directly from the
+/// installed package's actual server executable, without running Desktop.
+/// This is separate from first anchor creation; it never retires a legacy
+/// installation, changes config or starts a service.
+pub(crate) async fn prepare_controlled_generation(
+    config: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use svode_core::runtime::device;
+    svode_install::guard_effective_account_ingress()?;
+    let home = svode_install::effective_home()?;
+    let layout = svode_install::Layout::user()?;
+    if layout.root() != home.join(".svode")
+        || device::installed_config_dir(&home).as_deref() != Some(config)
+        || device::config_dir().as_deref() != Some(config)
+    {
+        return Err(InstalledSourceError::UnverifiedSource.into());
+    }
+    let source = observe_current_installed_component(svode_install::SERVER_BINARY).await?;
+    require_no_known_live_source(
+        &layout,
+        &source.binaries,
+        source.installation.current.path(),
+        None,
+    )?;
+    source.installation.require_current()?;
+    source.prepare(&layout, true)?;
+    source.installation.require_current()?;
+    require_no_known_live_source(
+        &layout,
+        &source.binaries,
+        source.installation.current.path(),
+        None,
+    )?;
+    svode_install::select_installed_server(&layout)?;
+    Ok(())
 }
 
 async fn image_digest(binaries: &Path, payload: &Path) -> Result<String, InstalledSourceError> {

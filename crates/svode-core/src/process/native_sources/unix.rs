@@ -434,6 +434,7 @@ pub(super) fn observe_current_source() -> Result<CurrentNativeSource, NativeSour
 pub(super) fn observe(
     current_source: &Path,
     supported_locations: &[PathBuf],
+    target_parent: Option<(&NativeProcessObservation, &NativeExecutableSource)>,
 ) -> Result<NoObservedLiveSource, NativeSourceProcessError> {
     use NativeSourceProcessError::*;
     if !safe_source_path(current_source)
@@ -453,15 +454,38 @@ pub(super) fn observe(
     // process's effective UID and PID, never caller-provided values.
     let (pid, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
     let self_generation = verify_current(pid, uid, current_source, &current)?;
+    let verify_parent = || {
+        target_parent.is_none_or(|(parent, source)| {
+            source.path != current_source
+                && locations.contains(source.path.as_path())
+                && observe_same_account_process(pid).is_some_and(|child| {
+                    child.0.generation == self_generation
+                        && child.is_direct_child_of(parent)
+                        && source.matches_loaded(parent)
+                })
+        })
+    };
+    if !verify_parent() {
+        return Err(GenerationUnverified);
+    }
     let list = platform::account_pids(uid).ok_or(GenerationUnverified)?;
     if !list.pids.contains(&pid) {
         return Err(CurrentImageUnverified);
+    }
+    if target_parent.is_some_and(|(parent, _)| !list.pids.contains(&parent.pid())) {
+        return Err(GenerationUnverified);
     }
 
     let mut uncertain = list.uncertain;
     for other in list.pids {
         if other == pid {
             continue; // exact self verified above and again below
+        }
+        if target_parent.is_some_and(|(parent, _)| parent.pid() == other) {
+            if !verify_parent() {
+                return Err(GenerationUnverified);
+            }
+            continue; // only the exact retained direct parent generation
         }
         match probe(other, uid, &locations) {
             Occupant::AbsentOrUnrelated => {}
@@ -479,7 +503,7 @@ pub(super) fn observe(
     if verify_current(pid, uid, current_source, &current)? != self_generation {
         return Err(CurrentImageUnverified);
     }
-    if uncertain {
+    if uncertain || !verify_parent() {
         return Err(GenerationUnverified);
     }
     Ok(NoObservedLiveSource { _private: () })

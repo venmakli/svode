@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use svode_core::runtime::identity::CallerIdentity;
 
-const ANCHOR_NAME: &CStr = c"routine-discovery-integrity-v1";
+pub(super) const ANCHOR_NAME: &CStr = c"routine-discovery-integrity-v1";
 pub(super) const MAX_MARKERS: usize = 4096;
 const MAX_ANCHOR_BYTES: usize = 2 * 1024 * 1024;
 
@@ -380,12 +380,10 @@ impl Namespace {
         self.publish_anchor(expected_anchor, entries)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn initialize_fresh(&self) -> Result<AnchorObservation, RoutineDiscoveryError> {
-        // The only initializer is confined to an explicit isolated fresh
-        // fixture. In addition to that authorization, never adopt a prior
-        // namespace or markers. No current or previous owner calls this on
-        // a missing ordinary read.
+        // Only an initial authorized namespace operation (or its isolated
+        // fixture) can call the initializer. Never adopt prior markers;
+        // ordinary continuity verification cannot invoke this on absence.
         if !self.collect_markers()?.is_empty() {
             return Err(RoutineDiscoveryError::Unverified);
         }

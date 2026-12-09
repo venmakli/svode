@@ -64,16 +64,26 @@ pub struct RuntimeHost {
 impl RuntimeHost {
     pub fn open(config_dir: &Path) -> Result<Self, IdentityError> {
         let identity = RuntimeIdentity::load(config_dir)?;
+        Ok(Self::with_identity(config_dir, identity))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_preserving_binding(config_dir: &Path) -> Result<Self, IdentityError> {
+        let identity = RuntimeIdentity::load_preserving_binding(config_dir)?;
+        Ok(Self::with_identity(config_dir, identity))
+    }
+
+    fn with_identity(config_dir: &Path, identity: RuntimeIdentity) -> Self {
         let session_attachments =
             crate::session_attachments::SessionAttachments::new(config_dir, &identity);
-        Ok(Self {
+        Self {
             config_dir: config_dir.to_path_buf(),
             identity,
             outcomes: OperationOutcomes::default(),
             session_attachments,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_interface_generation: std::sync::atomic::AtomicU64::new(0),
-        })
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -87,6 +87,16 @@ pub(super) struct Restart {
     inherited: Option<File>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn refuse_preparation_restart() -> Result<()> {
+    if std::env::var_os(RESTART_ENV).is_some() {
+        return Err(
+            "First-open preparation cannot participate in installation restart handoff".into(),
+        );
+    }
+    Ok(())
+}
+
 impl Restart {
     pub(super) fn from_environment() -> Result<Option<Self>> {
         let Some(descriptor) = RestartDescriptor::read()? else {
