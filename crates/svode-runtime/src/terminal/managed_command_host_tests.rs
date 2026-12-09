@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::AcceptedNativeCandidate;
 use crate::project_runtime::ProjectRuntime;
 
 pub(super) fn prepared_host<'a>(
@@ -534,7 +535,7 @@ async fn prepared_listener(native: &NativeFixture) -> AgentListener {
     .unwrap()
 }
 
-fn hosted_pty(
+pub(super) fn hosted_pty(
     native: &NativeFixture,
     projects: &ProjectRuntime,
     spawn: &AgentTerminalSpawn,
@@ -556,6 +557,24 @@ fn publication_for(peer: &AcceptedAgent, work_id: u64) -> AcceptedTerminalPublic
         .find(|publication| publication.work_id() == work_id)
         .expect("actual original terminal Work publication")
         .clone()
+}
+
+async fn native_union<'a>(
+    native: &NativeFixture,
+    projects: &ProjectRuntime,
+    agents: &svode_agents::AgentRuntime,
+    peer: &'a AcceptedAgent,
+) -> Option<AcceptedNativeCandidate<'a>> {
+    let fixture = &native.fixture;
+    peer.unique_current_native_candidate(
+        &fixture.host,
+        &fixture.lifecycle,
+        &fixture.owner,
+        projects,
+        agents,
+        &fixture.manager,
+    )
+    .await
 }
 
 fn pause_at_capture(
@@ -604,6 +623,7 @@ async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
     let fixture = &native.fixture;
     let root = &fixture.project.root;
     let projects = Arc::new(ProjectRuntime::default());
+    let agents = svode_agents::AgentRuntime::default();
     let _preparation = projects
         .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
         .unwrap();
@@ -641,6 +661,15 @@ async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
     assert_eq!(facts.args, spawn.command.args);
     assert_eq!(facts.program, spawn.command.program);
     assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &early)
+            .await
+            .is_none()
+    );
+    assert!(
+        matches!(native_union(&native, &projects, &agents, &late).await,
+        Some(AcceptedNativeCandidate::Terminal(w)) if w.same_publication(&first))
+    );
     assert!(!early.matches_current_terminal_peer(&first, &fixture.manager, context));
     assert!(early.terminal_publications().unwrap().is_empty());
 
@@ -668,6 +697,10 @@ async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
     assert!(!late.matches_current_terminal_peer(&second, &fixture.manager, context));
     assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
     assert_eq!(late.terminal_publications().unwrap().len(), 1);
+    assert!(
+        matches!(native_union(&native, &projects, &agents, &second_peer).await,
+        Some(AcceptedNativeCandidate::Terminal(w)) if w.same_publication(&second))
+    );
 
     let _foreign_socket = tokio::net::UnixStream::connect(&native.endpoint)
         .await
@@ -676,6 +709,11 @@ async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
     assert_eq!(foreign.terminal_publications().unwrap().len(), 2);
     assert!(!foreign.matches_current_terminal_peer(&first, &fixture.manager, context));
     assert!(!foreign.matches_current_terminal_peer(&second, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &foreign)
+            .await
+            .is_none()
+    );
     assert!(late.matches_current_terminal_peer(&first, &fixture.manager, context));
 
     fs::write(native.stop_file("repeat-peer"), "").unwrap();
@@ -687,6 +725,16 @@ async fn actual_terminal_publication_snapshot_same_peer_and_two_work() {
     assert_eq!(fixture.lifecycle.status().work.len(), 2);
     assert!(!late.matches_current_terminal_peer(&first, &fixture.manager, context));
     assert!(!second_peer.matches_current_terminal_peer(&second, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &late)
+            .await
+            .is_none()
+    );
+    assert!(
+        native_union(&native, &projects, &agents, &second_peer)
+            .await
+            .is_none()
+    );
     fixture.manager.kill(&session.pty_id).unwrap();
     fixture.manager.kill(&second_session.pty_id).unwrap();
     assert!(fixture.lifecycle.status().work.is_empty());
@@ -708,6 +756,7 @@ async fn actual_terminal_publication_retarget_exit_and_same_literal_reentry_refu
     let fixture = &native.fixture;
     let root = &fixture.project.root;
     let projects = ProjectRuntime::default();
+    let agents = svode_agents::AgentRuntime::default();
     let _preparation = projects
         .preparation_claim(root, fixture.owner.claim_project(root).unwrap())
         .unwrap();
@@ -719,6 +768,11 @@ async fn actual_terminal_publication_retarget_exit_and_same_literal_reentry_refu
     let peer = accept(&mut listener).await;
     let publication = publication_for(&peer, work_id);
     assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &peer)
+            .await
+            .is_some()
+    );
 
     let other_projects = ProjectRuntime::default();
     let _other_preparation = other_projects
@@ -742,13 +796,28 @@ async fn actual_terminal_publication_retarget_exit_and_same_literal_reentry_refu
     retarget_project(&native, &other);
     assert!(native.has_peer(&witness, &peer));
     assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &peer)
+            .await
+            .is_none()
+    );
     retarget_project(&native, root);
     assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &peer)
+            .await
+            .is_some()
+    );
 
     let parked = fixture.cwd.with_file_name("parked");
     fs::rename(&fixture.cwd, &parked).unwrap();
     fs::create_dir(&fixture.cwd).unwrap();
     assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &peer)
+            .await
+            .is_none()
+    );
     fs::remove_dir(&fixture.cwd).unwrap();
     fs::rename(&parked, &fixture.cwd).unwrap();
     assert!(peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
@@ -773,6 +842,11 @@ async fn actual_terminal_publication_retarget_exit_and_same_literal_reentry_refu
     assert_eq!(later.terminal_publications().unwrap().len(), 1);
     assert!(publication.same_publication(&publication_for(&later, work_id)));
     assert!(!later.matches_current_terminal_peer(&publication, &fixture.manager, context));
+    assert!(
+        native_union(&native, &projects, &agents, &later)
+            .await
+            .is_none()
+    );
     assert!(!peer.matches_current_terminal_peer(&publication, &fixture.manager, context));
     fs::write(native.stop_file("original"), "").unwrap();
     wait_for(&fixture.marker("original"), "ran\nran\n");

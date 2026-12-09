@@ -455,4 +455,4 @@ impl TerminalManager {
 
 #[cfg(all(test, unix))]
 #[path = "managed_command_tests.rs"]
-mod tests;
+pub(super) mod tests;

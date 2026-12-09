@@ -568,4 +568,4 @@ fn generated_command_native_revokes_refusal_failed_delivery_and_settlement() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "managed_command_native_tests.rs"]
-mod native;
+pub(in crate::terminal) mod native;

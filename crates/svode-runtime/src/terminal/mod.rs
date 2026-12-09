@@ -7,6 +7,8 @@ pub use operations::{
 };
 mod managed_command;
 use managed_command::GeneratedResume;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use managed_command::tests::native::{NativeFixture, in_clean_fixture_shell_for};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use managed_command::{AcceptedTerminalPublication, PreparedTerminalHost};
 pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};

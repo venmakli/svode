@@ -1886,6 +1886,12 @@ mod canonical_managed {
     };
     use crate::local::{LocalOwner, ProjectLease};
     use crate::stream::Stream;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use crate::{
+        local::{AcceptedAgent, AcceptedNativeCandidate, test_unique_verified_candidate},
+        project_runtime::ProjectRuntime,
+        terminal::TerminalManager,
+    };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use svode_agents::activity::TurnPhase;
@@ -3600,10 +3606,33 @@ done"#;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn native_union<'a>(
+        fixture: &Fixture,
+        projects: &ProjectRuntime,
+        terminals: &TerminalManager,
+        peer: &'a AcceptedAgent,
+    ) -> Option<AcceptedNativeCandidate<'a>> {
+        peer.unique_current_native_candidate(
+            &fixture.host.identity,
+            &fixture.lifecycle,
+            &fixture.owner,
+            projects,
+            fixture.runtime(),
+            terminals,
+        )
+        .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
     #[tokio::test]
     async fn actual_native_ordinary_peer_snapshot_and_two_exclusive_work() {
         let fixture = Fixture::new_native_mode_with_peer(false, false, false, true);
+        let projects = ProjectRuntime::default();
+        let preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        let terminals = TerminalManager::new(fixture.runtime().writers());
         let mut listener = bind_native_peers(&fixture).await;
         let (hold, key) = fixture.exclusive_draft(fixture.host.client).await;
         // A real root's native child already connected while the selected
@@ -3632,6 +3661,15 @@ done"#;
         assert_eq!(first_cut.len(), 1);
         assert!(first_cut[0].same_publication(&first));
         assert!(matches_native_peer(&fixture, &first_peer, &first_cut[0]));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &early)
+                .await
+                .is_none()
+        );
+        assert!(
+            matches!(native_union(&fixture, &projects, &terminals, &first_peer).await,
+            Some(AcceptedNativeCandidate::Ordinary(w)) if std::ptr::eq(w, &first_cut[0]))
+        );
         assert!(early.ordinary_publications().unwrap().is_empty());
         assert!(!matches_native_peer(&fixture, &early, &first));
 
@@ -3666,6 +3704,27 @@ done"#;
         assert!(!matches_native_peer(&fixture, &first_peer, &second));
         assert!(!matches_native_peer(&fixture, &second_early, &second));
         assert_eq!(first_peer.ordinary_publications().unwrap().len(), 1);
+        assert!(
+            native_union(&fixture, &projects, &terminals, &second_early)
+                .await
+                .is_none()
+        );
+        let selected = native_union(&fixture, &projects, &terminals, &second_peer).await;
+        assert!(
+            matches!(selected, Some(AcceptedNativeCandidate::Ordinary(w)) if w.same_publication(&second))
+        );
+        // Pure arbitration over two actual, independently verified positive
+        // observations; no claim that the two distinct peers overlap.
+        let first_selected = native_union(&fixture, &projects, &terminals, &first_peer)
+            .await
+            .unwrap();
+        let second_selected = selected.unwrap();
+        assert!(test_unique_verified_candidate(&[]).is_none());
+        assert!(test_unique_verified_candidate(&[first_selected, second_selected]).is_none());
+        assert!(test_unique_verified_candidate(&[second_selected, first_selected]).is_none());
+        assert!(
+            matches!(test_unique_verified_candidate(&[second_selected]), Some(AcceptedNativeCandidate::Ordinary(w)) if w.same_publication(&second))
+        );
 
         // Actual same-account external caller isn't either producer,
         // even with both accepted publications visible at accept.
@@ -3677,6 +3736,29 @@ done"#;
         assert_eq!(foreign.ordinary_publications().unwrap().len(), 2);
         assert!(!matches_native_peer(&fixture, &foreign, &first));
         assert!(!matches_native_peer(&fixture, &foreign, &second));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &foreign)
+                .await
+                .is_none()
+        );
+
+        // Actual Work stays live, but without the placement's retained
+        // claim the union cannot substitute its Work hold or acquire one.
+        drop(preparation);
+        assert!(matches_native_peer(&fixture, &first_peer, &first));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &first_peer)
+                .await
+                .is_none()
+        );
+        let _preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        assert!(
+            native_union(&fixture, &projects, &terminals, &first_peer)
+                .await
+                .is_some()
+        );
 
         let other_lifecycle = Lifecycle::new(
             fixture.host.identity.identity().instance_id,
@@ -3723,6 +3805,16 @@ done"#;
         );
         assert!(!matches_native_peer(&fixture, &first_peer, &first));
         assert!(!matches_native_peer(&fixture, &second_peer, &second));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &first_peer)
+                .await
+                .is_none()
+        );
+        assert!(
+            native_union(&fixture, &projects, &terminals, &second_peer)
+                .await
+                .is_none()
+        );
         for (_, hold) in fixture.observer.ended.lock().unwrap().iter_mut() {
             hold.take();
         }
@@ -3735,10 +3827,145 @@ done"#;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[ignore = "requires native Unix compiler, private socket, PTY and own-account process observation"]
+    #[tokio::test]
+    async fn actual_native_union_concurrent_ordinary_and_direct_pty() {
+        use crate::terminal::{NativeFixture, in_clean_fixture_shell_for};
+        let module = module_path!().split_once("::").unwrap().1;
+        if !in_clean_fixture_shell_for(
+            "actual_native_union_concurrent_ordinary_and_direct_pty",
+            &format!("{module}::actual_native_union_concurrent_ordinary_and_direct_pty"),
+            false,
+        ) {
+            return;
+        }
+        let fixture = Fixture::new_native_mode_with_peer(false, false, false, true);
+        let projects = ProjectRuntime::default();
+        let _preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        let terminal = NativeFixture::for_accepting_owner(
+            fixture.host.identity.clone(),
+            fixture.owner.clone(),
+            fixture.lifecycle.clone(),
+            &fixture.root,
+            &fixture.cwd,
+            fixture.runtime().writers(),
+        );
+        let terminals = terminal.manager();
+        let mut listener = bind_native_peers(&fixture).await;
+        let session = terminal.start_prepared_direct(&projects, "mixed-union");
+        let terminal_first = accept_native_peer(&mut listener).await;
+        assert!(terminal_first.ordinary_publications().unwrap().is_empty());
+        assert!(terminal_first.routine_publications().unwrap().is_empty());
+        let terminal_cut = terminal_first.terminal_publications().unwrap();
+        assert_eq!(terminal_cut.len(), 1);
+        assert!(
+            matches!(native_union(&fixture, &projects, terminals, &terminal_first).await,
+            Some(AcceptedNativeCandidate::Terminal(w)) if std::ptr::eq(w, &terminal_cut[0]))
+        );
+
+        // The actual second family reaches acceptance on the same
+        // host/owner/Lifecycle, with the first Work still live.
+        let (hold, _) = fixture.exclusive_draft(fixture.host.client).await;
+        let ordinary_early = accept_native_peer(&mut listener).await;
+        assert!(ordinary_early.ordinary_publications().unwrap().is_empty());
+        assert_eq!(ordinary_early.terminal_publications().unwrap().len(), 1);
+        let ordinary = started_exclusive(
+            fixture
+                .start_exclusive(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    None,
+                )
+                .await,
+        );
+        let ordinary_late = accept_native_peer(&mut listener).await;
+        assert_eq!(ordinary_late.ordinary_publications().unwrap().len(), 1);
+        assert_eq!(ordinary_late.terminal_publications().unwrap().len(), 1);
+        assert!(ordinary_late.routine_publications().unwrap().is_empty());
+        assert!(
+            native_union(&fixture, &projects, terminals, &ordinary_early)
+                .await
+                .is_none()
+        );
+        let ordinary_selected = native_union(&fixture, &projects, terminals, &ordinary_late)
+            .await
+            .unwrap();
+        assert!(
+            matches!(ordinary_selected, AcceptedNativeCandidate::Ordinary(w) if w.same_publication(&ordinary))
+        );
+
+        // Same actual direct native peer, a new accept seeing both
+        // families, while its original frozen request stays unchanged.
+        terminal.permit_late_peer("mixed-union");
+        let terminal_late = accept_native_peer(&mut listener).await;
+        let instance = fixture.host.identity.identity().instance_id;
+        assert!(terminal_first.native_peer(instance).is_some());
+        assert!(terminal_first.native_peer(instance) == terminal_late.native_peer(instance));
+        assert_eq!(terminal_late.ordinary_publications().unwrap().len(), 1);
+        assert_eq!(terminal_late.terminal_publications().unwrap().len(), 1);
+        assert!(terminal_first.ordinary_publications().unwrap().is_empty());
+        let terminal_selected = native_union(&fixture, &projects, terminals, &terminal_late)
+            .await
+            .unwrap();
+        assert!(
+            matches!(terminal_selected, AcceptedNativeCandidate::Terminal(w) if w.same_publication(&terminal_cut[0]))
+        );
+        assert_eq!(fixture.lifecycle.status().work.len(), 2);
+        // Pure mixed-family ambiguous-result arbitration using the two
+        // actual positive observations, not a simulated native overlap.
+        assert!(test_unique_verified_candidate(&[ordinary_selected, terminal_selected]).is_none());
+        assert!(test_unique_verified_candidate(&[terminal_selected, ordinary_selected]).is_none());
+
+        let _foreign_socket =
+            tokio::net::UnixStream::connect(fixture.host.identity.config_dir().join(".rt/as"))
+                .await
+                .unwrap();
+        let foreign = accept_native_peer(&mut listener).await;
+        assert_eq!(foreign.ordinary_publications().unwrap().len(), 1);
+        assert_eq!(foreign.terminal_publications().unwrap().len(), 1);
+        assert!(
+            native_union(&fixture, &projects, terminals, &foreign)
+                .await
+                .is_none()
+        );
+
+        terminal.finish_prepared_direct("mixed-union", &session);
+        assert!(
+            native_union(&fixture, &projects, terminals, &terminal_first)
+                .await
+                .is_none()
+        );
+        assert!(
+            native_union(&fixture, &projects, terminals, &terminal_late)
+                .await
+                .is_none()
+        );
+        assert!(
+            matches!(native_union(&fixture, &projects, terminals, &ordinary_late).await,
+            Some(AcceptedNativeCandidate::Ordinary(w)) if w.same_publication(&ordinary))
+        );
+        fixture.finish_exclusive(&ordinary, 1).await;
+        assert!(
+            native_union(&fixture, &projects, terminals, &ordinary_late)
+                .await
+                .is_none()
+        );
+        fixture.runtime().shutdown().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
     #[tokio::test]
     async fn actual_native_ordinary_peer_loses_physical_and_peer_generation() {
         let fixture = Fixture::new_native_mode_with_peer(false, false, false, true);
+        let projects = ProjectRuntime::default();
+        let _preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        let terminals = TerminalManager::new(fixture.runtime().writers());
         let mut listener = bind_native_peers(&fixture).await;
         let (hold, _) = fixture.exclusive_draft(fixture.host.client).await;
         let _early = accept_native_peer(&mut listener).await;
@@ -3754,6 +3981,11 @@ done"#;
         );
         let peer = accept_native_peer(&mut listener).await;
         assert!(matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_some()
+        );
 
         // A registered Space that now names another physical directory
         // cannot be used as the old accepted work source.
@@ -3762,8 +3994,18 @@ done"#;
             r#"{"name":"Root","spaces":[{"id":"child","path":"Other"}]}"#,
         );
         assert!(!matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_none()
+        );
         write_config(&fixture.root, PROJECT);
         assert!(matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_some()
+        );
         std::fs::write(fixture._temp.path().join("peer-end"), b"end child").unwrap();
         fixture
             .until(|| {
@@ -3772,6 +4014,11 @@ done"#;
             })
             .await;
         assert!(!matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_none()
+        );
         // Only the actual peer left. Ordinary producer and original hold
         // are still live, with the same accepted publication.
         assert!(fixture.validate_exclusive(&turn).is_ok());
@@ -3785,6 +4032,11 @@ done"#;
     #[tokio::test]
     async fn actual_native_ordinary_peer_unknown_root_keeps_only_ordinary_turn() {
         let fixture = Fixture::new_native_mode_with_peer(true, false, false, true);
+        let projects = ProjectRuntime::default();
+        let _preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        let terminals = TerminalManager::new(fixture.runtime().writers());
         let mut listener = bind_native_peers(&fixture).await;
         let (hold, _) = fixture.exclusive_draft(fixture.host.client).await;
         let _early = accept_native_peer(&mut listener).await;
@@ -3808,6 +4060,11 @@ done"#;
                 .is_some()
         );
         assert!(!matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_none()
+        );
         assert!(fixture.validate(turn.canonical()).is_ok());
         assert!(fixture.lifecycle.matches_exclusive_publication(&turn));
         fixture.finish_exclusive(&turn, 1).await;
@@ -3819,6 +4076,11 @@ done"#;
     #[tokio::test]
     async fn actual_native_ordinary_peer_does_not_survive_root_replacement() {
         let fixture = Fixture::new_native_mode_with_peer(false, false, false, true);
+        let projects = ProjectRuntime::default();
+        let _preparation = projects
+            .preparation_claim(&fixture.root, fixture.claim.clone())
+            .unwrap();
+        let terminals = TerminalManager::new(fixture.runtime().writers());
         let mut listener = bind_native_peers(&fixture).await;
         let (hold, _) = fixture.exclusive_draft(fixture.host.client).await;
         let _early = accept_native_peer(&mut listener).await;
@@ -3834,6 +4096,11 @@ done"#;
         );
         let peer = accept_native_peer(&mut listener).await;
         assert!(matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_some()
+        );
         std::fs::write(
             format!("{}.change-during-prompt", fixture.gate.display()),
             b"exec",
@@ -3853,6 +4120,11 @@ done"#;
                 .is_some()
         );
         assert!(!matches_native_peer(&fixture, &peer, &turn));
+        assert!(
+            native_union(&fixture, &projects, &terminals, &peer)
+                .await
+                .is_none()
+        );
         assert!(fixture.validate(turn.canonical()).is_ok());
         assert!(fixture.lifecycle.matches_exclusive_publication(&turn));
         assert_eq!(fixture.lifecycle.status().work.len(), 1);

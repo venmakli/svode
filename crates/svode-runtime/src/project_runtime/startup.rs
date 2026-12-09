@@ -994,6 +994,32 @@ impl ProjectRuntime {
         crate::local::AgentListener::bind_prepared(gate.host.clone(), &gate.owner, lifecycle).await
     }
 
+    /// Check the frozen native candidate union against this exact startup
+    /// composition. Only the actual placement supplies its existing
+    /// agent/terminal owners; no request chooses the claim or candidates.
+    pub async fn unique_current_native_candidate<'a>(
+        &self,
+        accepted: &'a crate::local::AcceptedAgent,
+        lifecycle: &Lifecycle,
+        agents: &svode_agents::AgentRuntime,
+        terminals: &crate::terminal::TerminalManager,
+    ) -> Option<crate::local::AcceptedNativeCandidate<'a>> {
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))?;
+        accepted
+            .unique_current_native_candidate(
+                &gate.host,
+                lifecycle,
+                &gate.owner,
+                self,
+                agents,
+                terminals,
+            )
+            .await
+    }
+
     /// Retain only the actual elected owner's physical lease for an exact
     /// current registered ProjectAddress. This route never opens the project,
     /// index, operational stores or watchers, and never admits Work. An
@@ -1249,15 +1275,29 @@ mod tests {
             .await
             .unwrap();
         let accepted = listener.accept().await.unwrap();
+        let agents = svode_agents::AgentRuntime::default();
+        let terminals = crate::terminal::TerminalManager::new(agents.writers());
         assert!(accepted.ordinary_publications().unwrap().is_empty());
         assert!(accepted.routine_publications().unwrap().is_empty());
         assert!(accepted.terminal_publications().unwrap().is_empty());
+        assert!(
+            runtime
+                .unique_current_native_candidate(&accepted, &lifecycle, &agents, &terminals)
+                .await
+                .is_none()
+        );
+        assert!(
+            runtime
+                .unique_current_native_candidate(&accepted, &other, &agents, &terminals)
+                .await
+                .is_none()
+        );
         assert!(lifecycle.status().work.is_empty());
         drop(runtime);
         drop(lifecycle);
         // The dormant listener and accepted stream retain their original
         // socket lease but neither keeps the elected owner/Lifecycle there.
-        let _replacement = LocalOwner::elect_for_test(&host).unwrap();
+        let replacement = LocalOwner::elect_for_test(&host).unwrap();
         let _later_client = tokio::net::UnixStream::connect(host.config_dir().join(".rt/as"))
             .await
             .unwrap();
@@ -1268,6 +1308,31 @@ mod tests {
         assert!(accepted.ordinary_publications().unwrap().is_empty());
         assert!(accepted.routine_publications().unwrap().is_empty());
         assert!(accepted.terminal_publications().unwrap().is_empty());
+        let (replacement_runtime, replacement_lifecycle) =
+            ProjectRuntime::prepared_startup_recovery(host.clone(), replacement, guarantees)
+                .unwrap();
+        assert!(
+            replacement_runtime
+                .unique_current_native_candidate(
+                    &later,
+                    &replacement_lifecycle,
+                    &agents,
+                    &terminals
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            replacement_runtime
+                .unique_current_native_candidate(
+                    &accepted,
+                    &replacement_lifecycle,
+                    &agents,
+                    &terminals
+                )
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -223,6 +223,46 @@ pub struct AcceptedAgent {
     evidence: Option<AcceptedPeerEvidence>,
 }
 
+/// Weak, family-specific observation of an exact original publication on
+/// the accepted native peer. This is neither origin classification nor a
+/// caller credential. It cannot hold Work or refresh the accepting cut.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub enum AcceptedNativeCandidate<'a> {
+    Ordinary(&'a AcceptedExclusiveTurn),
+    Routine(&'a RoutinePromptProducer),
+    Terminal(&'a AcceptedTerminalPublication),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AcceptedNativeCandidate<'_> {
+    fn same_publication(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Ordinary(a), Self::Ordinary(b)) => a.same_publication(b),
+            (Self::Routine(a), Self::Routine(b)) => a.same_publication(b),
+            (Self::Terminal(a), Self::Terminal(b)) => a.same_publication(b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unique_verified_candidate<'a>(
+    verified: &[AcceptedNativeCandidate<'a>],
+) -> Option<AcceptedNativeCandidate<'a>> {
+    match verified {
+        [candidate] => Some(*candidate),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn test_unique_verified_candidate<'a>(
+    verified: &[AcceptedNativeCandidate<'a>],
+) -> Option<AcceptedNativeCandidate<'a>> {
+    unique_verified_candidate(verified)
+}
+
 impl AcceptedAgent {
     /// Prepared local native evidence from this actual accept, not tool
     /// admission or caller identity. Ordinary projection is unchanged.
@@ -426,6 +466,100 @@ impl AcceptedAgent {
         host: PreparedTerminalHost<'_>,
     ) -> bool {
         manager.matches_accepted_terminal_publication(publication, host, self)
+    }
+
+    /// The whole frozen candidate union for the accepting placement's
+    /// original native peer. No family has priority. Failure or absence
+    /// of positive proof must not be interpreted as unmanaged origin.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn unique_current_native_candidate(
+        &self,
+        host: &RuntimeHost,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        projects: &ProjectRuntime,
+        runtime: &svode_agents::AgentRuntime,
+        terminals: &TerminalManager,
+    ) -> Option<AcceptedNativeCandidate<'_>> {
+        let evidence = self.evidence.as_ref()?;
+        if !std::ptr::eq(self.host.as_ref(), host)
+            || !evidence.accepting.lifecycle.same_owner(lifecycle)
+            || !evidence.accepting.owner.same_owner(owner)
+        {
+            return None;
+        }
+        let instance = host.identity().instance_id;
+        let peer = self.native_peer(instance)?;
+        let matches = async |candidate| match candidate {
+            AcceptedNativeCandidate::Ordinary(publication) => {
+                // The canonical original Work, not the request or a
+                // nearby path, identifies the current registered claim.
+                let project = publication.canonical().work().project();
+                let root = || {
+                    host.resolve_project(project)
+                        .ok()
+                        .and_then(|entry| Path::new(&entry.path).canonicalize().ok())
+                };
+                let Some(path) = root() else { return false };
+                let Some(claim) = projects.hold_project(&path) else {
+                    return false;
+                };
+                claim.belongs_to(projects, &path)
+                    && self.matches_current_ordinary_peer(
+                        publication,
+                        lifecycle,
+                        owner,
+                        claim.lease(),
+                        runtime,
+                    )
+                    && root().as_ref() == Some(&path)
+                    && claim.belongs_to(projects, &path)
+            }
+            AcceptedNativeCandidate::Routine(publication) => {
+                self.matches_current_owned_routine_peer(publication, lifecycle, owner, projects)
+                    .await
+            }
+            AcceptedNativeCandidate::Terminal(publication) => {
+                let context = PreparedTerminalHost::new(host, owner, projects, lifecycle);
+                self.matches_current_terminal_peer(publication, terminals, context)
+            }
+        };
+        let verify = async || {
+            let mut verified = Vec::new();
+            let publications = &evidence.publications;
+            for candidate in publications
+                .ordinary
+                .iter()
+                .map(AcceptedNativeCandidate::Ordinary)
+                .chain(
+                    publications
+                        .routine
+                        .iter()
+                        .map(AcceptedNativeCandidate::Routine),
+                )
+                .chain(
+                    publications
+                        .terminal
+                        .iter()
+                        .map(AcceptedNativeCandidate::Terminal),
+                )
+            {
+                if matches(candidate).await {
+                    verified.push(candidate);
+                }
+            }
+            unique_verified_candidate(&verified)
+        };
+        let first = verify().await?;
+        if self.native_peer(instance) != Some(peer) {
+            return None;
+        }
+        let second = verify().await?;
+        (first.same_publication(second)
+            && self.native_peer(instance) == Some(peer)
+            && matches(second).await
+            && self.native_peer(instance) == Some(peer))
+        .then_some(first)
     }
 
     /// Admit the unmanaged owner on the existing byte-channel dispatcher.

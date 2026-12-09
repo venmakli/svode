@@ -12,6 +12,11 @@ const SHELL_RELEASE: &str = "SVODE_NATIVE_PTY_PEER_SHELL_RELEASE";
 /// the working user's HOME. The optional gate keeps the original shell in
 /// foreground until a real competing attach/input crosses the boundary.
 fn in_clean_fixture_shell(case: &str, gated: bool) -> bool {
+    let harness_module = module_path!().split_once("::").unwrap().1;
+    in_clean_fixture_shell_for(case, &format!("{harness_module}::{case}"), gated)
+}
+
+pub(crate) fn in_clean_fixture_shell_for(case: &str, test_path: &str, gated: bool) -> bool {
     if std::env::var(FIXTURE_CASE).as_deref() == Ok(case) {
         return true;
     }
@@ -29,15 +34,9 @@ fi
 "#,
     )
     .unwrap();
-    let harness_module = module_path!().split_once("::").unwrap().1;
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
-        .args([
-            "--exact",
-            &format!("{harness_module}::{case}"),
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test_path, "--ignored", "--nocapture"])
         .env(FIXTURE_CASE, case)
         .env("HOME", home.path())
         .env("SHELL", "/bin/bash")
@@ -53,7 +52,7 @@ fi
     false
 }
 
-struct NativeFixture {
+pub(crate) struct NativeFixture {
     fixture: Fixture,
     executable: PathBuf,
     endpoint: PathBuf,
@@ -72,6 +71,81 @@ impl NativeFixture {
             .tempdir_in("/tmp")
             .unwrap();
         let fixture = Fixture::with_temp(temp);
+        Self::from_fixture(fixture, placement)
+    }
+
+    /// Reuse the exact accepting owner, physical source and writer
+    /// registry of the existing ordinary native fixture. Only the direct
+    /// fixture executable and its markers need a separate scratch dir.
+    pub(crate) fn for_accepting_owner(
+        host: Arc<RuntimeHost>,
+        owner: LocalOwner,
+        lifecycle: Lifecycle,
+        root: &Path,
+        cwd: &Path,
+        writers: WriterRegistry,
+    ) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = TerminalProject::resolve(
+            host.config_dir(),
+            host.identity().machine.id,
+            host.identity().instance_id,
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        Self::from_fixture(
+            Fixture {
+                _temp: temp,
+                manager: TerminalManager::new(writers),
+                host,
+                owner,
+                lifecycle,
+                project,
+                cwd: cwd.to_path_buf(),
+            },
+            Placement::Standalone,
+        )
+    }
+
+    pub(crate) fn manager(&self) -> &TerminalManager {
+        &self.fixture.manager
+    }
+
+    pub(crate) fn start_prepared_direct(
+        &self,
+        projects: &crate::project_runtime::ProjectRuntime,
+        name: &str,
+    ) -> TerminalSession {
+        let mut spawn = self.spawn_direct(name);
+        spawn.command.args.extend([
+            "repeat-peer".to_owned(),
+            self.fixture
+                .marker(&format!("{name}-late-request"))
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ]);
+        let session = host_binding::hosted_pty(self, projects, &spawn);
+        host_binding::prepared_start(
+            self,
+            host_binding::prepared_host(self, projects),
+            session.clone(),
+            spawn,
+        );
+        session
+    }
+
+    pub(crate) fn permit_late_peer(&self, name: &str) {
+        fs::write(self.fixture.marker(&format!("{name}-late-request")), "").unwrap();
+    }
+
+    pub(crate) fn finish_prepared_direct(&self, name: &str, session: &TerminalSession) {
+        fs::write(self.stop_file(name), "").unwrap();
+        wait_for(&self.fixture.marker(name), "ran\n");
+        self.manager().kill(&session.pty_id).unwrap();
+    }
+
+    fn from_fixture(fixture: Fixture, placement: Placement) -> Self {
         let root = fixture._temp.path().canonicalize().unwrap();
         let program = root.join("direct");
         let source = root.join("direct.c");

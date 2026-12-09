@@ -555,6 +555,27 @@ impl ProjectPlacement {
         &self.0.terminals
     }
 
+    /// Dormant native observation against this accepting installation's
+    /// original owners. The observation is not a caller or tool grant.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared evidence; not an Agent route")
+    )]
+    pub(super) async fn unique_current_native_candidate<'a>(
+        &self,
+        accepted: &'a svode_runtime::local::AcceptedAgent,
+    ) -> Option<svode_runtime::local::AcceptedNativeCandidate<'a>> {
+        self.projects()
+            .unique_current_native_candidate(
+                accepted,
+                &self.0.lifecycle,
+                self.agents().runtime(),
+                self.terminals(),
+            )
+            .await
+    }
+
     pub(super) fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
         &self.0.sources
     }

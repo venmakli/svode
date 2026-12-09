@@ -4235,6 +4235,32 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
             .await
             .unwrap()
     );
+    assert!(
+        f.placement
+            .unique_current_native_candidate(&early)
+            .await
+            .is_none()
+    );
+    let late_cut = late.routine_publications().unwrap();
+    assert_eq!(late_cut.len(), 1);
+    let Some(local::AcceptedNativeCandidate::Routine(selected)) =
+        f.placement.unique_current_native_candidate(&late).await
+    else {
+        panic!("actual protected Routine task must be the unique native candidate");
+    };
+    assert!(std::ptr::eq(selected, &late_cut[0]));
+    assert_eq!(selected.work_id(), publication.work_id());
+    let _foreign_stream = tokio::net::UnixStream::connect(f.config.join(".rt/as"))
+        .await
+        .unwrap();
+    let foreign = accept_current_fixture_peer(&mut listener).await;
+    assert_eq!(foreign.routine_publications().unwrap().len(), 1);
+    assert!(
+        f.placement
+            .unique_current_native_candidate(&foreign)
+            .await
+            .is_none()
+    );
     assert!(turns::work_for_turn(&key).is_some());
     assert!(matches!(
         f.placement.retry_current_routine_task_receipt(&publication).await,
@@ -4254,6 +4280,12 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
     assert!(!matches().await);
+    assert!(
+        f.placement
+            .unique_current_native_candidate(&late)
+            .await
+            .is_none()
+    );
     assert!(unrelated.is_open());
     assert_eq!(
         fs::read_to_string(trace)
