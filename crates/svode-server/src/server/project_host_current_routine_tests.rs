@@ -8137,7 +8137,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         listener,
         host,
         data,
-        foreground_spec(vec![project]),
+        foreground_spec(vec![project.clone()]),
         false,
         true,
         &mut restart,
@@ -8146,6 +8146,36 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
     let smoke = async {
         let io = local::connect(&config).await.unwrap();
         let client = ChannelClient::connect(io, hello()).await.unwrap();
+        // Both projections are served by this exact protected owner.
+        let agent = svode_runtime::local::connect_agent_with_context(
+            &config,
+            svode_runtime::local::Placement::Standalone,
+            "common-protected-agent-fixture",
+            svode_runtime::channel::AgentHelloContext {
+                project_path: Some(project.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.hello().instance_id, instance);
+        assert_eq!(agent.hello().projection, svode_runtime::Projection::Agent);
+        let tools = agent.agent_catalogue().await.unwrap();
+        let list_spaces = tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "list_spaces")
+            .unwrap();
+        let result = agent
+            .call(
+                list_spaces.address.clone(),
+                "list_spaces",
+                serde_json::Map::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!result["isError"].as_bool().unwrap_or(false), "{result:?}");
+        assert!(result["structuredContent"].is_object());
+        agent.close().await.unwrap();
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
         let mut params = object(json!({

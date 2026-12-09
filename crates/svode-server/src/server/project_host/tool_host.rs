@@ -955,11 +955,7 @@ enum AgentCallAuthority {
 impl ProjectPlacement {
     /// New contextual Agent route, prepared without changing the default
     /// serving path. An invalid nonempty token is never treated as external.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared native Agent route; cutover pending")
-    )]
-    pub(super) async fn serve_contextual_prepared_agent(
+    pub(in crate::server) async fn serve_contextual_prepared_agent(
         &self,
         accepted: svode_runtime::local::AcceptedAgent,
         access: ProjectAccess,

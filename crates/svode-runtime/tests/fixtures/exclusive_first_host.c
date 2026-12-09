@@ -181,7 +181,10 @@ static void connect_fixture_peer(void) {
                 open(output, O_WRONLY | O_CREAT | O_TRUNC, 0600) != STDOUT_FILENO ||
                 open(error, O_WRONLY | O_CREAT | O_TRUNC, 0600) != STDERR_FILENO)
                 _exit(126);
-            execl(mcp, mcp, "--app", "server", (char *)0);
+            // The actual managed launch supplies the token in its
+            // environment; the installed launcher must select the server
+            // automatically even when its config has no explicit flag.
+            execl(mcp, mcp, (char *)0);
             _exit(127);
         }
         int late = open_fixture_peer(path);

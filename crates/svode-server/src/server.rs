@@ -718,6 +718,22 @@ async fn serve(
         placement.shutdown().await;
         return service::refuse_disabled_handoff(restart.is_some());
     }
+    // The protected composition owns both native projections. Never
+    // publish the Agent endpoint alongside the former default runtime.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut agent_listener = if protected_prepared {
+        Some(
+            placement
+                .projects()
+                .bind_prepared_agent_listener(&lifecycle)
+                .await?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let mut agent_listener: Option<svode_runtime::local::AgentListener> = None;
+    let serve_agent = agent_listener.is_some();
     placement.follow_agents();
     // A single short observation of the installation catalogue, not a
     // project watcher. External CLI writes and committed registry changes
@@ -893,6 +909,30 @@ async fn serve(
                     }
                 });
             }
+            accepted = async {
+                agent_listener.as_mut().expect("enabled Agent listener").accept().await
+            }, if serve_agent && clients.len() < MAX_CLIENTS => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let accepted = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(LocalError::WrongPeer) => continue,
+                        Err(error) => break Err(error.into()),
+                    };
+                    let placement = placement.clone();
+                    let access = access.clone();
+                    clients.spawn(async move {
+                        if let Err(error) = placement.serve_contextual_prepared_agent(accepted, access).await {
+                            tracing::debug!("local Agent connection ended: {error}");
+                        }
+                    });
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    let _ = accepted;
+                    unreachable!("protected Agent serving is not prepared on this platform");
+                }
+            },
             _ = &mut idle, if (managed || permanent) && clients.is_empty() => {
                 if permanent {
                     #[cfg(unix)]
@@ -917,6 +957,7 @@ async fn serve(
             },
         }
     };
+    drop(agent_listener);
     clients.shutdown().await;
     lifecycle.drain_observations().await;
     let _ = stop_scheduler.send(());
