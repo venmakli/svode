@@ -101,7 +101,7 @@ impl IndexRuntimeState {
 
     pub async fn update_links_on_rename_project<E: GitDateExecutor>(
         &self,
-        updates: &IndexUpdateState,
+        updates: &IndexUpdateState<'_>,
         git_dates: Option<&E>,
         project: &Path,
         target_space_id: Option<&str>,
@@ -155,6 +155,7 @@ impl IndexRuntimeState {
             .map(|(path, _, _, _)| path.clone())
             .collect::<Vec<_>>();
         ensure_mutation_paths_were_authorized(&mutation_paths)?;
+        updates.recheck_current_short_sources().await?;
         let modified = write_planned_sources(planned)?;
 
         let modified = dedupe_modified_sources(modified);
@@ -171,7 +172,7 @@ impl IndexRuntimeState {
 
     pub async fn update_links_on_folder_rename_project<E: GitDateExecutor>(
         &self,
-        updates: &IndexUpdateState,
+        updates: &IndexUpdateState<'_>,
         git_dates: Option<&E>,
         project: &Path,
         target_space_id: Option<&str>,
@@ -261,6 +262,7 @@ impl IndexRuntimeState {
                 ));
             }
         }
+        updates.recheck_current_short_sources().await?;
         let modified = write_planned_sources(planned)?;
         self.publish_modified_sources(
             updates,
@@ -281,6 +283,7 @@ impl IndexRuntimeState {
         source_space_id: Option<&str>,
         old_path: &str,
         new_path: &str,
+        updates: Option<&IndexUpdateState<'_>>,
     ) -> Result<Option<ModifiedLinkSource>, IndexError> {
         let source_dir = self.space_path_of(project, source_space_id).await?;
         let old_abs = source_dir.join(old_path);
@@ -295,6 +298,9 @@ impl IndexRuntimeState {
             return Ok(None);
         }
 
+        if let Some(updates) = updates {
+            updates.recheck_current_short_sources().await?;
+        }
         std::fs::write(&new_abs, updated)?;
         self.update_file_backlinks(project, source_space_id, new_path)
             .await?;
@@ -306,7 +312,7 @@ impl IndexRuntimeState {
 
     async fn publish_modified_sources<E: GitDateExecutor>(
         &self,
-        updates: &IndexUpdateState,
+        updates: &IndexUpdateState<'_>,
         git_dates: Option<&E>,
         project: &Path,
         modified: &[ModifiedLinkSource],
@@ -391,7 +397,7 @@ mod tests {
             .unwrap();
 
         let modified = state
-            .rebase_source_links_project(project, None, "A.md", "Folder/A.md")
+            .rebase_source_links_project(project, None, "A.md", "Folder/A.md", None)
             .await
             .unwrap()
             .unwrap();

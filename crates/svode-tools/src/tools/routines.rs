@@ -268,11 +268,38 @@ async fn read_owner(
 ) -> Result<(RoutineCatalogSnapshot, AuthorityProjection), ToolError> {
     let routines = host.routine_runtime()?;
     let index = host.read_runtime().index;
-    let snapshot =
-        service::read_catalog(routines.stores, index, &routines.live_evidence, owner).await?;
-    let authority = authority_projection(
-        service::read_automatic_authority(routines.stores, index, owner).await,
-    );
+    let mutation = host.mutation_runtime();
+    let source = mutation
+        .updates
+        .current_short_source(&owner.index_key, &owner.space_path)?;
+    if source.is_some() {
+        host.prepare_index(
+            &owner.project_path,
+            &svode_core::index::knowledge::KnowledgeScope::Space {
+                space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
+                    &owner.index_key,
+                ),
+            },
+        )
+        .await?;
+    }
+    let snapshot = service::read_catalog_with_source(
+        routines.stores,
+        index,
+        &routines.live_evidence,
+        owner,
+        source,
+    )
+    .await?;
+    let authority_result =
+        service::read_automatic_authority_with_source(routines.stores, index, owner, source).await;
+    // Unlike an ordinary diagnostic read, a guarded short observation
+    // cannot return a catalog across a lost source/store generation.
+    let authority = if source.is_some() {
+        authority_projection(Ok(authority_result?))
+    } else {
+        authority_projection(authority_result)
+    };
     Ok((snapshot, authority))
 }
 
@@ -284,11 +311,27 @@ pub(crate) async fn create_routine(
     let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
+    let mutation = host.mutation_runtime();
+    let source = mutation
+        .updates
+        .current_short_source(&owner.index_key, &owner.space_path)?;
+    if source.is_some() {
+        host.prepare_index(
+            &owner.project_path,
+            &svode_core::index::knowledge::KnowledgeScope::Space {
+                space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
+                    &owner.index_key,
+                ),
+            },
+        )
+        .await?;
+    }
     let context = RoutineMutationContext {
         repositories: read.git.repository(),
         routine_stores: routines.stores,
         index_state: read.index,
         live_evidence: &routines.live_evidence,
+        short_source: source,
     };
     let result = Box::pin(service::create_managed(
         owner.clone(),
@@ -314,11 +357,27 @@ pub(crate) async fn update_routine(
     let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
+    let mutation = host.mutation_runtime();
+    let source = mutation
+        .updates
+        .current_short_source(&owner.index_key, &owner.space_path)?;
+    if source.is_some() {
+        host.prepare_index(
+            &owner.project_path,
+            &svode_core::index::knowledge::KnowledgeScope::Space {
+                space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
+                    &owner.index_key,
+                ),
+            },
+        )
+        .await?;
+    }
     let context = RoutineMutationContext {
         repositories: read.git.repository(),
         routine_stores: routines.stores,
         index_state: read.index,
         live_evidence: &routines.live_evidence,
+        short_source: source,
     };
     let result = Box::pin(service::update_managed(
         owner.clone(),
@@ -346,11 +405,27 @@ pub(crate) async fn delete_routine(
     let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
+    let mutation = host.mutation_runtime();
+    let source = mutation
+        .updates
+        .current_short_source(&owner.index_key, &owner.space_path)?;
+    if source.is_some() {
+        host.prepare_index(
+            &owner.project_path,
+            &svode_core::index::knowledge::KnowledgeScope::Space {
+                space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
+                    &owner.index_key,
+                ),
+            },
+        )
+        .await?;
+    }
     let context = RoutineMutationContext {
         repositories: read.git.repository(),
         routine_stores: routines.stores,
         index_state: read.index,
         live_evidence: &routines.live_evidence,
+        short_source: source,
     };
     let result = Box::pin(service::delete_managed(
         owner.clone(),

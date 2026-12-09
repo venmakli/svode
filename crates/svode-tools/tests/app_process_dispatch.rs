@@ -130,7 +130,7 @@ struct Host {
     apps: Option<FakeApps>,
     routines: Arc<RoutineStoreState>,
     index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     git: GitRuntime,

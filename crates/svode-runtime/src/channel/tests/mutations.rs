@@ -57,7 +57,7 @@ struct Mutations {
     read_started: Notify,
     finish_read: Notify,
     index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     nonces: WriteNonceRegistry,
 }
 

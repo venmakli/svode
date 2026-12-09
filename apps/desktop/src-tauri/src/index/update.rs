@@ -15,7 +15,7 @@ use svode_core::content_tree::policy::TreeIgnorePolicy;
 
 #[derive(Clone)]
 pub struct IndexUpdateState {
-    core: svode_core::index::update::IndexUpdateState,
+    core: svode_core::index::update::IndexUpdateState<'static>,
 }
 
 #[cfg(test)]
@@ -34,11 +34,11 @@ impl IndexUpdateState {
         }
     }
 
-    pub(crate) fn from_runtime(core: svode_core::index::update::IndexUpdateState) -> Self {
+    pub(crate) fn from_runtime(core: svode_core::index::update::IndexUpdateState<'static>) -> Self {
         Self { core }
     }
 
-    pub(crate) fn core(&self) -> &svode_core::index::update::IndexUpdateState {
+    pub(crate) fn core(&self) -> &svode_core::index::update::IndexUpdateState<'static> {
         &self.core
     }
 

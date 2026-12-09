@@ -80,7 +80,7 @@ pub struct ProjectRuntime {
     storage: crate::storage::lfs::StorageRuntime,
     apps: AppProcessState,
     routines: Arc<RoutineStoreState>,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     sessions: ProjectSessions,
     watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
@@ -432,7 +432,7 @@ impl ProjectRuntime {
         &self.routines
     }
 
-    pub fn index_updates(&self) -> &IndexUpdateState {
+    pub fn index_updates(&self) -> &IndexUpdateState<'static> {
         &self.updates
     }
 

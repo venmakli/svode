@@ -387,7 +387,7 @@ impl PageHost for LocalRuntime<'_> {
         &self.app.state::<IndexState>().inner().core
     }
 
-    fn page_updates(&self) -> &svode_core::index::update::IndexUpdateState {
+    fn page_updates(&self) -> &svode_core::index::update::IndexUpdateState<'static> {
         self.app
             .state::<crate::index::update::IndexUpdateState>()
             .inner()

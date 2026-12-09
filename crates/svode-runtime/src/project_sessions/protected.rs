@@ -147,7 +147,7 @@ pub struct LocalMcpSourceObservation {
     pub freshness: IndexFreshness,
 }
 
-struct AdmittedShortSource<'a> {
+pub struct AdmittedShortSource<'a> {
     runtime: &'a ProjectRuntime,
     lifecycle: &'a Lifecycle,
     request: &'a AdmittedLocalMcpRequest,
@@ -281,6 +281,21 @@ impl ProjectRuntime {
         request: &AdmittedLocalMcpRequest,
         requested: Option<IndexKey>,
     ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
+        let source = self
+            .guard_admitted_local_mcp_key(lifecycle, request, requested)
+            .await?;
+        self.prepare_guarded_local_mcp_source(&source).await
+    }
+
+    /// Retain the original physical source of the admitted call. Preparation
+    /// and subsequent mutation publication must borrow this same observation,
+    /// never adopt a source by resolving a new raw path after a wait.
+    pub async fn guard_admitted_local_mcp_key<'a>(
+        &'a self,
+        lifecycle: &'a Lifecycle,
+        request: &'a AdmittedLocalMcpRequest,
+        requested: Option<IndexKey>,
+    ) -> Result<AdmittedShortSource<'a>, ProtectedSessionError> {
         self.recheck_admitted_local_mcp_request(lifecycle, request)
             .await?;
         let prepared = request.prepared();
@@ -321,16 +336,33 @@ impl ProjectRuntime {
             storage,
         };
         source.recheck_current().await?;
+        Ok(source)
+    }
+
+    pub async fn prepare_guarded_local_mcp_source(
+        &self,
+        source: &AdmittedShortSource<'_>,
+    ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
+        if !std::ptr::eq(self, source.runtime) {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        source.recheck_current().await?;
+        let entry = &source.request.prepared().lease().entry;
         let freshness = match &entry.session {
-            Some(session) => Box::pin(session.prepare_current_short_source(&source)).await?,
+            Some(session) => Box::pin(session.prepare_current_short_source(source)).await?,
             // A served read observes current freshness of its existing
             // index, with no short pool or competing ordinary verification.
-            None => index.freshness(std::slice::from_ref(&source.key)).await?,
+            None => {
+                source
+                    .index
+                    .freshness(std::slice::from_ref(&source.key))
+                    .await?
+            }
         };
         source.recheck_current().await?;
         Ok(LocalMcpSourceObservation {
-            key: source.key,
-            space_dir: source.dir,
+            key: source.key.clone(),
+            space_dir: source.dir.clone(),
             freshness,
         })
     }

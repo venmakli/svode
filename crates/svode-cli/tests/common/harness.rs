@@ -41,7 +41,7 @@ pub struct WriteHost {
     pub authorized: Mutex<Vec<PathBuf>>,
     routines: Arc<RoutineStoreState>,
     pub index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     git: GitRuntime,

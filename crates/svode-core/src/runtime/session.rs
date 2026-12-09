@@ -71,7 +71,7 @@ impl SharedProjectSessionServices {
 pub struct ProjectSession {
     project: OnceCell<PathBuf>,
     index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     routines: Arc<RoutineStoreState>,
     nonces: Arc<WriteNonceRegistry>,
     actors: Arc<ActorCatalogState>,
@@ -180,7 +180,7 @@ impl ProjectSession {
         &self.index
     }
 
-    pub fn index_updates(&self) -> &IndexUpdateState {
+    pub fn index_updates(&self) -> &IndexUpdateState<'static> {
         &self.updates
     }
 

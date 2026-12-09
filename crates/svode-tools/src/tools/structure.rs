@@ -194,6 +194,7 @@ pub(crate) async fn convert_to_collection(
     };
     let authorized = authorize(host, &space, planned).await?;
     let (conversion, changes) = within_authorized(
+        host,
         authorized,
         observe_structural_change(&space, project, async {
             Box::pin(structure::convert_to_collection(
@@ -261,7 +262,7 @@ async fn delete_markdown_content(
     let planned = structure::delete_mutation_paths(space, Some(project), &path)?;
     let authorized = authorize(host, space, planned).await?;
     let handles = PageHandles::of(host);
-    let deleted = within_authorized(authorized, async {
+    let deleted = within_authorized(host, authorized, async {
         Ok(Box::pin(structure::delete(
             space,
             &path,
@@ -300,6 +301,7 @@ pub(crate) async fn rename_content(
             .await?;
     let authorized = authorize(host, &space, planned).await?;
     let (renamed, changes) = within_authorized(
+        host,
         authorized,
         observe_structural_change(&space, project, async {
             Ok(Box::pin(structure::rename(
@@ -347,6 +349,7 @@ pub(crate) async fn move_content(
     // it to the new path once the move ends.
     host.content_relocating(Path::new(&space));
     let outcome = within_authorized(
+        host,
         authorized,
         observe_structural_change(&space, project, async {
             Ok(Box::pin(structure::move_page(
@@ -418,7 +421,7 @@ pub(crate) async fn reorder_content(
         vec![Path::new(&space).join(".svode/order.json")],
     )
     .await?;
-    let result = within_authorized(authorized, async {
+    let result = within_authorized(host, authorized, async {
         Ok(svode_core::content_tree::reorder_content(
             &space,
             &parent_path,
@@ -460,7 +463,7 @@ pub(crate) async fn reorder_spaces(
         vec![Path::new(&target.project_path).join(".svode/config.json")],
     )
     .await?;
-    let outcome = within_authorized(authorized, async {
+    let outcome = within_authorized(host, authorized, async {
         Ok(structure::reorder_child_spaces(
             Path::new(&target.project_path),
             args.ordered_space_ids,
@@ -507,6 +510,7 @@ pub(crate) async fn convert_page_to_leaf(
     .await?;
     let authorized = authorize(host, &space, planned).await?;
     let (converted, mut changes) = within_authorized(
+        host,
         authorized,
         observe_structural_change(&space, project, async {
             Ok(Box::pin(structure::convert_to_leaf(

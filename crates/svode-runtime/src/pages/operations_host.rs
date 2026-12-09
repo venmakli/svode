@@ -44,7 +44,7 @@ pub trait PageHost: Sync {
     type PathChange: PagePathChange;
 
     fn page_index(&self) -> &IndexState;
-    fn page_updates(&self) -> &IndexUpdateState;
+    fn page_updates(&self) -> &IndexUpdateState<'static>;
     fn page_nonces(&self) -> &WriteNonceRegistry;
     fn page_autocommit(&self) -> &AutocommitService;
     fn page_git_cli(&self) -> Option<GitCli>;
@@ -350,7 +350,7 @@ pub async fn write_page_body_shared<F, Fut>(
     project_path: Option<String>,
     source_version: Option<String>,
     index_state: &IndexState,
-    index_updates: &IndexUpdateState,
+    index_updates: &IndexUpdateState<'_>,
     nonces: &WriteNonceRegistry,
     autocommit: Option<&AutocommitService>,
     authorize: F,
@@ -395,7 +395,7 @@ pub async fn restore_page_file_shared<F, Fut>(
     content: String,
     project_path: Option<String>,
     index_state: &IndexState,
-    index_updates: &IndexUpdateState,
+    index_updates: &IndexUpdateState<'_>,
     nonces: &WriteNonceRegistry,
     autocommit: Option<&AutocommitService>,
     authorize: F,

@@ -408,7 +408,7 @@ impl PageHost for ClientPlacement {
         self.placement.projects().index()
     }
 
-    fn page_updates(&self) -> &IndexUpdateState {
+    fn page_updates(&self) -> &IndexUpdateState<'static> {
         self.placement.projects().index_updates()
     }
 

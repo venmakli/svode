@@ -64,7 +64,7 @@ pub(crate) async fn import_asset(
         commits: None,
         lfs: host.lfs_readiness(),
     };
-    let result = within_authorized(authorized, async {
+    let result = within_authorized(host, authorized, async {
         Ok(Box::pin(execute_managed_import(runtime, MutationOrigin::Mcp, plan)).await?)
     })
     .await

@@ -18,14 +18,14 @@ use super::model::{
     RoutineNameConflictEvidence, RoutineOwnerDescriptor, RoutineOwnerInputKind, RoutineOwnerKind,
     RoutineRunOrigin, RoutineTimeBasis, RoutineTrigger,
 };
-use super::store_state::RoutineStoreState;
+use super::store_state::{CurrentShortRoutineStore, RoutineStoreState};
 use super::{RoutineStoreError, authority, operational, parser, schedule};
 use crate::git::GitError;
 use crate::git::path::{RootMode, normalize_repo_relative};
 use crate::git::state::GitRepositoryState;
 use crate::index::resolver::{ProjectSpacesCache, SpaceStatus};
 use crate::index::state::IndexRuntimeState;
-use crate::index::{IndexError, IndexKey};
+use crate::index::{CurrentShortSourceGuard, IndexError, IndexKey, check_short_source};
 use crate::page::filename::{self, FilenameProjection};
 use crate::page::{PageError, PageSourceError};
 use crate::space_config::{self, SpaceConfig, SpaceConfigError, Unreadable};
@@ -165,6 +165,7 @@ pub struct RoutineMutationContext<'a> {
     pub routine_stores: &'a RoutineStoreState,
     pub index_state: &'a IndexRuntimeState,
     pub live_evidence: &'a RoutineLiveEvidence,
+    pub short_source: Option<&'a dyn CurrentShortSourceGuard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,10 +612,43 @@ pub async fn read_catalog(
     live_evidence: &RoutineLiveEvidence,
     owner: &ResolvedRoutineOwner,
 ) -> Result<RoutineCatalogSnapshot, RoutineServiceError> {
+    read_catalog_with_source(routine_stores, index_state, live_evidence, owner, None).await
+}
+
+pub async fn read_catalog_with_source(
+    routine_stores: &RoutineStoreState,
+    index_state: &IndexRuntimeState,
+    live_evidence: &RoutineLiveEvidence,
+    owner: &ResolvedRoutineOwner,
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<RoutineCatalogSnapshot, RoutineServiceError> {
+    let short_store = if let Some(source) = source {
+        check_short_source(Some(source), &owner.index_key, &owner.space_path).await?;
+        Some(Box::pin(routine_stores.hold_current_short_source(source)).await?)
+    } else {
+        None
+    };
     let mut snapshot = discover_owner(owner).await?;
-    match open_owner_store(routine_stores, index_state, &owner.index_key).await {
+    let opened = match &short_store {
+        Some(store) => {
+            store.recheck().await?;
+            Ok(store.pool().clone())
+        }
+        None => open_owner_store(routine_stores, index_state, &owner.index_key).await,
+    };
+    match opened {
         Ok(pool) => {
-            if let Err(error) = operational::replace_catalog_snapshot(&pool, &snapshot).await {
+            if let Err(error) = operational::replace_catalog_snapshot_with_source(
+                &pool,
+                &snapshot,
+                short_store.as_ref(),
+            )
+            .await
+            {
+                if let Some(store) = &short_store {
+                    store.recheck().await?;
+                    return Err(error.into());
+                }
                 tracing::warn!(
                     owner = %owner.descriptor.owner_path,
                     "failed to refresh routine definition cache: {error}"
@@ -653,8 +687,9 @@ pub async fn read_catalog(
                                 Ok(next) => {
                                     let next = next.to_rfc3339_opts(SecondsFormat::Secs, true);
                                     if next != current.next_run_at {
-                                        operational::write_schedule_state(
+                                        write_catalog_schedule_state(
                                             &pool,
+                                            short_store.as_ref(),
                                             &owner.descriptor.owner_path,
                                             routine_id,
                                             &item.execution_fingerprint,
@@ -681,8 +716,9 @@ pub async fn read_catalog(
                             Ok(next) => {
                                 let checkpoint = now.to_rfc3339_opts(SecondsFormat::Secs, true);
                                 let next = next.to_rfc3339_opts(SecondsFormat::Secs, true);
-                                operational::write_schedule_state(
+                                write_catalog_schedule_state(
                                     &pool,
+                                    short_store.as_ref(),
                                     &owner.descriptor.owner_path,
                                     routine_id,
                                     &item.execution_fingerprint,
@@ -757,8 +793,48 @@ pub async fn read_catalog(
             ));
         }
     }
+    if let Some(store) = &short_store {
+        store.recheck().await?;
+    }
     snapshot.catalog_fingerprint = publication_fingerprint(&snapshot);
     Ok(snapshot)
+}
+
+async fn write_catalog_schedule_state(
+    pool: &sqlx::SqlitePool,
+    store: Option<&CurrentShortRoutineStore<'_>>,
+    owner_path: &str,
+    routine_id: &str,
+    fingerprint: &str,
+    checkpoint_at: &str,
+    next_run_at: &str,
+) -> Result<(), RoutineServiceError> {
+    if let Some(store) = store {
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        store.recheck().await?;
+        operational::write_schedule_state_on(
+            &mut transaction,
+            owner_path,
+            routine_id,
+            fingerprint,
+            checkpoint_at,
+            next_run_at,
+        )
+        .await?;
+        store.recheck().await?;
+        transaction.commit().await?;
+    } else {
+        operational::write_schedule_state(
+            pool,
+            owner_path,
+            routine_id,
+            fingerprint,
+            checkpoint_at,
+            next_run_at,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn read_automatic_authority(
@@ -766,6 +842,22 @@ pub async fn read_automatic_authority(
     index_state: &IndexRuntimeState,
     owner: &ResolvedRoutineOwner,
 ) -> Result<bool, RoutineServiceError> {
+    read_automatic_authority_with_source(routine_stores, index_state, owner, None).await
+}
+
+pub async fn read_automatic_authority_with_source(
+    routine_stores: &RoutineStoreState,
+    index_state: &IndexRuntimeState,
+    owner: &ResolvedRoutineOwner,
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<bool, RoutineServiceError> {
+    if let Some(source) = source {
+        check_short_source(Some(source), &owner.index_key, &owner.space_path).await?;
+        let hold = Box::pin(routine_stores.hold_current_short_source(source)).await?;
+        let enabled = authority::read_key(&owner.space_path, &owner.identity())?;
+        hold.recheck().await?;
+        return Ok(enabled);
+    }
     open_owner_store(routine_stores, index_state, &owner.index_key).await?;
     Ok(authority::read_key(&owner.space_path, &owner.identity())?)
 }
@@ -832,7 +924,13 @@ pub async fn create_managed<H: RoutineMutationHost>(
         .map_err(RoutineServiceError::from)?;
     host.authorize_mutation(&repository).await?;
 
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     let current = discover_owner(&owner).await?;
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     if let Some(conflict) = routine_name_conflict(&current, name, None) {
         return Ok(ManagedRoutineMutationResult::NameConflict { conflict });
     }
@@ -845,12 +943,18 @@ pub async fn create_managed<H: RoutineMutationHost>(
 
     let write_owner = owner.clone();
     let write_name = name.to_string();
+    let create = move || create_definition_file(&write_owner, &write_name, &content);
     let (filename, filename_projection, allocated_suffix) =
-        tokio::task::spawn_blocking(move || {
-            create_definition_file(&write_owner, &write_name, &content)
-        })
-        .await
-        .map_err(blocking_task_error)??;
+        if let Some(source) = context.short_source {
+            check_short_source(Some(source), &owner.index_key, &owner.space_path)
+                .await
+                .map_err(RoutineServiceError::from)?;
+            create()?
+        } else {
+            tokio::task::spawn_blocking(create)
+                .await
+                .map_err(blocking_task_error)??
+        };
     let changed_path = definition_path(&owner, &filename);
     retain_definition_work(context, &owner, std::slice::from_ref(&changed_path));
     let (snapshot, mut warnings) = projection_after_write(
@@ -860,6 +964,7 @@ pub async fn create_managed<H: RoutineMutationHost>(
         &owner,
         &changed_path,
         host.defines_only(),
+        context.short_source,
     )
     .await?;
     if filename_projection.is_lossy() {
@@ -929,7 +1034,13 @@ pub async fn update_managed<H: RoutineMutationHost>(
     crate::git::version_context::VersionWork::unscoped(host.authorize_mutation(&repository))
         .await?;
 
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     let current = discover_owner(&owner).await?;
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     let Some(item) = current
         .routines
         .iter()
@@ -970,7 +1081,7 @@ pub async fn update_managed<H: RoutineMutationHost>(
     .await
     .map_err(RoutineServiceError::from)?;
     let write_fingerprint = expected_fingerprint.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let update = move || {
         update_definition_file_cas(
             &directory,
             &old_filename,
@@ -978,9 +1089,17 @@ pub async fn update_managed<H: RoutineMutationHost>(
             &write_fingerprint,
             &content,
         )
-    })
-    .await
-    .map_err(blocking_task_error)??;
+    };
+    let outcome = if let Some(source) = context.short_source {
+        check_short_source(Some(source), &owner.index_key, &owner.space_path)
+            .await
+            .map_err(RoutineServiceError::from)?;
+        update()?
+    } else {
+        tokio::task::spawn_blocking(update)
+            .await
+            .map_err(blocking_task_error)??
+    };
     let (current_filename, mut changed_paths, collision_target) = match outcome {
         DefinitionUpdateOutcome::Applied { filename, renamed } => {
             let current_path = definition_path(&owner, &filename);
@@ -1014,6 +1133,7 @@ pub async fn update_managed<H: RoutineMutationHost>(
         &owner,
         &current_path,
         host.defines_only(),
+        context.short_source,
     )
     .await?;
     if let Some(projection) = filename_projection
@@ -1127,7 +1247,13 @@ pub async fn delete_managed<H: RoutineMutationHost>(
     crate::git::version_context::VersionWork::unscoped(host.authorize_mutation(&repository))
         .await?;
 
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     let current = discover_owner(&owner).await?;
+    check_short_source(context.short_source, &owner.index_key, &owner.space_path)
+        .await
+        .map_err(RoutineServiceError::from)?;
     let Some(item) = current
         .routines
         .iter()
@@ -1149,11 +1275,17 @@ pub async fn delete_managed<H: RoutineMutationHost>(
     let directory = owner.routines_dir();
     let changed_path = item.path.clone();
     let delete_fingerprint = expected_fingerprint.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        delete_definition_file_cas(&directory, &path, &delete_fingerprint)
-    })
-    .await
-    .map_err(blocking_task_error)??;
+    let delete = move || delete_definition_file_cas(&directory, &path, &delete_fingerprint);
+    let outcome = if let Some(source) = context.short_source {
+        check_short_source(Some(source), &owner.index_key, &owner.space_path)
+            .await
+            .map_err(RoutineServiceError::from)?;
+        delete()?
+    } else {
+        tokio::task::spawn_blocking(delete)
+            .await
+            .map_err(blocking_task_error)??
+    };
     if let FileCasOutcome::Stale(current_fingerprint) = outcome {
         return Ok(ManagedRoutineMutationResult::Conflict {
             current_fingerprint,
@@ -1167,6 +1299,7 @@ pub async fn delete_managed<H: RoutineMutationHost>(
         &owner,
         &changed_path,
         host.defines_only(),
+        context.short_source,
     )
     .await?;
     Ok(ManagedRoutineMutationResult::Applied {
@@ -1315,11 +1448,13 @@ async fn projection_after_write(
     owner: &ResolvedRoutineOwner,
     changed_path: &str,
     defines_only: bool,
+    source: Option<&dyn CurrentShortSourceGuard>,
 ) -> Result<(RoutineCatalogSnapshot, Vec<RoutineDiagnostic>), RoutineServiceError> {
     if defines_only {
         return Ok((discover_owner(owner).await?, Vec::new()));
     }
-    match read_catalog(routine_stores, index_state, live_evidence, owner).await {
+    match read_catalog_with_source(routine_stores, index_state, live_evidence, owner, source).await
+    {
         Ok(snapshot) => {
             let warnings = snapshot
                 .diagnostics
@@ -1339,7 +1474,9 @@ async fn projection_after_write(
                 owner = %owner.descriptor.owner_path,
                 "routine source write applied, but derived projection refresh failed: {error}"
             );
+            check_short_source(source, &owner.index_key, &owner.space_path).await?;
             let snapshot = discover_owner(owner).await?;
+            check_short_source(source, &owner.index_key, &owner.space_path).await?;
             Ok((
                 snapshot,
                 vec![RoutineDiagnostic::new(
@@ -2552,6 +2689,7 @@ mod tests {
             &owner,
             ".routines/kept.md",
             false,
+            None,
         )
         .await
         .unwrap();
@@ -2585,6 +2723,7 @@ mod tests {
             &owner,
             ".routines/kept.md",
             true,
+            None,
         )
         .await
         .unwrap();
@@ -3329,6 +3468,7 @@ mod tests {
             routine_stores,
             index_state,
             live_evidence,
+            short_source: None,
         }
     }
 

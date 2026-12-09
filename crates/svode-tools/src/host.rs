@@ -38,7 +38,7 @@ use crate::error::ToolError;
 #[derive(Clone, Copy)]
 pub struct MutationRuntime<'a> {
     pub index: &'a IndexRuntimeState,
-    pub updates: &'a IndexUpdateState,
+    pub updates: &'a IndexUpdateState<'a>,
     pub nonces: &'a WriteNonceRegistry,
 }
 

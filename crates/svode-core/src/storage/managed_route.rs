@@ -39,6 +39,36 @@ pub async fn apply_managed_import_route(
     repo_relative_path: &str,
     local_extensions: &[String],
 ) -> Result<Vec<PathBuf>, StoragePolicyError> {
+    apply_managed_import_route_with_source(
+        repository,
+        cli,
+        repo_dir,
+        route,
+        repo_relative_path,
+        local_extensions,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn apply_managed_import_route_with_source(
+    repository: &GitRepositoryState,
+    cli: Option<&GitCli>,
+    repo_dir: &Path,
+    route: ManagedBinaryRoute,
+    repo_relative_path: &str,
+    local_extensions: &[String],
+    updates: Option<&crate::index::update::IndexUpdateState<'_>>,
+) -> Result<Vec<PathBuf>, StoragePolicyError> {
+    let recheck = async || -> Result<(), StoragePolicyError> {
+        if let Some(updates) = updates {
+            updates
+                .recheck_current_short_sources()
+                .await
+                .map_err(|error| StoragePolicyError::Storage(error.to_string()))?;
+        }
+        Ok(())
+    };
     let cli = cli.ok_or(GitError::GitNotFound)?;
     if matches!(
         route,
@@ -52,6 +82,7 @@ pub async fn apply_managed_import_route(
 
     let lock = repository.get_lock(repo_dir).await;
     let _guard = lock.lock().await;
+    recheck().await?;
     let mut changed = Vec::new();
     let policy_path = match route {
         ManagedBinaryRoute::LocalExtension | ManagedBinaryRoute::LocalThreshold => {
@@ -89,6 +120,7 @@ pub async fn apply_managed_import_route(
             }
         };
         if next != current {
+            recheck().await?;
             write_or_remove(path, &next)?;
             changed.push(path.clone());
         }
@@ -130,6 +162,7 @@ pub async fn apply_managed_import_route(
         ManagedBinaryRoute::DirectGit => Ok(()),
     };
 
+    recheck().await?;
     if let Err(error) = verification {
         if let Some((path, contents)) = original.as_ref() {
             restore_file(path, Some(contents));

@@ -8,7 +8,7 @@ use super::manifest::SourceManifestRecord;
 use super::model::{IndexedPage, KnowledgeArtifact};
 use super::reconcile::{ReconcileOutcome, reconcile_pool_with_source};
 use super::state::IndexRuntimeState;
-use super::{IndexError, IndexKey, check_short_source};
+use super::{CurrentShortSourceGuard, IndexError, IndexKey, check_short_source};
 use crate::page::dates::GitDateExecutor;
 use crate::routines::RoutineStoreError;
 use crate::routines::model::{CollectionEventOrigin, ResolvedRoutineOwner};
@@ -28,13 +28,90 @@ pub enum IndexUpdateError {
 }
 
 #[derive(Clone)]
-pub struct IndexUpdateState {
+pub struct IndexUpdateState<'a> {
     routine_stores: Arc<RoutineStoreState>,
+    short_sources: Option<&'a [&'a dyn CurrentShortSourceGuard]>,
 }
 
-impl IndexUpdateState {
+impl IndexUpdateState<'static> {
     pub fn new(routine_stores: Arc<RoutineStoreState>) -> Self {
-        Self { routine_stores }
+        Self {
+            routine_stores,
+            short_sources: None,
+        }
+    }
+}
+
+impl<'a> IndexUpdateState<'a> {
+    /// The same update/store owner, borrowed for one admitted short request.
+    /// Every affected source must have its own exact current guard.
+    pub fn with_current_short_sources<'b>(
+        &self,
+        sources: &'b [&'b dyn CurrentShortSourceGuard],
+    ) -> IndexUpdateState<'b> {
+        IndexUpdateState {
+            routine_stores: self.routine_stores.clone(),
+            short_sources: Some(sources),
+        }
+    }
+
+    pub fn current_short_source(
+        &self,
+        key: &IndexKey,
+        dir: &Path,
+    ) -> Result<Option<&dyn CurrentShortSourceGuard>, IndexError> {
+        let Some(sources) = self.short_sources else {
+            return Ok(None);
+        };
+        let mut matching = sources
+            .iter()
+            .copied()
+            .filter(|source| source.key() == key && source.space_dir() == dir);
+        let source = matching.next().ok_or_else(|| {
+            IndexError::Index("No admitted current short source for this mutation".into())
+        })?;
+        if matching.next().is_some() {
+            return Err(IndexError::Index("Ambiguous current short source".into()));
+        }
+        Ok(Some(source))
+    }
+
+    pub async fn recheck_current_short_sources(&self) -> Result<(), IndexError> {
+        if let Some(sources) = self.short_sources {
+            for source in sources {
+                source.recheck().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn hold_short_store(
+        &self,
+        state: &IndexRuntimeState,
+        key: &IndexKey,
+    ) -> Result<Option<CurrentShortRoutineStore<'_>>, IndexUpdateError> {
+        if self.short_sources.is_none() {
+            return Ok(None);
+        }
+        let dir = state.dir_for_key(key).await?;
+        let source = self
+            .current_short_source(key, &dir)?
+            .expect("bound short source");
+        Ok(Some(
+            Box::pin(self.routine_stores.hold_current_short_source(source)).await?,
+        ))
+    }
+
+    async fn index_pool(
+        &self,
+        state: &IndexRuntimeState,
+        key: &IndexKey,
+    ) -> Result<SqlitePool, IndexUpdateError> {
+        if let Some(source) = self.current_short_source(key, &state.dir_for_key(key).await?)? {
+            Ok(state.get_or_create_current_short_source(source).await?)
+        } else {
+            Ok(state.get_or_create(key).await?)
+        }
     }
 
     pub async fn routines_pool(
@@ -42,6 +119,11 @@ impl IndexUpdateState {
         index_state: &IndexRuntimeState,
         key: &IndexKey,
     ) -> Result<SqlitePool, IndexUpdateError> {
+        if self.short_sources.is_some() {
+            return Err(
+                IndexError::Index("Current short stores require the source hold".into()).into(),
+            );
+        }
         let dir = index_state.dir_for_key(key).await?;
         Ok(self.routine_stores.get_or_create(key, &dir).await?)
     }
@@ -51,7 +133,8 @@ impl IndexUpdateState {
         index_state: &IndexRuntimeState,
         key: &IndexKey,
     ) -> Result<(), IndexUpdateError> {
-        self.sync_routine_projection_inner(index_state, key, None)
+        let short_store = self.hold_short_store(index_state, key).await?;
+        self.sync_routine_projection_inner(index_state, key, short_store.as_ref())
             .await
     }
 
@@ -92,8 +175,8 @@ impl IndexUpdateState {
         key: &IndexKey,
         executor: Option<&E>,
     ) -> Result<(), IndexUpdateError> {
-        self.repair_space_inner(index_state, key, executor, None)
-            .await
+        let short_store = self.hold_short_store(index_state, key).await?;
+        Box::pin(self.repair_space_inner(index_state, key, executor, short_store.as_ref())).await
     }
 
     async fn repair_space_inner<E: GitDateExecutor>(
@@ -156,7 +239,8 @@ impl IndexUpdateState {
     ) -> Result<(), IndexUpdateError> {
         // This is also called from deeply nested ordinary mutation
         // futures. Keep the shared guarded reconciliation branch boxed.
-        Box::pin(self.reconcile_space_inner(index_state, key, executor, None)).await
+        let short_store = self.hold_short_store(index_state, key).await?;
+        Box::pin(self.reconcile_space_inner(index_state, key, executor, short_store.as_ref())).await
     }
 
     pub(crate) async fn reconcile_current_short_source<E: GitDateExecutor>(
@@ -390,11 +474,47 @@ pub async fn apply_targeted_change(
     current_frontmatter_diff_safe: bool,
     origin: &CollectionEventOrigin,
 ) -> Result<(), IndexUpdateError> {
+    apply_targeted_change_inner(
+        index_pool,
+        routines_pool,
+        index_key,
+        space_dir,
+        normalized,
+        page,
+        source_record,
+        folded_collection,
+        current_frontmatter_diff_safe,
+        origin,
+        None,
+    )
+    .await
+}
+
+async fn apply_targeted_change_inner(
+    index_pool: &SqlitePool,
+    routines_pool: &SqlitePool,
+    index_key: &IndexKey,
+    space_dir: &Path,
+    normalized: &str,
+    page: Option<&IndexedPage>,
+    source_record: Option<&SourceManifestRecord>,
+    folded_collection: Option<&KnowledgeArtifact>,
+    current_frontmatter_diff_safe: bool,
+    origin: &CollectionEventOrigin,
+    short_store: Option<&CurrentShortRoutineStore<'_>>,
+) -> Result<(), IndexUpdateError> {
     let current = page
         .map(|page| observation::snapshot_from_item(space_dir, page))
         .transpose()?
         .flatten();
-    let mut routines_transaction = routines_pool.begin().await?;
+    let mut routines_transaction = if short_store.is_some() {
+        routines_pool.begin_with("BEGIN IMMEDIATE").await?
+    } else {
+        routines_pool.begin().await?
+    };
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     let previous = observation::read_snapshot(&mut routines_transaction, &normalized).await?;
     let collection_path = current
         .as_ref()
@@ -430,9 +550,19 @@ pub async fn apply_targeted_change(
         .await?;
     }
     observation::write_snapshot(&mut routines_transaction, &normalized, current.as_ref()).await?;
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     routines_transaction.commit().await?;
 
-    let mut transaction = index_pool.begin().await?;
+    let mut transaction = if short_store.is_some() {
+        index_pool.begin_with("BEGIN IMMEDIATE").await?
+    } else {
+        index_pool.begin().await?
+    };
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     let mut knowledge_changed = false;
     if let Some(page) = page {
         super::rows::upsert_page(&mut *transaction, page).await?;
@@ -502,6 +632,9 @@ pub async fn apply_targeted_change(
         manifest_changed || knowledge_changed,
     )
     .await?;
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -587,6 +720,15 @@ pub async fn rebase_collection_schema_manifest(
     old_root: &str,
     new_root: &str,
 ) -> Result<(), IndexUpdateError> {
+    rebase_collection_schema_manifest_inner(pool, old_root, new_root, None).await
+}
+
+async fn rebase_collection_schema_manifest_inner(
+    pool: &SqlitePool,
+    old_root: &str,
+    new_root: &str,
+    short_store: Option<&CurrentShortRoutineStore<'_>>,
+) -> Result<(), IndexUpdateError> {
     let old_root =
         crate::git::path::normalize_repo_relative(old_root, crate::git::path::RootMode::Reject)
             .map_err(IndexError::from)?;
@@ -595,7 +737,14 @@ pub async fn rebase_collection_schema_manifest(
             .map_err(IndexError::from)?;
     let old_prefix = format!("{old_root}/");
     let new_prefix = format!("{new_root}/");
-    let mut transaction = pool.begin().await?;
+    let mut transaction = if short_store.is_some() {
+        pool.begin_with("BEGIN IMMEDIATE").await?
+    } else {
+        pool.begin().await?
+    };
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     let paths = sqlx::query_scalar::<_, String>(
         "SELECT source_path FROM knowledge_source_manifest WHERE source_kind = 'collection_schema'",
     )
@@ -618,6 +767,9 @@ pub async fn rebase_collection_schema_manifest(
             > 0;
     }
     crate::index::manifest::advance_generation(&mut transaction, false, changed).await?;
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -626,7 +778,7 @@ pub async fn rebase_collection_schema_manifest(
 /// pool first, then the runtime backlink registry.
 pub async fn publish_managed_path<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project: &Path,
     abs_path: &Path,
@@ -644,14 +796,22 @@ pub async fn publish_managed_path<E: GitDateExecutor>(
 
 pub async fn publish_path_with_origin<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project: &Path,
     abs_path: &Path,
     origin: CollectionEventOrigin,
 ) -> Result<(), IndexUpdateError> {
-    update_path_with_origin(state, updates, git_dates, project, abs_path, origin).await?;
+    // The same publication owner is reached from deeply nested structural
+    // and import transactions. Keep the guarded SQLite work off their stack.
+    Box::pin(update_path_with_origin(
+        state, updates, git_dates, project, abs_path, origin,
+    ))
+    .await?;
     let (key, relative) = state.resolve(project, abs_path).await?;
+    let dir = state.dir_for_key(&key).await?;
+    let source = updates.current_short_source(&key, &dir)?;
+    check_short_source(source, &key, &dir).await?;
     let space_id = IndexRuntimeState::space_id_for_key(&key);
     if abs_path.is_file() {
         state
@@ -662,6 +822,7 @@ pub async fn publish_path_with_origin<E: GitDateExecutor>(
             .remove_file_backlinks(project, space_id.as_deref(), &relative)
             .await?;
     }
+    check_short_source(source, &key, &dir).await?;
     Ok(())
 }
 
@@ -673,7 +834,7 @@ pub async fn publish_path_with_origin<E: GitDateExecutor>(
 /// a directory removed file by file.
 pub async fn publish_removed_directory_with_origin<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project: &Path,
     abs_dir: &Path,
@@ -681,7 +842,7 @@ pub async fn publish_removed_directory_with_origin<E: GitDateExecutor>(
 ) -> Result<Vec<PathBuf>, IndexUpdateError> {
     let (key, rel_dir) = state.resolve(project, abs_dir).await?;
     let prefix = format!("{}/", normalize_rel(&rel_dir)?);
-    let pool = state.get_or_create(&key).await?;
+    let pool = updates.index_pool(state, &key).await?;
     let sources: Vec<String> = sqlx::query_scalar(
         "SELECT file_path FROM pages WHERE substr(file_path, 1, length(?1)) = ?1 \
          UNION SELECT source_path FROM knowledge_source_manifest \
@@ -721,7 +882,7 @@ pub async fn publish_removed_directory_with_origin<E: GitDateExecutor>(
 /// - Otherwise → upsert.
 pub async fn update_path_with_origin<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project: &Path,
     abs_path: &Path,
@@ -729,8 +890,13 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
 ) -> Result<(), IndexUpdateError> {
     let (key, rel_path) = state.resolve(project, abs_path).await?;
     let dir = state.dir_for_key(&key).await?;
-    let pool = state.get_or_create(&key).await?;
-    let routines_pool = updates.routines_pool(state, &key).await?;
+    let short_store = updates.hold_short_store(state, &key).await?;
+    let pool = updates.index_pool(state, &key).await?;
+    let routines_pool = match &short_store {
+        Some(store) => store.pool().clone(),
+        None => updates.routines_pool(state, &key).await?,
+    };
+    let short_store = short_store.as_ref();
 
     let normalized = normalize_rel(&rel_path)?;
     let abs = dir.join(&normalized);
@@ -740,9 +906,12 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
     // transaction, where it is silently overwritten (Stage 3.5 Phase 5 §5.3).
     let lock = state.reindex_lock(&key).await;
     let _guard = lock.lock().await;
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
 
     let remove = || {
-        apply_targeted_source_change(
+        Box::pin(apply_targeted_source_change_inner(
             &pool,
             &routines_pool,
             &key,
@@ -752,7 +921,8 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
             None,
             false,
             &origin,
-        )
+            short_store,
+        ))
     };
     if !abs.exists() {
         return remove().await;
@@ -781,7 +951,7 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
     };
     let source_record = super::inventory::markdown_source_record(&dir, &abs, projection)?;
     if source_record.diagnostic_code.is_some() {
-        return apply_targeted_source_change(
+        return Box::pin(apply_targeted_source_change_inner(
             &pool,
             &routines_pool,
             &key,
@@ -791,7 +961,8 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
             Some(projection),
             false,
             &origin,
-        )
+            short_store,
+        ))
         .await;
     }
     let date_overrides = match git_dates {
@@ -812,7 +983,7 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
         projection,
     )?;
     let frontmatter_valid = markdown_frontmatter_diff_safe(&abs);
-    apply_targeted_source_change(
+    Box::pin(apply_targeted_source_change_inner(
         &pool,
         &routines_pool,
         &key,
@@ -822,7 +993,8 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
         Some(projection),
         frontmatter_valid,
         &origin,
-    )
+        short_store,
+    ))
     .await
 }
 
@@ -839,6 +1011,36 @@ pub async fn apply_targeted_source_change(
     current_frontmatter_diff_safe: bool,
     origin: &CollectionEventOrigin,
 ) -> Result<(), IndexUpdateError> {
+    Box::pin(apply_targeted_source_change_inner(
+        index_pool,
+        routines_pool,
+        index_key,
+        space_dir,
+        rel_path,
+        page,
+        source_projection,
+        current_frontmatter_diff_safe,
+        origin,
+        None,
+    ))
+    .await
+}
+
+async fn apply_targeted_source_change_inner(
+    index_pool: &SqlitePool,
+    routines_pool: &SqlitePool,
+    index_key: &IndexKey,
+    space_dir: &Path,
+    rel_path: &str,
+    page: Option<&IndexedPage>,
+    source_projection: Option<super::inventory::MarkdownProjection>,
+    current_frontmatter_diff_safe: bool,
+    origin: &CollectionEventOrigin,
+    short_store: Option<&CurrentShortRoutineStore<'_>>,
+) -> Result<(), IndexUpdateError> {
+    if let Some(store) = short_store {
+        store.recheck().await?;
+    }
     let normalized = normalize_rel(rel_path)?;
     let source_path = space_dir.join(&normalized);
     let mut source_record = if let Some(projection) = source_projection
@@ -861,7 +1063,7 @@ pub async fn apply_targeted_source_change(
     }
     let folded_collection =
         super::knowledge_artifact::folded_collection_artifact(space_dir, &normalized);
-    apply_targeted_change(
+    apply_targeted_change_inner(
         index_pool,
         routines_pool,
         index_key,
@@ -872,6 +1074,7 @@ pub async fn apply_targeted_source_change(
         folded_collection.as_ref(),
         current_frontmatter_diff_safe,
         origin,
+        short_store,
     )
     .await
 }
@@ -923,7 +1126,7 @@ pub fn markdown_frontmatter_diff_safe(path: &Path) -> bool {
 /// after a Collection root moved, then refresh the Routine projection.
 pub async fn rebase_space_collection_schema_manifest(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     space_dir: &Path,
     old_root: &str,
     new_root: &str,
@@ -932,18 +1135,22 @@ pub async fn rebase_space_collection_schema_manifest(
         .key_for_space_dir(space_dir)
         .await
         .unwrap_or_else(|| IndexKey::Root(space_dir.to_path_buf()));
-    let pool = state.get_or_create(&key).await?;
+    let short_store = updates.hold_short_store(state, &key).await?;
+    let pool = updates.index_pool(state, &key).await?;
     let lock = state.reindex_lock(&key).await;
     let _guard = lock.lock().await;
-    rebase_collection_schema_manifest(&pool, old_root, new_root).await?;
-    updates.sync_routine_projection(state, &key).await?;
+    rebase_collection_schema_manifest_inner(&pool, old_root, new_root, short_store.as_ref())
+        .await?;
+    updates
+        .sync_routine_projection_inner(state, &key, short_store.as_ref())
+        .await?;
     Ok(())
 }
 
 /// Full repair of the pool that owns `space`; failures are logged.
 pub async fn repair_space_dir<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     space: &str,
 ) {
@@ -967,7 +1174,7 @@ pub async fn repair_space_dir<E: GitDateExecutor>(
 /// the targeted update errors.
 pub async fn publish_paths_or_repair<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project_path: Option<&str>,
     space: &str,
@@ -1000,7 +1207,7 @@ pub async fn publish_paths_or_repair<E: GitDateExecutor>(
 /// update failure the owning Space pool is repaired instead.
 pub async fn publish_tree_or_repair<E: GitDateExecutor>(
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     project_path: Option<&str>,
     space: &str,

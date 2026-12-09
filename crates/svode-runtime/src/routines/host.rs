@@ -159,6 +159,7 @@ impl<T: RoutineDefinitionHost + Sync> RoutineOperations for T {
             routine_stores,
             index_state,
             live_evidence: &live_evidence,
+            short_source: None,
         };
         let result = service::create_managed(
             owner.clone(),
@@ -213,6 +214,7 @@ impl<T: RoutineDefinitionHost + Sync> RoutineOperations for T {
             routine_stores,
             index_state,
             live_evidence: &live_evidence,
+            short_source: None,
         };
         let result = service::update_managed(
             owner.clone(),
@@ -271,6 +273,7 @@ impl<T: RoutineDefinitionHost + Sync> RoutineOperations for T {
             routine_stores,
             index_state,
             live_evidence: &live_evidence,
+            short_source: None,
         };
         let result = service::delete_managed(
             owner.clone(),

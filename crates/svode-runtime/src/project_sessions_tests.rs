@@ -42,7 +42,7 @@ struct Desktop {
     /// Index state of the windows; `index` is its core runtime.
     projects: ProjectRuntime,
     index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     git: GitRuntime,

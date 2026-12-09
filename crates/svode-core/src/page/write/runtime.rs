@@ -12,7 +12,7 @@ use crate::routines::model::CollectionEventOrigin;
 /// Routine observation, watcher echo nonces and the Git date provider.
 pub struct PageRuntime<'a, E> {
     pub index: &'a IndexRuntimeState,
-    pub updates: &'a IndexUpdateState,
+    pub updates: &'a IndexUpdateState<'a>,
     pub nonces: &'a WriteNonceRegistry,
     pub git_dates: Option<&'a E>,
 }
@@ -126,6 +126,12 @@ where
             // supply a ready no-op. No await occurs between this check
             // and the same synchronous applying/rollback owner.
             check_permitted_source().await?;
+            runtime
+                .updates
+                .recheck_current_short_sources()
+                .await
+                .map_err(PageError::from)
+                .map_err(Err::from)?;
             let (outcome, inverse_writes) =
                 apply_sources(request, plan, origin.routine_run_id.is_some()).map_err(Err::from)?;
             let current = outcome

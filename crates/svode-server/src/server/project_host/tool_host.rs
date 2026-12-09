@@ -9,11 +9,15 @@ use std::sync::Mutex;
 use serde_json::Value;
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::git::version_context::{VERSION_AUTHORITY_ACTIVE, VersionWork, scope_project};
-use svode_core::index::{freshness::IndexFreshness, knowledge::KnowledgeScope};
+use svode_core::index::{
+    CurrentShortSourceGuard, freshness::IndexFreshness, knowledge::KnowledgeScope,
+};
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineInvalidationPayload, RoutineLiveEvidence,
 };
-use svode_runtime::project_sessions::{AdmittedLocalMcpRequest, ProtectedSessionError};
+use svode_runtime::project_sessions::{
+    AdmittedLocalMcpRequest, AdmittedShortSource, ProtectedSessionError,
+};
 use svode_tools::{
     error::ToolError,
     host::{
@@ -38,6 +42,7 @@ struct ServerToolHost<'a> {
     placement: &'a ProjectPlacement,
     request: &'a AdmittedLocalMcpRequest,
     runtime: MutationRuntime<'a>,
+    short_sources: Option<&'a [AdmittedShortSource<'a>]>,
     path_change: Mutex<Option<svode_runtime::navigation::state::PathChange>>,
 }
 
@@ -82,6 +87,43 @@ impl ProjectPlacement {
             Ok(runtime) => runtime,
             Err(error) => return ToolCallResult::business_error(source_error(error)),
         };
+        // Short sessions borrow the same request's ready-source guards at
+        // the call boundary; no shared handle keeps the borrowed authority.
+        // Mutations require the complete ready-source snapshot; a definition
+        // read may omit an unavailable unrelated source, never adopt it on demand.
+        let mutating = svode_tools::catalog::is_mutating_tool(name) == Some(true);
+        let needs_short_sources = !request.uses_served_index()
+            && (mutating || matches!(name, "get_routine" | "list_routines"));
+        let mut short_sources = Vec::new();
+        if needs_short_sources {
+            for key in runtime
+                .index
+                .keys_for_project(request.owner_project())
+                .await
+            {
+                match self
+                    .projects()
+                    .guard_admitted_local_mcp_key(&self.0.lifecycle, request, Some(key))
+                    .await
+                {
+                    Ok(source) => short_sources.push(source),
+                    Err(error) if mutating => {
+                        return ToolCallResult::business_error(source_error(error));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let scoped = short_sources
+            .iter()
+            .map(|source| source as &dyn CurrentShortSourceGuard)
+            .collect::<Vec<_>>();
+        let short_updates =
+            needs_short_sources.then(|| runtime.updates.with_current_short_sources(&scoped));
+        let runtime = MutationRuntime {
+            updates: short_updates.as_ref().unwrap_or(runtime.updates),
+            ..runtime
+        };
         let target = RequestTarget {
             project_path: request.target().project_path.clone(),
             default_space_id: request.target().active_space_id.clone(),
@@ -92,6 +134,7 @@ impl ProjectPlacement {
             placement: self,
             request,
             runtime,
+            short_sources: needs_short_sources.then_some(short_sources.as_slice()),
             path_change: Mutex::new(None),
         };
         let call = Box::pin(svode_tools::dispatch::call_tool(
@@ -111,7 +154,12 @@ impl ProjectPlacement {
         // dates fallback after an awaited pool lookup. Do not return a
         // read from a replaced target. Preserve source outcomes for writes.
         if svode_tools::catalog::is_mutating_tool(name) == Some(false)
-            && let Err(error) = host.recheck().await
+            && let Err(error) = async {
+                host.recheck().await?;
+                host.runtime.updates.recheck_current_short_sources().await?;
+                Ok::<(), ToolError>(())
+            }
+            .await
         {
             return ToolCallResult::business_error(error);
         }
@@ -129,16 +177,32 @@ impl ServerToolHost<'_> {
     }
 
     async fn prepare_key(&self, key: &IndexKey) -> Result<(), ToolError> {
-        let observation = self
-            .placement
-            .projects()
-            .prepare_admitted_local_mcp_key(
-                &self.placement.0.lifecycle,
-                self.request,
-                Some(key.clone()),
-            )
-            .await
-            .map_err(source_error)?;
+        let observation = if let Some(sources) = self.short_sources {
+            let source = sources
+                .iter()
+                .find(|source| source.key() == key)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "RUNTIME_UNAVAILABLE",
+                        "The original short source is unavailable",
+                    )
+                })?;
+            self.placement
+                .projects()
+                .prepare_guarded_local_mcp_source(source)
+                .await
+                .map_err(source_error)?
+        } else {
+            self.placement
+                .projects()
+                .prepare_admitted_local_mcp_key(
+                    &self.placement.0.lifecycle,
+                    self.request,
+                    Some(key.clone()),
+                )
+                .await
+                .map_err(source_error)?
+        };
         if observation.key != *key {
             return Err(ToolError::new(
                 "MODE_UNAVAILABLE",
@@ -156,15 +220,13 @@ impl ToolHost for ServerToolHost<'_> {
 
     fn serves_tool(&self, name: &str) -> bool {
         // No partial public catalog is advertised. Topology mutations
-        // need the current startup/physical source handoff; the short
-        // reader still needs guarded mutation publication/definition
-        // store integration. Routine launch uses the downstream owner.
+        // need the current startup/physical source handoff. Routine
+        // launch uses the downstream owner; retained Apps need the
+        // existing process admission on unserved sources.
         if matches!(name, "create_project" | "create_space" | "run_routine") {
             return false;
         }
-        self.request.uses_served_index()
-            || (svode_tools::catalog::is_mutating_tool(name) == Some(false)
-                && !matches!(name, "list_routines" | "get_routine"))
+        self.request.uses_served_index() || !matches!(name, "get_app_status" | "control_app")
     }
 
     async fn prepare_index(
@@ -206,32 +268,27 @@ impl ToolHost for ServerToolHost<'_> {
 
     async fn require_mutation_access(&self, repository: &Path) -> Result<(), ToolError> {
         self.recheck().await?;
-        if !self.request.uses_served_index() {
-            return Err(ToolError::new(
-                "MODE_UNAVAILABLE",
-                "The short mutation scope is not available",
-            ));
-        }
         self.placement.authorize_repository(repository).await?;
         self.recheck().await
     }
 
     async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
-        // The serving index is already observed by its watcher. Do not
-        // create a short store or let stale request evidence authorize a
-        // source write after repository checks.
         self.recheck().await?;
-        if !self.request.uses_served_index() {
-            return Err(ToolError::new(
-                "MODE_UNAVAILABLE",
-                "The short mutation scope is not available",
-            ));
-        }
+        let mut keys = Vec::new();
         for path in paths {
-            self.runtime
+            let (key, _) = self
+                .runtime
                 .index
                 .resolve(self.request.owner_project(), path)
                 .await?;
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        if self.short_sources.is_some() {
+            for key in &keys {
+                self.prepare_key(key).await?;
+            }
         }
         self.recheck().await
     }
@@ -259,12 +316,6 @@ impl ToolHost for ServerToolHost<'_> {
     }
 
     fn routine_runtime(&self) -> Result<RoutineRuntime<'_>, ToolError> {
-        if !self.request.uses_served_index() {
-            return Err(ToolError::new(
-                "MODE_UNAVAILABLE",
-                "The short Routine scope is not available",
-            ));
-        }
         Ok(RoutineRuntime {
             stores: self.placement.projects().routines(),
             // For scoped admissions, persisted protection, not volatile

@@ -31,15 +31,34 @@ pub async fn replace_owner_snapshot(
     rows: &[DefinitionRow],
 ) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin().await?;
+    replace_owner_snapshot_on(
+        &mut transaction,
+        owner_path,
+        is_collection,
+        refreshed_at,
+        rows,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn replace_owner_snapshot_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    is_collection: bool,
+    refreshed_at: &str,
+    rows: &[DefinitionRow],
+) -> Result<(), sqlx::Error> {
     if is_collection {
         sqlx::query("INSERT OR IGNORE INTO routine_owner_roots (owner_path) VALUES (?)")
             .bind(owner_path)
-            .execute(&mut *transaction)
+            .execute(&mut *connection)
             .await?;
     }
     sqlx::query("DELETE FROM routine_definitions WHERE owner_path = ?")
         .bind(owner_path)
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await?;
     for row in rows {
         sqlx::query(
@@ -52,10 +71,9 @@ pub async fn replace_owner_snapshot(
         .bind(&row.fingerprint)
         .bind(&row.row_json)
         .bind(refreshed_at)
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await?;
     }
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -64,6 +82,14 @@ pub async fn replace_owner_snapshot(
 pub async fn replace_catalog_snapshot(
     pool: &SqlitePool,
     snapshot: &RoutineCatalogSnapshot,
+) -> Result<(), RoutineStoreError> {
+    replace_catalog_snapshot_with_source(pool, snapshot, None).await
+}
+
+pub(super) async fn replace_catalog_snapshot_with_source(
+    pool: &SqlitePool,
+    snapshot: &RoutineCatalogSnapshot,
+    store: Option<&super::store_state::CurrentShortRoutineStore<'_>>,
 ) -> Result<(), RoutineStoreError> {
     let rows = snapshot
         .routines
@@ -79,14 +105,29 @@ pub async fn replace_catalog_snapshot(
         })
         .collect::<Result<Vec<_>, serde_json::Error>>()
         .map_err(|error| RoutineStoreError::General(error.to_string()))?;
-    replace_owner_snapshot(
-        pool,
-        &snapshot.owner.owner_path,
-        snapshot.owner.kind == RoutineOwnerKind::Collection,
-        &snapshot.refreshed_at,
-        &rows,
-    )
-    .await?;
+    if let Some(store) = store {
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        store.recheck().await?;
+        replace_owner_snapshot_on(
+            &mut transaction,
+            &snapshot.owner.owner_path,
+            snapshot.owner.kind == RoutineOwnerKind::Collection,
+            &snapshot.refreshed_at,
+            &rows,
+        )
+        .await?;
+        store.recheck().await?;
+        transaction.commit().await?;
+    } else {
+        replace_owner_snapshot(
+            pool,
+            &snapshot.owner.owner_path,
+            snapshot.owner.kind == RoutineOwnerKind::Collection,
+            &snapshot.refreshed_at,
+            &rows,
+        )
+        .await?;
+    }
     Ok(())
 }
 

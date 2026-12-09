@@ -34,7 +34,7 @@ use crate::page::write::SourceSnapshot;
 use crate::page::{PageError, disk_spelling, ensure_path_in_space};
 use crate::storage::config::AssetsSpaceConfig;
 use crate::storage::connection::LfsNotReady;
-use crate::storage::managed_route::apply_managed_import_route;
+use crate::storage::managed_route::apply_managed_import_route_with_source;
 use crate::storage::policy::{self, ManagedBinaryRoute};
 use crate::storage::scope::resolve_assets_scope_for_key;
 use crate::structure::ops::{HeldCommits, republish_after_rollback};
@@ -67,7 +67,7 @@ pub trait LfsReadiness: Sync {
 /// Shared runtime a managed import publishes into.
 pub struct ImportRuntime<'a> {
     pub index: &'a IndexRuntimeState,
-    pub updates: &'a IndexUpdateState,
+    pub updates: &'a IndexUpdateState<'a>,
     pub repository: &'a GitRepositoryState,
     pub cli: Option<&'a GitCli>,
     pub commits: Option<&'a dyn StructuralCommitSink>,
@@ -444,13 +444,23 @@ pub async fn execute_managed_import_cancellable(
     } else {
         revalidated.space_path.join(&revalidated.owner_path)
     };
+    runtime.updates.recheck_current_short_sources().await?;
     let staged_source = revalidated.source_path.clone();
-    let temp_path = tokio::task::spawn_blocking(move || staged_copy(&staged_source, &temp_parent))
-        .await
-        .map_err(|error| {
-            PageError::Storage(format!("managed import copy task failed: {error}"))
-        })??;
+    // Capture the exact staging parent before queuing the existing blocking
+    // copy. A replaced parent is not an authorized staging destination.
+    let parent_identity = same_file::Handle::from_path(&temp_parent)?;
+    let temp_path = tokio::task::spawn_blocking(move || {
+        staged_copy(&staged_source, &temp_parent, parent_identity)
+    })
+    .await
+    .map_err(|error| PageError::Storage(format!("managed import copy task failed: {error}")))??;
 
+    if let Err(error) = runtime.updates.recheck_current_short_sources().await {
+        return Err(PageError::Recovery {
+            cause: error.to_string(),
+            paths: vec![temp_path.path.display().to_string()],
+        });
+    }
     check_import_cancelled(cancelled)?;
     confirm_owner()?;
     // Every step from the first write on runs under one snapshot of the
@@ -475,10 +485,11 @@ pub async fn execute_managed_import_cancellable(
             )
         }),
     )?;
-    // Nothing has been mutated yet. A replacement discovered after the
-    // snapshot is not ours to roll back.
+    // Nothing apart from the staged copy has been mutated yet. A replacement
+    // discovered after the snapshot is not ours to roll back.
     check_import_cancelled(cancelled)?;
     confirm_owner()?;
+    runtime.updates.recheck_current_short_sources().await?;
     let held = runtime.commits.map(HeldCommits::new);
     let steps = StructureRuntime {
         commits: held.as_ref().map(|held| held as &dyn StructuralCommitSink),
@@ -535,8 +546,9 @@ pub async fn execute_managed_import_cancellable(
             confirm_owner()?;
         }
         check_import_cancelled(cancelled)?;
+        runtime.updates.recheck_current_short_sources().await?;
         let (attachment_abs, file_name) =
-            publish_staged_copy(&temp_path.0, &owner_abs, &revalidated.requested_file_name)?;
+            publish_staged_copy(&temp_path, &owner_abs, &revalidated.requested_file_name)?;
         snapshot.track_created(attachment_abs.clone());
         #[cfg(test)]
         crate::page::write::checkpoint("import_publish")?;
@@ -547,15 +559,17 @@ pub async fn execute_managed_import_cancellable(
         )?;
         let local_extensions = policy::supported_binary_routing(&revalidated.storage_config)
             .map(|routing| policy::effective_local_extensions(&routing))?;
-        let policy_paths = apply_managed_import_route(
+        let policy_paths = apply_managed_import_route_with_source(
             runtime.repository,
             runtime.cli,
             &revalidated.repository_path,
             revalidated.binary_route,
             &repository_attachment_path,
             &local_extensions,
+            Some(runtime.updates),
         )
         .await?;
+        runtime.updates.recheck_current_short_sources().await?;
         #[cfg(test)]
         crate::page::write::checkpoint("import_route")?;
         let metadata = fs::metadata(&attachment_abs)?;
@@ -632,7 +646,7 @@ pub async fn execute_managed_import_cancellable(
         }
         Err(error) => {
             let wrote = snapshot.relocated();
-            let error = snapshot.rollback(error);
+            let error = snapshot.rollback_current(error, runtime.updates).await;
             if wrote {
                 republish_after_rollback(runtime.structure(), Some(&project), &space, &sources)
                     .await;
@@ -734,44 +748,78 @@ fn ensure_no_symlink_components(root: &Path, relative: &Path) -> Result<(), Page
     Ok(())
 }
 
-struct StagedCopy(PathBuf);
-impl Drop for StagedCopy {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+struct StagedCopy {
+    path: PathBuf,
+    parent_identity: same_file::Handle,
+    file_identity: same_file::Handle,
+}
+
+impl StagedCopy {
+    fn is_current(&self) -> bool {
+        self.path.parent().is_some_and(|parent| {
+            same_file::Handle::from_path(parent)
+                .is_ok_and(|current| current == self.parent_identity)
+        }) && std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_file())
+            && same_file::Handle::from_path(&self.path)
+                .is_ok_and(|current| current == self.file_identity)
     }
 }
 
-fn staged_copy(source: &Path, parent: &Path) -> Result<StagedCopy, PageError> {
-    if !parent.is_dir() {
+impl Drop for StagedCopy {
+    fn drop(&mut self) {
+        // A queued or failed import must never remove the name in a
+        // replacement directory, or an unrelated file at the staged name.
+        if self.is_current() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn staged_copy(
+    source: &Path,
+    parent: &Path,
+    parent_identity: same_file::Handle,
+) -> Result<StagedCopy, PageError> {
+    if !parent.is_dir() || same_file::Handle::from_path(parent)? != parent_identity {
         return Err(PageError::PathNotAccessible(parent.display().to_string()));
     }
     let temp = parent.join(format!(".svode-import-{}.tmp", ulid::Ulid::new()));
-    let result = (|| {
-        let source_file = File::open(source)?;
-        let mut target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        {
-            let mut writer = BufWriter::new(&mut target);
-            io::copy(&mut BufReader::new(source_file), &mut writer)?;
-            writer.flush()?;
-        }
-        target.sync_all()?;
-        Ok::<_, io::Error>(())
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(PageError::Io(error));
+    let source_file = File::open(source)?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let staged = StagedCopy {
+        path: temp,
+        parent_identity,
+        file_identity: same_file::Handle::from_file(target.try_clone()?)?,
+    };
+    {
+        let mut writer = BufWriter::new(&mut target);
+        io::copy(&mut BufReader::new(source_file), &mut writer)?;
+        writer.flush()?;
     }
-    Ok(StagedCopy(temp))
+    target.sync_all()?;
+    if !staged.is_current() {
+        return Err(PageError::Recovery {
+            cause: "managed import staging source changed".into(),
+            paths: vec![staged.path.display().to_string()],
+        });
+    }
+    Ok(staged)
 }
 
 fn publish_staged_copy(
-    temp: &Path,
+    staged: &StagedCopy,
     owner: &Path,
     requested_name: &str,
 ) -> Result<(PathBuf, String), PageError> {
+    if !staged.is_current() {
+        return Err(PageError::SourceStale {
+            path: staged.path.display().to_string(),
+        });
+    }
+    let temp = &staged.path;
     let requested = Path::new(requested_name);
     let extension = requested.extension().and_then(|value| value.to_str());
     let stem = requested
@@ -789,7 +837,9 @@ fn publish_staged_copy(
                     .and_then(|value| value.to_str())
                     .ok_or_else(|| PageError::PathNotAccessible(target.display().to_string()))?
                     .to_string();
-                if let Err(error) = fs::remove_file(temp) {
+                if staged.is_current()
+                    && let Err(error) = fs::remove_file(temp)
+                {
                     tracing::warn!(
                         temp = %temp.display(),
                         "managed import published but temp cleanup failed: {error}"

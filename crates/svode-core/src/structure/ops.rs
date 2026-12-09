@@ -45,7 +45,7 @@ use super::plan::{delete_mutation_paths, revalidate_backlink_plan};
 /// Shared runtime a structural operation publishes into.
 pub struct StructureRuntime<'a, E> {
     pub index: &'a IndexRuntimeState,
-    pub updates: &'a IndexUpdateState,
+    pub updates: &'a IndexUpdateState<'a>,
     pub git_dates: Option<&'a E>,
     pub commits: Option<&'a dyn StructuralCommitSink>,
 }
@@ -191,7 +191,13 @@ async fn rebase_project_source_after_move<E: GitDateExecutor>(
     };
     let Some(source) = runtime
         .index
-        .rebase_source_links_project(Path::new(project), space_id, old_path, new_path)
+        .rebase_source_links_project(
+            Path::new(project),
+            space_id,
+            old_path,
+            new_path,
+            Some(runtime.updates),
+        )
         .await?
     else {
         return Ok(Vec::new());
@@ -290,6 +296,7 @@ pub(crate) async fn rebase_project_source_tree_after_move<E: GitDateExecutor>(
             &new_root_abs,
         )?;
         if rebased != content {
+            runtime.updates.recheck_current_short_sources().await?;
             fs::write(&new_abs, rebased)?;
             modified.push(ModifiedLinkSource {
                 space_id: space_id.map(ToString::to_string),
@@ -406,6 +413,7 @@ pub async fn delete<E: GitDateExecutor>(
     ensure_mutation_paths_were_authorized(&planned)?;
     let state = runtime.index;
     let backlink_index = state.backlinks_for_space_dir(Path::new(space)).await;
+    runtime.updates.recheck_current_short_sources().await?;
     let deleted = store::delete_with_project(
         space,
         path,
@@ -660,6 +668,12 @@ where
     let mut outcome = crate::git::access::scope_authorized_mutation_paths(
         authorized,
         async {
+            runtime
+                .updates
+                .recheck_current_short_sources()
+                .await
+                .map_err(PageError::from)
+                .map_err(Err::from)?;
             crate::page::naming::with_document_name_lock(space, || {
                 let stale = || PageError::SourceStale {
                     path: request.parent_path.clone().unwrap_or_default(),
@@ -817,6 +831,7 @@ where
     let applied = crate::git::access::scope_authorized_mutation_paths(
         authorized.clone(),
         async {
+            runtime.updates.recheck_current_short_sources().await?;
             wrote = true;
             if let Err(error) = convert_to_folder_with_publication(
                 &space,
@@ -875,8 +890,9 @@ where
             }
             Ok(outcome)
         }
+        Err(error) if !wrote => Err(error),
         Err(error) => {
-            let error = snapshot.rollback(error);
+            let error = snapshot.rollback_current(error, runtime.updates).await;
             if wrote {
                 republish_after_rollback(runtime, project_path, &space, &sources).await;
             }
@@ -1114,6 +1130,7 @@ where
         track_collection_dir(&mut snapshot, &request.space, &collection_path);
         #[cfg(test)]
         crate::page::write::checkpoint("collection_convert")?;
+        runtime.updates.recheck_current_short_sources().await?;
         let schema_outcome = prepared_schema.apply().map_err(PageError::from)?;
         #[cfg(test)]
         crate::page::write::checkpoint("collection_schema")?;
@@ -1123,7 +1140,7 @@ where
     let (conversion, schema_outcome) = match applied {
         Ok(applied) => applied,
         Err(error) => {
-            let error = snapshot.rollback(error);
+            let error = snapshot.rollback_current(error, runtime.updates).await;
             republish_after_rollback(
                 runtime,
                 request.project.as_deref(),
@@ -1240,6 +1257,7 @@ async fn convert_to_folder_with_publication<E: GitDateExecutor>(
     ensure_backlinks_before_structural(state, project_path).await;
     revalidate_backlink_plan(state, space, project_path, file_path, false).await?;
     let project_aware = project_path.filter(|path| !path.is_empty()).is_some();
+    runtime.updates.recheck_current_short_sources().await?;
     let converted = store::convert_page_to_folder(
         Path::new(space),
         file_path,
@@ -1354,6 +1372,7 @@ async fn convert_to_leaf_of<E: GitDateExecutor>(
     ensure_backlinks_before_structural(state, project_path).await;
     revalidate_backlink_plan(state, space, project_path, file_path, false).await?;
     let project_aware = project_path.filter(|path| !path.is_empty()).is_some();
+    runtime.updates.recheck_current_short_sources().await?;
     let (converted, removed_files) = store::convert_page_to_leaf(
         Path::new(space),
         file_path,
@@ -1524,7 +1543,7 @@ pub async fn convert_to_collection<E: GitDateExecutor>(
                 error => error,
             };
             let wrote = snapshot.relocated();
-            let error = snapshot.rollback(error);
+            let error = snapshot.rollback_current(error, runtime.updates).await;
             if wrote {
                 republish_after_rollback(runtime, project_path, space, &captured).await;
             }
@@ -1548,6 +1567,7 @@ async fn convert_to_collection_with_publication<E: GitDateExecutor>(
         _ => PageError::Io(error),
     })?;
 
+    runtime.updates.recheck_current_short_sources().await?;
     let (collection_path, readme_path, converted, source_moved) = if metadata.is_dir() {
         let schema_path = collection_schema_path(space, &old_path);
         if store::name_taken_portably(&schema_path, None)? {
@@ -1608,6 +1628,7 @@ async fn convert_to_collection_with_publication<E: GitDateExecutor>(
                 .ok_or_else(|| {
                     PageError::General("converted entry has no collection folder".to_string())
                 })?;
+            runtime.updates.recheck_current_short_sources().await?;
             store::convert_page_to_nested_collection(Path::new(space), &readme_path)?;
             #[cfg(test)]
             crate::page::write::checkpoint("convert_schema")?;
@@ -2012,7 +2033,7 @@ async fn apply_move<E: GitDateExecutor>(
         Ok(applied) => applied,
         Err(error) => {
             let wrote = target_converted || snapshot.relocated();
-            let error = snapshot.rollback(error);
+            let error = snapshot.rollback_current(error, runtime.updates).await;
             if wrote {
                 republish_after_rollback(runtime, project_path, space, &captured).await;
             }
@@ -2102,6 +2123,7 @@ async fn move_sources<E: GitDateExecutor>(
     was_dir: bool,
 ) -> Result<String, PageError> {
     let state = runtime.index;
+    runtime.updates.recheck_current_short_sources().await?;
     let new_path = if let Some(to) = rename_to {
         store::rename_with_project(space, from, to, project_path)?;
         to.to_string()
@@ -2221,6 +2243,14 @@ pub(crate) async fn republish_after_rollback<E: GitDateExecutor>(
     space: &str,
     captured: &[PathBuf],
 ) {
+    if runtime
+        .updates
+        .recheck_current_short_sources()
+        .await
+        .is_err()
+    {
+        return;
+    }
     update::repair_space_dir(runtime.index, runtime.updates, runtime.git_dates, space).await;
     let others = grouped_abs_paths_by_space(project_path, space, captured)
         .into_iter()
@@ -2254,6 +2284,7 @@ pub async fn duplicate<E: GitDateExecutor>(
     ensure_path_in_space(space, file_path)?;
     let file_path: &str = &disk_spelling(space, file_path);
     let old_name = page_history_commit_name(space, file_path);
+    runtime.updates.recheck_current_short_sources().await?;
     let duplicated = store::duplicate_page(Path::new(space), file_path)?;
     let root_path = duplicated
         .path

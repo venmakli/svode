@@ -28,8 +28,8 @@ pub(crate) fn scaffold_space(path: &Path, name: &str) {
     .unwrap();
 }
 
-pub(crate) fn update_state() -> &'static IndexUpdateState {
-    static STATE: OnceLock<IndexUpdateState> = OnceLock::new();
+pub(crate) fn update_state() -> &'static IndexUpdateState<'static> {
+    static STATE: OnceLock<IndexUpdateState<'static>> = OnceLock::new();
     STATE.get_or_init(|| IndexUpdateState::new(Arc::new(RoutineStoreState::new())))
 }
 

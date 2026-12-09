@@ -271,12 +271,17 @@ fn staged_publish_is_complete_and_allocates_collision() {
     fs::write(&source, b"complete-image").unwrap();
     fs::write(owner.join("photo.png"), b"existing").unwrap();
 
-    let staged = super::staged_copy(&source, temp.path()).unwrap();
-    let (published, name) = super::publish_staged_copy(&staged.0, &owner, "photo.png").unwrap();
+    let staged = super::staged_copy(
+        &source,
+        temp.path(),
+        same_file::Handle::from_path(temp.path()).unwrap(),
+    )
+    .unwrap();
+    let (published, name) = super::publish_staged_copy(&staged, &owner, "photo.png").unwrap();
 
     assert_eq!(name, "photo-1.png");
     assert_eq!(fs::read(published).unwrap(), b"complete-image");
-    assert!(!staged.0.exists());
+    assert!(!staged.path.exists());
 }
 
 #[test]
@@ -893,4 +898,24 @@ async fn cancellation_rolls_back_conversion_but_cannot_abandon_published_attachm
             assert!(links.get_backlinks("Area/Tasks/Item/README.md").is_empty());
         }
     }
+}
+
+#[test]
+fn staged_cleanup_leaves_replacement_parent_and_file_untouched() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.png");
+    let owner = temp.path().join("owner");
+    fs::write(&source, b"asset").unwrap();
+    fs::create_dir(&owner).unwrap();
+    let parent = same_file::Handle::from_path(&owner).unwrap();
+    let staged = super::staged_copy(&source, &owner, parent).unwrap();
+    let name = staged.path.file_name().unwrap().to_owned();
+    let moved = temp.path().join("original");
+    fs::rename(&owner, &moved).unwrap();
+    fs::create_dir(&owner).unwrap();
+    fs::write(owner.join(&name), b"replacement").unwrap();
+    drop(staged);
+    assert_eq!(fs::read(owner.join(&name)).unwrap(), b"replacement");
+    assert_eq!(fs::read(moved.join(&name)).unwrap(), b"asset");
 }

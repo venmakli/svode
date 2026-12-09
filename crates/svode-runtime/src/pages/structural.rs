@@ -91,7 +91,7 @@ pub fn sink(autocommit: Option<&AutocommitService>) -> Option<AutocommitSink<'_>
 
 fn runtime<'a>(
     state: &'a IndexState,
-    updates: &'a IndexUpdateState,
+    updates: &'a IndexUpdateState<'a>,
     git_dates: Option<&'a GitCli>,
     sink: Option<&'a AutocommitSink<'a>>,
 ) -> StructureRuntime<'a, GitCli> {
@@ -138,7 +138,7 @@ pub async fn delete(
     path: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<DeleteOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -172,7 +172,7 @@ pub fn create_folder(
 pub async fn create_page<F, Fut>(
     request: PageCreate,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
     authorize: F,
 ) -> Result<PageCreateOutcome, AppError>
@@ -193,7 +193,7 @@ where
 pub async fn create_collection<F, Fut>(
     request: CollectionCreate,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
     authorize: F,
 ) -> Result<CollectionCreateOutcome, AppError>
@@ -216,7 +216,7 @@ pub async fn convert_to_folder(
     file_path: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToFolderOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -235,7 +235,7 @@ pub async fn convert_to_leaf(
     file_path: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToLeafOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -254,7 +254,7 @@ pub async fn convert_to_collection(
     path: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToCollectionOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -274,7 +274,7 @@ pub async fn rename(
     to: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<RenameOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -295,7 +295,7 @@ pub async fn move_page(
     to_parent: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<MovePageOutcome, AppError> {
     let cli = svode_core::git::state::detected_cli();
@@ -315,7 +315,7 @@ pub async fn duplicate(
     file_path: &str,
     project_path: Option<&str>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     autocommit: Option<&AutocommitService>,
 ) -> Result<Page, AppError> {
     let cli = svode_core::git::state::detected_cli();

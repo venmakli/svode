@@ -196,7 +196,7 @@ pub(crate) async fn create_collection_template(
         Some(&initial),
     )?;
     let authorized = authorize(host, &space, plan).await?;
-    let created = within_authorized(authorized, async {
+    let created = within_authorized(host, authorized, async {
         Ok(templates::create(
             &space,
             &collection_path,
@@ -496,7 +496,7 @@ async fn apply_schema_mutation(
     message: String,
 ) -> Result<ToolCallResult, ToolError> {
     let authorized = authorize(host, space, mutation.paths().to_vec()).await?;
-    let outcome = within_authorized(authorized, async { Ok(mutation.apply()?) })
+    let outcome = within_authorized(host, authorized, async { Ok(mutation.apply()?) })
         .await
         .map_err(|error| space_relative_busy(space, error))?;
     host.read_runtime()

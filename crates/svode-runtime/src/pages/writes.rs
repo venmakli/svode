@@ -19,7 +19,7 @@ use svode_core::structure::{StructuralCommitSink, schedule_rename};
 
 fn runtime<'a>(
     state: &'a IndexState,
-    updates: &'a IndexUpdateState,
+    updates: &'a IndexUpdateState<'a>,
     nonces: &'a WriteNonceRegistry,
     git_dates: Option<&'a GitCli>,
 ) -> PageRuntime<'a, GitCli> {
@@ -34,7 +34,7 @@ fn runtime<'a>(
 pub(crate) async fn write<F, Fut>(
     request: PageWrite<'_>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     nonces: &WriteNonceRegistry,
     authorize: F,
 ) -> Result<PageWriteOutcome, AppError>
@@ -54,7 +54,7 @@ where
 pub(crate) async fn restore<F, Fut>(
     request: PageRestore<'_>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     nonces: &WriteNonceRegistry,
     authorize: F,
 ) -> Result<PageWriteOutcome, AppError>
@@ -81,7 +81,7 @@ pub(crate) async fn restore_source(request: PageRestoreSource<'_>) -> Result<Str
 pub async fn update_fields<F, Fut>(
     request: PageFieldUpdate<'_>,
     state: &IndexState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     nonces: &WriteNonceRegistry,
     autocommit: Option<&AutocommitService>,
     authorize: F,

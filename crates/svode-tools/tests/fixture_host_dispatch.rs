@@ -67,7 +67,7 @@ struct FixtureHost {
     runner: Option<FixtureRunner>,
     routines: Arc<RoutineStoreState>,
     index: IndexRuntimeState,
-    updates: IndexUpdateState,
+    updates: IndexUpdateState<'static>,
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     git: GitRuntime,

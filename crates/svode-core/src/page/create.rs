@@ -40,7 +40,7 @@ pub struct PageCreateOutcome {
 pub async fn create<E, F, Fut, Err>(
     request: PageCreate,
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     authorize: F,
 ) -> Result<PageCreateOutcome, Err>
@@ -66,7 +66,7 @@ pub(crate) async fn create_with_source_names<E, F, Fut, Err>(
     request: PageCreate,
     names: store::SourceNames,
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     authorize: F,
 ) -> Result<PageCreateOutcome, Err>
@@ -236,7 +236,7 @@ async fn create_page<E, F, Fut>(
     request: PageCreate,
     names: store::SourceNames,
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     authorize: F,
 ) -> Result<PageCreateOutcome, PageError>
@@ -264,9 +264,12 @@ where
         .collect::<Vec<_>>();
     let mut snapshot = SourceSnapshot::capture(&sources, None)?;
 
+    let mut wrote = false;
     let operation = crate::git::access::scope_authorized_mutation_paths(
         authorized,
         async {
+            updates.recheck_current_short_sources().await?;
+            wrote = true;
             let created = store::create_source_with_options(
                 &request.space,
                 parent.as_deref(),
@@ -356,7 +359,8 @@ where
     .await;
     let page = match operation {
         Ok(page) => page,
-        Err(error) => return Err(snapshot.rollback(error)),
+        Err(error) if wrote => return Err(snapshot.rollback_current(error, updates).await),
+        Err(error) => return Err(error),
     };
     let mut outcome = PageCreateOutcome {
         page,
@@ -372,7 +376,7 @@ where
 pub(crate) async fn publish_created_page<E: GitDateExecutor>(
     request: &PageCreate,
     state: &IndexRuntimeState,
-    updates: &IndexUpdateState,
+    updates: &IndexUpdateState<'_>,
     git_dates: Option<&E>,
     outcome: &mut PageCreateOutcome,
 ) {

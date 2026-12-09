@@ -2473,6 +2473,134 @@ mod prepared_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn guarded_short_targeted_publication_rechecks_after_actual_sql_writer_wait() {
+        use crate::index::{
+            state::IndexRuntimeState,
+            update::{IndexUpdateState, publish_managed_path},
+        };
+        use crate::page::dates::SystemGitDateExecutor;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (root, key) = fixture();
+        let dir = root.path();
+        crate::page::test_support::scaffold_space(dir, "Short");
+        let item = dir.join("tasks/item.md");
+        fs::create_dir(item.parent().unwrap()).unwrap();
+        fs::write(dir.join("tasks/schema.yaml"), "columns: []\nviews: []\n").unwrap();
+        fs::write(&item, "---\ntitle: Item\n---\nInitial\n").unwrap();
+
+        let source = CurrentShortFixture {
+            key: key.clone(),
+            current: true.into(),
+        };
+        let owner = Arc::new(RoutineStoreState::protected_startup_recovery(Arc::new(
+            TestStartupScope::default(),
+        )));
+        let original = owner.hold_current_short_source(&source).await.unwrap();
+        let routines_pool = original.pool().clone();
+        drop(original);
+        let index = IndexRuntimeState::default();
+        let index_pool = index
+            .get_or_create_current_short_source(&source)
+            .await
+            .unwrap();
+        let updates = IndexUpdateState::new(owner.clone());
+        let sources: [&dyn CurrentShortSourceGuard; 1] = [&source];
+        let scoped = updates.with_current_short_sources(&sources);
+        let writer = routines_pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut pending = Box::pin(publish_managed_path(
+            &index,
+            &scoped,
+            None::<&SystemGitDateExecutor>,
+            dir,
+            &item,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(
+            owner.key_lock(&key).await.try_lock().is_err(),
+            "the admitted publication must retain the same operational store while waiting"
+        );
+        source.current.store(false, SeqCst);
+        writer.rollback().await.unwrap();
+        assert!(pending.await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_observation_baseline")
+            .fetch_one(&routines_pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pages")
+            .fetch_one(&index_pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Ordinary scope is not widened, including by a successful guarded
+        // publication. The exact retained pool is reused on retry.
+        assert!(updates.routines_pool(&index, &key).await.is_err());
+        source.current.store(true, SeqCst);
+        publish_managed_path(&index, &scoped, None::<&SystemGitDateExecutor>, dir, &item)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_observation_baseline")
+            .fetch_one(&routines_pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = 'tasks/item.md'")
+                .fetch_one(&index_pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(owner.open_keys_for_project(dir).await, [key]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn guarded_short_compound_rollback_refuses_retargeted_sources() {
+        use crate::index::update::IndexUpdateState;
+        use crate::page::{PageError, write::SourceSnapshot};
+        use std::sync::atomic::Ordering::SeqCst;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("note.md");
+        fs::write(&path, b"before").unwrap();
+        let source = CurrentShortFixture {
+            key: IndexKey::Root(root.clone()),
+            current: true.into(),
+        };
+        let updates = IndexUpdateState::new(Arc::new(
+            RoutineStoreState::protected_startup_recovery(Arc::new(TestStartupScope::default())),
+        ));
+        let sources: [&dyn CurrentShortSourceGuard; 1] = [&source];
+        let scoped = updates.with_current_short_sources(&sources);
+        let snapshot = SourceSnapshot::capture(std::slice::from_ref(&path), None).unwrap();
+        fs::write(&path, b"partially applied").unwrap();
+        let original = parent.path().join("original");
+        fs::rename(&root, &original).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        source.current.store(false, SeqCst);
+        let error = snapshot
+            .rollback_current(PageError::General("compound step failed".into()), &scoped)
+            .await;
+        assert!(
+            matches!(error, PageError::Recovery { paths, .. } if paths == [path.display().to_string()])
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(
+            fs::read(original.join("note.md")).unwrap(),
+            b"partially applied"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn current_short_store_shares_key_lock_without_widening_ordinary_or_startup_scope() {
         use std::sync::atomic::Ordering::SeqCst;
         let (root, key) = fixture();

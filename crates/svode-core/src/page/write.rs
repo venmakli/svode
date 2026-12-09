@@ -224,6 +224,35 @@ impl SourceSnapshot {
         }
     }
 
+    /// A compound short mutation may have awaited projection or a later
+    /// substep since taking the snapshot. Never restore captured paths into
+    /// another physical source; report the existing recovery evidence.
+    pub(crate) async fn rollback_current(
+        &self,
+        cause: PageError,
+        updates: &crate::index::update::IndexUpdateState<'_>,
+    ) -> PageError {
+        if let Err(error) = updates.recheck_current_short_sources().await {
+            let mut paths = self
+                .files
+                .keys()
+                .chain(self.created_dirs.iter())
+                .chain(self.removed_dirs.iter())
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>();
+            if let Some((old, new)) = &self.roots {
+                paths.extend([old.display().to_string(), new.display().to_string()]);
+            }
+            paths.sort();
+            paths.dedup();
+            return PageError::Recovery {
+                cause: format!("{cause}; {error}; original source is unavailable for rollback"),
+                paths,
+            };
+        }
+        self.rollback(cause)
+    }
+
     pub(crate) fn rollback(&self, cause: PageError) -> PageError {
         let mut failed = Vec::new();
         for dir in &self.removed_dirs {

@@ -755,12 +755,45 @@ async fn admitted_tool_request(
     f.placement.admit_local_mcp_request(request).await.unwrap()
 }
 
+fn init_tool_repository(root: &Path) {
+    // Git is the existing authority of local tool writes. This is a test
+    // repository only, using repository-local author settings.
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["config", key, value])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
 #[tokio::test]
-async fn prepared_tool_host_uses_actual_short_read_owner_and_refuses_unprepared_writes() {
+async fn prepared_tool_host_uses_actual_short_read_and_mutation_owner() {
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.prior, Some(vec![]));
     let root = &f.replacement;
+    init_tool_repository(root);
+    let config = root.join(".svode/config.json");
+    let mut config_value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    config_value["assets"] = json!({"strategy":"in-git"});
+    fs::write(config, serde_json::to_vec(&config_value).unwrap()).unwrap();
+
     fs::write(
         root.join("needle.md"),
         "---\ntitle: Needle\n---\nExisting note body\n",
@@ -794,35 +827,174 @@ async fn prepared_tool_host_uses_actual_short_read_owner_and_refuses_unprepared_
     assert!(!f.placement.serves(root));
     assert!(f.placement.projects().routines().is_protected());
     assert_eq!(f.lifecycle.status().work.len(), 1);
-    let write = call("create_page", json!({"title":"Forbidden","parentPath":""})).await;
-    assert!(write.is_error);
+    let write = call(
+        "create_page",
+        json!({"title":"Created","parentPath":"","content":"Immediate short publication"}),
+    )
+    .await;
+    assert!(!write.is_error, "{write:?}");
+    let created = write.structured_content.unwrap();
+    let path = created["path"]
+        .as_str()
+        .or_else(|| created["page"]["path"].as_str())
+        .unwrap();
+    assert!(root.join(path).is_file());
     assert_eq!(
-        write.structured_content.unwrap()["error"]["code"],
-        "UNKNOWN_TOOL"
+        created["warnings"].as_array().map(Vec::len).unwrap_or(0),
+        0,
+        "{created:?}"
     );
+    let found = call("search_pages", json!({"query":"Created"})).await;
+    assert!(!found.is_error, "{found:?}");
+    assert!(
+        !found.structured_content.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let current = call("read_page", json!({"path":path})).await;
+    assert!(!current.is_error, "{current:?}");
+    let source_version = current.structured_content.unwrap()["sourceVersion"].clone();
+    let edited = call("write_page", json!({
+        "path":path, "content":"Changed through prepared short owner", "sourceVersion":source_version
+    })).await;
+    assert!(!edited.is_error, "{edited:?}");
+    assert!(
+        fs::read_to_string(root.join(path))
+            .unwrap()
+            .contains("Changed through prepared short owner")
+    );
+    let runtime = f
+        .placement
+        .projects()
+        .bind_admitted_local_mcp_cache(&f.lifecycle, &request)
+        .await
+        .unwrap();
+    let pool = runtime
+        .index
+        .existing_pool(&IndexKey::Root(root.clone()))
+        .await
+        .unwrap();
+    let indexed: String = sqlx::query_scalar("SELECT body_preview FROM pages WHERE file_path = ?")
+        .bind(path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        indexed.contains("Changed through prepared short owner"),
+        "{indexed}"
+    );
+    drop(pool);
+    let owner = call(
+        "create_page",
+        json!({"title":"Attach owner","parentPath":""}),
+    )
+    .await;
+    assert!(!owner.is_error, "{owner:?}");
+    let owner_path = owner.structured_content.unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asset = f._fixture.path().join("short.png");
+    fs::write(&asset, b"image").unwrap();
+    let imported = call(
+        "import_asset",
+        json!({"contentPath":owner_path,"sourcePath":asset}),
+    )
+    .await;
+    assert!(!imported.is_error, "{imported:?}");
+    let imported = imported.structured_content.unwrap();
+    let content = imported["contentPath"].as_str().unwrap();
+    assert_ne!(content, owner_path);
+    assert!(
+        root.join(imported["attachmentPath"].as_str().unwrap())
+            .is_file()
+    );
+    let pool = runtime
+        .index
+        .existing_pool(&IndexKey::Root(root.clone()))
+        .await
+        .unwrap();
+    let renamed: i64 = sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = ?")
+        .bind(content)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old: i64 = sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = ?")
+        .bind(&owner_path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((renamed, old), (1, 0));
     let history = call("run_routine", json!({})).await;
     assert!(history.is_error);
-    assert!(!root.join("forbidden.md").exists());
+    assert!(root.join(path).exists());
     // Physical retarget cannot be read through an admitted original
     // request, even while its short session and Work remain retained.
     let moved = root.with_extension("old");
-    fs::rename(root, &moved).unwrap();
-    scaffold::scaffold(root, "Retarget", "", "", scaffold::Storage::Own).unwrap();
-    fs::write(
-        root.join("needle.md"),
-        "---
+    {
+        let read_current = call("read_page", json!({"path":path})).await;
+        assert!(!read_current.is_error, "{read_current:?}");
+        let source_version = read_current.structured_content.unwrap()["sourceVersion"].clone();
+        let original_bytes = fs::read(root.join(path)).unwrap();
+        let nonces = f.placement.0.nonces.clone();
+        let (locked, wait_locked) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let publication = tokio::task::spawn_blocking(move || {
+            nonces
+                .with_source_publication(|| {
+                    locked.send(()).unwrap();
+                    wait_release
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        wait_locked.await.unwrap();
+        let pending_write = call(
+            "write_page",
+            json!({
+                "path":path, "content":"Must not replace a retargeted source", "sourceVersion":source_version
+            }),
+        );
+        tokio::pin!(pending_write);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            result = &mut pending_write => panic!("write escaped source-publication wait: {result:?}"),
+        }
+        assert_eq!(fs::read(root.join(path)).unwrap(), original_bytes);
+        fs::rename(root, &moved).unwrap();
+        scaffold::scaffold(root, "Retarget", "", "", scaffold::Storage::Own).unwrap();
+        fs::write(
+            root.join("needle.md"),
+            "---
 title: Needle
 ---
 Different source
 ",
-    )
-    .unwrap();
+        )
+        .unwrap();
+        if path != "needle.md" {
+            fs::write(root.join(path), &original_bytes).unwrap();
+        }
+        release.send(()).unwrap();
+        publication.await.unwrap();
+        let no_effect = pending_write.await;
+        assert!(no_effect.is_error, "{no_effect:?}");
+        assert_eq!(fs::read(root.join(path)).unwrap(), original_bytes);
+        assert_eq!(fs::read(moved.join(path)).unwrap(), original_bytes);
+    }
     let refused = call("read_page", json!({"path":"needle.md"})).await;
     assert!(refused.is_error);
     assert_eq!(
         refused.structured_content.unwrap()["error"]["code"],
         "RUNTIME_UNAVAILABLE"
     );
+    let denied = call("create_page", json!({"title":"Forbidden","parentPath":""})).await;
+    assert!(denied.is_error);
+    assert!(!root.join("Forbidden.md").exists());
+    assert!(!root.join("forbidden.md").exists());
     fs::remove_dir_all(root).unwrap();
     fs::rename(moved, root).unwrap();
     drop(request);
@@ -834,30 +1006,7 @@ Different source
 #[tokio::test]
 async fn prepared_tool_host_uses_served_owner_for_tools_and_app_status() {
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    // Git is the existing authority of local tool writes. This is a test
-    // repository only, using repository-local author settings.
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .arg(&f.project)
-            .status()
-            .unwrap()
-            .success()
-    );
-    for (key, value) in [
-        ("user.name", "Fixture"),
-        ("user.email", "fixture@example.invalid"),
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&f.project)
-                .args(["config", key, value])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init_tool_repository(&f.project);
     let child = local_active_context::clean_open_project(&f).await;
     let app = child.join("demo");
     fs::create_dir_all(&app).unwrap();
@@ -925,4 +1074,272 @@ async fn prepared_tool_host_uses_served_owner_for_tools_and_app_status() {
     );
     drop(request);
     f.placement.projects().sessions().close(&f.project).await;
+}
+
+#[tokio::test]
+async fn prepared_tool_host_short_mutation_projects_publish_index_and_routine_events() {
+    use sqlx::{
+        Connection,
+        sqlite::{SqliteConnectOptions, SqliteConnection},
+    };
+    use svode_core::routines::model::ResolvedRoutineOwner;
+    use svode_core::routines::{authority, store_state::RoutineStoreState};
+
+    // The same existing protected short owner handles a physical target
+    // both outside Home and registered but unopened. No served index,
+    // registration change, scheduler, or extra operational writer.
+    for registered in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let root = if registered {
+            &f.project
+        } else {
+            &f.replacement
+        };
+        init_tool_repository(root);
+        let child = registered.then(|| {
+            let child = root.join("child");
+            scaffold::scaffold(&child, "Child", "", "", scaffold::Storage::Own).unwrap();
+            let config = root.join(".svode/config.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            value["spaces"] = json!([{"id":"child","path":"child"}]);
+            fs::write(config, serde_json::to_vec(&value).unwrap()).unwrap();
+            child
+        });
+        if registered {
+            let previous = RoutineStoreState::new();
+            previous
+                .get_or_create(&IndexKey::Root(root.clone()), root)
+                .await
+                .unwrap();
+            previous
+                .get_or_create(
+                    &IndexKey::Space {
+                        project: root.clone(),
+                        space_id: "child".into(),
+                    },
+                    child.as_ref().unwrap(),
+                )
+                .await
+                .unwrap();
+            previous.close_all().await;
+        }
+        let report = f.placement.recover_prepared_startup().await.unwrap();
+        assert_eq!(report.prior, Some(vec![]));
+        let registry_bytes = fs::read(registry::file(&f.config)).unwrap();
+        let request = admitted_tool_request(&f, root, child.as_deref()).await;
+        assert!(!request.uses_served_index());
+        let work = f.placement.git_service().local_turn_work();
+        let call = |name, args| {
+            f.placement
+                .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+        };
+        let collection = call(
+            "create_collection",
+            json!({
+                "title":"Tasks", "spaceId":"root", "parentPath":"", "columns":[{"name":"reviewed","type":"text"}]
+            }),
+        )
+        .await;
+        assert!(!collection.is_error, "{collection:?}");
+        let collection = collection.structured_content.unwrap();
+        let path = collection["collectionPath"].as_str().unwrap();
+        assert_eq!(collection["warnings"], json!([]), "{collection:?}");
+
+        let definition = json!({
+            "name":"Observe entry", "enabled":true,
+            "trigger":{"type":"event","event":"collection.entry_created"},
+            "action":{"type":"update_properties","target":"trigger.entry","set":{"reviewed":"yes"}},
+            "body":"Record entry."
+        });
+        let create = call(
+            "create_routine",
+            json!({
+                "spaceId":"root", "collectionPath":path, "definition":definition,
+                "confirmAutomaticExecution":true
+            }),
+        )
+        .await;
+        assert!(!create.is_error, "{create:?}");
+        let created = create.structured_content.unwrap();
+        let id = created["routineId"].as_str().unwrap().to_string();
+        assert!(created["detail"]["valid"].as_bool().unwrap(), "{created:?}");
+        let read = call(
+            "get_routine",
+            json!({
+                "spaceId":"root", "collectionPath":path, "routineId":id
+            }),
+        )
+        .await;
+        assert!(!read.is_error, "{read:?}");
+        let read = read.structured_content.unwrap();
+        assert_eq!(read["fingerprint"], created["fingerprint"]);
+        assert!(!read["diagnostics"].as_array().is_some_and(|values| {
+            values
+                .iter()
+                .any(|v| v["code"] == "routine_cache_unavailable")
+        }));
+
+        // This test's exact local collection consent is separate from
+        // definition confirmation. It is not granted by any tool.
+        authority::set_key(
+            root,
+            &ResolvedRoutineOwner::indexed_collection_identity(&IndexKey::Root(root.clone()), path),
+            true,
+        )
+        .unwrap();
+        let item = call(
+            "create_page",
+            json!({
+                "title":"First entry", "spaceId":"root", "parentPath":path, "content":"Short event",
+            }),
+        )
+        .await;
+        assert!(!item.is_error, "{item:?}");
+        let item = item.structured_content.unwrap();
+        let item_path = item["path"]
+            .as_str()
+            .or_else(|| item["page"]["path"].as_str())
+            .unwrap();
+        assert!(root.join(item_path).is_file());
+        let runtime = f
+            .placement
+            .projects()
+            .bind_admitted_local_mcp_cache(&f.lifecycle, &request)
+            .await
+            .unwrap();
+        let index = runtime
+            .index
+            .existing_pool(&IndexKey::Root(root.clone()))
+            .await
+            .unwrap();
+        let indexed: i64 = sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = ?")
+            .bind(item_path)
+            .fetch_one(&index)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed, 1,
+            "targeted publication must finish before the next read"
+        );
+        drop(index);
+
+        let search = call(
+            "search_pages",
+            json!({"query":"First entry","spaceId":"root"}),
+        )
+        .await;
+        assert!(!search.is_error, "{search:?}");
+        assert!(
+            !search.structured_content.unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Read-only test observation of the actual already opened database,
+        // not another store owner or a repair capable connection.
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(database_path(root))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM routine_definitions WHERE owner_path = ? AND routine_id = ?",
+        )
+        .bind(path)
+        .bind(&id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
+        let baseline: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM routine_observation_baseline WHERE entry_path = ?",
+        )
+        .bind(item_path)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(baseline, 1);
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_event_queue WHERE routine_id = ? AND entry_path = ? AND state = 'pending'")
+            .bind(&id).bind(item_path).fetch_one(&mut db).await.unwrap();
+        assert_eq!(events, 1);
+        let updated = call("update_routine", json!({
+            "spaceId":"root", "collectionPath":path, "routineId":id,
+            "expectedFingerprint":created["fingerprint"],
+            "definition":{"name":"Observe updated entry", "enabled":false,
+                "trigger":{"type":"event","event":"collection.entry_created"},
+                "action":{"type":"update_properties","target":"trigger.entry","set":{"reviewed":"yes"}},
+                "body":"Updated."
+            }
+        })).await;
+        assert!(!updated.is_error, "{updated:?}");
+        let updated = updated.structured_content.unwrap();
+        let deleted = call(
+            "delete_routine",
+            json!({
+                "spaceId":"root", "collectionPath":path, "routineId":id,
+                "expectedFingerprint":updated["fingerprint"]
+            }),
+        )
+        .await;
+        assert!(!deleted.is_error, "{deleted:?}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM routine_definitions WHERE owner_path = ? AND routine_id = ?",
+        )
+        .bind(path)
+        .bind(&id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        db.close().await.unwrap();
+        let root_key = IndexKey::Root(root.clone());
+        let mut expected = vec![root_key];
+        if let Some(child) = child.as_ref() {
+            let child_key = IndexKey::Space {
+                project: root.clone(),
+                space_id: "child".into(),
+            };
+            let child_created = call("create_page", json!({
+                "spaceId":"child", "title":"Child entry", "parentPath":"", "content":"Child body"
+            })).await;
+            assert!(!child_created.is_error, "{child_created:?}");
+            let child_created = child_created.structured_content.unwrap();
+            let child_path = child_created["path"].as_str().unwrap();
+            assert!(child.join(child_path).is_file());
+            assert!(!root.join(child_path).exists());
+            let child_pool = runtime.index.existing_pool(&child_key).await.unwrap();
+            let indexed: i64 = sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = ?")
+                .bind(child_path)
+                .fetch_one(&child_pool)
+                .await
+                .unwrap();
+            assert_eq!(indexed, 1);
+            expected.push(child_key);
+        }
+        let actual = f
+            .placement
+            .projects()
+            .routines()
+            .open_keys_for_project(root)
+            .await;
+        assert_eq!(actual.len(), expected.len());
+        assert!(expected.iter().all(|key| actual.contains(key)));
+        assert!(!f.placement.serves(root));
+        assert!(
+            f.placement
+                .projects()
+                .index()
+                .project_roots()
+                .await
+                .is_empty()
+        );
+        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert_eq!(fs::read(registry::file(&f.config)).unwrap(), registry_bytes);
+        drop(request);
+        f.placement.projects().sessions().close(root).await;
+        assert!(f.lifecycle.status().work.is_empty());
+    }
 }

@@ -191,10 +191,22 @@ fn access_blocker(error: &ToolError, repository: &Path) -> Option<RepositoryAcce
 /// touched-set; later writes are re-checked against the repositories
 /// authorized before it started.
 pub(crate) async fn within_authorized<T>(
+    host: &impl ToolHost,
     paths: Vec<PathBuf>,
     operation: impl Future<Output = Result<T, ToolError>>,
 ) -> Result<T, ToolError> {
-    scope_authorized_mutation_paths(paths, operation, ToolError::from).await
+    scope_authorized_mutation_paths(
+        paths,
+        async {
+            host.mutation_runtime()
+                .updates
+                .recheck_current_short_sources()
+                .await?;
+            operation.await
+        },
+        ToolError::from,
+    )
+    .await
 }
 
 /// `SOURCE_BUSY` of the write guard names the first touched source of the
