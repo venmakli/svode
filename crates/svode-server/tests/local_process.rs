@@ -3786,7 +3786,11 @@ async fn installed_process_keeps_accepted_work_and_restarts_with_the_staged_bund
 
 #[tokio::test(flavor = "multi_thread")]
 async fn immutable_desktop_generation_keeps_live_work_across_bundle_replacement() {
-    timeout(Duration::from_secs(60), exercise_installation_update(true))
+    // The immutable image includes the actual debug server executable,
+    // which may be hundreds of MiB and is rehashed under the existing
+    // selection/restart guards; allow that fixture cost without changing
+    // production handshake, idle or work deadlines.
+    timeout(Duration::from_secs(300), exercise_installation_update(true))
         .await
         .expect("Desktop generation update finishes within its process budget");
 }
@@ -3992,6 +3996,15 @@ async fn check_installed_bridge(command: Command, direct: &ChannelClient) {
 }
 
 async fn exercise_installation_update(desktop: bool) {
+    let started = std::time::Instant::now();
+    let phase = |name| {
+        if desktop {
+            eprintln!(
+                "immutable Desktop fixture: {name} after {:?}",
+                started.elapsed()
+            );
+        }
+    };
     // Use a short private HOME because of the Unix socket address limit.
     let fixture = tempfile::Builder::new()
         .prefix("svode-up-")
@@ -4076,10 +4089,25 @@ async fn exercise_installation_update(desktop: bool) {
     let project = home.join("project");
     make_project(&project, "Updates", None);
     let release = home.join("finish-turn");
-    let agent = acp::install(&installation.data, installation.config(), home, &release);
+    // The source hash/copy of a full debug runtime can exceed the ordinary
+    // fixture ACP's 20-second watchdog. Keep that accepted fixture turn
+    // open for the measured staging budget; the provider still waits for
+    // the explicit release marker and uses normal ACP end_turn.
+    let agent = if desktop {
+        acp::install_with_turn_budget(
+            &installation.data,
+            installation.config(),
+            home,
+            &release,
+            120,
+        )
+    } else {
+        acp::install(&installation.data, installation.config(), home, &release)
+    };
     let host = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "update-project", &host);
     assert!(!install(&archive("first", true), "1.0.0"));
+    phase("first generation prepared");
     let first_generation = layout.active().unwrap();
     let first_image = fs::read(first_generation.binary("svode-mcp")).unwrap();
     if desktop {
@@ -4100,7 +4128,12 @@ async fn exercise_installation_update(desktop: bool) {
         .spawn()
         .unwrap();
     let pid = process.id().unwrap();
-    let first = connect(&installation, &mut process).await;
+    let first = if desktop {
+        connect_inner_with_budget(&installation, &mut process, false, Duration::from_secs(45)).await
+    } else {
+        connect(&installation, &mut process).await
+    };
+    phase("first instance accepted");
     let old_instance = first.hello().instance_id;
     let turn = first.call_keyed(
         space_scope(&registered, None),
@@ -4111,7 +4144,20 @@ async fn exercise_installation_update(desktop: bool) {
         first.operation_key(),
     ).await.unwrap();
     assert_eq!(turn["outcome"], "started");
+    let exact_live_work = if desktop {
+        wait_for_file(&release.with_extension("entered")).await;
+        Some(
+            status(&first).await.unwrap().work
+                .into_iter()
+                .find(|work| matches!(&work.work, Work::AgentTurn { agent: active, .. } if active == &agent))
+                .expect("the accepted ACP work is retained by the installed generation"),
+        )
+    } else {
+        None
+    };
+    phase("work accepted");
     assert!(install(&update, "1.1.0"));
+    phase("updated image staged");
     if desktop {
         assert_eq!(layout.active().unwrap().dir, first_generation.dir);
         assert_eq!(
@@ -4123,6 +4169,70 @@ async fn exercise_installation_update(desktop: bool) {
             svode_install::select_installed_server(&layout).unwrap(),
             first_generation.server_binary().canonicalize().unwrap()
         );
+    }
+    if let Some(work) = exact_live_work {
+        use svode_install::host_inspection::HostInstallation;
+        let HostInstallation::Installed { active, pending } =
+            layout.inspect_installation().unwrap()
+        else {
+            panic!("the installed Desktop remains selected while work is live");
+        };
+        assert_eq!(active.version, "1.0.0");
+        let pending = pending.expect("candidate is staged");
+        assert_eq!(pending.candidate.version, "1.1.0");
+        assert!(pending.error.is_none() && !pending.restarting);
+        assert_eq!(first.hello().instance_id, old_instance);
+        assert!(status(&first).await.unwrap().work.contains(&work));
+        drop(first);
+        let rejoined = connect(&installation, &mut process).await;
+        assert_eq!(rejoined.hello().instance_id, old_instance);
+        assert!(status(&rejoined).await.unwrap().work.contains(&work));
+        assert_eq!(process.id(), Some(pid));
+        phase("same work survives detach/rejoin");
+        fs::write(&release, []).unwrap();
+        // Independently distinguish provider settlement from installation
+        // publication. The old channel may retire as soon as the Work ends.
+        let settled = timeout(Duration::from_secs(15), async {
+            loop {
+                match status(&rejoined).await {
+                    Ok(report) if !report.work.contains(&work) => return "Work settled",
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                    Err(_) if rejoined.is_closed() => return "old channel retired",
+                    Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                }
+            }
+        })
+        .await
+        .expect("accepted Work must settle or the old channel retire after provider release");
+        phase(settled);
+        drop(rejoined);
+        wait_for_desktop_generation(&layout, &mut process).await;
+        phase("new generation selected after settlement");
+        let second =
+            connect_inner_with_budget(&installation, &mut process, true, Duration::from_secs(45))
+                .await;
+        assert_ne!(second.hello().instance_id, old_instance);
+        assert_eq!(second.hello().machine.id, host.identity().machine.id);
+        assert_eq!(process.id(), Some(pid));
+        assert!(!status(&second).await.unwrap().work.contains(&work));
+        let chosen = layout.active().unwrap();
+        assert_ne!(chosen.dir, first_generation.dir);
+        assert_eq!(chosen.record.version, "1.1.0");
+        assert_eq!(
+            fs::read(chosen.binary("svode-mcp")).unwrap(),
+            fs::read(source.join("bin/svode-mcp")).unwrap()
+        );
+        assert_eq!(
+            fs::read(chosen.dir.join(PAYLOAD).join(".claude-plugin/plugin.json")).unwrap(),
+            fs::read(source.join(PAYLOAD).join(".claude-plugin/plugin.json")).unwrap()
+        );
+        assert_eq!(
+            svode_install::select_installed_server(&layout).unwrap(),
+            chosen.server_binary().canonicalize().unwrap()
+        );
+        phase("new exact instance/image verified");
+        stop_test_installation(second, &mut process).await;
+        return;
     }
     wait_for_file(&release.with_extension("entered")).await;
     let status = command().arg("update").output().await.unwrap();
@@ -4201,6 +4311,10 @@ async fn exercise_installation_update(desktop: bool) {
     assert_ne!(updated.hello().instance_id, recovered.hello().instance_id);
     assert_eq!(process.id(), Some(pid));
     assert!(!release.exists());
+    stop_test_installation(updated, &mut process).await;
+}
+
+async fn stop_test_installation(updated: ChannelClient, process: &mut Child) {
     timeout(Duration::from_secs(5), async {
         loop {
             let stopped = call(&updated, RequestAddress::Host, STOP_OPERATION, json!({})).await;
@@ -4243,6 +4357,60 @@ async fn wait_for_installation(layout: &Layout, version: &str, failed: bool) {
     })
     .await
     .expect("installation reaches the expected version and phase");
+}
+
+async fn wait_for_desktop_generation(layout: &Layout, process: &mut Child) {
+    use svode_install::host_inspection::HostInstallation;
+    // Reserve/publish/readback verify the old and candidate immutable
+    // image repeatedly. A full unoptimized debug executable accounts for
+    // seconds per pass; keep the fixture's stage and terminal budgets
+    // separate and observe the existing durable journal, never relax
+    // installation/lifecycle guards or accept a merely pending update.
+    let began = std::time::Instant::now();
+    let mut last = None;
+    timeout(Duration::from_secs(120), async {
+        loop {
+            assert!(
+                process.try_wait().unwrap().is_none(),
+                "installed server exited during replacement"
+            );
+            let label = match layout.inspect_installation() {
+                Ok(HostInstallation::Installed {
+                    active,
+                    pending: None,
+                }) if active.version == "1.1.0" => return,
+                Ok(HostInstallation::Installed { active, pending }) => {
+                    assert!(
+                        pending
+                            .as_ref()
+                            .is_none_or(|pending| pending.error.is_none()),
+                        "candidate failed: {pending:?}"
+                    );
+                    format!("active={} pending={}", active.version, pending.is_some())
+                }
+                Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS" => {
+                    // Only inspect the disposable fixture's journal for
+                    // progress when the real owner's transaction is held.
+                    let phase = fs::read(layout.root().join("pending-install.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|value| value["phase"].as_str().map(str::to_owned));
+                    format!("update transaction, phase={phase:?}")
+                }
+                other => panic!("Unexpected installation inspection: {other:?}"),
+            };
+            if last.as_ref() != Some(&label) {
+                eprintln!(
+                    "immutable Desktop fixture: {label} after release {:?}",
+                    began.elapsed()
+                );
+                last = Some(label);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the immutable replacement finishes its ordinary update transaction");
 }
 
 fn register(
@@ -4300,7 +4468,22 @@ async fn connect_inner(
     process: &mut Child,
     expected_replacement: bool,
 ) -> ChannelClient {
-    timeout(Duration::from_secs(12), async {
+    connect_inner_with_budget(
+        installation,
+        process,
+        expected_replacement,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+async fn connect_inner_with_budget(
+    installation: &Installation,
+    process: &mut Child,
+    expected_replacement: bool,
+    budget: Duration,
+) -> ChannelClient {
+    timeout(budget, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),

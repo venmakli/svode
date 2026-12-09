@@ -27,6 +27,7 @@ def chunk(session, text):
 
 
 release = pathlib.Path(sys.argv[1])
+turn_budget = int(sys.argv[2]) if len(sys.argv) > 2 else 20
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message:
@@ -62,7 +63,7 @@ for line in sys.stdin:
         writing = release.with_suffix(".writing")
         writing.write_text(message["params"]["prompt"][0]["text"])
         writing.replace(entered)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + turn_budget
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         if not release.exists():
