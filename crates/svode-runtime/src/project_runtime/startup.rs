@@ -17,6 +17,7 @@ use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
 
+use crate::RuntimeError;
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
 use crate::lifecycle::{Guarantees, Lifecycle, Work};
@@ -994,20 +995,30 @@ impl ProjectRuntime {
         crate::local::AgentListener::bind_prepared(gate.host.clone(), &gate.owner, lifecycle).await
     }
 
-    /// Check the frozen native candidate union against this exact startup
-    /// composition. Only the actual placement supplies its existing
-    /// agent/terminal owners; no request chooses the claim or candidates.
-    pub async fn unique_current_native_candidate<'a>(
+    /// Classify only positively proved automatic Agent origin against this
+    /// exact startup composition and its frozen native candidate union.
+    /// Absence of positive managed proof is a refusal, not external origin.
+    /// A successful observation is weak evidence, not authority or dispatch.
+    pub async fn classify_automatic_agent_origin<'a>(
         &self,
         accepted: &'a crate::local::AcceptedAgent,
         lifecycle: &Lifecycle,
         agents: &svode_agents::AgentRuntime,
         terminals: &crate::terminal::TerminalManager,
-    ) -> Option<crate::local::AcceptedNativeCandidate<'a>> {
+    ) -> Result<crate::local::AcceptedNativeCandidate<'a>, RuntimeError> {
+        let unverified = || {
+            RuntimeError::operation(
+                "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                serde_json::json!({
+                    "message": "The origin of this automatic Agent call could not be verified."
+                }),
+            )
+        };
         let gate = self
             .startup
             .as_ref()
-            .filter(|gate| lifecycle.has_startup_gate(gate))?;
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(unverified)?;
         accepted
             .unique_current_native_candidate(
                 &gate.host,
@@ -1018,6 +1029,7 @@ impl ProjectRuntime {
                 terminals,
             )
             .await
+            .ok_or_else(unverified)
     }
 
     /// Retain only the actual elected owner's physical lease for an exact
@@ -1280,17 +1292,35 @@ mod tests {
         assert!(accepted.ordinary_publications().unwrap().is_empty());
         assert!(accepted.routine_publications().unwrap().is_empty());
         assert!(accepted.terminal_publications().unwrap().is_empty());
-        assert!(
+        let assert_unverified = |result| {
+            let Err(error) = result else {
+                panic!("unproved automatic origin must be refused");
+            };
+            assert_eq!(
+                serde_json::to_value(error).unwrap(),
+                serde_json::json!({
+                    "class": "operation",
+                    "code": "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                    "evidence": {
+                        "message": "The origin of this automatic Agent call could not be verified."
+                    }
+                })
+            );
+        };
+        assert_unverified(
             runtime
-                .unique_current_native_candidate(&accepted, &lifecycle, &agents, &terminals)
-                .await
-                .is_none()
+                .classify_automatic_agent_origin(&accepted, &lifecycle, &agents, &terminals)
+                .await,
         );
-        assert!(
+        assert_unverified(
             runtime
-                .unique_current_native_candidate(&accepted, &other, &agents, &terminals)
-                .await
-                .is_none()
+                .classify_automatic_agent_origin(&accepted, &other, &agents, &terminals)
+                .await,
+        );
+        assert_unverified(
+            ProjectRuntime::default()
+                .classify_automatic_agent_origin(&accepted, &lifecycle, &agents, &terminals)
+                .await,
         );
         assert!(lifecycle.status().work.is_empty());
         drop(runtime);
@@ -1311,27 +1341,25 @@ mod tests {
         let (replacement_runtime, replacement_lifecycle) =
             ProjectRuntime::prepared_startup_recovery(host.clone(), replacement, guarantees)
                 .unwrap();
-        assert!(
+        assert_unverified(
             replacement_runtime
-                .unique_current_native_candidate(
+                .classify_automatic_agent_origin(
                     &later,
                     &replacement_lifecycle,
                     &agents,
-                    &terminals
+                    &terminals,
                 )
-                .await
-                .is_none()
+                .await,
         );
-        assert!(
+        assert_unverified(
             replacement_runtime
-                .unique_current_native_candidate(
+                .classify_automatic_agent_origin(
                     &accepted,
                     &replacement_lifecycle,
                     &agents,
-                    &terminals
+                    &terminals,
                 )
-                .await
-                .is_none()
+                .await,
         );
     }
 

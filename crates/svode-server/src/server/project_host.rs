@@ -585,19 +585,20 @@ impl ProjectPlacement {
         &self.0.terminals
     }
 
-    /// Dormant native observation against this accepting installation's
-    /// original owners. The observation is not a caller or tool grant.
+    /// Dormant automatic origin classification against the original
+    /// accepting owners. Neither a refusal nor an observation grants tools.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "prepared evidence; not an Agent route")
     )]
-    pub(super) async fn unique_current_native_candidate<'a>(
+    pub(super) async fn classify_automatic_agent_origin<'a>(
         &self,
         accepted: &'a svode_runtime::local::AcceptedAgent,
-    ) -> Option<svode_runtime::local::AcceptedNativeCandidate<'a>> {
+    ) -> Result<svode_runtime::local::AcceptedNativeCandidate<'a>, svode_runtime::RuntimeError>
+    {
         self.projects()
-            .unique_current_native_candidate(
+            .classify_automatic_agent_origin(
                 accepted,
                 &self.0.lifecycle,
                 self.agents().runtime(),

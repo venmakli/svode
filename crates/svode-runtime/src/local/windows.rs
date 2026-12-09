@@ -622,7 +622,7 @@ mod tests {
             connect_dormant_agent(&config, Placement::Desktop, "test"),
             async {
                 let accepted = agent.accept().await.unwrap();
-                tokio::spawn(async move { accepted.serve("test").await })
+                tokio::spawn(async move { accepted.serve_empty_projection_for_test("test").await })
             }
         );
         let agent_client = agent_client.unwrap();

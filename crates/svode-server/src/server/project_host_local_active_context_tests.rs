@@ -450,7 +450,7 @@ async fn actual_native_local_active_projection_refuses_nonlocal_unserved_and_ret
             .accept()
             .await
             .unwrap()
-            .serve("active-context-fixture")
+            .serve_empty_projection_for_test("active-context-fixture")
             .await
             .unwrap();
     });

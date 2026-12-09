@@ -12,12 +12,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::Projection;
 use crate::channel::{
-    ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
-    serve_channel,
+    ChannelClient, ChannelError, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::channel::{ChannelResources, serve_channel};
 use crate::identity::RuntimeHost;
-use crate::{ChannelRegistry, Connection, Projection};
+#[cfg(any(test, feature = "test-support"))]
+use crate::{ChannelRegistry, Connection};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
     agent_sessions::operations_host::AcceptedExclusiveTurn,
@@ -216,6 +219,13 @@ impl AgentListener {
 
 /// The accepting host obtained the stream only after verifying the OS peer.
 /// No caller can supply an identity or request the Interface projection.
+#[cfg_attr(
+    all(windows, not(any(test, feature = "test-support"))),
+    expect(
+        dead_code,
+        reason = "dormant accepted transport; native origin not yet prepared on Windows"
+    )
+)]
 pub struct AcceptedAgent {
     stream: platform::AgentStream,
     host: Arc<RuntimeHost>,
@@ -562,10 +572,10 @@ impl AcceptedAgent {
         .then_some(first)
     }
 
-    /// Admit the unmanaged owner on the existing byte-channel dispatcher.
-    /// No tools are bound/published until the complete bridge migration; the
-    /// empty Agent projection denies UI operations even with a Desktop hello.
-    pub async fn serve(self, build: &str) -> Result<(), ChannelError> {
+    /// Exercise the dormant byte-channel transport with an empty Agent
+    /// projection. Never classifies origin or grants a caller any authority.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn serve_empty_projection_for_test(self, build: &str) -> Result<(), ChannelError> {
         let connection = Connection::authenticated(Projection::Agent, self.host.identity().owner());
         serve_channel(
             self.stream,
@@ -644,7 +654,7 @@ mod tests {
 
     async fn accept_one(listener: &mut AgentListener) -> JoinHandle<Result<(), ChannelError>> {
         let accepted = listener.accept().await.unwrap();
-        tokio::spawn(async move { accepted.serve("test").await })
+        tokio::spawn(async move { accepted.serve_empty_projection_for_test("test").await })
     }
 
     async fn assert_agent(client: &ChannelClient, host: &RuntimeHost) {
