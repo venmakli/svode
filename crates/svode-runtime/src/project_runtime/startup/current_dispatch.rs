@@ -72,6 +72,7 @@ use svode_core::{
         service,
         store_state::ScopedManualKeyRead,
     },
+    runtime::identity::CallerIdentity,
 };
 
 // Only the actual accepting host maps its authenticated projection into
@@ -273,8 +274,9 @@ struct CurrentAcpHost<'a> {
 
 enum CurrentAcpOrigin<'a> {
     Manual {
-        caller: &'a Connection,
+        caller: CallerIdentity,
         operation: OperationKey,
+        request: RoutineManualRequest,
         physical: PhysicalRoutineRepository,
     },
     Automatic(Box<MarkedAutomaticStart<'a>>),
@@ -296,29 +298,29 @@ impl CurrentAcpOrigin<'_> {
     ) -> bool {
         match self {
             Self::Manual {
-                caller, operation, ..
+                caller,
+                operation,
+                request,
+                ..
             } => {
-                caller.is_current_local_interface(&gate.host)
+                *caller == gate.host.identity().owner()
                     && operation.instance_id == gate.host.identity().instance_id
                     && record.operation_key == Some(operation.key)
                     && record.admission.as_ref().is_some_and(|admission| {
                         admission.trigger == RoutineExecutionTrigger::Manual
                             && admission.initiator
-                                == RoutineRunInitiator::Explicit {
-                                    caller: caller.identity(),
-                                }
-                            && admission.manual_request.as_ref().is_some_and(|request| {
-                                request.projection == manual_projection(caller)
-                                    && request.expected_fingerprint.as_ref().is_none_or(
-                                        |expected| {
-                                            source.catalog.routines.iter().any(|item| {
-                                                item.routine_id.as_deref()
-                                                    == Some(&record.routine_id)
-                                                    && &item.fingerprint == expected
-                                            })
-                                        },
-                                    )
-                            })
+                                == RoutineRunInitiator::Explicit { caller: *caller }
+                            && admission.manual_request.as_ref() == Some(request)
+                            && request.projection == RoutineManualProjection::Interface
+                            && request
+                                .expected_fingerprint
+                                .as_ref()
+                                .is_none_or(|expected| {
+                                    source.catalog.routines.iter().any(|item| {
+                                        item.routine_id.as_deref() == Some(&record.routine_id)
+                                            && &item.fingerprint == expected
+                                    })
+                                })
                     })
             }
             Self::Automatic(_) => authority::read_key(
@@ -1805,7 +1807,7 @@ impl ProjectRuntime {
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
-        caller: &'a Connection,
+        caller: &Connection,
         operation: OperationKey,
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
@@ -2048,8 +2050,12 @@ impl ProjectRuntime {
             }
         };
 
-        // Transfer the actual one-use admitted attempt without the
-        // selection guards held during ACP initialization.
+        // Only the committed original admission transfers the authenticated
+        // caller value into the one-use execution. Before admission the live
+        // native stream was mandatory; after admission its loss alone cannot
+        // cancel this Work. The remaining start/prompt checks still bind the
+        // original caller and request to the current source and admitted row.
+        // Release the selection guards during ACP initialization.
         drop(repo_guard);
         drop(project_guard);
         let prompt = selected.frozen_prompt(&scope.launch_id, None);
@@ -2060,8 +2066,9 @@ impl ProjectRuntime {
             work,
             prompt,
             Some(CurrentAcpOrigin::Manual {
-                caller,
+                caller: caller.identity(),
                 operation,
+                request,
                 physical,
             }),
         ))

@@ -2146,7 +2146,7 @@ fn manual_operation(f: &RecoveryClaimFixture) -> svode_runtime::channel::Operati
 
 async fn actual_manual_dispatch<'a>(
     f: &'a RecoveryClaimFixture,
-    caller: &'a svode_runtime::Connection,
+    caller: &svode_runtime::Connection,
     operation: svode_runtime::channel::OperationKey,
     routine_id: &str,
     expected_fingerprint: Option<&str>,
@@ -3734,14 +3734,13 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         "actor",
         "access",
         "repository",
-        "caller",
         "db",
         "origin",
     ] {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
         let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
         open_clean_current_fixture(&f).await;
-        let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
+        let (client, server, caller) = accepted_manual_fixture_caller(&f).await;
         let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
             actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
                 .await
@@ -3751,6 +3750,9 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         };
         let record = handoff.record().clone();
         let work_id = handoff.work_id();
+        // A detached admitting caller must not hide stale source/actor
+        // detection: each changed fact still forbids the original prompt.
+        drop((client, server, caller));
         let pool = f
             .placement
             .projects()
@@ -3796,7 +3798,6 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
                     0
                 );
             }
-            "caller" => drop(server),
             "db" => {
                 let db = database_path(&f.project);
                 fs::rename(&db, f.config.join("old-routines.db")).unwrap();
@@ -4291,7 +4292,13 @@ fn assert_current_task_scope_fence(
 #[tokio::test]
 #[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
 async fn actual_prepared_server_current_task_manual_detached_caller_and_join_handle() {
-    use svode_core::git::versions::turns;
+    use svode_core::{
+        git::versions::turns,
+        routines::{
+            model::{RoutineManualProjection, RoutineManualRequest, RoutineRunInitiator},
+            operational::read_run_by_key,
+        },
+    };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
@@ -4319,17 +4326,71 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         })
         .await
         .unwrap();
-    let (record, early, publication, key) = {
-        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
-        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
-            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
-                .await
-                .unwrap()
-        else {
+    let operation = manual_operation(&f);
+    let CurrentRoutineDispatch::Ready(neutral) =
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap()
+    else {
+        panic!("fixture ready");
+    };
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let (handoff, record, work_id) = {
+        let (client, server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) = actual_manual_dispatch(
+            &f,
+            &caller,
+            operation,
+            &routine_id,
+            Some(&neutral.fingerprint),
+        )
+        .await
+        .unwrap() else {
             panic!("actual original scope");
         };
         let record = handoff.record().clone();
-        let early = accept_current_fixture_peer(&mut listener).await;
+        let metadata = record.admission.as_ref().unwrap();
+        assert_eq!(
+            metadata.initiator,
+            RoutineRunInitiator::Explicit {
+                caller: caller.identity()
+            }
+        );
+        assert_eq!(
+            metadata.manual_request,
+            Some(RoutineManualRequest {
+                projection: RoutineManualProjection::Interface,
+                expected_fingerprint: Some(neutral.fingerprint.clone()),
+            })
+        );
+        let committed = read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.admission, record.admission);
+        assert_eq!(committed.routine_run_id, record.routine_run_id);
+        assert!(committed.execution_scope.is_some());
+        assert!(committed.first_prompt_at.is_none());
+        let work_id = handoff.work_id();
+        // Both native streams and the original accepted caller are dropped
+        // before the first prompt or task ownership transfer.
+        drop((client, server, caller));
+        (handoff, record, work_id)
+    };
+    let early = accept_current_fixture_peer(&mut listener).await;
+    assert!(
+        !fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .any(|line| line == "session/prompt")
+    );
+    let (publication, key) = {
         let CurrentRoutineTaskStart::Accepted {
             publication,
             git_key,
@@ -4342,8 +4403,9 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         else {
             panic!("actual original prompt");
         };
+        assert_eq!(publication.work_id(), work_id);
         drop(completion);
-        (record, early, publication, git_key)
+        (publication, git_key)
         // No caller or JoinHandle owns the Work now.
     };
     let late = accept_current_fixture_peer(&mut listener).await;
@@ -4408,13 +4470,6 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         matches().await,
         "retry cannot revoke or acquire the live prompt"
     );
-    let pool = f
-        .placement
-        .projects()
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
-        .await
-        .unwrap();
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
     assert!(!matches().await);

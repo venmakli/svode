@@ -309,7 +309,7 @@ impl ProjectPlacement {
     )]
     pub(super) async fn prepare_current_manual_dispatch<'a>(
         &'a self,
-        caller: &'a svode_runtime::Connection,
+        caller: &svode_runtime::Connection,
         operation: svode_runtime::channel::OperationKey,
         address: &svode_runtime::identity::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
