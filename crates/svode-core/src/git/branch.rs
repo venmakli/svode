@@ -465,6 +465,64 @@ pub async fn operation_in_progress(
     })
 }
 
+/// Require the exact registered stage-zero gitlink, not a directory
+/// matching a pathspec, an unmerged index entry, or only a declaration.
+pub async fn require_gitlink(
+    cli: &GitCli,
+    root: &Path,
+    child: &Path,
+    path: &str,
+) -> Result<(), GitError> {
+    let relative =
+        crate::git::path::repo_relative_from_base(root, child, crate::git::path::RootMode::Reject)?;
+    if relative != path {
+        return Err(blocked(BranchBlockReason::Configuration));
+    }
+    module_branch(cli, root, child).await?;
+    let out = cli
+        .exec(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                path,
+            ],
+        )
+        .await?;
+    let Some((metadata, entry)) = out
+        .stdout
+        .strip_suffix('\0')
+        .and_then(|s| s.split_once('\t'))
+    else {
+        return Err(blocked(BranchBlockReason::Configuration));
+    };
+    let fields: Vec<_> = metadata.split_whitespace().collect();
+    if out.exit_code != 0
+        || entry != path
+        || fields.len() != 3
+        || fields[0] != "160000"
+        || fields[2] != "0"
+    {
+        return Err(blocked(BranchBlockReason::Configuration));
+    }
+    Ok(())
+}
+
+/// The native creator retains the original handle around every Git
+/// effect; a different directory or symbolic final component must not be adopted.
+pub fn require_reserved_directory(
+    path: &Path,
+    identity: &same_file::Handle,
+) -> Result<(), GitError> {
+    if !path.symlink_metadata()?.is_dir() || same_file::Handle::from_path(path)? != *identity {
+        return Err(GitError::PathNotAccessible(path.display().to_string()));
+    }
+    Ok(())
+}
+
 /// Never repeat `submodule update` over an existing checkout, even after a partial clone.
 pub async fn materialize(
     cli: &GitCli,
@@ -472,7 +530,27 @@ pub async fn materialize(
     child: &Path,
     path: &str,
 ) -> Result<(), GitError> {
-    module_branch(cli, root, child).await?;
+    materialize_at(cli, root, child, path, None).await
+}
+
+/// A missing registered gitlink uses the same materialization and branch
+/// preparation with the exclusive destination retained by its caller.
+pub async fn materialize_at(
+    cli: &GitCli,
+    root: &Path,
+    child: &Path,
+    path: &str,
+    reserved: Option<&same_file::Handle>,
+) -> Result<(), GitError> {
+    if let Some(identity) = reserved {
+        require_gitlink(cli, root, child, path).await?;
+        require_reserved_directory(child, identity)?;
+        if std::fs::read_dir(child)?.next().is_some() {
+            return Err(blocked(BranchBlockReason::Configuration));
+        }
+    } else {
+        module_branch(cli, root, child).await?;
+    }
     let initialized = if child.is_dir() {
         let out = cli.exec(child, &["rev-parse", "--show-toplevel"]).await?;
         out.exit_code == 0
@@ -481,7 +559,18 @@ pub async fn materialize(
     } else {
         false
     };
+    // A pre-existing checkout is valid only for ordinary callers.
+    // A reserved creator must perform the actual materialization.
+    if initialized && reserved.is_some() {
+        return Err(blocked(BranchBlockReason::Configuration));
+    }
     if !initialized {
+        if let Some(identity) = reserved {
+            require_reserved_directory(child, identity)?;
+            if std::fs::read_dir(child)?.next().is_some() {
+                return Err(blocked(BranchBlockReason::Configuration));
+            }
+        }
         let out = cli
             .exec_with_env(
                 root,
@@ -502,7 +591,14 @@ pub async fn materialize(
             return Err(blocked(BranchBlockReason::RemoteUnavailable));
         }
     }
-    prepare(cli, root, child, !initialized).await
+    if let Some(identity) = reserved {
+        require_reserved_directory(child, identity)?;
+    }
+    prepare(cli, root, child, !initialized).await?;
+    if let Some(identity) = reserved {
+        require_reserved_directory(child, identity)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

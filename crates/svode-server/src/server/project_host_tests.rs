@@ -191,6 +191,7 @@ struct RecoveryClaimFixture {
     host: Arc<RuntimeHost>,
     listener: Box<local::LocalListener>,
     placement: ProjectPlacement,
+    access: ProjectAccess,
     lifecycle: svode_runtime::lifecycle::Lifecycle,
 }
 
@@ -264,6 +265,7 @@ impl RecoveryClaimFixture {
         let (placement, lifecycle) =
             ProjectPlacement::prepared_startup_recovery(&listener, host.clone(), &data, guarantees)
                 .unwrap();
+        let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
         Self {
             _fixture: fixture,
             config,
@@ -273,6 +275,7 @@ impl RecoveryClaimFixture {
             host,
             listener,
             placement,
+            access,
             lifecycle,
         }
     }
@@ -1354,7 +1357,7 @@ async fn protected_topology_client(
     let (accepted_io, caller) = f.listener.accept().await.unwrap();
     let placement = f.placement.clone();
     let lifecycle = f.lifecycle.clone();
-    let access = ProjectAccess::new(placement.clone(), f.listener.owner().clone());
+    let access = f.access.clone();
     let host = f.host.clone();
     let server = tokio::spawn(async move {
         serve_channel_with_registry(
@@ -1701,6 +1704,7 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
     use std::os::unix::fs::MetadataExt;
     const ISOLATED: &str = "SVODE_PROTECTED_TOPOLOGY_CLONE_FIXTURE";
     const URL: &str = "https://example.invalid/svode-topology-fixture";
+    const CHILD_URL: &str = "https://example.invalid/svode-topology-child-fixture";
     let git = |directory: &Path, args: &[&str]| {
         assert!(
             std::process::Command::new("git")
@@ -1770,7 +1774,95 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
             ],
         );
         git(&source, &["commit", "-qm", "fixture"]);
+        let child_source = parent.path().join("child-origin");
+        scaffold::scaffold(
+            &child_source,
+            "Submodule child",
+            "",
+            "",
+            scaffold::Storage::Own,
+        )
+        .unwrap();
+        git(&child_source, &["init", "-q"]);
+        git(&child_source, &["config", "user.name", "Fixture"]);
+        git(
+            &child_source,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        git(&child_source, &["add", "README.md", ".svode/config.json"]);
+        git(&child_source, &["commit", "-qm", "fixture"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--",
+                child_source.to_str().unwrap(),
+                "pending-module",
+            ],
+        );
+        git(
+            &source,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.pending-module.url",
+                CHILD_URL,
+            ],
+        );
+        source_config
+            .spaces
+            .as_mut()
+            .unwrap()
+            .push(svode_core::space_config::SpaceRef {
+                id: "missing-module".into(),
+                path: "pending-module".into(),
+                repo: None,
+                extensions: Default::default(),
+            });
+        // A declaration without an index gitlink is not sufficient
+        // authority to replace even an empty placeholder.
+        git(
+            &source,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.fake.path",
+                "pending-fake",
+            ],
+        );
+        git(
+            &source,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.fake.url",
+                CHILD_URL,
+            ],
+        );
+        source_config
+            .spaces
+            .as_mut()
+            .unwrap()
+            .push(svode_core::space_config::SpaceRef {
+                id: "missing-fake".into(),
+                path: "pending-fake".into(),
+                repo: None,
+                extensions: Default::default(),
+            });
+        svode_core::space_config::write(&source, &source_config).unwrap();
+        git(
+            &source,
+            &["add", ".gitmodules", "pending-module", ".svode/config.json"],
+        );
+        git(&source, &["commit", "-qm", "missing registered module"]);
         let source = source.canonicalize().unwrap();
+        let child_source = child_source.canonicalize().unwrap();
         let exact = format!(
             "{}::actual_protected_topology_native_clone_and_independent_child_handoff",
             module_path!().split_once("::").unwrap().1
@@ -1778,12 +1870,23 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &exact, "--nocapture"])
             .env(ISOLATED, &source)
-            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_COUNT", "5")
             .env(
                 "GIT_CONFIG_KEY_0",
                 format!("url.file://{}.insteadOf", source.display()),
             )
             .env("GIT_CONFIG_VALUE_0", URL)
+            .env(
+                "GIT_CONFIG_KEY_1",
+                format!("url.file://{}.insteadOf", child_source.display()),
+            )
+            .env("GIT_CONFIG_VALUE_1", CHILD_URL)
+            .env("GIT_CONFIG_KEY_2", "protocol.file.allow")
+            .env("GIT_CONFIG_VALUE_2", "always")
+            .env("GIT_CONFIG_KEY_3", "user.name")
+            .env("GIT_CONFIG_VALUE_3", "Fixture")
+            .env("GIT_CONFIG_KEY_4", "user.email")
+            .env("GIT_CONFIG_VALUE_4", "fixture@example.invalid")
             .output()
             .unwrap();
         assert!(
@@ -1841,7 +1944,7 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
     // claim/creation identity was held. No prospective child ID or
     // receipt/extra pool is required by the later registration.
     let registered = svode_core::page::registered_spaces(&root).unwrap();
-    assert_eq!(registered.len(), 1);
+    assert_eq!(registered.len(), 3);
     assert_eq!(registered[0].id, "tracked");
     let inode = fs::metadata(database_path(&child)).unwrap().ino();
     git(&child, &["remote", "remove", "origin"]);
@@ -1897,21 +2000,100 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
         .unwrap();
     assert!(database_path(&root.join("pending")).exists());
     assert!(svode_core::routines::authority::storage_was_created(&root.join("pending")).unwrap());
-    let refused = root.join("unproven-submodule");
+    let module = root.join("new-module");
+    client
+        .call_keyed(
+            target.clone(),
+            "git_clone_space",
+            object(json!({"url":CHILD_URL,"targetPath":"new-module","gitType":"submodule","progressId":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(module.join(".git").is_file());
+    assert!(database_path(&module).exists());
+    let module_db_inode = fs::metadata(database_path(&module)).unwrap().ino();
+    git(&module, &["remote", "remove", "origin"]);
+    git(&module, &["config", "user.name", "Fixture"]);
+    git(
+        &module,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    client
+        .call_keyed(
+            target.clone(),
+            "register_cloned_space",
+            object(
+                json!({"folderName":"new-module","fallbackName":"Module","fallbackIcon":"",
+                "url":CHILD_URL,"gitType":"submodule"}),
+            ),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(database_path(&module)).unwrap().ino(),
+        module_db_inode
+    );
+
+    let fake = root.join("pending-fake");
+    fs::create_dir(&fake).unwrap();
+    let fake_inode = fake.metadata().unwrap().ino();
     assert!(
         client
             .call_keyed(
                 target.clone(),
-                "git_clone_space",
-                object(
-                    json!({"url":url,"targetPath":"unproven-submodule","gitType":"submodule","progressId":null})
-                ),
-                client.operation_key()
+                "clone_missing_space",
+                object(json!({"spaceId":"missing-fake","progressId":null})),
+                client.operation_key(),
             )
             .await
             .is_err()
     );
-    assert!(!refused.exists());
+    assert_eq!(fake.metadata().unwrap().ino(), fake_inode);
+    assert!(fs::read_dir(&fake).unwrap().next().is_none());
+    let unknown = root.join("unknown-module");
+    fs::create_dir(&unknown).unwrap();
+    let unknown_inode = unknown.metadata().unwrap().ino();
+    assert!(client.call_keyed(
+        target.clone(), "git_clone_space",
+        object(json!({"url":CHILD_URL,"targetPath":"unknown-module","gitType":"submodule","progressId":null})),
+        client.operation_key(),
+    ).await.is_err());
+    assert_eq!(unknown.metadata().unwrap().ino(), unknown_inode);
+    assert!(fs::read_dir(&unknown).unwrap().next().is_none());
+    let pending_module = root.join("pending-module");
+    assert!(pending_module.is_dir());
+    assert!(!pending_module.join(".git").exists());
+    fs::write(pending_module.join("unrelated"), b"preserve").unwrap();
+    assert!(
+        client
+            .call_keyed(
+                target.clone(),
+                "clone_missing_space",
+                object(json!({"spaceId":"missing-module","progressId":null})),
+                client.operation_key(),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(pending_module.join("unrelated")).unwrap(),
+        b"preserve"
+    );
+    fs::remove_file(pending_module.join("unrelated")).unwrap();
+    client
+        .call_keyed(
+            target.clone(),
+            "clone_missing_space",
+            object(json!({"spaceId":"missing-module","progressId":null})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(pending_module.join(".git").is_file());
+    assert!(database_path(&pending_module).exists());
+    assert!(svode_core::routines::authority::storage_was_created(&pending_module).unwrap());
     let work = f
         .lifecycle
         .admit(Work::Operation {

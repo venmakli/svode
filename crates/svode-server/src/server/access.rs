@@ -472,6 +472,31 @@ impl ProjectAccess {
         description: Option<String>,
         path: PathBuf,
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let created = self
+            .create_project_result::<AppError>(
+                svode_core::project::root::ProjectCreate {
+                    path,
+                    name: Some(name),
+                    icon: Some(icon),
+                    description,
+                },
+                async { Ok(()) },
+            )
+            .await?;
+        svode_runtime::project_provisioning::project_created_info(created)
+    }
+
+    // Same provisioning lock and path/native lease for both operation
+    // vocabularies. Keep the domain error exact for the shared ToolHost.
+    pub(super) async fn create_project_result<E>(
+        &self,
+        mut request: svode_core::project::root::ProjectCreate,
+        check_origin: impl std::future::Future<Output = std::result::Result<(), E>> + Send,
+    ) -> std::result::Result<svode_core::project::root::ProjectCreated, E>
+    where
+        E: From<AppError> + From<svode_core::project::ProjectError>,
+    {
+        let path = request.path.clone();
         let _gate = self.provisioning.lock().await;
         let (_preparing, _lease) = self.prepare_path(&path)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -480,6 +505,9 @@ impl ProjectAccess {
             .projects()
             .begin_protected_topology(&admission_path(&path))
             .await?;
+        // Re-observe an admitted managed producer after waiting on the
+        // actual provisioning/scan locks and before any creation effect.
+        check_origin.await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(topology) = topology.as_mut() {
             topology.reserve_new_root()?;
@@ -487,26 +515,24 @@ impl ProjectAccess {
         // Existing folders can be initialized, as in Desktop. Respect any
         // other runtime's existing claim before touching their files.
         let (path, claim) = if path.is_dir() {
-            let claim = self.owner.claim_project(&path)?;
+            let claim = self.owner.claim_project(&path).map_err(AppError::from)?;
             let path = match registry::find_by_path(self.placement.identity().config_dir(), &path) {
                 Ok(entry) => PathBuf::from(entry.path),
                 Err(registry::RegistryError::NotRegistered) => path,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(AppError::from(error).into()),
             };
-            claim.validate(&path)?;
+            claim.validate(&path).map_err(AppError::from)?;
             let held = self.placement.projects().preparation_claim(&path, claim)?;
             (path, Some(held))
         } else {
             (path, None)
         };
-        let project = svode_runtime::project_provisioning::create(
+        request.path = path;
+        let project = svode_core::project::root::create(
             self.placement.git_runtime(),
-            self.placement.git_service(),
-            self.placement.identity().config_dir(),
-            name,
-            icon,
-            description,
-            path,
+            self.placement.git_service().as_ref(),
+            Some(self.placement.identity().config_dir()),
+            request,
         )
         .await?;
         drop(claim);

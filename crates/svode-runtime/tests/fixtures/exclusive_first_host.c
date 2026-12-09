@@ -49,8 +49,68 @@ static void transfer_all(int fd, void *buf, size_t len, int writing) {
     }
 }
 
+// Fixture-only reception of a bounded, exact R2 JSON reply body. The
+// complete Svode guide exceeds the 16 KiB inline control-frame limit.
+static void fixture_control(int fd, const char *json) {
+    uint32_t length = htonl((uint32_t)strlen(json) + 1);
+    char kind = 'J';
+    transfer_all(fd, &length, sizeof(length), 1);
+    transfer_all(fd, &kind, 1, 1);
+    transfer_all(fd, (void *)json, strlen(json), 1);
+}
+
+static unsigned long long fixture_number(const char *json, const char *key) {
+    const char *value = strstr(json, key);
+    if (!value) _exit(125);
+    value += strlen(key);
+    char *end;
+    unsigned long long number = strtoull(value, &end, 10);
+    if (end == value) _exit(125);
+    return number;
+}
+
+static size_t fixture_reply_body(int fd, char *bytes, size_t capacity) {
+    unsigned long long stream = fixture_number(bytes, "\"streamId\":");
+    unsigned long long expected = fixture_number(bytes, "\"length\":");
+    if (stream > UINT32_MAX || expected >= capacity) _exit(126);
+    char control[256], kind;
+    snprintf(control, sizeof(control), "{\"type\":\"stream_credit\",\"stream_id\":%llu,\"consumed\":0}", stream);
+    fixture_control(fd, control);
+    size_t received = 0;
+    while (received < expected) {
+        uint32_t length, id;
+        unsigned char offset[8];
+        transfer_all(fd, &length, sizeof(length), 0);
+        transfer_all(fd, &kind, 1, 0);
+        size_t size = ntohl(length);
+        if (kind != 'B' || size <= 13 || size - 13 > expected - received) _exit(127);
+        transfer_all(fd, &id, sizeof(id), 0);
+        transfer_all(fd, offset, sizeof(offset), 0);
+        unsigned long long position = 0;
+        for (size_t i = 0; i < sizeof(offset); i++) position = (position << 8) | offset[i];
+        if (ntohl(id) != stream || position != received) _exit(128);
+        transfer_all(fd, bytes + received, size - 13, 0);
+        received += size - 13;
+    }
+    uint32_t length;
+    transfer_all(fd, &length, sizeof(length), 0);
+    transfer_all(fd, &kind, 1, 0);
+    size_t size = ntohl(length);
+    if (kind != 'J' || size < 2 || size > sizeof(control)) _exit(129);
+    transfer_all(fd, control, size - 1, 0);
+    control[size - 1] = 0;
+    if (!strstr(control, "\"type\":\"stream_end\"") ||
+        !strstr(control, "\"reason\":\"complete\"") ||
+        fixture_number(control, "\"stream_id\":") != stream ||
+        fixture_number(control, "\"offset\":") != expected) _exit(130);
+    snprintf(control, sizeof(control), "{\"type\":\"stream_released\",\"stream_id\":%llu}", stream);
+    fixture_control(fd, control);
+    return received;
+}
+
 static void fixture_agent_exchange(int fd, const char *prefix, const char *end, pid_t root) {
-    char request[4096], response[4096], temporary[4096], bytes[16384];
+    // The complete read-only Svode guide is larger than 16 KiB.
+    char request[4096], response[4096], temporary[4096], bytes[65536];
     for (int n = 1; getppid() == root && access(end, F_OK) != 0; n++) {
         if (snprintf(request, sizeof(request), "%s.%d.request", prefix, n) >= sizeof(request) ||
             snprintf(response, sizeof(response), "%s.%d.response", prefix, n) >= sizeof(response) ||
@@ -73,8 +133,13 @@ static void fixture_agent_exchange(int fd, const char *prefix, const char *end, 
         transfer_all(fd, &kind, 1, 0);
         if (kind != 'J' || size < 2 || size > sizeof(bytes) + 1) _exit(119);
         transfer_all(fd, bytes, size - 1, 0);
+        size_t output_size = size - 1;
+        if (output_size >= sizeof(bytes)) _exit(119);
+        bytes[output_size] = 0;
+        if (strstr(bytes, "\"status\":\"body\""))
+            output_size = fixture_reply_body(fd, bytes, sizeof(bytes));
         FILE *output = fopen(temporary, "wb");
-        if (!output || fwrite(bytes, 1, size - 1, output) != size - 1 ||
+        if (!output || fwrite(bytes, 1, output_size, output) != output_size ||
             fclose(output) != 0 || rename(temporary, response) != 0) _exit(120);
     }
 }

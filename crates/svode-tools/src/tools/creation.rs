@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use svode_core::project::root::{self, ProjectCreate, ProjectRepository, Registration};
-use svode_core::project::space::{
-    self, AppliedStorage, CreationCommit, RepositoryOutcome, SpaceCreate,
-};
+use svode_core::project::root::{ProjectCreate, ProjectRepository, Registration};
+use svode_core::project::space::{AppliedStorage, CreationCommit, RepositoryOutcome, SpaceCreate};
 use svode_core::storage::config::SpaceGitType;
 
 use crate::error::ToolError;
@@ -46,23 +44,17 @@ pub(crate) async fn create_space(
     target: &RequestTarget,
     args: CreateSpaceArgs,
 ) -> Result<ToolCallResult, ToolError> {
-    let git_host = host
-        .git_host()
-        .ok_or_else(|| ToolError::new("UNKNOWN_TOOL", "unknown Svode MCP tool: create_space"))?;
     let project = PathBuf::from(&target.project_path);
-    let created = space::create(
-        host.read_runtime().git,
-        git_host,
-        SpaceCreate {
+    let created = host
+        .create_space(SpaceCreate {
             project: project.clone(),
             name: args.name,
             folder: args.folder,
             git_type: args.git_type,
             icon: args.icon,
             description: args.description,
-        },
-    )
-    .await?;
+        })
+        .await?;
     host.space_created(&project, &created).await;
 
     let git_type = git_type_name(created.git_type);
@@ -124,31 +116,23 @@ pub(crate) async fn create_project(
     target: Option<&RequestTarget>,
     args: CreateProjectArgs,
 ) -> Result<ToolCallResult, ToolError> {
-    let git_host = host
-        .git_host()
-        .ok_or_else(|| ToolError::new("UNKNOWN_TOOL", "unknown Svode MCP tool: create_project"))?;
     let path = absolute_project_path(&args.path)?;
-    let list = host.project_list_dir();
-    let created = root::create(
-        host.read_runtime().git,
-        git_host,
-        list.as_deref(),
-        ProjectCreate {
+    let created = host
+        .create_project(ProjectCreate {
             path,
             name: args.name,
             icon: args.icon,
             description: args.description,
-        },
-    )
-    .await
-    .map_err(|error| match ToolError::from(error) {
-        // Access is verified for a Space of a Project; the folder is not
-        // one yet.
-        denied if denied.code == "REPOSITORY_ACCESS_DENIED" => {
-            denied.with_evidence("hint", PROJECT_ACCESS_HINT.into())
-        }
-        error => error,
-    })?;
+        })
+        .await
+        .map_err(|error| match error {
+            // Access is verified for a Space of a Project; the folder is not
+            // one yet.
+            denied if denied.code == "REPOSITORY_ACCESS_DENIED" => {
+                denied.with_evidence("hint", PROJECT_ACCESS_HINT.into())
+            }
+            error => error,
+        })?;
     let next = host.project_created(target, &created).await;
 
     let path = created.path.to_string_lossy().to_string();

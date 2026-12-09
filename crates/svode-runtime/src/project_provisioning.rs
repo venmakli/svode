@@ -69,6 +69,12 @@ pub async fn create(
         },
     )
     .await?;
+    project_created_info(created)
+}
+
+pub fn project_created_info(
+    created: project_create::ProjectCreated,
+) -> Result<SpaceInfo, AppError> {
     let project_create::Registration::Registered { id } = created.registration else {
         return Err(AppError::General("The project was not registered".into()));
     };

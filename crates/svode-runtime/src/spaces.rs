@@ -83,6 +83,44 @@ async fn reconcile_spaces(host: &impl WatchHost, project: &Path) {
     }
 }
 
+/// One actual Space creator and topology transaction for UI and tools.
+pub async fn create_space<E>(
+    host: &impl WatchHost,
+    runtime: &GitRuntime,
+    autocommit: &svode_core::git::autocommit::AutocommitService,
+    request: space_create::SpaceCreate,
+    check_origin: impl std::future::Future<Output = Result<(), E>> + Send,
+) -> Result<space_create::SpaceCreated, E>
+where
+    E: From<AppError> + From<svode_core::project::ProjectError>,
+{
+    let git = host
+        .git()
+        .ok_or_else(|| AppError::General("Git service unavailable".into()))?;
+    let parent = request.project.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let topology = host
+        .project_runtime()
+        .begin_protected_topology(&parent)
+        .await?;
+    // The managed caller may have expired while short readers drained.
+    // The same topology owner then refuses before the core creator writes.
+    check_origin.await?;
+    let created = space_create::create(runtime, git, request).await?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(mut change) = topology {
+        change.created_space(
+            &created.id,
+            &created.path,
+            created.created_directory.clone(),
+        );
+        change.finish().await?;
+    }
+    reconcile_spaces(host, &parent).await;
+    git.commit_space_creations(autocommit, &parent).await;
+    Ok(created)
+}
+
 async fn blocking<T: Send + 'static>(
     task: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -140,48 +178,33 @@ impl<T: SpaceHost> SpaceOperations for T {
         git_type: SpaceGitType,
     ) -> Result<SpaceInfo, AppError> {
         let host = self.watch_host();
-        let git = host
-            .git()
-            .ok_or_else(|| AppError::General("Git service unavailable".into()))?;
-
-        let parent = Path::new(&parent_path);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let mut topology = host
-            .project_runtime()
-            .begin_protected_topology(parent)
-            .await?;
-        let created = space_create::create(
+        let created = create_space::<AppError>(
+            &host,
             self.space_git_runtime(),
-            git,
+            self.page_autocommit(),
             space_create::SpaceCreate {
-                project: parent.to_path_buf(),
+                project: PathBuf::from(&parent_path),
                 name,
                 folder: folder_name,
                 git_type,
                 icon: Some(icon),
                 description: None,
             },
+            async { Ok(()) },
         )
         .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(mut change) = topology.take() {
-            change.created_space(
-                &created.id,
-                &created.path,
-                created.created_directory.clone(),
-            );
-            change.finish().await?;
-        }
         let config = SpaceConfig {
             icon: created.icon,
             description: created.description,
             ..SpaceConfig::named(&created.name)
         };
-        let info = ready_space_info(created.id, config, None, &created.path, &created.folder);
-        reconcile_spaces(&host, parent).await;
-        git.commit_space_creations(self.page_autocommit(), parent)
-            .await;
-        Ok(info)
+        Ok(ready_space_info(
+            created.id,
+            config,
+            None,
+            &created.path,
+            &created.folder,
+        ))
     }
     async fn delete_space(
         &self,
@@ -560,13 +583,10 @@ impl<T: SpaceHost> SpaceOperations for T {
             .await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(change) = topology.as_mut() {
-            if space_ref.repo.is_none() {
-                // Submodule materialization has no exclusive creation
-                // witness from its existing Git command.
-                return Err(AppError::RuntimeCapabilityUnavailable);
-            }
             change.expect_space(&space_id);
-            change.reserve_child(&space_dir)?;
+            if space_ref.repo.is_some() {
+                change.reserve_child(&space_dir)?;
+            }
         }
 
         if let Some(url) = &space_ref.repo {
@@ -604,8 +624,23 @@ impl<T: SpaceHost> SpaceOperations for T {
             let _space_guard = space_lock.lock().await;
             let root_lock = git_state.get_lock(&parent).await;
             let _root_guard = root_lock.lock().await;
-            svode_core::git::branch::materialize(&cli, &parent, &space_dir, &space_ref.path)
-                .await?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(change) = topology.as_mut() {
+                change
+                    .reserve_missing_gitlink(&cli, &space_id, &space_dir, &space_ref.path)
+                    .await?;
+            }
+            svode_core::git::branch::materialize_at(
+                &cli,
+                &parent,
+                &space_dir,
+                &space_ref.path,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                topology.as_ref().and_then(|change| change.reserved_child()),
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                None,
+            )
+            .await?;
             if let Err(e) = ops::copy_local_identity(&cli, &parent, &space_dir).await {
                 tracing::warn!("copy_local_identity failed after submodule update: {e}");
             }
@@ -735,9 +770,6 @@ impl<T: SpaceHost> SpaceOperations for T {
             .await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(change) = topology.as_mut() {
-            if git_type == "submodule" {
-                return Err(AppError::RuntimeCapabilityUnavailable);
-            }
             change.reserve_child(&target)?;
         }
         svode_core::git::version_context::admit_repositories([project_dir.clone()]).await?;
@@ -759,6 +791,10 @@ impl<T: SpaceHost> SpaceOperations for T {
                 &project_dir,
                 &url,
                 &space_folder,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                topology.as_ref().and_then(|change| change.reserved_child()),
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                None,
             )
             .await;
             if matches!(&result, Err(AppError::GitAuthRequired(_))) {

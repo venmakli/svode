@@ -15,6 +15,7 @@ use svode_core::index::{
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineInvalidationPayload, RoutineLiveEvidence,
 };
+use svode_runtime::project_runtime::ManagedAgentOrigin;
 use svode_runtime::project_sessions::{
     AdmittedLocalMcpRequest, AdmittedShortSource, ProtectedSessionError,
 };
@@ -22,13 +23,14 @@ use svode_tools::{
     error::ToolError,
     host::{
         AppControlOutcome, AppProcessAction, AppProcessHost, AppProcessReport, AppProcessTarget,
-        ContentRelocation, MutationRuntime, ReadRuntime, RequestTarget, RoutineCaller,
-        RoutineRunner, RoutineRuntime, ToolHost,
+        ContentRelocation, MutationRuntime, NextRequests, ReadRuntime, RequestTarget,
+        RoutineCaller, RoutineRunner, RoutineRuntime, ToolHost,
     },
     result::ToolCallResult,
 };
 
 use super::*;
+use crate::server::access::ProjectAccess;
 
 fn source_error(error: ProtectedSessionError) -> ToolError {
     match error {
@@ -61,14 +63,31 @@ fn source_error_for_key(error: ProtectedSessionError, public_key: &IndexKey) -> 
 }
 
 fn serves_prepared_tool(name: &str, _served: bool) -> bool {
-    // Topology and Routine execution parity are still gates
-    // before publishing this catalogue in production.
-    !matches!(name, "create_project" | "create_space" | "run_routine")
+    // Routine execution parity is still a gate before production publication.
+    name != "run_routine"
+}
+
+// Only the four targetless/topology tools avoid the short data session.
+// Topology must close that session before changing its ready-source set.
+fn provisioning_or_guidance(name: &str) -> bool {
+    matches!(
+        name,
+        "create_project" | "create_space" | "get_svode_guide" | "validate_app_manifest"
+    )
+}
+
+enum ToolAuthority<'a> {
+    Data(&'a AdmittedLocalMcpRequest),
+    Provisioning {
+        access: &'a ProjectAccess,
+        origin: &'a ManagedAgentOrigin,
+        work: &'a VersionWork,
+    },
 }
 
 struct ServerToolHost<'a> {
     placement: &'a ProjectPlacement,
-    request: &'a AdmittedLocalMcpRequest,
+    authority: ToolAuthority<'a>,
     runtime: MutationRuntime<'a>,
     short_sources: Option<&'a [AdmittedShortSource<'a>]>,
     path_change: Mutex<Option<svode_runtime::navigation::state::PathChange>>,
@@ -194,7 +213,7 @@ impl ProjectPlacement {
         };
         let host = ServerToolHost {
             placement: self,
-            request,
+            authority: ToolAuthority::Data(request),
             runtime,
             short_sources: needs_short_sources.then_some(short_sources.as_slice()),
             path_change: Mutex::new(None),
@@ -227,9 +246,73 @@ impl ProjectPlacement {
         }
         result
     }
+
+    async fn call_prepared_provisioning_tool(
+        &self,
+        access: &ProjectAccess,
+        origin: &ManagedAgentOrigin,
+        work: &VersionWork,
+        name: &str,
+        args: Value,
+    ) -> ToolCallResult {
+        let host = ServerToolHost {
+            placement: self,
+            authority: ToolAuthority::Provisioning {
+                access,
+                origin,
+                work,
+            },
+            runtime: MutationRuntime {
+                index: self.projects().index(),
+                updates: self.projects().index_updates(),
+                nonces: self.write_nonces(),
+            },
+            short_sources: None,
+            path_change: Mutex::new(None),
+        };
+        if !provisioning_or_guidance(name) {
+            return ToolCallResult::business_error(ToolError::new(
+                "MODE_UNAVAILABLE",
+                "This call requires an admitted data request",
+            ));
+        }
+        if let Err(error) = host.recheck().await {
+            return ToolCallResult::business_error(error);
+        }
+        // Host tools have no target argument. The explicit Space creator
+        // retains the original verified Project (including its Space ID in
+        // the request context), not any directory selected by the params.
+        let target = (name == "create_space").then(|| RequestTarget {
+            project_path: origin.target().project_path.clone(),
+            default_space_id: origin.target().active_space_id.clone(),
+            default_space_path: origin.target().active_space_path.clone(),
+            routine_caller: origin.routine(),
+        });
+        let call = Box::pin(svode_tools::dispatch::call_tool(
+            &host,
+            target.as_ref(),
+            name,
+            args,
+        ));
+        scope_project(
+            PathBuf::from(&origin.target().project_path),
+            work.scope(call),
+        )
+        .await
+    }
 }
 
 impl ServerToolHost<'_> {
+    fn data_request(&self) -> Result<&AdmittedLocalMcpRequest, ToolError> {
+        match self.authority {
+            ToolAuthority::Data(request) => Ok(request),
+            ToolAuthority::Provisioning { .. } => Err(ToolError::new(
+                "MODE_UNAVAILABLE",
+                "No admitted data request",
+            )),
+        }
+    }
+
     fn physical_app_target(
         &self,
         mut target: AppProcessTarget,
@@ -242,7 +325,7 @@ impl ServerToolHost<'_> {
             None => IndexKey::Root(target.project_path.clone()),
         };
         let (physical, path) = self
-            .request
+            .data_request()?
             .current_requested_source(&key)
             .map_err(source_error)?;
         if !target.owner_path.starts_with(path) {
@@ -254,11 +337,32 @@ impl ServerToolHost<'_> {
     }
 
     async fn recheck(&self) -> Result<(), ToolError> {
-        self.placement
-            .projects()
-            .recheck_admitted_managed_invocation(&self.placement.0.lifecycle, self.request)
-            .await
-            .map_err(source_error)
+        match self.authority {
+            ToolAuthority::Data(request) => self
+                .placement
+                .projects()
+                .recheck_admitted_managed_invocation(&self.placement.0.lifecycle, request)
+                .await
+                .map_err(source_error),
+            ToolAuthority::Provisioning { origin, work, .. } => {
+                let current = origin
+                    .current_work(self.placement.projects(), &self.placement.0.lifecycle)
+                    .await
+                    .map_err(|_| {
+                        ToolError::new(
+                            "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                            "The original Agent work is no longer current",
+                        )
+                    })?;
+                if !current.same_work(work) {
+                    return Err(ToolError::new(
+                        "AGENT_CALLER_ORIGIN_UNVERIFIED",
+                        "The original Agent work is no longer current",
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn prepare_key(&self, key: &IndexKey) -> Result<(), ToolError> {
@@ -283,7 +387,7 @@ impl ServerToolHost<'_> {
                 .projects()
                 .prepare_admitted_local_mcp_key(
                     &self.placement.0.lifecycle,
-                    self.request,
+                    self.data_request()?,
                     Some(key.clone()),
                 )
                 .await
@@ -305,11 +409,17 @@ impl ToolHost for ServerToolHost<'_> {
     }
 
     fn serves_tool(&self, name: &str) -> bool {
-        serves_prepared_tool(name, self.request.uses_served_index())
+        match self.authority {
+            ToolAuthority::Data(request) => {
+                !matches!(name, "create_project" | "create_space")
+                    && serves_prepared_tool(name, request.uses_served_index())
+            }
+            ToolAuthority::Provisioning { .. } => provisioning_or_guidance(name),
+        }
     }
 
     fn physical_index_key(&self, key: &IndexKey) -> Result<IndexKey, ToolError> {
-        self.request
+        self.data_request()?
             .current_requested_source(key)
             .map(|(key, _)| key)
             .map_err(source_error)
@@ -321,17 +431,18 @@ impl ToolHost for ServerToolHost<'_> {
         scope: &KnowledgeScope,
     ) -> Result<IndexFreshness, ToolError> {
         self.recheck().await?;
-        if project != Path::new(&self.request.target().project_path) {
+        let request = self.data_request()?;
+        if project != Path::new(&request.target().project_path) {
             return Err(ToolError::new(
                 "PROJECT_UNAVAILABLE",
                 "The request addresses another project",
             ));
         }
-        let public_keys = if project == self.request.owner_project() {
+        let public_keys = if project == request.owner_project() {
             self.runtime.index.keys_for_scope(project, scope).await?
         } else {
             match scope {
-                KnowledgeScope::Project => self.request.requested_keys(),
+                KnowledgeScope::Project => request.requested_keys(),
                 KnowledgeScope::Space { space_id } => vec![match space_id {
                     Some(space_id) => IndexKey::Space {
                         project: project.to_path_buf(),
@@ -383,7 +494,11 @@ impl ToolHost for ServerToolHost<'_> {
 
     async fn index_pool(&self, key: &IndexKey, space_path: &Path) -> Option<sqlx::SqlitePool> {
         self.recheck().await.ok()?;
-        let (key, expected_path) = self.request.current_requested_source(key).ok()?;
+        let (key, expected_path) = self
+            .data_request()
+            .ok()?
+            .current_requested_source(key)
+            .ok()?;
         if svode_core::system_path::user_facing_path(&expected_path)
             != svode_core::system_path::user_facing_path(space_path)
             || self.runtime.index.dir_for_key(&key).await.ok()? != expected_path
@@ -409,10 +524,10 @@ impl ToolHost for ServerToolHost<'_> {
 
     async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
         self.recheck().await?;
-        let public = Path::new(&self.request.target().project_path);
-        let route_policy = if public != self.request.owner_project() {
-            let (physical, dir) = self
-                .request
+        let request = self.data_request()?;
+        let public = Path::new(&request.target().project_path);
+        let route_policy = if public != request.owner_project() {
+            let (physical, dir) = request
                 .current_requested_source(&IndexKey::Root(public.to_path_buf()))
                 .map_err(source_error)?;
             let repository = svode_core::git::access::local_repository_root(&dir)?;
@@ -429,9 +544,9 @@ impl ToolHost for ServerToolHost<'_> {
             let (key, _) = self
                 .runtime
                 .index
-                .resolve(self.request.owner_project(), path)
+                .resolve(request.owner_project(), path)
                 .await?;
-            let public_key = self.request.requested_keys().into_iter().find(|public| {
+            let public_key = request.requested_keys().into_iter().find(|public| {
                 self.physical_index_key(public)
                     .is_ok_and(|physical| physical == key)
             });
@@ -519,11 +634,73 @@ impl ToolHost for ServerToolHost<'_> {
         Some(self)
     }
 
+    fn git_host(&self) -> Option<&dyn svode_core::git::host::GitHost> {
+        matches!(self.authority, ToolAuthority::Provisioning { .. })
+            .then(|| self.placement.git_service().as_ref() as &dyn svode_core::git::host::GitHost)
+    }
+
+    async fn create_project(
+        &self,
+        request: svode_core::project::root::ProjectCreate,
+    ) -> Result<svode_core::project::root::ProjectCreated, ToolError> {
+        self.recheck().await?;
+        let ToolAuthority::Provisioning { access, .. } = self.authority else {
+            return Err(ToolError::new(
+                "MODE_UNAVAILABLE",
+                "The Project provisioning request was not admitted",
+            ));
+        };
+        access
+            .create_project_result::<ToolError>(request, self.recheck())
+            .await
+    }
+
+    async fn create_space(
+        &self,
+        request: svode_core::project::space::SpaceCreate,
+    ) -> Result<svode_core::project::space::SpaceCreated, ToolError> {
+        self.recheck().await?;
+        let ToolAuthority::Provisioning { origin, .. } = self.authority else {
+            return Err(ToolError::new(
+                "MODE_UNAVAILABLE",
+                "The Space provisioning request was not admitted",
+            ));
+        };
+        if request.project != Path::new(&origin.target().project_path) {
+            return Err(ToolError::new(
+                "PROJECT_UNAVAILABLE",
+                "The request addresses another project",
+            ));
+        }
+        svode_runtime::spaces::create_space::<ToolError>(
+            self.placement,
+            self.placement.git_runtime(),
+            self.placement.autocommit(),
+            request,
+            self.recheck(),
+        )
+        .await
+    }
+
+    async fn project_created(
+        &self,
+        _target: Option<&RequestTarget>,
+        _created: &svode_core::project::root::ProjectCreated,
+    ) -> NextRequests {
+        let ToolAuthority::Provisioning { origin, .. } = self.authority else {
+            return NextRequests::PerCommand;
+        };
+        NextRequests::KeptProject(Some(PathBuf::from(&origin.target().project_path)))
+    }
+
     fn content_relocating(&self, space: &Path) {
+        let Ok(request) = self.data_request() else {
+            return;
+        };
         let space = svode_core::system_path::user_facing_path(space);
         *self.path_change.lock().unwrap() =
             Some(svode_runtime::navigation::state::path_change_in_project(
-                Some(self.request.owner_project()),
+                Some(request.owner_project()),
                 &space,
             ));
         self.placement
@@ -531,11 +708,14 @@ impl ToolHost for ServerToolHost<'_> {
     }
 
     fn content_relocated(&self, space: &Path, relocations: &[ContentRelocation]) {
+        let Ok(request) = self.data_request() else {
+            return;
+        };
         for relocation in relocations {
             crate::server::connection::notify_navigation(
                 self.placement.signals(),
                 svode_runtime::navigation::state::retarget_in_project(
-                    Some(self.request.owner_project()),
+                    Some(request.owner_project()),
                     space,
                     &relocation.from,
                     &relocation.to,
@@ -556,10 +736,13 @@ impl AppProcessHost for ServerToolHost<'_> {
         project: &'a Path,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
+            let Ok(request) = self.data_request() else {
+                return false;
+            };
             self.recheck().await.is_ok()
-                && project == Path::new(&self.request.target().project_path)
-                && self.request.uses_served_index()
-                && self.placement.serves(self.request.owner_project())
+                && project == Path::new(&request.target().project_path)
+                && request.uses_served_index()
+                && self.placement.serves(request.owner_project())
         })
     }
 
@@ -569,10 +752,13 @@ impl AppProcessHost for ServerToolHost<'_> {
         owner: &'a Path,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
+            let Ok(request) = self.data_request() else {
+                return false;
+            };
             self.recheck().await.is_ok()
-                && project == Path::new(&self.request.target().project_path)
-                && self.request.requested_keys().iter().any(|key| {
-                    self.request
+                && project == Path::new(&request.target().project_path)
+                && request.requested_keys().iter().any(|key| {
+                    request
                         .current_requested_source(key)
                         .is_ok_and(|(_, path)| owner.starts_with(path))
                 })
@@ -580,7 +766,7 @@ impl AppProcessHost for ServerToolHost<'_> {
                     .placement
                     .projects()
                     .apps()
-                    .retained_app(self.request.owner_project(), owner)
+                    .retained_app(request.owner_project(), owner)
         })
     }
 
@@ -679,6 +865,7 @@ impl ProjectPlacement {
     pub(super) async fn serve_prepared_agent(
         &self,
         accepted: svode_runtime::local::AcceptedAgent,
+        access: ProjectAccess,
     ) -> Result<(), svode_runtime::channel::ChannelError> {
         use svode_runtime::channel::{RequestAddress, ResolvedAddress};
         use svode_runtime::{ChannelCapability, ChannelRegistry};
@@ -707,22 +894,66 @@ impl ProjectPlacement {
                             move |name, params, address| {
                                 let owner = owner.clone();
                                 let origin = origin.clone();
+                                let access = access.clone();
                                 async move {
                                     let target = Path::new(&origin.target().project_path);
                                     if !match address {
                                         ResolvedAddress::Host => {
                                             !svode_tools::dispatch::requires_project(&name)
                                         }
-                                        ResolvedAddress::Project(root) => root == target,
+                                        ResolvedAddress::Project(root) => {
+                                            svode_tools::dispatch::requires_project(&name)
+                                                && root == target
+                                        }
                                         ResolvedAddress::Space { .. } => false,
                                     } {
                                         return Err(svode_runtime::RuntimeError::AddressDenied);
                                     }
                                     // Claim/short request have no effect before the exact
                                     // native producer and version context are rechecked.
-                                    origin
+                                    let work = origin
                                         .current_work(owner.projects(), &owner.0.lifecycle)
                                         .await?;
+                                    if provisioning_or_guidance(&name) {
+                                        // Exact creation Work retains the original accepted
+                                        // producer, without a short session blocking topology.
+                                        // Targetless read-only guidance needs no new Work.
+                                        let operation = match name.as_str() {
+                                            "create_project" => Some(RequestAddress::Host),
+                                            "create_space" => Some(RequestAddress::Project {
+                                                project: origin.project().clone(),
+                                            }),
+                                            _ => None,
+                                        };
+                                        let admitted = operation
+                                            .map(|address| {
+                                                owner.0.lifecycle.admit(
+                                                    svode_runtime::lifecycle::Work::Operation {
+                                                        operation: name.clone(),
+                                                        address,
+                                                    },
+                                                )
+                                            })
+                                            .transpose()?;
+                                        let task = tokio::spawn(async move {
+                                            let _admitted = admitted;
+                                            owner
+                                                .call_prepared_provisioning_tool(
+                                                    &access,
+                                                    &origin,
+                                                    &work,
+                                                    &name,
+                                                    Value::Object(params),
+                                                )
+                                                .await
+                                        });
+                                        let result = task.await.map_err(|_| {
+                                            svode_runtime::RuntimeError::OperationOutcomeUnknown
+                                        })?;
+                                        return serde_json::to_value(result).map_err(|_| {
+                                            svode_runtime::RuntimeError::OperationOutcomeUnknown
+                                        });
+                                    }
                                     let claim = owner
                                         .projects()
                                         .prepare_local_mcp_claim(origin.target())

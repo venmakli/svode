@@ -425,6 +425,161 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
+    /// Explicit missing-submodule repair may replace only the empty,
+    /// native placeholder of this exact registered gitlink. It is never
+    /// itself a fresh-directory witness; the exclusive creator still runs.
+    /// Caller holds the same root and child Git mutation locks.
+    pub(crate) async fn reserve_missing_gitlink(
+        &mut self,
+        cli: &svode_core::git::cli::GitCli,
+        id: &str,
+        path: &Path,
+        folder: &str,
+    ) -> Result<(), crate::error::AppError> {
+        use std::{
+            ffi::CString,
+            fs::{File, OpenOptions},
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::{
+                    ffi::OsStrExt,
+                    fs::{MetadataExt, OpenOptionsExt},
+                },
+            },
+        };
+        if path
+            .parent()
+            .ok_or_else(|| denied(unverified()))?
+            .canonicalize()?
+            != self.root
+        {
+            return Err(denied(unverified()));
+        }
+        let path = self
+            .root
+            .join(path.file_name().ok_or_else(|| denied(unverified()))?);
+        if path != self.root.join(folder) {
+            return Err(denied(unverified()));
+        }
+        self.check_before().map_err(denied)?;
+        if !observe_space_registrations(&self.root)
+            .map_err(denied)?
+            .iter()
+            .any(|space| {
+                space.id == id
+                    && space.path == folder
+                    && space.repo.is_none()
+                    && space.readiness == SpaceReadiness::Missing
+            })
+        {
+            return Err(denied(unverified()));
+        }
+        svode_core::git::branch::require_gitlink(cli, &self.root, &path, folder).await?;
+        self.check_before().map_err(denied)?;
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(metadata) => {
+                if !metadata.is_dir() || path.canonicalize()? != path {
+                    return Err(denied(unverified()));
+                }
+                let parent = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&self.root)?;
+                let parent_identity = same_file::Handle::from_file(parent.try_clone()?)?;
+                let name = CString::new(
+                    path.file_name()
+                        .ok_or_else(|| denied(unverified()))?
+                        .as_bytes(),
+                )
+                .map_err(|_| denied(unverified()))?;
+                let open_child = || -> std::io::Result<File> {
+                    // SAFETY: retained parent and component CString live for the call.
+                    let fd = unsafe {
+                        libc::openat(
+                            parent.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_NONBLOCK,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SAFETY: openat returned an owned descriptor.
+                    Ok(unsafe { File::from_raw_fd(fd) })
+                };
+                let child = open_child()?;
+                let identity = same_file::Handle::from_file(child.try_clone()?)?;
+                let physical = LocalOwner::physical_directory_key(&path)?;
+                if self
+                    .gate
+                    .owner
+                    .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
+                    .map_err(denied)?
+                    .iter()
+                    .any(|marker| {
+                        marker.physical_binding().matches_space_key(&physical)
+                            || marker.physical_binding().matches_project_key(&physical)
+                    })
+                {
+                    return Err(denied(unverified()));
+                }
+                self.check_before().map_err(denied)?;
+                if child.metadata()?.dev() != metadata.dev()
+                    || child.metadata()?.ino() != metadata.ino()
+                    || same_file::Handle::from_path(&self.root)? != parent_identity
+                    || self.root.canonicalize()? != self.root
+                    || same_file::Handle::from_file(open_child()?)? != identity
+                    || path.canonicalize()? != path
+                    || same_file::Handle::from_path(&path)? != identity
+                    || std::fs::read_dir(&path)?.next().is_some()
+                    || same_file::Handle::from_file(open_child()?)? != identity
+                {
+                    return Err(denied(unverified()));
+                }
+                // SAFETY: the exact held parent and single component; rmdir
+                // cannot remove nonempty data or follow a substituted symlink.
+                if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                    != 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // Darwin retains the directory's original link count
+                // until the last open descriptor closes. Its held vnode
+                // path still distinguishes a moved-aside directory from
+                // the removed original component. Also require absence
+                // in the held parent's unchanged native identity.
+                #[cfg(target_os = "macos")]
+                let unlinked = {
+                    let mut observed = [0u8; libc::MAXPATHLEN as usize];
+                    // SAFETY: F_GETPATH receives its documented MAXPATHLEN
+                    // caller-owned writable buffer.
+                    let observed_path = unsafe {
+                        libc::fcntl(child.as_raw_fd(), libc::F_GETPATH, observed.as_mut_ptr())
+                    } == 0;
+                    observed_path
+                        && std::ffi::CStr::from_bytes_until_nul(&observed)
+                            .is_ok_and(|value| value.to_bytes() == path.as_os_str().as_bytes())
+                };
+                #[cfg(target_os = "linux")]
+                let unlinked = child.metadata()?.nlink() == 0;
+                if !unlinked
+                    || same_file::Handle::from_path(&self.root)? != parent_identity
+                    || !path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(denied(unverified()));
+                }
+            }
+        }
+        self.reserve_child(&path)
+    }
+
     pub fn reserved_child(&self) -> Option<&same_file::Handle> {
         self.created.as_ref().map(|(_, identity)| identity.as_ref())
     }

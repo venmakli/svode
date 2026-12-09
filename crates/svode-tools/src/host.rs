@@ -23,8 +23,8 @@ use svode_core::index::knowledge::KnowledgeScope;
 use svode_core::index::state::IndexRuntimeState;
 use svode_core::index::update::IndexUpdateState;
 use svode_core::page::nonce::WriteNonceRegistry;
-use svode_core::project::root::ProjectCreated;
-use svode_core::project::space::SpaceCreated;
+use svode_core::project::root::{self, ProjectCreate, ProjectCreated};
+use svode_core::project::space::{self, SpaceCreate, SpaceCreated};
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineDispatchResult, RoutineLiveEvidence,
 };
@@ -348,6 +348,33 @@ pub trait ToolHost: Sync {
     /// dispatched.
     fn git_host(&self) -> Option<&dyn GitHost> {
         None
+    }
+
+    /// The shared source creation; a protected runtime must wrap this
+    /// operation with its existing topology transaction before effects.
+    fn create_space(
+        &self,
+        request: SpaceCreate,
+    ) -> impl Future<Output = Result<SpaceCreated, ToolError>> + Send {
+        async move {
+            let git = self.git_host().ok_or_else(|| {
+                ToolError::new("UNKNOWN_TOOL", "unknown Svode MCP tool: create_space")
+            })?;
+            Ok(space::create(self.read_runtime().git, git, request).await?)
+        }
+    }
+
+    fn create_project(
+        &self,
+        request: ProjectCreate,
+    ) -> impl Future<Output = Result<ProjectCreated, ToolError>> + Send {
+        async move {
+            let git = self.git_host().ok_or_else(|| {
+                ToolError::new("UNKNOWN_TOOL", "unknown Svode MCP tool: create_project")
+            })?;
+            let list = self.project_list_dir();
+            Ok(root::create(self.read_runtime().git, git, list.as_deref(), request).await?)
+        }
     }
 
     /// A Space was created as a child of `project`: the host takes it into

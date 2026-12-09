@@ -6727,7 +6727,14 @@ async fn managed_agent_fixture_frame(
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(bytes) = fs::read(&response) {
-                return serde_json::from_slice(&bytes).unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                // The native fixture consumes R2 flow frames for a large
+                // reply body and returns that Reply instead of its envelope.
+                return if reply.get("status").is_some() {
+                    serde_json::json!({"type":"reply", "id":n, "outcome":reply})
+                } else {
+                    reply
+                };
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -6846,6 +6853,74 @@ async fn assert_native_agent_tool_route(f: &RecoveryClaimFixture) {
         fs::read_to_string(f.replacement.join("bridge.md")).unwrap(),
         "Other copy"
     );
+    let guidance = managed_agent_fixture_frame(
+        f,
+        5,
+        serde_json::json!({
+            "type":"request", "id":5,
+            "address":{"scope":"host"},
+            "operation":"get_svode_guide","params":{}
+        }),
+    )
+    .await;
+    assert_eq!(guidance["outcome"]["status"], "ok", "{guidance:?}");
+    assert!(
+        !guidance["outcome"]["value"]["isError"]
+            .as_bool()
+            .unwrap_or(false),
+        "{guidance:?}"
+    );
+    assert_eq!(
+        guidance["outcome"]["value"]["structuredContent"]["guide"],
+        svode_tools::catalog::guide_text()
+    );
+    let invalid_address = managed_agent_fixture_frame(
+        f,
+        6,
+        serde_json::json!({
+            "type":"request", "id":6,
+            "address":{"scope":"host"},
+            "operation":"list_spaces","params":{}
+        }),
+    )
+    .await;
+    assert_eq!(
+        invalid_address["outcome"]["status"], "error",
+        "{invalid_address:?}"
+    );
+    let manifest = managed_agent_fixture_frame(
+        f, 7, serde_json::json!({
+            "type":"request","id":7,"address":{"scope":"host"},
+            "operation":"validate_app_manifest","params":{"yaml":"runtime: { type: url, url: https://example.invalid }"}
+        })
+    ).await;
+    assert_eq!(manifest["outcome"]["status"], "ok", "{manifest:?}");
+    assert_eq!(
+        manifest["outcome"]["value"]["structuredContent"]["valid"], true,
+        "{manifest:?}"
+    );
+    let wrong_creation = managed_agent_fixture_frame(
+        f,
+        8,
+        serde_json::json!({
+            "type":"request","id":8,
+            "address":{"scope":"project","project":{
+                "machineId": f.host.identity().machine.id,
+                "projectId":"other-native-agent-project"
+            }},
+            "operation":"create_space","params":{"name":"Wrong project","folder":"wrong-tool-space"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        wrong_creation["outcome"]["status"], "error",
+        "{wrong_creation:?}"
+    );
+    assert_eq!(
+        wrong_creation["outcome"]["error"]["class"],
+        "address_denied"
+    );
+    assert!(!f.replacement.join("wrong-tool-space").exists());
 }
 
 #[tokio::test]
@@ -6882,7 +6957,8 @@ async fn actual_prepared_native_routine_agent_tool_route() {
     };
     let late = accept_current_fixture_peer(&mut listener).await;
     let placement = f.placement.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late).await });
+    let access = f.access.clone();
+    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late, access).await });
     assert_native_agent_tool_route(&f).await;
 
     // A same-account but unrelated actual peer must get the typed origin
@@ -6899,8 +6975,9 @@ async fn actual_prepared_native_routine_agent_tool_route() {
     });
     let foreign_peer = accept_current_fixture_peer(&mut listener).await;
     let placement = f.placement.clone();
+    let access = f.access.clone();
     let foreign_serving =
-        tokio::spawn(async move { placement.serve_prepared_agent(foreign_peer).await });
+        tokio::spawn(async move { placement.serve_prepared_agent(foreign_peer, access).await });
     let foreign = foreign.await.unwrap();
     assert!(foreign.hello().capabilities.is_empty());
     let denied = foreign
@@ -6919,6 +6996,33 @@ async fn actual_prepared_native_routine_agent_tool_route() {
         format!("{denied:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
         "{denied:?}"
     );
+    let denied_host = foreign
+        .call(
+            RequestAddress::Host,
+            "get_svode_guide",
+            serde_json::Map::new(),
+        )
+        .await;
+    assert!(
+        format!("{denied_host:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
+        "{denied_host:?}"
+    );
+    let unknown_target = f.project.parent().unwrap().join("unknown-agent-project");
+    let denied_creation = foreign
+        .call(
+            RequestAddress::Host,
+            "create_project",
+            serde_json::json!({"path":unknown_target})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await;
+    assert!(
+        format!("{denied_creation:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
+        "{denied_creation:?}"
+    );
+    assert!(!unknown_target.exists());
     drop(foreign);
     foreign_serving.await.unwrap().unwrap();
     fs::write(&end, "done").unwrap();
@@ -6998,8 +7102,67 @@ async fn actual_prepared_native_ordinary_agent_tool_route() {
     drop(early);
     let late = accept_current_fixture_peer(&mut listener).await;
     let placement = f.placement.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late).await });
+    let access = f.access.clone();
+    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late, access).await });
     assert_native_agent_tool_route(&f).await;
+    let space = managed_agent_fixture_frame(
+        &f,
+        9,
+        serde_json::json!({
+            "type":"request", "id":9,
+            "address":{"scope":"project","project":managed_agent_project(&f)},
+            "operation":"create_space",
+            "params":{"name":"Tool space","folder":"created-by-tool","gitType":"inline",
+                "icon":"tool-icon","description":"Tool description"}
+        }),
+    )
+    .await;
+    assert_eq!(space["outcome"]["status"], "ok", "{space:?}");
+    let created = &space["outcome"]["value"];
+    assert!(
+        !created["isError"].as_bool().unwrap_or(false),
+        "{created:?}"
+    );
+    assert_eq!(
+        created["structuredContent"]["space"]["description"],
+        "Tool description"
+    );
+    assert!(database_path(&f.project.join("created-by-tool")).exists());
+    assert!(
+        svode_core::routines::authority::storage_was_created(&f.project.join("created-by-tool"))
+            .unwrap()
+    );
+    let new_path = f.project.parent().unwrap().join("created-project-by-tool");
+    let project = managed_agent_fixture_frame(
+        &f,
+        10,
+        serde_json::json!({
+            "type":"request", "id":10, "address":{"scope":"host"},
+            "operation":"create_project",
+            "params":{"path":new_path,"description":"New Project"}
+        }),
+    )
+    .await;
+    assert_eq!(project["outcome"]["status"], "ok", "{project:?}");
+    let created = &project["outcome"]["value"];
+    assert!(
+        !created["isError"].as_bool().unwrap_or(false),
+        "{created:?}"
+    );
+    assert_eq!(
+        created["structuredContent"]["project"]["description"],
+        "New Project"
+    );
+    assert_eq!(
+        created["structuredContent"]["session"]["addressesCreatedProject"],
+        false
+    );
+    assert_eq!(
+        created["structuredContent"]["session"]["project"],
+        f.project.to_str().unwrap()
+    );
+    assert!(database_path(&new_path).exists());
+    assert!(registry::find_by_path(&f.config, &new_path).is_ok());
     // The session's exact Work must remain the only producer; the tool
     // request itself has completed and its temporary Work is gone.
     assert!(
@@ -7172,7 +7335,8 @@ async fn actual_prepared_native_terminal_agent_tool_route() {
     let peer = accept_current_fixture_peer(&mut listener).await;
     assert_eq!(peer.terminal_publications().unwrap().len(), 1);
     let placement = f.placement.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(peer).await });
+    let access = f.access.clone();
+    let serving = tokio::spawn(async move { placement.serve_prepared_agent(peer, access).await });
     assert_native_agent_tool_route(&f).await;
     fs::write(end, "done").unwrap();
     tokio::time::timeout(Duration::from_secs(10), serving)

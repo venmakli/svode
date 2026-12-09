@@ -7,7 +7,10 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, Command};
 
 use crate::error::AppError;
-use svode_core::git::cli::{self as git_cli, GitCli};
+use svode_core::git::{
+    branch,
+    cli::{self as git_cli, GitCli},
+};
 
 /// Clone a repository and stream Git progress to the calling operation.
 /// Only the actual exclusive creation owner may supply a retained native
@@ -26,9 +29,8 @@ pub(crate) async fn clone_with_progress(
     // Fail early: git clone would error out anyway, and this gives us a
     // clean, user-friendly error instead of raw git stderr.
     if let Some(identity) = reserved {
-        if same_file::Handle::from_path(target_dir).ok().as_ref() != Some(identity)
-            || std::fs::read_dir(target_dir)?.next().is_some()
-        {
+        branch::require_reserved_directory(target_dir, identity)?;
+        if std::fs::read_dir(target_dir)?.next().is_some() {
             return Err(AppError::FileAlreadyExists(target_str.to_string()));
         }
     } else if target_dir.exists() {
@@ -45,6 +47,12 @@ pub(crate) async fn clone_with_progress(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     git_cli::configure_process_env(&mut cmd, None).await;
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(target_dir, identity)?;
+        if std::fs::read_dir(target_dir)?.next().is_some() {
+            return Err(AppError::FileAlreadyExists(target_str.to_string()));
+        }
+    }
     let mut child = cmd
         .args([
             "-c",
@@ -88,10 +96,8 @@ pub(crate) async fn clone_with_progress(
         return Err(AppError::GitCommandFailed("git clone failed".into()));
     }
 
-    if reserved.is_some_and(|identity| {
-        same_file::Handle::from_path(target_dir).ok().as_ref() != Some(identity)
-    }) {
-        return Err(AppError::PathNotAccessible(target_str.to_owned()));
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(target_dir, identity)?;
     }
     let config_out = cli
         .exec(target_dir, &["config", "core.quotePath", "false"])
@@ -103,6 +109,9 @@ pub(crate) async fn clone_with_progress(
         )));
     }
 
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(target_dir, identity)?;
+    }
     Ok(())
 }
 
@@ -114,6 +123,7 @@ pub async fn submodule_add_with_progress(
     project_path: &Path,
     url: &str,
     space_folder: &str,
+    reserved: Option<&same_file::Handle>,
 ) -> Result<(), AppError> {
     let target = project_path.join(space_folder);
     if let Some(existing) = svode_core::git::ops::list_submodules(cli, project_path)
@@ -125,8 +135,14 @@ pub async fn submodule_add_with_progress(
             return Err(AppError::FileAlreadyExists(target.display().to_string()));
         }
         return Ok(
-            svode_core::git::branch::materialize(cli, project_path, &target, space_folder).await?,
+            branch::materialize_at(cli, project_path, &target, space_folder, reserved).await?,
         );
+    }
+    // Git refuses submodule add into a pre-created empty directory.
+    // Clone into the exact exclusive destination first; Git can then add
+    // that local checkout and absorb its gitdir without replacing it.
+    if reserved.is_some() {
+        clone_with_progress(cli, progress, url, &target, reserved).await?;
     }
     let target_str = project_path
         .join(space_folder)
@@ -138,6 +154,9 @@ pub async fn submodule_add_with_progress(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     git_cli::configure_process_env(&mut cmd, Some(project_path)).await;
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(&target, identity)?;
+    }
     let mut child = cmd
         .args([
             "-c",
@@ -181,6 +200,23 @@ pub async fn submodule_add_with_progress(
     }
 
     let target_dir = project_path.join(space_folder);
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(&target_dir, identity)?;
+        branch::require_gitlink(cli, project_path, &target_dir, space_folder).await?;
+        branch::require_reserved_directory(&target_dir, identity)?;
+        let absorbed = cli
+            .exec(
+                project_path,
+                &["submodule", "absorbgitdirs", "--", space_folder],
+            )
+            .await?;
+        if absorbed.exit_code != 0 {
+            return Err(AppError::GitCommandFailed(
+                "git submodule absorbgitdirs failed".into(),
+            ));
+        }
+        branch::require_reserved_directory(&target_dir, identity)?;
+    }
     let config_out = cli
         .exec(&target_dir, &["config", "core.quotePath", "false"])
         .await?;
@@ -191,7 +227,13 @@ pub async fn submodule_add_with_progress(
         )));
     }
 
-    svode_core::git::branch::prepare(cli, project_path, &target_dir, true).await?;
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(&target_dir, identity)?;
+    }
+    branch::prepare(cli, project_path, &target_dir, true).await?;
+    if let Some(identity) = reserved {
+        branch::require_reserved_directory(&target_dir, identity)?;
+    }
     Ok(())
 }
 
