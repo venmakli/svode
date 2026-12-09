@@ -337,6 +337,36 @@ impl ProjectPlacement {
             .await
     }
 
+    /// Prepared read-only history lookup on the actual local Interface.
+    /// No production operation registry entry or dispatch retry.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prepared key readback; no published route")
+    )]
+    pub(super) async fn read_current_manual_run_by_key(
+        &self,
+        caller: &svode_runtime::Connection,
+        operation: svode_runtime::channel::OperationKey,
+        address: &svode_runtime::identity::ProjectAddress,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        routine_id: &str,
+    ) -> Result<
+        Option<svode_core::routines::model::RoutineRunRecord>,
+        svode_runtime::project_runtime::CurrentManualDispatchError,
+    > {
+        self.projects()
+            .read_current_manual_run_by_key(
+                &self.0.lifecycle,
+                caller,
+                operation,
+                address,
+                descriptor,
+                routine_id,
+            )
+            .await
+    }
+
     /// Consume the original prepared scope of this exact placement. At
     /// actual acceptance, transfer the lifetime-free handoff to its own
     /// executor in the same continuation, without another await or Work.

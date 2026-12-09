@@ -200,11 +200,17 @@ impl RecoveryClaimFixture {
     }
 
     async fn new_with_anchor(seed_anchor: bool) -> Self {
+        Self::new_with_anchor_in(Path::new("/tmp"), seed_anchor).await
+    }
+
+    // The process-restart test retains its isolated fixture under an
+    // outer test-owned temporary directory across the old owner's exit.
+    async fn new_with_anchor_in(parent: &Path, seed_anchor: bool) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::Builder::new()
             .prefix("sv-claim-")
-            .tempdir_in("/tmp")
+            .tempdir_in(parent)
             .unwrap();
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let base = fixture.path().canonicalize().unwrap();

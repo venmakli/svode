@@ -165,6 +165,61 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(())
     }
 
+    /// Read only an exact original scoped manual admission from this same
+    /// verified store. Startup and ordinary holds both allow history; they
+    /// retain their distinct scope checks. No row proves live execution,
+    /// cessation, no-effect or permission to repeat a launch.
+    pub async fn read_scoped_manual_run_by_key(
+        &self,
+        owner: &super::model::RoutineOwnerDescriptor,
+        routine_id: &str,
+        key: uuid::Uuid,
+        project_id: &str,
+        runtime: super::model::RoutineExecutionOwner,
+        caller: crate::runtime::identity::CallerIdentity,
+        binding: &super::boot_witness::RoutinePhysicalBootBinding,
+    ) -> Result<Option<super::model::RoutineRunRecord>, RoutineStoreError> {
+        use super::model::{RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator};
+
+        let _scope = if self.startup_scope.is_none() {
+            Some(self.store.hold_scope(&self.key, self.space_dir).await?)
+        } else {
+            None
+        };
+        self.recheck_incarnation()?;
+        let record =
+            super::operational::read_run_by_key(&self.entry.pool, owner, routine_id, key).await?;
+        let _current_scope = if self.startup_scope.is_none() {
+            Some(self.store.hold_scope(&self.key, self.space_dir).await?)
+        } else {
+            None
+        };
+        self.recheck_incarnation()?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        super::operational::validate_inventory_admission(&record)?;
+        Ok(record
+            .admission
+            .as_ref()
+            .is_some_and(|admission| {
+                admission.project_id == project_id
+                    && admission.runtime == runtime
+                    && admission.trigger == RoutineExecutionTrigger::Manual
+                    && admission.initiator == RoutineRunInitiator::Explicit { caller }
+                    && matches!(
+                        &admission.executor,
+                        RoutineExecutionAgent::Agent { agent: Some(_), .. }
+                    )
+                    && admission.execution_scope_id.is_some()
+                    && admission
+                        .boot_witness
+                        .as_ref()
+                        .is_some_and(|witness| witness.matches_physical(binding))
+            })
+            .then_some(record))
+    }
+
     /// A neutral current-source observation of the same admission
     /// blockers plus other exact retained marker/Work evidence. The
     /// actual host owns that evidence and its complete selection; this
@@ -2443,6 +2498,251 @@ mod prepared_tests {
         drop(guard);
         store.close_key(&key).await;
         assert!(cached.is_closed() && ordinary.is_closed());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn scoped_manual_key_readback_validates_bound_history_and_both_store_holds() {
+        use super::super::{
+            boot_witness::{
+                LocalBootObservation, RoutineBootScope, RoutineBootWitness,
+                RoutinePhysicalBootBinding,
+            },
+            model::{
+                RoutineAction, RoutineDefinition, RoutineExecutionAgent, RoutineExecutionOwner,
+                RoutineExecutionTrigger, RoutineOwnerDescriptor, RoutineOwnerKind,
+                RoutineRunAdmission, RoutineRunInitiator, RoutineTrigger,
+            },
+            operational::{
+                NewAdmittedRoutineRun, RoutineRunAdmitResult, admit_run, read_run_by_id,
+            },
+        };
+        use crate::runtime::identity::CallerIdentity;
+        use std::sync::atomic::Ordering::SeqCst;
+        use uuid::Uuid;
+
+        let (root, key) = fixture();
+        let dir = root.path();
+        let original_store = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+        let pool = original_store
+            .prepare_verified_initial(&key, dir)
+            .await
+            .unwrap();
+        let operation = Uuid::new_v4();
+        let caller = CallerIdentity {
+            participant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+        };
+        let runtime = RoutineExecutionOwner {
+            machine_id: Uuid::new_v4(),
+            instance_id: Uuid::new_v4(),
+        };
+        // A historical Collection need not exist today; the original
+        // exact owner remains in the one Space store.
+        let owner = RoutineOwnerDescriptor {
+            kind: RoutineOwnerKind::Collection,
+            space_id: "root".into(),
+            owner_path: "Former Collection".into(),
+        };
+        let physical = RoutinePhysicalBootBinding::new(
+            "p-1-1".into(),
+            "p-1-2".into(),
+            "p-1-3".into(),
+            "p-1-3".into(),
+        )
+        .unwrap();
+        let boot =
+            LocalBootObservation::from_macos_read(runtime.machine_id, Uuid::new_v4()).unwrap();
+        let boot_scope = RoutineBootScope {
+            project_id: "project".into(),
+            owner: owner.clone(),
+            runtime,
+            routine_id: "routine".into(),
+            routine_run_id: "accepted".into(),
+            launch_id: "launch".into(),
+        };
+        let mut admission = RoutineRunAdmission {
+            project_id: boot_scope.project_id.clone(),
+            owner: owner.clone(),
+            runtime,
+            executor: RoutineExecutionAgent::Agent {
+                actor_id: "actor".into(),
+                agent: Some("codex".into()),
+            },
+            trigger: RoutineExecutionTrigger::Manual,
+            initiator: RoutineRunInitiator::Explicit { caller },
+            boot_witness: RoutineBootWitness::new_bound(boot_scope.clone(), boot, physical.clone()),
+            execution_scope_id: Some(Uuid::new_v4()),
+            property_owner_boot_witness: None,
+        };
+        let definition = RoutineDefinition {
+            name: Some("Example".into()),
+            description: None,
+            enabled: None,
+            trigger: RoutineTrigger::Manual,
+            action: RoutineAction::RunAgent {
+                executor: "actor".into(),
+            },
+            body: "Original".into(),
+        };
+        let RoutineRunAdmitResult::Admitted(accepted) = admit_run(
+            &pool,
+            NewAdmittedRoutineRun {
+                routine_run_id: "accepted",
+                routine_id: "routine",
+                definition_fingerprint: "fingerprint",
+                definition: &definition,
+                admission: &admission,
+                operation_key: Some(operation),
+                launch_id: Some("launch"),
+                accepted_at: "2026-12-05T12:00:00Z".parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("fixture admitted record");
+        };
+        let ordinary = original_store
+            .hold_verified_discovery_store(&key, dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary
+                .read_scoped_manual_run_by_key(
+                    &owner, "routine", operation, "project", runtime, caller, &physical
+                )
+                .await
+                .unwrap(),
+            Some(accepted.clone()),
+        );
+        let wrong_physical = RoutinePhysicalBootBinding::new(
+            "p-1-1".into(),
+            "p-1-2".into(),
+            "p-1-3".into(),
+            "p-1-4".into(),
+        )
+        .unwrap();
+        for (operation, project, runtime, caller, physical) in [
+            (Uuid::new_v4(), "project", runtime, caller, &physical),
+            (operation, "other-project", runtime, caller, &physical),
+            (
+                operation,
+                "project",
+                RoutineExecutionOwner {
+                    instance_id: Uuid::new_v4(),
+                    ..runtime
+                },
+                caller,
+                &physical,
+            ),
+            (
+                operation,
+                "project",
+                RoutineExecutionOwner {
+                    machine_id: Uuid::new_v4(),
+                    ..runtime
+                },
+                caller,
+                &physical,
+            ),
+            (
+                operation,
+                "project",
+                runtime,
+                CallerIdentity {
+                    device_id: Uuid::new_v4(),
+                    ..caller
+                },
+                &physical,
+            ),
+            (
+                operation,
+                "project",
+                runtime,
+                CallerIdentity {
+                    participant_id: Uuid::new_v4(),
+                    ..caller
+                },
+                &physical,
+            ),
+            (operation, "project", runtime, caller, &wrong_physical),
+        ] {
+            assert!(
+                ordinary
+                    .read_scoped_manual_run_by_key(
+                        &owner, "routine", operation, project, runtime, caller, physical
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            read_run_by_id(&pool, "accepted").await.unwrap(),
+            Some(accepted.clone())
+        );
+        let incarnation = ordinary.incarnation();
+        drop(ordinary);
+        original_store.close_key(&key).await;
+        assert!(pool.is_closed());
+
+        let scope = Arc::new(TestStartupScope::default());
+        scope.current.store(true, SeqCst);
+        let recovery_store = RoutineStoreState::protected_startup_recovery(scope.clone());
+        let recovery = recovery_store
+            .hold_startup_discovery_store(&key, dir)
+            .await
+            .unwrap();
+        assert!(recovery.incarnation() == incarnation);
+        assert_eq!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner, "routine", operation, "project", runtime, caller, &physical
+                )
+                .await
+                .unwrap(),
+            Some(accepted.clone()),
+        );
+        scope.current.store(false, SeqCst);
+        assert!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner, "routine", operation, "project", runtime, caller, &physical
+                )
+                .await
+                .is_err()
+        );
+        scope.current.store(true, SeqCst);
+
+        // Fixture-only row changes: old unbound metadata is not exact
+        // source proof, and a corrupt definition cannot establish history.
+        let pool = &recovery.entry.pool;
+        admission.boot_witness = RoutineBootWitness::new(boot_scope, boot);
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
+            .bind(serde_json::to_string(&admission).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner, "routine", operation, "project", runtime, caller, &physical
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query("UPDATE routine_runs SET admission_json = ?, definition_json = 'invalid' WHERE routine_run_id = 'accepted'")
+            .bind(serde_json::to_string(&accepted.admission).unwrap())
+            .execute(pool).await.unwrap();
+        assert!(
+            recovery
+                .read_scoped_manual_run_by_key(
+                    &owner, "routine", operation, "project", runtime, caller, &physical
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

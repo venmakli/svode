@@ -4695,3 +4695,560 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
         f.placement.agents().shutdown().await;
     }
 }
+
+async fn read_fixture_manual_key(
+    f: &RecoveryClaimFixture,
+    caller: &svode_runtime::Connection,
+    operation: svode_runtime::channel::OperationKey,
+    routine_id: &str,
+) -> Result<
+    Option<svode_core::routines::model::RoutineRunRecord>,
+    svode_runtime::project_runtime::CurrentManualDispatchError,
+> {
+    f.placement
+        .read_current_manual_run_by_key(
+            caller,
+            operation,
+            &f.host.local_project_address("unopened".into()),
+            &current_descriptor(),
+            routine_id,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn actual_prepared_server_manual_key_readback_never_creates_store_or_claim_or_falls_back() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let address = f.host.local_project_address("unopened".into());
+    let operation = manual_operation(&f);
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, "unknown")
+            .await
+            .is_err()
+    );
+    assert!(!f.placement.projects().owns_project(&f.project));
+    f.assert_unopened(&f.project).await;
+
+    f.placement
+        .projects()
+        .claim_startup_project(&address)
+        .await
+        .unwrap();
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, "unknown")
+            .await
+            .is_err()
+    );
+    assert!(!database_path(&f.project).exists());
+    assert!(
+        f.placement
+            .projects()
+            .routines()
+            .open_keys_for_project(&f.project)
+            .await
+            .is_empty()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    // The clean gate is now ordinary. The startup store exists but the
+    // ordinary index/source has not been opened, so no fallback is allowed.
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .is_err()
+    );
+    assert!(!f.placement.serves(&f.project));
+    assert!(!f.project.join(".svode/index.db").exists());
+    assert!(!program.with_extension("started").exists());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+}
+
+// First process: an actual scoped task in the elected placement. Preserve
+// only the isolated fixture and expected observation for the next owner.
+async fn manual_key_readback_original_fixture(parent: &Path) {
+    use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_runtime::{
+        Connection, Projection,
+        project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
+    };
+
+    let f = RecoveryClaimFixture::new_with_anchor_in(parent, true).await;
+    let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
+    fs::write(program.with_extension("hold-prompt"), "").unwrap();
+    open_clean_current_fixture(&f).await;
+    let operation = manual_operation(&f);
+    let (_old_client, old_server, old_caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &old_caller, operation, &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("actual original scope");
+    };
+    let original = handoff.record().clone();
+    let prompt = handoff.prompt().to_owned();
+    let CurrentRoutineTaskStart::Accepted {
+        publication,
+        git_key,
+        completion,
+    } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("actual original prompt");
+    };
+    drop(old_server);
+    let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
+    await_current_fixture_prompt(&program, &prompt).await;
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let pending = read_run_by_id(&pool, &original.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.terminal_status.is_none());
+    assert!(pending.has_unreleased_execution_scope());
+    let status = f.lifecycle.status();
+    let marks = f
+        .listener
+        .owner()
+        .routine_discovery_inventory(&f.host)
+        .unwrap();
+    let wire = fs::read(program.with_extension("prompted")).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(status.work.len(), 1);
+    assert!(turns::work_for_turn(&git_key).is_some());
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(pending.clone()),
+    );
+
+    for fake in [
+        old_caller,
+        Connection::authenticated(Projection::Interface, f.host.identity().owner()),
+        Connection::authenticated(Projection::Agent, f.host.identity().owner()),
+        f.host.embedded_connection(),
+    ] {
+        assert!(matches!(
+            read_fixture_manual_key(&f, &fake, operation, &routine_id).await,
+            Err(CurrentManualDispatchError::CallerUnavailable)
+        ));
+    }
+    let foreign = RecoveryClaimFixture::new().await;
+    let (_other_client, _other_server, other_caller) =
+        accepted_manual_fixture_caller(&foreign).await;
+    assert!(matches!(
+        read_fixture_manual_key(&f, &other_caller, operation, &routine_id).await,
+        Err(CurrentManualDispatchError::CallerUnavailable)
+    ));
+    for bad_key in [
+        svode_runtime::channel::OperationKey {
+            instance_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            ..operation
+        },
+        svode_runtime::channel::OperationKey {
+            key: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            ..operation
+        },
+    ] {
+        assert!(matches!(
+            read_fixture_manual_key(&f, &caller, bad_key, &routine_id).await,
+            Err(CurrentManualDispatchError::InvalidOperationKey)
+        ));
+    }
+    for other_key in [
+        svode_runtime::channel::OperationKey {
+            instance_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            ..operation
+        },
+        svode_runtime::channel::OperationKey {
+            key: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            ..operation
+        },
+    ] {
+        // An original-instance mismatch or absence is not a dispatch
+        // failure or permission to repeat.
+        assert!(
+            read_fixture_manual_key(&f, &caller, other_key, &routine_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, "another-routine")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let address = f.host.local_project_address("unopened".into());
+    for wrong_address in [
+        svode_runtime::identity::ProjectAddress {
+            machine_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            ..address.clone()
+        },
+        f.host.local_project_address("missing".into()),
+    ] {
+        assert!(
+            f.placement
+                .read_current_manual_run_by_key(
+                    &caller,
+                    operation,
+                    &wrong_address,
+                    &current_descriptor(),
+                    &routine_id,
+                )
+                .await
+                .is_err()
+        );
+    }
+    let wrong_owner = RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Collection,
+        owner_path: "Former Collection".into(),
+        ..current_descriptor()
+    };
+    assert!(
+        f.placement.read_current_manual_run_by_key(
+            &caller, operation, &address, &wrong_owner, &routine_id,
+        ).await.unwrap().is_none()
+    );
+    let absent_space = RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Space,
+        space_id: "absent-space".into(),
+        ..current_descriptor()
+    };
+    assert!(
+        f.placement
+            .read_current_manual_run_by_key(
+                &caller,
+                operation,
+                &address,
+                &absent_space,
+                &routine_id,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_run_by_id(&pool, &original.routine_run_id)
+            .await
+            .unwrap(),
+        Some(pending)
+    );
+    assert_eq!(f.lifecycle.status(), status);
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == marks
+    );
+    assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
+    assert!(turns::work_for_turn(&git_key).is_some());
+
+    fs::remove_file(program.with_extension("hold-prompt")).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let terminal = await_current_task_close(&f, &pool, &original, &publication, &git_key).await;
+    assert_current_task_scope_fence(&f, &terminal, publication.work_id());
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone()),
+    );
+
+    // A definition edited or removed today does not change the original
+    // stored receipt. No new selection or dispatch is needed to read it.
+    definition.body = "Changed current definition".into();
+    let path = f.project.join(".routines/review.md");
+    fs::write(
+        &path,
+        parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone()),
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone()),
+    );
+
+    // Native retained registry/claim must be reobserved after waiting for
+    // the existing store key lock. A retargeted alias carries no authority.
+    let key = IndexKey::Root(f.project.clone());
+    let guard = f
+        .placement
+        .projects()
+        .routines()
+        .hold_verified_discovery_store(&key, &f.project)
+        .await
+        .unwrap();
+    let mut waiting = Box::pin(read_fixture_manual_key(&f, &caller, operation, &routine_id));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err()
+    );
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    drop(guard);
+    assert!(waiting.await.is_err());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone()),
+    );
+
+    // Do not open/read the parked live SQLite inode: only reobserve its
+    // path incarnation. Neither the absence nor a replacement is repaired.
+    let db = database_path(&f.project);
+    let parked = db.with_extension("parked");
+    fs::rename(&db, &parked).unwrap();
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .is_err()
+    );
+    assert!(!db.exists());
+    fs::write(&db, b"other incarnation").unwrap();
+    assert!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&db).unwrap(), b"other incarnation");
+    fs::remove_file(&db).unwrap();
+    fs::rename(parked, &db).unwrap();
+    assert_eq!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone()),
+    );
+    drop(server);
+    assert!(matches!(
+        read_fixture_manual_key(&f, &caller, operation, &routine_id).await,
+        Err(CurrentManualDispatchError::CallerUnavailable)
+    ));
+    assert_eq!(
+        read_run_by_id(&pool, &original.routine_run_id)
+            .await
+            .unwrap(),
+        Some(terminal.clone())
+    );
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            == marks
+    );
+    assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
+    assert!(turns::work_for_turn(&git_key).is_none());
+    assert_current_task_scope_fence(&f, &terminal, publication.work_id());
+
+    // Observe the native owner-loss boundary by exiting this isolated
+    // test process, not by a product Stop or fabricated scope release.
+    fs::write(
+        parent.join("accepted.json"),
+        serde_json::to_vec(&json!({
+            "fixture": f._fixture.path(),
+            "operation": operation,
+            "routine_id": routine_id,
+            "row": &terminal,
+            "marker": marks[0].intent_id(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    f.placement.agents().shutdown().await;
+    let _ = f._fixture.keep();
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart() {
+    use svode_runtime::channel::OperationKey;
+    const CHILD: &str = "SVODE_MANUAL_KEY_READBACK_FIXTURE_PARENT";
+    let test_name = format!(
+        "{}::actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart",
+        module_path!().split_once("::").unwrap().1,
+    );
+    if let Some(parent) = std::env::var_os(CHILD) {
+        let parent = PathBuf::from(parent);
+        assert!(
+            parent
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("sv-key-")
+        );
+        assert!(parent.is_dir());
+        manual_key_readback_original_fixture(&parent).await;
+        return;
+    }
+
+    let parent = tempfile::Builder::new()
+        .prefix("sv-key-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test_name, "--include-ignored", "--nocapture"])
+        .env(CHILD, parent.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "old owner test: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let accepted: Value =
+        serde_json::from_slice(&fs::read(parent.path().join("accepted.json")).unwrap()).unwrap();
+    let fixture = PathBuf::from(accepted["fixture"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        fixture.parent().unwrap(),
+        parent.path().canonicalize().unwrap()
+    );
+    let config = fixture.join("config");
+    let project = fixture.join("project");
+    let operation: OperationKey = serde_json::from_value(accepted["operation"].clone()).unwrap();
+    let routine_id = accepted["routine_id"].as_str().unwrap();
+
+    // Re-elect the actual native owner over the same physical installation
+    // and original source. The old scope is intentionally unproved on the
+    // same boot; the complete startup driver retains only recovery access.
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    assert_ne!(host.identity().instance_id, operation.instance_id);
+    let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap() else {
+        panic!("old isolated owner must have exited");
+    };
+    let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+        &listener,
+        host.clone(),
+        &fixture.join("data"),
+        foreground_spec(vec![]).guarantees,
+    )
+    .unwrap();
+    let address = host.local_project_address("unopened".into());
+    let _client = local::connect(&config).await.unwrap();
+    let (_server, caller) = listener.accept().await.unwrap();
+    assert!(
+        placement
+            .read_current_manual_run_by_key(
+                &caller,
+                operation,
+                &address,
+                &current_descriptor(),
+                routine_id,
+            )
+            .await
+            .is_err()
+    );
+    assert!(!placement.projects().owns_project(&project));
+    let report = placement.recover_prepared_startup().await.unwrap();
+    assert_ne!(report.state, StartupRecoveryState::Clean);
+    assert!(placement.projects().owns_project(&project));
+    assert!(!placement.serves(&project));
+    assert!(!placement.projects().index().is_project_open(&project).await);
+    let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(
+        serde_json::to_value(marks[0].intent_id()).unwrap(),
+        accepted["marker"]
+    );
+    let status = lifecycle.status();
+    assert!(status.work.is_empty());
+    let before = fs::read(config.join("routine-fixture-agent.prompted")).unwrap();
+    let row = placement
+        .read_current_manual_run_by_key(
+            &caller,
+            operation,
+            &address,
+            &current_descriptor(),
+            routine_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::to_value(&row).unwrap(), accepted["row"]);
+    assert!(row.has_unreleased_execution_scope());
+    assert!(row.scope_cessation_at.is_none());
+    assert!(
+        placement
+            .read_current_manual_run_by_key(
+                &caller,
+                OperationKey {
+                    instance_id: host.identity().instance_id,
+                    ..operation
+                },
+                &address,
+                &current_descriptor(),
+                routine_id,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        placement
+            .read_current_manual_run_by_key(
+                &caller,
+                operation,
+                &address,
+                &current_descriptor(),
+                routine_id,
+            )
+            .await
+            .unwrap(),
+        Some(row),
+    );
+    assert_eq!(
+        fs::read(config.join("routine-fixture-agent.prompted")).unwrap(),
+        before
+    );
+    assert_eq!(lifecycle.status(), status);
+    assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
+    assert!(!placement.serves(&project));
+    assert!(!placement.projects().index().is_project_open(&project).await);
+}

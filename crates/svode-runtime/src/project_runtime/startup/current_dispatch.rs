@@ -1572,6 +1572,105 @@ impl ProjectRuntime {
         Ok(custody.finish_task(ordinary, gate, &claim, self).await)
     }
 
+    /// Read the original durable manual key on an actually accepted local
+    /// Interface connection. An old instance key is a history lookup, not
+    /// authority to launch in this instance. Never fall back between the
+    /// ordinary and the recovery-only store or take a project claim here.
+    pub async fn read_current_manual_run_by_key(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        operation: OperationKey,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        routine_id: &str,
+    ) -> Result<Option<RoutineRunRecord>, CurrentManualDispatchError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(denied)?;
+        if !caller.is_current_local_interface(&gate.host) {
+            return Err(CurrentManualDispatchError::CallerUnavailable);
+        }
+        if operation.instance_id.is_nil() || operation.key.is_nil() {
+            return Err(CurrentManualDispatchError::InvalidOperationKey);
+        }
+        let observe = || {
+            if !caller.is_current_local_interface(&gate.host) {
+                return Err(CurrentManualDispatchError::CallerUnavailable);
+            }
+            let registration = gate
+                .registration_for_recovery_claim(address)
+                .map_err(|_| denied())?;
+            let lease = gate.recovery_claim(&registration).ok_or_else(denied)?;
+            let (source, binding) = resolve_registered_routine_source(
+                &gate.host,
+                &gate.owner,
+                &lease,
+                &address.project_id,
+                address.machine_id,
+                descriptor,
+            )
+            .map_err(CurrentRoutinePreflightError::from)?;
+            if source.project_path != registration.root
+                || !binding.matches_project_key(&registration.physical)
+            {
+                return Err(denied().into());
+            }
+            // Current-work and retained-execution fences must not turn an
+            // existing ordinary store into a startup recovery attempt.
+            let ordinary = gate.inventory.lock().unwrap().clean.contains_key(address);
+            Ok((registration, lease, source, binding, ordinary))
+        };
+        let (registration, lease, source, binding, ordinary) = observe()?;
+        let recheck = || -> Result<(), CurrentManualDispatchError> {
+            let (current, claim, resolved, physical, clean) = observe()?;
+            if current != registration
+                || !lease.matches_generation(&claim.observe_generation())
+                || source.index_key != resolved.index_key
+                || source.space_path != resolved.space_path
+                || binding != physical
+                || ordinary != clean
+            {
+                return Err(denied().into());
+            }
+            Ok(())
+        };
+        let store = if ordinary {
+            self.routines()
+                .hold_verified_discovery_store(&source.index_key, &source.space_path)
+                .await
+        } else {
+            self.routines()
+                .hold_startup_discovery_store(&source.index_key, &source.space_path)
+                .await
+        }
+        .map_err(CurrentRoutinePreflightError::from)?;
+        recheck()?;
+        let record = store
+            .read_scoped_manual_run_by_key(
+                descriptor,
+                routine_id,
+                operation.key,
+                &address.project_id,
+                RoutineExecutionOwner {
+                    machine_id: address.machine_id,
+                    instance_id: operation.instance_id,
+                },
+                caller.identity(),
+                &binding,
+            )
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+        recheck()?;
+        store
+            .recheck_incarnation()
+            .map_err(CurrentRoutinePreflightError::from)?;
+        Ok(record)
+    }
+
     /// Inspect an actual protected placement's existing source without
     /// opening a Project/index/store, accepting Work or acquiring a claim.
     /// Current dispatch will later have to bind its original Work and
