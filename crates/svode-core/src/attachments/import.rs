@@ -300,6 +300,27 @@ pub async fn plan_managed_import(
     source_path: &Path,
     file_name: Option<&str>,
 ) -> Result<ManagedImportPlan, PageError> {
+    plan_managed_import_with_updates(
+        index,
+        project_path,
+        space_id,
+        content_path,
+        source_path,
+        file_name,
+        None,
+    )
+    .await
+}
+
+pub async fn plan_managed_import_with_updates(
+    index: &IndexRuntimeState,
+    project_path: &Path,
+    space_id: Option<&str>,
+    content_path: &str,
+    source_path: &Path,
+    file_name: Option<&str>,
+    updates: Option<&crate::index::update::IndexUpdateState<'_>>,
+) -> Result<ManagedImportPlan, PageError> {
     let ManagedImportDestination {
         project_path,
         space_path,
@@ -322,12 +343,13 @@ pub async fn plan_managed_import(
     let binary_route =
         policy::evaluate_managed_binary_route(&scope.config, &requested_file_name, source_size)?;
     let mut affected_paths = if requires_conversion {
-        structure::backlink_mutation_paths(
+        structure::plan::backlink_mutation_paths_with_updates(
             index,
             &space_path.to_string_lossy(),
             Some(&project_path.to_string_lossy()),
             &content_path,
             false,
+            updates,
         )
         .await?
     } else {
@@ -395,13 +417,14 @@ pub async fn execute_managed_import_cancellable(
 ) -> Result<ManagedImportResult, PageError> {
     check_import_cancelled(cancelled)?;
     debug_assert!(origin != MutationOrigin::Mcp || runtime.commits.is_none());
-    let revalidated = plan_managed_import(
+    let revalidated = plan_managed_import_with_updates(
         runtime.index,
         &plan.project_path,
         plan.space_id.as_deref(),
         &plan.content_path,
         &plan.source_path,
         Some(&plan.requested_file_name),
+        Some(runtime.updates),
     )
     .await?;
     if plan.space_path != revalidated.space_path

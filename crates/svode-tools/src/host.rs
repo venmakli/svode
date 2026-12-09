@@ -267,6 +267,13 @@ pub trait ToolHost: Sync {
         }
     }
 
+    /// Map the original public selector onto the existing physical index.
+    /// Ordinary targets are already physical. Alias hosts must prove the
+    /// mapping from the request's admitted source, not from a sibling pool.
+    fn physical_index_key(&self, key: &IndexKey) -> Result<IndexKey, ToolError> {
+        Ok(key.clone())
+    }
+
     /// Prepares the index pools of an index-backed read in `scope` and
     /// reports their freshness; an index that cannot answer fails with
     /// `INDEX_UNAVAILABLE`, never as an empty result. By default the host

@@ -264,8 +264,9 @@ pub(crate) async fn get_routine(
 /// Catalog of one owner with its exact-owner automatic authority.
 async fn read_owner(
     host: &impl ToolHost,
-    owner: &ResolvedRoutineOwner,
+    public: &ResolvedRoutineOwner,
 ) -> Result<(RoutineCatalogSnapshot, AuthorityProjection), ToolError> {
+    let owner = physical_owner(host, public)?;
     let routines = host.routine_runtime()?;
     let index = host.read_runtime().index;
     let mutation = host.mutation_runtime();
@@ -274,25 +275,25 @@ async fn read_owner(
         .current_short_source(&owner.index_key, &owner.space_path)?;
     if source.is_some() {
         host.prepare_index(
-            &owner.project_path,
+            &public.project_path,
             &svode_core::index::knowledge::KnowledgeScope::Space {
                 space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
-                    &owner.index_key,
+                    &public.index_key,
                 ),
             },
         )
         .await?;
     }
-    let snapshot = service::read_catalog_with_source(
+    let mut snapshot = service::read_catalog_with_source(
         routines.stores,
         index,
         &routines.live_evidence,
-        owner,
+        &owner,
         source,
     )
     .await?;
     let authority_result =
-        service::read_automatic_authority_with_source(routines.stores, index, owner, source).await;
+        service::read_automatic_authority_with_source(routines.stores, index, &owner, source).await;
     // Unlike an ordinary diagnostic read, a guarded short observation
     // cannot return a catalog across a lost source/store generation.
     let authority = if source.is_some() {
@@ -300,6 +301,7 @@ async fn read_owner(
     } else {
         authority_projection(authority_result)
     };
+    snapshot.owner = public.descriptor.clone();
     Ok((snapshot, authority))
 }
 
@@ -308,7 +310,8 @@ pub(crate) async fn create_routine(
     target: &RequestTarget,
     args: CreateRoutineArgs,
 ) -> Result<ToolCallResult, ToolError> {
-    let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let public = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let owner = physical_owner(host, &public)?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
     let mutation = host.mutation_runtime();
@@ -317,10 +320,10 @@ pub(crate) async fn create_routine(
         .current_short_source(&owner.index_key, &owner.space_path)?;
     if source.is_some() {
         host.prepare_index(
-            &owner.project_path,
+            &public.project_path,
             &svode_core::index::knowledge::KnowledgeScope::Space {
                 space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
-                    &owner.index_key,
+                    &public.index_key,
                 ),
             },
         )
@@ -345,7 +348,7 @@ pub(crate) async fn create_routine(
         },
     ))
     .await?;
-    mutation_result(host, &owner, result, MutationKind::Create).await
+    mutation_result(host, &owner, &public, result, MutationKind::Create).await
 }
 
 pub(crate) async fn update_routine(
@@ -354,7 +357,8 @@ pub(crate) async fn update_routine(
     args: UpdateRoutineArgs,
 ) -> Result<ToolCallResult, ToolError> {
     validate_mutation_identity(&args.routine_id, &args.expected_fingerprint)?;
-    let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let public = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let owner = physical_owner(host, &public)?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
     let mutation = host.mutation_runtime();
@@ -363,10 +367,10 @@ pub(crate) async fn update_routine(
         .current_short_source(&owner.index_key, &owner.space_path)?;
     if source.is_some() {
         host.prepare_index(
-            &owner.project_path,
+            &public.project_path,
             &svode_core::index::knowledge::KnowledgeScope::Space {
                 space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
-                    &owner.index_key,
+                    &public.index_key,
                 ),
             },
         )
@@ -393,7 +397,7 @@ pub(crate) async fn update_routine(
         },
     ))
     .await?;
-    mutation_result(host, &owner, result, MutationKind::Update).await
+    mutation_result(host, &owner, &public, result, MutationKind::Update).await
 }
 
 pub(crate) async fn delete_routine(
@@ -402,7 +406,8 @@ pub(crate) async fn delete_routine(
     args: DeleteRoutineArgs,
 ) -> Result<ToolCallResult, ToolError> {
     validate_mutation_identity(&args.routine_id, &args.expected_fingerprint)?;
-    let owner = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let public = resolve_routine_owner(target, &args.space_id, args.collection_path.as_deref())?;
+    let owner = physical_owner(host, &public)?;
     let routines = host.routine_runtime()?;
     let read = host.read_runtime();
     let mutation = host.mutation_runtime();
@@ -411,10 +416,10 @@ pub(crate) async fn delete_routine(
         .current_short_source(&owner.index_key, &owner.space_path)?;
     if source.is_some() {
         host.prepare_index(
-            &owner.project_path,
+            &public.project_path,
             &svode_core::index::knowledge::KnowledgeScope::Space {
                 space_id: svode_core::index::state::IndexRuntimeState::space_id_for_key(
-                    &owner.index_key,
+                    &public.index_key,
                 ),
             },
         )
@@ -438,7 +443,7 @@ pub(crate) async fn delete_routine(
         },
     ))
     .await?;
-    mutation_result(host, &owner, result, MutationKind::Delete).await
+    mutation_result(host, &owner, &public, result, MutationKind::Delete).await
 }
 
 pub(crate) async fn run_routine(
@@ -589,13 +594,14 @@ impl MutationKind {
 async fn mutation_result(
     host: &impl ToolHost,
     owner: &ResolvedRoutineOwner,
+    public: &ResolvedRoutineOwner,
     result: ManagedRoutineMutationResult,
     kind: MutationKind,
 ) -> Result<ToolCallResult, ToolError> {
     match result {
         ManagedRoutineMutationResult::Applied {
             routine_id,
-            snapshot,
+            mut snapshot,
             changed_paths,
             warnings,
         } => {
@@ -608,6 +614,7 @@ async fn mutation_result(
                 )
                 .await,
             );
+            snapshot.owner = public.descriptor.clone();
             let structured = match kind {
                 MutationKind::Delete => json!({
                     "owner": snapshot.owner,
@@ -660,7 +667,7 @@ async fn mutation_result(
             "ROUTINE_NAME_CONFLICT",
             "routine name is already used inside the explicit owner",
             json!({
-                "owner": conflict.owner,
+                "owner": public.descriptor,
                 "conflicts": conflict.conflicts,
             }),
         )),
@@ -737,6 +744,30 @@ pub(crate) fn resolve_routine_owner(
         space_id,
         &owner_path,
         owner_kind,
+    )?)
+}
+
+/// Resolve only the physical owner components; the public descriptor
+/// belongs to the original target and is used in the response.
+fn physical_owner(
+    host: &impl ToolHost,
+    public: &ResolvedRoutineOwner,
+) -> Result<ResolvedRoutineOwner, ToolError> {
+    let key = host.physical_index_key(&public.index_key)?;
+    if key == public.index_key {
+        return Ok(public.clone());
+    }
+    let space_id = svode_core::index::state::IndexRuntimeState::space_id_for_key(&key);
+    Ok(service::resolve_owner(
+        key.project(),
+        &public.space_path,
+        space_id.as_deref().unwrap_or("root"),
+        &public.descriptor.owner_path,
+        if public.descriptor.kind == svode_core::routines::model::RoutineOwnerKind::Collection {
+            RoutineOwnerInputKind::CollectionDirectory
+        } else {
+            RoutineOwnerInputKind::RegisteredSpace
+        },
     )?)
 }
 

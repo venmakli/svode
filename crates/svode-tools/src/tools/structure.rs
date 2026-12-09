@@ -28,7 +28,7 @@ use crate::owner::{
 };
 use crate::path::{ensure_inside, validate_markdown_path, validate_public_rel_path};
 use crate::result::ToolCallResult;
-use crate::target::{is_root_space_id, resolve_space};
+use crate::target::{is_root_space_id, physical_project, resolve_space};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +116,7 @@ pub(crate) async fn create_collection(
             cover: args.cover,
             schema,
             allocate_unique_title: false,
-            project: Some(target.project_path.clone()),
+            project: Some(physical_project(host, target)?),
         },
         structure_runtime(&handles),
         |paths| authorize(host, &space, paths),
@@ -173,7 +173,8 @@ pub(crate) async fn convert_to_collection(
     let path = validate_public_rel_path(&args.path, false)?;
     ensure_inside(Path::new(&space), &path)?;
     let handles = PageHandles::of(host);
-    let project = target.project_path.as_str();
+    let physical = physical_project(host, target)?;
+    let project = physical.as_str();
     let source = Path::new(&space).join(&path);
     let moves_leaf = source.is_file()
         && !source
@@ -181,12 +182,13 @@ pub(crate) async fn convert_to_collection(
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("README.md"));
     let planned = if moves_leaf {
-        structure::backlink_mutation_paths(
+        structure::plan::backlink_mutation_paths_with_updates(
             handles.runtime.index,
             &space,
             Some(project),
             &path,
             false,
+            Some(handles.runtime.updates),
         )
         .await?
     } else {
@@ -196,7 +198,7 @@ pub(crate) async fn convert_to_collection(
     let (conversion, changes) = within_authorized(
         host,
         authorized,
-        observe_structural_change(&space, project, async {
+        observe_structural_change(&space, &target.project_path, async {
             Box::pin(structure::convert_to_collection(
                 &space,
                 &path,
@@ -258,7 +260,8 @@ async fn delete_markdown_content(
     path: String,
     label: &str,
 ) -> Result<ToolCallResult, ToolError> {
-    let project = target.project_path.as_str();
+    let physical = physical_project(host, target)?;
+    let project = physical.as_str();
     let planned = structure::delete_mutation_paths(space, Some(project), &path)?;
     let authorized = authorize(host, space, planned).await?;
     let handles = PageHandles::of(host);
@@ -294,16 +297,23 @@ pub(crate) async fn rename_content(
     let to = validate_public_rel_path(&args.to, false)?;
     ensure_inside(Path::new(&space), &from)?;
     ensure_inside(Path::new(&space), &to)?;
-    let project = target.project_path.as_str();
+    let physical = physical_project(host, target)?;
+    let project = physical.as_str();
     let handles = PageHandles::of(host);
-    let planned =
-        structure::rename_mutation_paths(handles.runtime.index, &space, Some(project), &from, &to)
-            .await?;
+    let planned = structure::plan::rename_mutation_paths_with_updates(
+        handles.runtime.index,
+        &space,
+        Some(project),
+        &from,
+        &to,
+        Some(handles.runtime.updates),
+    )
+    .await?;
     let authorized = authorize(host, &space, planned).await?;
     let (renamed, changes) = within_authorized(
         host,
         authorized,
-        observe_structural_change(&space, project, async {
+        observe_structural_change(&space, &target.project_path, async {
             Ok(Box::pin(structure::rename(
                 &space,
                 &from,
@@ -334,14 +344,16 @@ pub(crate) async fn move_content(
     let to_parent = validate_public_rel_path(&args.to_parent, true)?;
     ensure_inside(Path::new(&space), &from)?;
     ensure_inside(Path::new(&space), &to_parent)?;
-    let project = target.project_path.as_str();
+    let physical = physical_project(host, target)?;
+    let project = physical.as_str();
     let handles = PageHandles::of(host);
-    let planned = structure::move_page_mutation_paths(
+    let planned = structure::plan::move_page_mutation_paths_with_updates(
         handles.runtime.index,
         &space,
         Some(project),
         &from,
         &to_parent,
+        Some(handles.runtime.updates),
     )
     .await?;
     let authorized = authorize(host, &space, planned).await?;
@@ -351,7 +363,7 @@ pub(crate) async fn move_content(
     let outcome = within_authorized(
         host,
         authorized,
-        observe_structural_change(&space, project, async {
+        observe_structural_change(&space, &target.project_path, async {
             Ok(Box::pin(structure::move_page(
                 &space,
                 &from,
@@ -371,7 +383,7 @@ pub(crate) async fn move_content(
             .unwrap_or_default(),
     );
     let (moved, mut changes) = outcome.map_err(|error| space_relative_busy(&space, error))?;
-    changes.include(&space, project, &moved.removed_paths);
+    changes.include(&space, &target.project_path, &moved.removed_paths);
     let mut result =
         structural_operation_result("Moved content", &moved.old_path, &moved.new_path, changes);
     if let Some(structured_content) = result.structured_content.as_mut() {
@@ -498,21 +510,23 @@ pub(crate) async fn convert_page_to_leaf(
     let path = validate_markdown_path(&args.path)?;
     ensure_inside(Path::new(&space), &path)?;
     require_standalone_page(&space, &path)?;
-    let project = target.project_path.as_str();
+    let physical = physical_project(host, target)?;
+    let project = physical.as_str();
     let handles = PageHandles::of(host);
-    let planned = structure::backlink_mutation_paths(
+    let planned = structure::plan::backlink_mutation_paths_with_updates(
         handles.runtime.index,
         &space,
         Some(project),
         &path,
         false,
+        Some(handles.runtime.updates),
     )
     .await?;
     let authorized = authorize(host, &space, planned).await?;
     let (converted, mut changes) = within_authorized(
         host,
         authorized,
-        observe_structural_change(&space, project, async {
+        observe_structural_change(&space, &target.project_path, async {
             Ok(Box::pin(structure::convert_to_leaf(
                 &space,
                 &path,
@@ -524,7 +538,7 @@ pub(crate) async fn convert_page_to_leaf(
     )
     .await
     .map_err(|error| space_relative_busy(&space, error))?;
-    changes.include(&space, project, &converted.removed_paths);
+    changes.include(&space, &target.project_path, &converted.removed_paths);
     let page = converted.page;
     let mut result = structural_operation_result(
         "Converted directory-backed Page to leaf Page",

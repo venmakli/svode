@@ -31,6 +31,10 @@ pub enum IndexUpdateError {
 pub struct IndexUpdateState<'a> {
     routine_stores: Arc<RoutineStoreState>,
     short_sources: Option<&'a [&'a dyn CurrentShortSourceGuard]>,
+    addressed_source: Option<(
+        &'a dyn CurrentShortSourceGuard,
+        Arc<tokio::sync::OnceCell<()>>,
+    )>,
 }
 
 impl IndexUpdateState<'static> {
@@ -38,6 +42,7 @@ impl IndexUpdateState<'static> {
         Self {
             routine_stores,
             short_sources: None,
+            addressed_source: None,
         }
     }
 }
@@ -48,11 +53,87 @@ impl<'a> IndexUpdateState<'a> {
     pub fn with_current_short_sources<'b>(
         &self,
         sources: &'b [&'b dyn CurrentShortSourceGuard],
-    ) -> IndexUpdateState<'b> {
+    ) -> IndexUpdateState<'b>
+    where
+        'a: 'b,
+    {
         IndexUpdateState {
             routine_stores: self.routine_stores.clone(),
             short_sources: Some(sources),
+            addressed_source: self.addressed_source.clone(),
         }
+    }
+
+    /// Keep the original alias's sole physical source in the same
+    /// borrowed update owner. It is a bound on project-wide planning,
+    /// not another index, backlink cache or store.
+    pub fn with_addressed_source(&self, source: &'a dyn CurrentShortSourceGuard) -> Self {
+        Self {
+            addressed_source: Some((source, Arc::new(tokio::sync::OnceCell::new()))),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn backlink_source_in_scope(&self, project: &Path, space_id: Option<&str>) -> bool {
+        self.addressed_source.as_ref().is_none_or(|(source, _)| {
+            let key = source.key();
+            key.project() == project
+                && IndexRuntimeState::space_id_for_key(key).as_deref() == space_id
+        })
+    }
+
+    pub(crate) async fn prepare_addressed_backlinks(
+        &self,
+        state: &IndexRuntimeState,
+        project: &Path,
+    ) -> Result<bool, IndexError> {
+        let Some((source, prepared)) = &self.addressed_source else {
+            return Ok(false);
+        };
+        let key = source.key();
+        if key.project() != project {
+            return Err(IndexError::Index(
+                "Backlink planning addresses another Project".into(),
+            ));
+        }
+        self.recheck_current_short_sources().await?;
+        prepared
+            .get_or_try_init(|| async {
+                // Preserve the accepted scoped graph through preflight and
+                // execution. Rebuilding after the old path was moved would
+                // discard the exact backlinks that must be rewritten.
+                let store = self
+                    .hold_short_store(state, key)
+                    .await
+                    .map_err(|error| IndexError::Index(error.to_string()))?;
+                if let Some(store) = &store {
+                    store
+                        .recheck()
+                        .await
+                        .map_err(|error| IndexError::Index(error.to_string()))?;
+                }
+                if self.short_sources.is_some() {
+                    self.index_pool(state, key)
+                        .await
+                        .map_err(|error| IndexError::Index(error.to_string()))?;
+                } else if state.existing_pool(key).await.is_none() {
+                    return Err(IndexError::Index(
+                        "The served addressed source is unavailable".into(),
+                    ));
+                }
+                state.rebuild_source_backlinks(key).await?;
+                if let Some(store) = &store {
+                    store
+                        .recheck()
+                        .await
+                        .map_err(|error| IndexError::Index(error.to_string()))?;
+                }
+                // Never mark the physical owner's whole graph complete.
+                Ok::<(), IndexError>(())
+            })
+            .await?;
+        self.recheck_current_short_sources().await?;
+        Ok(true)
     }
 
     pub fn current_short_source(
@@ -60,6 +141,15 @@ impl<'a> IndexUpdateState<'a> {
         key: &IndexKey,
         dir: &Path,
     ) -> Result<Option<&dyn CurrentShortSourceGuard>, IndexError> {
+        if self
+            .addressed_source
+            .as_ref()
+            .is_some_and(|(allowed, _)| allowed.key() != key)
+        {
+            return Err(IndexError::Index(
+                "The update is outside the addressed source".into(),
+            ));
+        }
         let Some(sources) = self.short_sources else {
             return Ok(None);
         };
@@ -77,8 +167,18 @@ impl<'a> IndexUpdateState<'a> {
     }
 
     pub async fn recheck_current_short_sources(&self) -> Result<(), IndexError> {
+        if let Some((source, _)) = &self.addressed_source {
+            source.recheck().await?;
+        }
         if let Some(sources) = self.short_sources {
             for source in sources {
+                if self
+                    .addressed_source
+                    .as_ref()
+                    .is_some_and(|(addressed, _)| std::ptr::eq(*addressed, *source))
+                {
+                    continue;
+                }
                 source.recheck().await?;
             }
         }

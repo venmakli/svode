@@ -95,6 +95,12 @@ impl IndexRuntimeState {
                 self.key_for_project_space_id(project, space_id.as_deref())
                     .await?,
             ]),
+            KnowledgeScope::AddressedRoot {
+                physical_space_id, ..
+            } => Ok(vec![
+                self.key_for_project_space_id(project, Some(physical_space_id))
+                    .await?,
+            ]),
             KnowledgeScope::Project => Ok(self.keys_for_project(project).await),
         }
     }

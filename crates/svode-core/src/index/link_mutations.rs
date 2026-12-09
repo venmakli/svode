@@ -54,13 +54,36 @@ impl IndexRuntimeState {
         target_space_id: Option<&str>,
         old_path: &str,
     ) -> Result<ProjectLinkMutationPlan, IndexError> {
-        self.ensure_project_backlinks_built(project).await?;
+        self.plan_links_on_rename_project_with_updates(project, target_space_id, old_path, None)
+            .await
+    }
+
+    pub async fn plan_links_on_rename_project_with_updates(
+        &self,
+        project: &Path,
+        target_space_id: Option<&str>,
+        old_path: &str,
+        updates: Option<&IndexUpdateState<'_>>,
+    ) -> Result<ProjectLinkMutationPlan, IndexError> {
+        if updates
+            .is_some_and(|updates| !updates.backlink_source_in_scope(project, target_space_id))
+        {
+            return Err(IndexError::Index(
+                "The target is outside the addressed backlink source".into(),
+            ));
+        }
+        self.ensure_backlinks_for_request(project, updates).await?;
         let target_key = self
             .key_for_project_space_id(project, target_space_id)
             .await?;
         let target_index = self.backlinks_for(&target_key).await;
         let mut mutation_paths = Vec::new();
         for (source, _) in target_index.sources_for_target(old_path) {
+            if updates.is_some_and(|updates| {
+                !updates.backlink_source_in_scope(project, source.source_space_id.as_deref())
+            }) {
+                continue;
+            }
             let source_dir = self
                 .space_path_of(project, source.source_space_id.as_deref())
                 .await?;
@@ -80,7 +103,30 @@ impl IndexRuntimeState {
         target_space_id: Option<&str>,
         old_folder: &str,
     ) -> Result<ProjectLinkMutationPlan, IndexError> {
-        self.ensure_project_backlinks_built(project).await?;
+        self.plan_links_on_folder_rename_project_with_updates(
+            project,
+            target_space_id,
+            old_folder,
+            None,
+        )
+        .await
+    }
+
+    pub async fn plan_links_on_folder_rename_project_with_updates(
+        &self,
+        project: &Path,
+        target_space_id: Option<&str>,
+        old_folder: &str,
+        updates: Option<&IndexUpdateState<'_>>,
+    ) -> Result<ProjectLinkMutationPlan, IndexError> {
+        if updates
+            .is_some_and(|updates| !updates.backlink_source_in_scope(project, target_space_id))
+        {
+            return Err(IndexError::Index(
+                "The target is outside the addressed backlink source".into(),
+            ));
+        }
+        self.ensure_backlinks_for_request(project, updates).await?;
         let target_key = self
             .key_for_project_space_id(project, target_space_id)
             .await?;
@@ -89,9 +135,14 @@ impl IndexRuntimeState {
         let mut mutation_paths = Vec::new();
         for old_target in target_index.target_paths_under(&old_norm) {
             mutation_paths.extend(
-                self.plan_links_on_rename_project(project, target_space_id, &old_target)
-                    .await?
-                    .mutation_paths,
+                self.plan_links_on_rename_project_with_updates(
+                    project,
+                    target_space_id,
+                    &old_target,
+                    updates,
+                )
+                .await?
+                .mutation_paths,
             );
         }
         mutation_paths.sort();
@@ -109,7 +160,8 @@ impl IndexRuntimeState {
         new_path: &str,
         new_title: Option<&str>,
     ) -> Result<Vec<ModifiedLinkSource>, IndexError> {
-        self.ensure_project_backlinks_built(project).await?;
+        self.ensure_backlinks_for_request(project, Some(updates))
+            .await?;
         let target_key = self
             .key_for_project_space_id(project, target_space_id)
             .await?;
@@ -127,6 +179,9 @@ impl IndexRuntimeState {
         let mut planned = Vec::new();
 
         for (source, _) in sources {
+            if !updates.backlink_source_in_scope(project, source.source_space_id.as_deref()) {
+                continue;
+            }
             let source_dir = self
                 .space_path_of(project, source.source_space_id.as_deref())
                 .await?;
@@ -181,10 +236,16 @@ impl IndexRuntimeState {
         new_head_title: Option<&str>,
     ) -> Result<Vec<ModifiedLinkSource>, IndexError> {
         let current_plan = self
-            .plan_links_on_folder_rename_project(project, target_space_id, old_folder)
+            .plan_links_on_folder_rename_project_with_updates(
+                project,
+                target_space_id,
+                old_folder,
+                Some(updates),
+            )
             .await?;
         ensure_mutation_paths_were_authorized(current_plan.mutation_paths())?;
-        self.ensure_project_backlinks_built(project).await?;
+        self.ensure_backlinks_for_request(project, Some(updates))
+            .await?;
         let target_key = self
             .key_for_project_space_id(project, target_space_id)
             .await?;
@@ -220,6 +281,9 @@ impl IndexRuntimeState {
         });
         let mut planned = Vec::new();
         for source in sources {
+            if !updates.backlink_source_in_scope(project, source.source_space_id.as_deref()) {
+                continue;
+            }
             let source_dir = self
                 .space_path_of(project, source.source_space_id.as_deref())
                 .await?;

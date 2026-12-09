@@ -21,7 +21,7 @@ use crate::host::{RequestTarget, ToolHost};
 use crate::mutation::{authorize, space_relative_busy, within_authorized};
 use crate::path::{ensure_inside, validate_public_rel_path};
 use crate::result::ToolCallResult;
-use crate::target::{index_key, resolve_space};
+use crate::target::{index_key, physical_project, resolve_space};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,7 +186,7 @@ pub(crate) async fn create_collection_template(
         description: args.description,
         cover: args.cover,
         properties: args.properties.unwrap_or_default(),
-        project: Some(&target.project_path),
+        project: Some(&physical_project(host, target)?),
     };
     let plan = templates::create_mutation_paths(
         &space,
@@ -209,7 +209,10 @@ pub(crate) async fn create_collection_template(
     .map_err(|error| space_relative_busy(&space, error))?;
     host.read_runtime()
         .index
-        .expire_verification(Path::new(&target.project_path), &created.changed_paths)
+        .expire_verification(
+            Path::new(&physical_project(host, target)?),
+            &created.changed_paths,
+        )
         .await;
     let changed_paths = relative_changed_paths(&space, &created.changed_paths);
     Ok(ToolCallResult::ok(
@@ -346,7 +349,7 @@ pub(crate) async fn add_collection_column(
         &space,
         &collection_path,
         args.column,
-        Some(target.project_path.as_str()),
+        Some(physical_project(host, target)?.as_str()),
     )?;
     apply_schema_mutation(
         host,
@@ -371,7 +374,7 @@ pub(crate) async fn update_collection_column(
         &collection_path,
         &args.column_name,
         json_to_yaml(args.patch)?,
-        Some(target.project_path.as_str()),
+        Some(physical_project(host, target)?.as_str()),
     )?;
     apply_schema_mutation(
         host,
@@ -399,7 +402,7 @@ pub(crate) async fn delete_collection_column(
         &collection_path,
         &args.column_name,
         args.delete_values.unwrap_or(false),
-        Some(target.project_path.as_str()),
+        Some(physical_project(host, target)?.as_str()),
     )?;
     apply_schema_mutation(
         host,
@@ -501,7 +504,10 @@ async fn apply_schema_mutation(
         .map_err(|error| space_relative_busy(space, error))?;
     host.read_runtime()
         .index
-        .expire_verification(Path::new(&target.project_path), &outcome.changed_paths)
+        .expire_verification(
+            Path::new(&physical_project(host, target)?),
+            &outcome.changed_paths,
+        )
         .await;
     let changed_paths = relative_changed_paths(space, &outcome.changed_paths);
     Ok(ToolCallResult::ok(

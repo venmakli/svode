@@ -168,6 +168,19 @@ impl IndexRuntimeState {
         Ok(())
     }
 
+    pub(crate) async fn ensure_backlinks_for_request(
+        &self,
+        project: &Path,
+        updates: Option<&super::update::IndexUpdateState<'_>>,
+    ) -> Result<(), IndexError> {
+        if let Some(updates) = updates
+            && updates.prepare_addressed_backlinks(self, project).await?
+        {
+            return Ok(());
+        }
+        self.ensure_project_backlinks_built(project).await
+    }
+
     pub async fn ensure_project_backlinks_built(&self, project: &Path) -> Result<(), IndexError> {
         let keys = self.keys_for_project(project).await;
         if self.backlinks_built_for(&keys).await {

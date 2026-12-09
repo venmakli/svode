@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::json;
 use svode_core::attachments::import::{
-    ImportRuntime, MutationOrigin, execute_managed_import, plan_managed_import,
+    ImportRuntime, MutationOrigin, execute_managed_import, plan_managed_import_with_updates,
 };
 
 use crate::error::ToolError;
@@ -13,7 +13,7 @@ use crate::host::{RequestTarget, ToolHost};
 use crate::mutation::{authorize_paths, space_relative_busy, within_authorized};
 use crate::path::{ensure_inside, validate_markdown_path};
 use crate::result::ToolCallResult;
-use crate::target::{default_space_id, is_root_space_id, resolve_space};
+use crate::target::{default_space_id, index_key, resolve_space};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,17 +42,16 @@ pub(crate) async fn import_asset(
     let git = host.read_runtime().git;
     // Child Space of the plan: the requested one, otherwise the frozen
     // default of the request, as `resolve_space` selected it above.
-    let selected_space_id = match args.space_id.as_deref() {
-        Some(space_id) => Some(space_id).filter(|space_id| !is_root_space_id(space_id)),
-        None => target.default_space_id.as_deref(),
-    };
-    let plan = plan_managed_import(
+    let key = host.physical_index_key(&index_key(target, args.space_id.as_deref()))?;
+    let selected_space_id = svode_core::index::state::IndexRuntimeState::space_id_for_key(&key);
+    let plan = plan_managed_import_with_updates(
         mutation.index,
-        Path::new(&target.project_path),
-        selected_space_id,
+        key.project(),
+        selected_space_id.as_deref(),
         &content_path,
         Path::new(&args.source_path),
         args.file_name.as_deref(),
+        Some(mutation.updates),
     )
     .await?;
     let authorized = authorize_paths(host, plan.affected_paths().to_vec()).await?;

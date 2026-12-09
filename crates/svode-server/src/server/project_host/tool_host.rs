@@ -46,11 +46,24 @@ fn source_error(error: ProtectedSessionError) -> ToolError {
     }
 }
 
-fn serves_prepared_tool(name: &str, served: bool) -> bool {
-    // Topology, retained App and Routine execution parity are still gates
+fn source_error_for_key(error: ProtectedSessionError, public_key: &IndexKey) -> ToolError {
+    match error {
+        ProtectedSessionError::IndexUnavailable(error) => {
+            let mut diagnostics = error.diagnostics;
+            for diagnostic in &mut diagnostics {
+                diagnostic.space_id =
+                    svode_core::index::state::IndexRuntimeState::space_id_for_key(public_key);
+            }
+            svode_core::index::freshness::IndexUnavailable::new(diagnostics).into()
+        }
+        error => source_error(error),
+    }
+}
+
+fn serves_prepared_tool(name: &str, _served: bool) -> bool {
+    // Topology and Routine execution parity are still gates
     // before publishing this catalogue in production.
     !matches!(name, "create_project" | "create_space" | "run_routine")
-        && (served || !matches!(name, "get_app_status" | "control_app"))
 }
 
 struct ServerToolHost<'a> {
@@ -81,21 +94,25 @@ impl ProjectPlacement {
                 "The original caller no longer owns an accepted version context",
             ));
         }
-        // Public selectors retain the original target meaning. Until the
-        // shared alias index projection is wired, a child addressed as a
-        // root cannot use its parent's keys as a replacement project.
-        if Path::new(&request.target().project_path) != request.owner_project() {
-            return ToolCallResult::business_error(ToolError::new(
-                "MODE_UNAVAILABLE",
-                "The addressed alias is not yet served by this prepared tool host",
-            ));
-        }
         if let Err(error) = self
             .projects()
             .recheck_admitted_managed_invocation(&self.0.lifecycle, request)
             .await
         {
             return ToolCallResult::business_error(source_error(error));
+        }
+        // An alias may use only the sources proved by its own candidate.
+        // A nested ready source without an exact physical mapping must not
+        // silently turn into a parent/sibling source. The common Space
+        // resolver enforces canonical *direct* children, so a child-as-root
+        // alias's nested ready directory is outside its owner's ready tree.
+        let public_keys = request.requested_keys();
+        if Path::new(&request.target().project_path) != request.owner_project() {
+            for key in &public_keys {
+                if let Err(error) = request.current_requested_source(key) {
+                    return ToolCallResult::business_error(source_error(error));
+                }
+            }
         }
         let runtime = match self
             .projects()
@@ -114,11 +131,7 @@ impl ProjectPlacement {
             && (mutating || matches!(name, "get_routine" | "list_routines"));
         let mut short_sources = Vec::new();
         if needs_short_sources {
-            for key in runtime
-                .index
-                .keys_for_project(request.owner_project())
-                .await
-            {
+            for key in public_keys {
                 match self
                     .projects()
                     .guard_admitted_local_mcp_key(&self.0.lifecycle, request, Some(key))
@@ -138,8 +151,39 @@ impl ProjectPlacement {
             .collect::<Vec<_>>();
         let short_updates =
             needs_short_sources.then(|| runtime.updates.with_current_short_sources(&scoped));
+        let updates = short_updates.as_ref().unwrap_or(runtime.updates);
+        let is_alias = Path::new(&request.target().project_path) != request.owner_project();
+        let alias_source = if is_alias && short_sources.is_empty() {
+            let public = IndexKey::Root(PathBuf::from(&request.target().project_path));
+            match self
+                .projects()
+                .guard_admitted_local_mcp_key(&self.0.lifecycle, request, Some(public))
+                .await
+            {
+                Ok(source) => Some(source),
+                Err(error) => return ToolCallResult::business_error(source_error(error)),
+            }
+        } else {
+            None
+        };
+        let alias_updates = if is_alias {
+            // Exactly one source can map for a child-as-root alias under
+            // the direct-ready source invariant. Borrow the existing
+            // operation guard for scoped structural planning too.
+            match alias_source.as_ref().or_else(|| short_sources.first()) {
+                Some(source) => Some(updates.with_addressed_source(source)),
+                None => {
+                    return ToolCallResult::business_error(ToolError::new(
+                        "RUNTIME_UNAVAILABLE",
+                        "The original addressed source is unavailable",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let runtime = MutationRuntime {
-            updates: short_updates.as_ref().unwrap_or(runtime.updates),
+            updates: alias_updates.as_ref().unwrap_or(updates),
             ..runtime
         };
         let target = RequestTarget {
@@ -186,6 +230,29 @@ impl ProjectPlacement {
 }
 
 impl ServerToolHost<'_> {
+    fn physical_app_target(
+        &self,
+        mut target: AppProcessTarget,
+    ) -> Result<AppProcessTarget, ToolError> {
+        let key = match target.space_id.take() {
+            Some(space_id) => IndexKey::Space {
+                project: target.project_path.clone(),
+                space_id,
+            },
+            None => IndexKey::Root(target.project_path.clone()),
+        };
+        let (physical, path) = self
+            .request
+            .current_requested_source(&key)
+            .map_err(source_error)?;
+        if !target.owner_path.starts_with(path) {
+            return Err(AppError::AppProjectNotOpen.into());
+        }
+        target.project_path = physical.project().to_path_buf();
+        target.space_id = svode_core::index::state::IndexRuntimeState::space_id_for_key(&physical);
+        Ok(target)
+    }
+
     async fn recheck(&self) -> Result<(), ToolError> {
         self.placement
             .projects()
@@ -195,10 +262,11 @@ impl ServerToolHost<'_> {
     }
 
     async fn prepare_key(&self, key: &IndexKey) -> Result<(), ToolError> {
+        let physical = self.physical_index_key(key)?;
         let observation = if let Some(sources) = self.short_sources {
             let source = sources
                 .iter()
-                .find(|source| source.key() == key)
+                .find(|source| source.key() == &physical)
                 .ok_or_else(|| {
                     ToolError::new(
                         "RUNTIME_UNAVAILABLE",
@@ -209,7 +277,7 @@ impl ServerToolHost<'_> {
                 .projects()
                 .prepare_guarded_local_mcp_source(source)
                 .await
-                .map_err(source_error)?
+                .map_err(|error| source_error_for_key(error, key))?
         } else {
             self.placement
                 .projects()
@@ -219,9 +287,9 @@ impl ServerToolHost<'_> {
                     Some(key.clone()),
                 )
                 .await
-                .map_err(source_error)?
+                .map_err(|error| source_error_for_key(error, key))?
         };
-        if observation.key != *key {
+        if observation.key != physical {
             return Err(ToolError::new(
                 "MODE_UNAVAILABLE",
                 "The original alias index is not available",
@@ -240,33 +308,89 @@ impl ToolHost for ServerToolHost<'_> {
         serves_prepared_tool(name, self.request.uses_served_index())
     }
 
+    fn physical_index_key(&self, key: &IndexKey) -> Result<IndexKey, ToolError> {
+        self.request
+            .current_requested_source(key)
+            .map(|(key, _)| key)
+            .map_err(source_error)
+    }
+
     async fn prepare_index(
         &self,
         project: &Path,
         scope: &KnowledgeScope,
     ) -> Result<IndexFreshness, ToolError> {
         self.recheck().await?;
-        if project != self.request.owner_project() {
+        if project != Path::new(&self.request.target().project_path) {
             return Err(ToolError::new(
                 "PROJECT_UNAVAILABLE",
                 "The request addresses another project",
             ));
         }
-        let keys = self.runtime.index.keys_for_scope(project, scope).await?;
-        for key in &keys {
+        let public_keys = if project == self.request.owner_project() {
+            self.runtime.index.keys_for_scope(project, scope).await?
+        } else {
+            match scope {
+                KnowledgeScope::Project => self.request.requested_keys(),
+                KnowledgeScope::Space { space_id } => vec![match space_id {
+                    Some(space_id) => IndexKey::Space {
+                        project: project.to_path_buf(),
+                        space_id: space_id.clone(),
+                    },
+                    None => IndexKey::Root(project.to_path_buf()),
+                }],
+                _ => {
+                    return Err(ToolError::new(
+                        "INVALID_KNOWLEDGE_SCOPE",
+                        "The scope must be public",
+                    ));
+                }
+            }
+        };
+        let mut keys = Vec::new();
+        for key in &public_keys {
             self.prepare_key(key).await?;
+            keys.push(self.physical_index_key(key)?);
         }
-        Ok(self.runtime.index.freshness(&keys).await?)
+        let project_diagnostics =
+            |mut diagnostics: Vec<svode_core::index::knowledge::KnowledgeDiagnostic>| {
+                for diagnostic in &mut diagnostics {
+                    if let Some(public) =
+                        public_keys
+                            .iter()
+                            .zip(&keys)
+                            .find_map(|(public, physical)| {
+                                (svode_core::index::state::IndexRuntimeState::space_id_for_key(
+                                    physical,
+                                ) == diagnostic.space_id)
+                                    .then_some(public)
+                            })
+                    {
+                        diagnostic.space_id =
+                            svode_core::index::state::IndexRuntimeState::space_id_for_key(public);
+                    }
+                }
+                diagnostics
+            };
+        let mut freshness = self.runtime.index.freshness(&keys).await.map_err(|error| {
+            svode_core::index::freshness::IndexUnavailable::new(project_diagnostics(
+                error.diagnostics,
+            ))
+        })?;
+        freshness.diagnostics = project_diagnostics(freshness.diagnostics);
+        Ok(freshness)
     }
 
     async fn index_pool(&self, key: &IndexKey, space_path: &Path) -> Option<sqlx::SqlitePool> {
         self.recheck().await.ok()?;
-        if key.project() != self.request.owner_project()
-            || self.runtime.index.dir_for_key(key).await.ok()?.as_path() != space_path
+        let (key, expected_path) = self.request.current_requested_source(key).ok()?;
+        if svode_core::system_path::user_facing_path(&expected_path)
+            != svode_core::system_path::user_facing_path(space_path)
+            || self.runtime.index.dir_for_key(&key).await.ok()? != expected_path
         {
             return None;
         }
-        self.runtime.index.existing_pool(key).await
+        self.runtime.index.existing_pool(&key).await
     }
 
     async fn repository_access(
@@ -285,6 +409,21 @@ impl ToolHost for ServerToolHost<'_> {
 
     async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
         self.recheck().await?;
+        let public = Path::new(&self.request.target().project_path);
+        let route_policy = if public != self.request.owner_project() {
+            let (physical, dir) = self
+                .request
+                .current_requested_source(&IndexKey::Root(public.to_path_buf()))
+                .map_err(source_error)?;
+            let repository = svode_core::git::access::local_repository_root(&dir)?;
+            let files = svode_core::storage::routes::managed_attachment_policy_paths(
+                &dir.to_string_lossy(),
+                Some(&physical.project().to_string_lossy()),
+            );
+            Some((repository, files))
+        } else {
+            None
+        };
         let mut keys = Vec::new();
         for path in paths {
             let (key, _) = self
@@ -292,8 +431,38 @@ impl ToolHost for ServerToolHost<'_> {
                 .index
                 .resolve(self.request.owner_project(), path)
                 .await?;
-            if !keys.contains(&key) {
-                keys.push(key);
+            let public_key = self.request.requested_keys().into_iter().find(|public| {
+                self.physical_index_key(public)
+                    .is_ok_and(|physical| physical == key)
+            });
+            let Some(public_key) = public_key else {
+                // The core's exact managed-attachment route files belong
+                // to the selected source's *actual* Git repository (inline
+                // Spaces share it with the root). Their already authorized
+                // VersionWork/access is not authority to open a parent pool
+                // or to mutate arbitrary parent content.
+                if let Some((repository, files)) = &route_policy
+                    && files.contains(path)
+                    && path.parent().is_some_and(|parent| {
+                        parent
+                            .canonicalize()
+                            .is_ok_and(|parent| &parent == repository)
+                    })
+                    && !path
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && svode_core::git::access::local_repository_root(path)
+                        .is_ok_and(|actual| actual == *repository)
+                {
+                    continue;
+                }
+                return Err(ToolError::new(
+                    "PATH_NOT_ACCESSIBLE",
+                    "The mutation touches a source outside the original candidate",
+                ));
+            };
+            if !keys.contains(&public_key) {
+                keys.push(public_key);
             }
         }
         if self.short_sources.is_some() {
@@ -388,9 +557,9 @@ impl AppProcessHost for ServerToolHost<'_> {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             self.recheck().await.is_ok()
-                && project == self.request.owner_project()
+                && project == Path::new(&self.request.target().project_path)
                 && self.request.uses_served_index()
-                && self.placement.serves(project)
+                && self.placement.serves(self.request.owner_project())
         })
     }
 
@@ -400,12 +569,18 @@ impl AppProcessHost for ServerToolHost<'_> {
         owner: &'a Path,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            self.project_open(project).await
+            self.recheck().await.is_ok()
+                && project == Path::new(&self.request.target().project_path)
+                && self.request.requested_keys().iter().any(|key| {
+                    self.request
+                        .current_requested_source(key)
+                        .is_ok_and(|(_, path)| owner.starts_with(path))
+                })
                 && self
                     .placement
                     .projects()
                     .apps()
-                    .retained_app(project, owner)
+                    .retained_app(self.request.owner_project(), owner)
         })
     }
 
@@ -414,9 +589,14 @@ impl AppProcessHost for ServerToolHost<'_> {
         target: AppProcessTarget,
     ) -> Pin<Box<dyn Future<Output = Result<AppProcessReport, ToolError>> + Send + '_>> {
         Box::pin(async move {
-            if !self.project_open(&target.project_path).await {
+            if !self.project_open(&target.project_path).await
+                && !self
+                    .retained_app(&target.project_path, &target.owner_path)
+                    .await
+            {
                 return Err(AppError::AppProjectNotOpen.into());
             }
+            let target = self.physical_app_target(target)?;
             let _admission = self
                 .placement
                 .admit_process_control(&self.placement.0.lifecycle, &target, None)
@@ -434,9 +614,15 @@ impl AppProcessHost for ServerToolHost<'_> {
         action: AppProcessAction,
     ) -> Pin<Box<dyn Future<Output = Result<AppControlOutcome, ToolError>> + Send + '_>> {
         Box::pin(async move {
-            if !self.project_open(&target.project_path).await {
+            if !self.project_open(&target.project_path).await
+                && (action != AppProcessAction::Stop
+                    || !self
+                        .retained_app(&target.project_path, &target.owner_path)
+                        .await)
+            {
                 return Err(AppError::AppProjectNotOpen.into());
             }
+            let target = self.physical_app_target(target)?;
             let placement = self.placement;
             let admission = placement
                 .admit_process_control(&placement.0.lifecycle, &target, Some(action.into()))

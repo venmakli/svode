@@ -91,7 +91,7 @@ where
     let backlink_index = state
         .backlinks_for_space_dir(Path::new(request.space))
         .await;
-    let mut plan = prepare(&request, state, &backlink_index, None).await?;
+    let mut plan = prepare(&request, state, runtime.updates, &backlink_index, None).await?;
     let authorized = match authorize(plan.authorization_paths()).await {
         Ok(authorized) => authorized,
         Err(refusal) => {
@@ -104,7 +104,14 @@ where
                 return Err(refusal);
             };
             let deferred = PageWarning::filename_rename_access_deferred(request.path, &blockers);
-            plan = prepare(&request, state, &backlink_index, Some(deferred)).await?;
+            plan = prepare(
+                &request,
+                state,
+                runtime.updates,
+                &backlink_index,
+                Some(deferred),
+            )
+            .await?;
             match authorize(plan.authorization_paths()).await {
                 Ok(authorized) => authorized,
                 Err(own) if own.access_blockers().is_some() => return Err(refusal),
@@ -267,6 +274,7 @@ where
 async fn prepare(
     request: &PageWrite<'_>,
     state: &IndexRuntimeState,
+    updates: &crate::index::update::IndexUpdateState<'_>,
     backlinks: &BacklinkIndex,
     deferred: Option<PageWarning>,
 ) -> Result<WritePlan, PageError> {
@@ -339,7 +347,7 @@ async fn prepare(
         let target_id = state.space_id_for_dir(Path::new(request.space)).await;
         if let Some(project) = request.project {
             state
-                .ensure_project_backlinks_built(Path::new(project))
+                .ensure_backlinks_for_request(Path::new(project), Some(updates))
                 .await?;
             if let Some(folder) = &planned.folder_rename_old {
                 targets.extend(backlinks.target_paths_under(folder));
@@ -358,6 +366,14 @@ async fn prepare(
             .collect();
         for target in targets {
             for (source, _) in backlinks.sources_for_target(&target) {
+                if request.project.is_some_and(|project| {
+                    !updates.backlink_source_in_scope(
+                        Path::new(project),
+                        source.source_space_id.as_deref(),
+                    )
+                }) {
+                    continue;
+                }
                 let dir = if let Some(project) = request.project {
                     space_path_of(state, Path::new(project), source.source_space_id.as_deref())
                         .await?

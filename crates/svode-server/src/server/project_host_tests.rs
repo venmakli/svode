@@ -1982,3 +1982,650 @@ async fn actual_protected_topology_native_existing_verified_registration_preserv
     client.close().await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn actual_prepared_child_alias_preserves_public_root_and_physical_data_owner() {
+    use sqlx::{
+        Connection,
+        sqlite::{SqliteConnectOptions, SqliteConnection},
+    };
+    use svode_core::routines::{
+        authority, model::ResolvedRoutineOwner, store_state::RoutineStoreState,
+    };
+    // Exercise the same exact native placement with/without its ordinary
+    // served index. The explicitly addressed child is not a second Project.
+    for served in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let root = &f.project;
+        init_tool_repository(root);
+        let child = root.join("child");
+        let sibling = root.join("sibling");
+        for (path, name) in [(&child, "Child"), (&sibling, "Sibling")] {
+            scaffold::scaffold(path, name, "", "", scaffold::Storage::Own).unwrap();
+        }
+        let cfg = root.join(".svode/config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        config["spaces"] = json!([{"id":"child","path":"child"},{"id":"sibling","path":"sibling"}]);
+        fs::write(cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+        let child_key = IndexKey::Space {
+            project: root.clone(),
+            space_id: "child".into(),
+        };
+        let sibling_key = IndexKey::Space {
+            project: root.clone(),
+            space_id: "sibling".into(),
+        };
+        let previous = RoutineStoreState::new();
+        for (key, path) in [
+            (IndexKey::Root(root.clone()), root),
+            (child_key.clone(), &child),
+            (sibling_key.clone(), &sibling),
+        ] {
+            previous.get_or_create(&key, path).await.unwrap();
+        }
+        previous.close_all().await;
+        fs::write(child.join("alias.md"), "---\ntitle: Exact common alias\n---\nAlias content [sibling](../sibling/private.md) [local](local.md).\n").unwrap();
+        fs::write(
+            child.join("local.md"),
+            "---\ntitle: Local alias link\n---\nLocal only.\n",
+        )
+        .unwrap();
+        fs::write(
+            child.join("rename-target.md"),
+            "---\ntitle: Rename target\n---\nRename me.\n",
+        )
+        .unwrap();
+        fs::write(
+            child.join("rename-source.md"),
+            "---\ntitle: Referring source\n---\n[local](rename-target.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            sibling.join("private.md"),
+            "---\ntitle: Exact common sibling\n---\nNot in alias. [child](../child/local.md) [rename](../child/rename-target.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("private.md"),
+            "---\ntitle: Exact common parent\n---\nNot in alias.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.placement.recover_prepared_startup().await.unwrap().state,
+            svode_runtime::project_runtime::StartupRecoveryState::Clean
+        );
+        if served {
+            let claim = f.listener.owner().claim_project(root).unwrap();
+            f.placement
+                .projects()
+                .open_claimed_project(&f.placement, root, claim)
+                .await
+                .unwrap();
+            // Background reconciliation is maintenance Work, not the
+            // public operation list. Wait on the actual served pools'
+            // completed verification, never create an alternate test pool.
+            let keys = [
+                IndexKey::Root(root.clone()),
+                child_key.clone(),
+                sibling_key.clone(),
+            ];
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if f.placement
+                        .projects()
+                        .index()
+                        .freshness(&keys)
+                        .await
+                        .is_ok_and(|freshness| freshness.verified_at.is_some())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("actual served physical pools complete their preparation");
+        }
+        let registry_before = fs::read(registry::file(&f.config)).unwrap();
+        let request = admitted_tool_request(&f, &child, None).await;
+        assert_eq!(request.owner_project(), root);
+        assert_eq!(request.target().project_path, child.to_string_lossy());
+        assert_eq!(request.target().active_space_id, None);
+        assert_eq!(request.uses_served_index(), served);
+        let work = f.placement.git_service().local_turn_work();
+        let call = |name, args| {
+            f.placement
+                .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+        };
+        let info = call("get_project_info", json!({})).await;
+        assert!(!info.is_error, "{info:?}");
+        let info = info.structured_content.unwrap();
+        assert_eq!(info["projectPath"], json!(child));
+        assert_eq!(info["activeMcpSpaceId"], "root");
+        assert_eq!(info["spaces"].as_array().unwrap().len(), 1);
+        let read = call("read_page", json!({"path":"alias.md","spaceId":"root"})).await;
+        assert!(!read.is_error, "{read:?}");
+        assert!(
+            read.structured_content.unwrap()["page"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Alias content")
+        );
+
+        let search = call("search_pages", json!({"query":"Exact common"})).await;
+        assert!(!search.is_error, "served={served}: {search:?}");
+        let items = search.structured_content.unwrap();
+        assert_eq!(items["items"].as_array().unwrap().len(), 1, "{items:?}");
+        assert_eq!(items["items"][0]["spaceId"], Value::Null);
+        assert_eq!(items["items"][0]["spaceName"], "Child");
+        assert_eq!(items["items"][0]["spacePath"], json!(child));
+        let knowledge = call(
+            "search_knowledge",
+            json!({"query":"Exact common","scope":"project"}),
+        )
+        .await;
+        assert!(!knowledge.is_error, "{knowledge:?}");
+        let result = knowledge.structured_content.unwrap();
+        assert_eq!(result["scope"]["kind"], "project");
+        assert_eq!(result["items"].as_array().unwrap().len(), 1, "{result:?}");
+        assert_eq!(result["items"][0]["nodeId"], "page:root:alias.md");
+        assert_eq!(result["items"][0]["source"]["spaceId"], Value::Null);
+        assert_eq!(result["items"][0]["spaceName"], "Child");
+        let neighbors = call(
+            "get_knowledge_neighbors",
+            json!({"nodeId":"page:root:alias.md"}),
+        )
+        .await;
+        assert!(!neighbors.is_error, "{neighbors:?}");
+        let result = neighbors.structured_content.unwrap();
+        assert!(
+            result["neighbors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["targetId"] == "page:root:local.md"
+                    && edge["targetStatus"] == "ready"),
+            "{result:?}"
+        );
+        assert!(
+            result["neighbors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["targetUrl"] == "../sibling/private.md"
+                    && edge["targetId"].is_null()
+                    && edge["targetStatus"] == "broken"),
+            "{result:?}"
+        );
+        let related = call("get_related_context", json!({"query":"Exact common"})).await;
+        assert!(!related.is_error, "{related:?}");
+        let related = related.structured_content.unwrap();
+        assert_eq!(related["context"][0]["nodeId"], "page:root:alias.md");
+        assert!(
+            related["neighbors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| !n["text"].as_str().unwrap().contains("page:child:"))
+        );
+        for (tool, args) in [
+            (
+                "read_page",
+                json!({"spaceId":"sibling","path":"private.md"}),
+            ),
+            (
+                "search_pages",
+                json!({"spaceId":"child","query":"Exact common"}),
+            ),
+            (
+                "get_knowledge_node",
+                json!({"nodeId":"page:child:alias.md"}),
+            ),
+        ] {
+            assert!(
+                call(tool, args).await.is_error,
+                "physical id must not readdress a public alias"
+            );
+        }
+
+        // Exact existing route files of the selected inline Space's
+        // actual Git repo, not parent content authority.
+        let policy = svode_core::storage::routes::rewrite_managed_path_block(
+            "# unrelated ignore\n",
+            svode_core::storage::routes::LOCAL_PATHS_START,
+            svode_core::storage::routes::LOCAL_PATHS_END,
+            &std::collections::BTreeSet::from(["sibling/assets/image.png".to_string()]),
+            false,
+        );
+        fs::write(root.join(".gitignore"), &policy).unwrap();
+        let attr = "*.png -text\n";
+        fs::write(root.join(".gitattributes"), attr).unwrap();
+        let sibling_before = fs::read(sibling.join("private.md")).unwrap();
+        let converted = call(
+            "convert_to_collection",
+            json!({"spaceId":"root","path":"local.md"}),
+        )
+        .await;
+        assert!(!converted.is_error, "{converted:?}");
+        let converted = converted.structured_content.unwrap();
+        assert_eq!(converted["collectionPath"], "local");
+        assert!(
+            fs::read_to_string(child.join("alias.md"))
+                .unwrap()
+                .contains("(local/README.md)")
+        );
+        assert_eq!(
+            fs::read(sibling.join("private.md")).unwrap(),
+            sibling_before
+        );
+        assert!(
+            converted["affectedProjectPaths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|path| !path.as_str().unwrap().starts_with("child/"))
+        );
+        let read = call(
+            "read_page",
+            json!({"spaceId":"root","path":"rename-target.md"}),
+        )
+        .await;
+        assert!(!read.is_error, "{read:?}");
+        let source_version = read.structured_content.unwrap()["sourceVersion"].clone();
+        let renamed = call("write_page",json!({"spaceId":"root","path":"rename-target.md","content":"Renamed in the alias","title":"New target","sourceVersion":source_version})).await;
+        assert!(!renamed.is_error, "{renamed:?}");
+        let renamed = renamed.structured_content.unwrap();
+        let new_path = renamed["newPath"].as_str().expect("physical Page rename");
+        assert!(!child.join("rename-target.md").exists());
+        assert!(child.join(new_path).exists());
+        let referring_source = fs::read_to_string(child.join("rename-source.md")).unwrap();
+        assert!(
+            svode_core::index::backlinks::parse_markdown_links(&referring_source)
+                .iter()
+                .any(|(target, _)| target == new_path),
+            "link did not resolve to exact new path {new_path}: {referring_source}"
+        );
+        assert_eq!(
+            fs::read(sibling.join("private.md")).unwrap(),
+            sibling_before
+        );
+        assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), policy);
+        assert_eq!(
+            fs::read_to_string(root.join(".gitattributes")).unwrap(),
+            attr
+        );
+        let collection = call("create_collection",json!({"title":"Tasks","spaceId":"root","parentPath":"","columns":[{"name":"reviewed","type":"text"}]})).await;
+        assert!(!collection.is_error, "{collection:?}");
+        let collection = collection.structured_content.unwrap();
+        let path = collection["collectionPath"].as_str().unwrap();
+        let definition = json!({"name":"Observe alias entry","enabled":true,"trigger":{"type":"event","event":"collection.entry_created"},"action":{"type":"update_properties","target":"trigger.entry","set":{"reviewed":"yes"}},"body":"Record entry."});
+        let created = call("create_routine",json!({"spaceId":"root","collectionPath":path,"definition":definition,"confirmAutomaticExecution":true})).await;
+        assert!(!created.is_error, "{created:?}");
+        let created = created.structured_content.unwrap();
+        let id = created["routineId"].as_str().unwrap();
+        assert_eq!(created["owner"]["spaceId"], "root");
+        assert_eq!(created["detail"]["owner"]["spaceId"], "root");
+        let routine = call(
+            "get_routine",
+            json!({"spaceId":"root","collectionPath":path,"routineId":id}),
+        )
+        .await;
+        assert!(!routine.is_error, "{routine:?}");
+        let routine = routine.structured_content.unwrap();
+        assert_eq!(routine["owner"]["spaceId"], "root");
+        assert_eq!(routine["fingerprint"], created["fingerprint"]);
+        let list = call(
+            "list_routines",
+            json!({"spaceId":"root","collectionPath":path}),
+        )
+        .await;
+        assert!(!list.is_error, "{list:?}");
+        assert_eq!(list.structured_content.unwrap()["owner"]["spaceId"], "root");
+        // Only the physical child owner has separately granted local consent.
+        authority::set_key(
+            &child,
+            &ResolvedRoutineOwner::indexed_collection_identity(&child_key, path),
+            true,
+        )
+        .unwrap();
+        let item = call("create_page",json!({"spaceId":"root","title":"Alias entry","parentPath":path,"content":"Native alias publication"})).await;
+        assert!(!item.is_error, "{item:?}");
+        let item = item.structured_content.unwrap();
+        let item_path = item["path"].as_str().unwrap();
+        assert!(child.join(item_path).is_file());
+        assert!(!root.join(item_path).exists());
+        let query = call(
+            "query_collection_items",
+            json!({"spaceId":"root","collectionPath":path}),
+        )
+        .await;
+        assert!(!query.is_error, "{query:?}");
+        assert_eq!(
+            query.structured_content.unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let runtime = f
+            .placement
+            .projects()
+            .bind_admitted_local_mcp_cache(&f.lifecycle, &request)
+            .await
+            .unwrap();
+        let pool = runtime.index.existing_pool(&child_key).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pages WHERE file_path = ?")
+            .bind(item_path)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            runtime
+                .index
+                .existing_pool(&IndexKey::Root(child.clone()))
+                .await
+                .is_none()
+        );
+        if !served {
+            assert!(runtime.index.existing_pool(&sibling_key).await.is_none());
+            assert!(
+                runtime
+                    .index
+                    .existing_pool(&IndexKey::Root(root.clone()))
+                    .await
+                    .is_none()
+            );
+            assert!(!sibling.join(".svode/index.db").exists());
+        }
+        drop(pool);
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(database_path(&child))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_event_queue WHERE routine_id = ? AND entry_path = ? AND state = 'pending'").bind(id).bind(item_path).fetch_one(&mut db).await.unwrap();
+        assert_eq!(events, 1);
+        let updated = call("update_routine",json!({"spaceId":"root","collectionPath":path,"routineId":id,"expectedFingerprint":created["fingerprint"],"definition":{"name":"Updated alias entry","enabled":false,"trigger":{"type":"event","event":"collection.entry_created"},"action":{"type":"update_properties","target":"trigger.entry","set":{"reviewed":"yes"}},"body":"Updated."}})).await;
+        assert!(!updated.is_error, "{updated:?}");
+        let updated = updated.structured_content.unwrap();
+        assert_eq!(updated["owner"]["spaceId"], "root");
+        let deleted = call("delete_routine",json!({"spaceId":"root","collectionPath":path,"routineId":id,"expectedFingerprint":updated["fingerprint"]})).await;
+        assert!(!deleted.is_error, "{deleted:?}");
+        assert_eq!(
+            deleted.structured_content.unwrap()["owner"]["spaceId"],
+            "root"
+        );
+        db.close().await.unwrap();
+        assert_eq!(
+            fs::read(registry::file(&f.config)).unwrap(),
+            registry_before
+        );
+        assert_eq!(f.placement.serves(root), served);
+        // A replaced child cannot be read or written through this admitted alias.
+        let moved = child.with_extension("old");
+        fs::rename(&child, &moved).unwrap();
+        scaffold::scaffold(&child, "Replacement child", "", "", scaffold::Storage::Own).unwrap();
+        let denied = call("create_page", json!({"title":"Forbidden","parentPath":""})).await;
+        assert!(denied.is_error, "{denied:?}");
+        assert!(
+            call("search_pages", json!({"query":"Alias"}))
+                .await
+                .is_error
+        );
+        assert!(!child.join("Forbidden.md").exists());
+        fs::remove_dir_all(&child).unwrap();
+        fs::rename(moved, &child).unwrap();
+        drop(request);
+        if served {
+            f.placement
+                .projects()
+                .close_project(&f.placement, root, false)
+                .await;
+        }
+        f.placement.projects().sessions().close(root).await;
+    }
+}
+
+#[tokio::test]
+async fn actual_prepared_retained_app_status_and_stop_use_original_work_after_close() {
+    use svode_core::apps::manifest::{ValidatedRuntime, read_and_validate_manifest};
+    use svode_runtime::apps::{control::ProcessControlAction, launch::LaunchRequest};
+    use svode_tools::host::AppProcessTarget;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    init_tool_repository(&f.project);
+    let child = local_active_context::clean_open_project(&f).await;
+    let app = child.join("retained");
+    let other = child.join("unserved");
+    let manifest = "runtime:\n  type: process\n  start:\n    argv: [/bin/sh, -c, 'echo started > starts.log; exec /bin/sleep 60']\n  url: http://127.0.0.1:1\n";
+    for path in [&app, &other] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("app.yaml"), manifest).unwrap();
+    }
+    let Some(Ok(ValidatedRuntime::Process(runtime))) = read_and_validate_manifest(&app).unwrap()
+    else {
+        panic!("fixture App declaration");
+    };
+    let target = AppProcessTarget {
+        project_path: f.project.clone(),
+        space_id: Some("child".into()),
+        owner_path: app.clone(),
+        runtime: runtime.clone(),
+    };
+    let admission = f
+        .placement
+        .admit_process_control(&f.lifecycle, &target, Some(ProcessControlAction::Start))
+        .await
+        .unwrap();
+    // Launch through the real App state without waiting on a UI or a
+    // readiness URL; the same Work and notifier belong to this admission.
+    f.placement
+        .projects()
+        .apps()
+        .launch_admitted(admission, runtime, LaunchRequest::InspectOrLaunch)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !app.join("starts.log").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.placement.projects().apps().retained_app(&f.project, &app));
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    f.placement
+        .projects()
+        .close_project_if(&f.placement, &f.project, false, || true)
+        .await;
+    assert!(!f.placement.serves(&f.project));
+    assert!(f.placement.projects().apps().retained_app(&f.project, &app));
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    let request = admitted_tool_request(&f, &child, None).await;
+    assert!(!request.uses_served_index());
+    assert_eq!(request.owner_project(), f.project);
+    let work = f.placement.git_service().local_turn_work();
+    let call = |name, args| {
+        f.placement
+            .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+    };
+    let status = call(
+        "get_app_status",
+        json!({"ownerPath":"retained","spaceId":"root"}),
+    )
+    .await;
+    assert!(!status.is_error, "{status:?}");
+    let status = status.structured_content.unwrap();
+    assert_eq!(status["ownerPath"], "retained");
+    assert_eq!(status["spaceId"], "root");
+    assert_ne!(status["state"], "not_running");
+    for action in ["start", "restart", "rerun_setup"] {
+        assert!(
+            call(
+                "control_app",
+                json!({"ownerPath":"retained","action":action})
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            call(
+                "control_app",
+                json!({"ownerPath":"unserved","action":action})
+            )
+            .await
+            .is_error
+        );
+    }
+    assert!(
+        call("get_app_status", json!({"ownerPath":"unserved"}))
+            .await
+            .is_error
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("starts.log")).unwrap(),
+        "started\n"
+    );
+    assert!(!other.join("starts.log").exists());
+    let stop = call(
+        "control_app",
+        json!({"ownerPath":"retained","spaceId":"root","action":"stop"}),
+    )
+    .await;
+    assert!(!stop.is_error, "{stop:?}");
+    let stop = stop.structured_content.unwrap();
+    assert_eq!(stop["state"], "stopped");
+    assert_eq!(stop["spaceId"], "root");
+    assert!(!f.placement.projects().apps().retained_app(&f.project, &app));
+    assert!(!f.placement.serves(&f.project));
+    drop(request);
+    f.placement.projects().sessions().close(&f.project).await;
+    assert!(f.lifecycle.status().work.is_empty());
+}
+
+#[tokio::test]
+async fn actual_prepared_alias_unmapped_nested_source_never_adopts_parent_and_distinct_project_works()
+ {
+    use svode_core::routines::store_state::RoutineStoreState;
+    for registered in [false, true] {
+        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let root = &f.project;
+        init_tool_repository(root);
+        let child = root.join("child");
+        let nested = child.join("nested");
+        scaffold::scaffold(&child, "Child", "", "", scaffold::Storage::Own).unwrap();
+        scaffold::scaffold(&nested, "Nested Project", "", "", scaffold::Storage::Own).unwrap();
+        for (owner, id, path) in [(root, "child", "child"), (&child, "nested", "nested")] {
+            let cfg = owner.join(".svode/config.json");
+            let mut config: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+            config["spaces"] = json!([{"id":id,"path":path}]);
+            fs::write(cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+        }
+        fs::write(
+            nested.join("distinct.md"),
+            "---\ntitle: Distinct nested\n---\nNested source.\n",
+        )
+        .unwrap();
+        let previous = RoutineStoreState::new();
+        previous
+            .get_or_create(&IndexKey::Root(root.clone()), root)
+            .await
+            .unwrap();
+        previous
+            .get_or_create(
+                &IndexKey::Space {
+                    project: root.clone(),
+                    space_id: "child".into(),
+                },
+                &child,
+            )
+            .await
+            .unwrap();
+        if registered {
+            registry::add(&f.config, "nested", nested.to_str().unwrap()).unwrap();
+            previous
+                .get_or_create(&IndexKey::Root(nested.clone()), &nested)
+                .await
+                .unwrap();
+        }
+        previous.close_all().await;
+        assert_eq!(
+            f.placement.recover_prepared_startup().await.unwrap().state,
+            svode_runtime::project_runtime::StartupRecoveryState::Clean
+        );
+        if !registered {
+            let request = admitted_tool_request(&f, &child, None).await;
+            assert_eq!(request.owner_project(), root);
+            let work = f.placement.git_service().local_turn_work();
+            let denied = f
+                .placement
+                .call_admitted_local_tool(
+                    &request,
+                    None,
+                    work.as_ref(),
+                    "search_knowledge",
+                    json!({"scope":"project","query":"Distinct"}),
+                )
+                .await;
+            assert!(denied.is_error, "{denied:?}");
+            let denied = f
+                .placement
+                .call_admitted_local_tool(
+                    &request,
+                    None,
+                    work.as_ref(),
+                    "create_page",
+                    json!({"title":"Forbidden","parentPath":"","spaceId":"nested"}),
+                )
+                .await;
+            assert!(denied.is_error, "{denied:?}");
+            drop(request);
+            f.placement.projects().sessions().close(root).await;
+        } else {
+            // Multiple registered owners overlap the alias candidate;
+            // the original claim refuses before even admitting a request.
+            use svode_runtime::mcp::context::{CallerPaths, resolve_context};
+            let target = resolve_context(
+                Some(&f.config),
+                CallerPaths {
+                    project_path: Some(&child),
+                    caller_cwd: None,
+                },
+                || None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                f.placement
+                    .projects()
+                    .prepare_local_mcp_claim(&target)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!child.join(".svode/index.db").exists());
+        assert!(!nested.join(".svode/index.db").exists());
+        assert!(!nested.join("Forbidden.md").exists());
+        let request = admitted_tool_request(&f, &nested, None).await;
+        assert_eq!(request.owner_project(), nested);
+        let work = f.placement.git_service().local_turn_work();
+        let found = f
+            .placement
+            .call_admitted_local_tool(
+                &request,
+                None,
+                work.as_ref(),
+                "search_pages",
+                json!({"query":"Distinct nested"}),
+            )
+            .await;
+        assert!(!found.is_error, "{found:?}");
+        let found = found.structured_content.unwrap();
+        assert_eq!(found["items"].as_array().unwrap().len(), 1);
+        assert_eq!(found["items"][0]["spaceId"], Value::Null);
+        assert_eq!(found["items"][0]["spacePath"], json!(nested));
+        drop(request);
+        f.placement.projects().sessions().close(&nested).await;
+    }
+}

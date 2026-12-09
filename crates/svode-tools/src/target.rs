@@ -11,7 +11,7 @@ use svode_core::page::{
 use svode_core::runtime::session::SessionError;
 
 use crate::error::ToolError;
-use crate::host::RequestTarget;
+use crate::host::{RequestTarget, ToolHost};
 
 /// Public `spaceId` of the project root Space.
 pub const ROOT_SPACE_ID: &str = "root";
@@ -141,6 +141,13 @@ pub fn index_key(target: &RequestTarget, requested_space_id: Option<&str>) -> In
         },
         None => IndexKey::Root(project),
     }
+}
+
+/// The operational project, for core index/store publication only.
+/// Filesystem selection and response identity retain the original target.
+pub fn physical_project(host: &impl ToolHost, target: &RequestTarget) -> Result<String, ToolError> {
+    let key = host.physical_index_key(&IndexKey::Root(PathBuf::from(&target.project_path)))?;
+    Ok(key.project().to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

@@ -749,7 +749,13 @@ impl ProjectPlacement {
         // The channel already resolved the exact issued project, not a
         // client-supplied filesystem path. The work lease additionally
         // fences retirement, idle exit and update for the process lifetime.
-        if !self.serves(&target.project_path) {
+        if !self.serves(&target.project_path)
+            && (!matches!(action, None | Some(ProcessControlAction::Stop))
+                || !self
+                    .projects()
+                    .apps()
+                    .retained_app(&target.project_path, &target.owner_path))
+        {
             return Err(AppError::AppProjectNotOpen);
         }
         let work = if matches!(

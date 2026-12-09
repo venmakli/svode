@@ -26,7 +26,7 @@ use crate::owner::{
 };
 use crate::path::{ensure_inside, validate_markdown_path, validate_public_rel_path};
 use crate::result::{ToolCallResult, source_version};
-use crate::target::resolve_space;
+use crate::target::{physical_project, resolve_space};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,7 +231,7 @@ pub(crate) async fn create_page(
             contextual_defaults: false,
             allocate_unique_title: false,
             as_readme: false,
-            project: Some(target.project_path.clone()),
+            project: Some(physical_project(host, target)?),
             publish_projection: true,
         },
         selection,
@@ -469,7 +469,7 @@ pub(crate) async fn update_collection_item_fields(
         PageFieldUpdate {
             space: &space,
             path: &path,
-            project: Some(&target.project_path),
+            project: Some(&physical_project(host, target)?),
             values: &args.fields,
             intent: ItemFieldBatchIntent::Literal,
         },
@@ -541,7 +541,7 @@ async fn write_body(
             metadata: None,
             field_batch: None,
             skip_rename: title.is_none(),
-            project: Some(&target.project_path),
+            project: Some(&physical_project(host, target)?),
             source_version: Some(&source_version),
         },
         handles.page(),
@@ -562,7 +562,7 @@ async fn patch_metadata(
         space,
         path,
         patch,
-        Some(&target.project_path),
+        Some(&physical_project(host, target)?),
         handles.page(),
         |paths| authorize(host, space, paths),
     )

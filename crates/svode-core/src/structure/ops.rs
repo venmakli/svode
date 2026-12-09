@@ -151,12 +151,16 @@ async fn schedule_modified_source_spaces<E: GitDateExecutor>(
     }
 }
 
-async fn ensure_backlinks_before_structural(state: &IndexRuntimeState, project_path: Option<&str>) {
+async fn ensure_backlinks_before_structural(
+    state: &IndexRuntimeState,
+    updates: &IndexUpdateState<'_>,
+    project_path: Option<&str>,
+) {
     let Some(project) = project_path.filter(|path| !path.is_empty()) else {
         return;
     };
     if let Err(error) = state
-        .ensure_project_backlinks_built(Path::new(project))
+        .ensure_backlinks_for_request(Path::new(project), Some(updates))
         .await
     {
         tracing::warn!("pre-structural backlink rebuild failed: {error}");
@@ -807,11 +811,28 @@ where
     let root = Path::new(&space);
     let readme = format!("{folder}/README.md");
     let backlinks = state.backlinks_for_space_dir(root).await;
-    ensure_backlinks_before_structural(state, project_path).await;
-    let mut planned =
-        super::plan::move_mutation_paths(state, &space, project_path, leaf, &readme).await?;
-    planned
-        .extend(move_snapshot_paths(state, &backlinks, &space, project_path, leaf, &readme).await?);
+    ensure_backlinks_before_structural(state, runtime.updates, project_path).await;
+    let mut planned = super::plan::move_mutation_paths_with_updates(
+        state,
+        &space,
+        project_path,
+        leaf,
+        &readme,
+        Some(runtime.updates),
+    )
+    .await?;
+    planned.extend(
+        move_snapshot_paths(
+            state,
+            runtime.updates,
+            &backlinks,
+            &space,
+            project_path,
+            leaf,
+            &readme,
+        )
+        .await?,
+    );
     planned.extend(crate::page::create::mutation_paths(&request, Some(folder))?);
     planned.sort();
     planned.dedup();
@@ -1254,8 +1275,16 @@ async fn convert_to_folder_with_publication<E: GitDateExecutor>(
 ) -> Result<Page, PageError> {
     let state = runtime.index;
     let backlinks = state.backlinks_for_space_dir(Path::new(space)).await;
-    ensure_backlinks_before_structural(state, project_path).await;
-    revalidate_backlink_plan(state, space, project_path, file_path, false).await?;
+    ensure_backlinks_before_structural(state, runtime.updates, project_path).await;
+    revalidate_backlink_plan(
+        state,
+        runtime.updates,
+        space,
+        project_path,
+        file_path,
+        false,
+    )
+    .await?;
     let project_aware = project_path.filter(|path| !path.is_empty()).is_some();
     runtime.updates.recheck_current_short_sources().await?;
     let converted = store::convert_page_to_folder(
@@ -1369,8 +1398,16 @@ async fn convert_to_leaf_of<E: GitDateExecutor>(
 ) -> Result<ConvertToLeafOutcome, PageError> {
     let state = runtime.index;
     let backlinks = state.backlinks_for_space_dir(Path::new(space)).await;
-    ensure_backlinks_before_structural(state, project_path).await;
-    revalidate_backlink_plan(state, space, project_path, file_path, false).await?;
+    ensure_backlinks_before_structural(state, runtime.updates, project_path).await;
+    revalidate_backlink_plan(
+        state,
+        runtime.updates,
+        space,
+        project_path,
+        file_path,
+        false,
+    )
+    .await?;
     let project_aware = project_path.filter(|path| !path.is_empty()).is_some();
     runtime.updates.recheck_current_short_sources().await?;
     let (converted, removed_files) = store::convert_page_to_leaf(
@@ -1511,6 +1548,7 @@ pub async fn convert_to_collection<E: GitDateExecutor>(
         .await;
     let (mut snapshot, captured) = move_snapshot(
         runtime.index,
+        runtime.updates,
         &backlinks,
         space,
         project_path,
@@ -1819,6 +1857,7 @@ fn moved_tree_sources(path: &Path) -> Result<Vec<PathBuf>, PageError> {
 /// before its first write. Returns the captured paths too.
 async fn move_snapshot(
     state: &IndexRuntimeState,
+    updates: &IndexUpdateState<'_>,
     backlinks: &BacklinkIndex,
     space: &str,
     project_path: Option<&str>,
@@ -1826,7 +1865,8 @@ async fn move_snapshot(
     to: &str,
 ) -> Result<(SourceSnapshot, Vec<PathBuf>), PageError> {
     let root = Path::new(space);
-    let paths = move_snapshot_paths(state, backlinks, space, project_path, from, to).await?;
+    let paths =
+        move_snapshot_paths(state, updates, backlinks, space, project_path, from, to).await?;
     Ok((
         SourceSnapshot::capture(&paths, Some((root.join(from), root.join(to))))?,
         paths,
@@ -1841,6 +1881,7 @@ async fn move_snapshot(
 /// link sources the plan does not list.
 async fn move_snapshot_paths(
     state: &IndexRuntimeState,
+    updates: &IndexUpdateState<'_>,
     backlinks: &BacklinkIndex,
     space: &str,
     project_path: Option<&str>,
@@ -1850,11 +1891,18 @@ async fn move_snapshot_paths(
     let root = Path::new(space);
     let roots = (root.join(from), root.join(to));
     let before_move = (roots.1.clone(), roots.0.clone());
-    let mut paths = super::plan::move_mutation_paths(state, space, project_path, from, to)
-        .await?
-        .into_iter()
-        .filter(|path| !path.is_dir())
-        .collect::<Vec<_>>();
+    let mut paths = super::plan::move_mutation_paths_with_updates(
+        state,
+        space,
+        project_path,
+        from,
+        to,
+        Some(updates),
+    )
+    .await?
+    .into_iter()
+    .filter(|path| !path.is_dir())
+    .collect::<Vec<_>>();
     paths.push(order_path(space));
     paths.extend(moved_tree_sources(&roots.0)?);
     for ancestor in Path::new(to).parent().into_iter().flat_map(Path::ancestors) {
@@ -1910,18 +1958,35 @@ async fn apply_move<E: GitDateExecutor>(
     let root = Path::new(space);
     let backlinks = state.backlinks_for_space_dir(root).await;
     let was_dir = root.join(from).is_dir();
-    ensure_backlinks_before_structural(state, project_path).await;
-    revalidate_backlink_plan(state, space, project_path, from, was_dir).await?;
+    ensure_backlinks_before_structural(state, runtime.updates, project_path).await;
+    revalidate_backlink_plan(state, runtime.updates, space, project_path, from, was_dir).await?;
     let (rename_to, plan, planned) = match to {
         MoveTo::Rename(to) => (Some(to), None, to),
         MoveTo::Parent(plan) => (None, Some(plan), plan.planned.as_str()),
     };
-    let mut captured =
-        move_snapshot_paths(state, &backlinks, space, project_path, from, planned).await?;
+    let mut captured = move_snapshot_paths(
+        state,
+        runtime.updates,
+        &backlinks,
+        space,
+        project_path,
+        from,
+        planned,
+    )
+    .await?;
     if let Some(plan) = plan {
         for (old, new) in plan.conversions() {
             captured.extend(
-                move_snapshot_paths(state, &backlinks, space, project_path, &old, &new).await?,
+                move_snapshot_paths(
+                    state,
+                    runtime.updates,
+                    &backlinks,
+                    space,
+                    project_path,
+                    &old,
+                    &new,
+                )
+                .await?,
             );
         }
         if let Some(folder) = plan.old_parent_dir() {

@@ -134,6 +134,19 @@ impl AdmittedLocalMcpRequest {
         self.request.uses_served_index()
     }
 
+    /// Resolve a public key against the original admitted candidate.
+    /// This is observational; operational use still needs the live guard.
+    pub fn current_requested_source(
+        &self,
+        key: &IndexKey,
+    ) -> Result<(IndexKey, PathBuf), ProtectedSessionError> {
+        Ok(self.request.claim.current_requested_source(key)?)
+    }
+
+    pub fn requested_keys(&self) -> Vec<IndexKey> {
+        self.request.claim.requested_keys()
+    }
+
     pub(crate) fn managed_origin(
         &self,
     ) -> Option<(

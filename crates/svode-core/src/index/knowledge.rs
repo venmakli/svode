@@ -39,7 +39,20 @@ use crate::index::knowledge_rows::read_agent_applicability;
 )]
 pub enum KnowledgeScope {
     Project,
-    Space { space_id: Option<String> },
+    Space {
+        space_id: Option<String>,
+    },
+    /// A native caller's explicitly addressed root when its physical
+    /// pool is an existing child of another owner. Only that pool can
+    /// answer; never inherit the physical owner's root or follow a link
+    /// into a sibling. This is not an externally deserializable selector.
+    #[serde(skip)]
+    AddressedRoot {
+        physical_space_id: String,
+        name: String,
+        effective: bool,
+        unavailable: Vec<KnowledgeDiagnostic>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -278,8 +291,36 @@ pub async fn read_effective_space_snapshot_filtered(
     search_limit: usize,
     filters: KnowledgeFilters,
 ) -> KnowledgeResponse {
-    let scope = KnowledgeScope::Space {
-        space_id: space_id.clone(),
+    read_effective_space_snapshot(
+        state,
+        project,
+        KnowledgeScope::Space { space_id },
+        query,
+        node_limit,
+        edge_limit,
+        search_limit,
+        filters,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_effective_space_snapshot(
+    state: &IndexState,
+    project: &Path,
+    scope: KnowledgeScope,
+    query: Option<&str>,
+    node_limit: usize,
+    edge_limit: usize,
+    search_limit: usize,
+    filters: KnowledgeFilters,
+) -> KnowledgeResponse {
+    let (physical_space_id, public_space_id) = match &scope {
+        KnowledgeScope::Space { space_id } => (space_id.clone(), space_id.clone()),
+        KnowledgeScope::AddressedRoot {
+            physical_space_id, ..
+        } => (Some(physical_space_id.clone()), None),
+        KnowledgeScope::Project => unreachable!("effective read requires a Space"),
     };
     let mut non_agent_filters = filters.clone();
     non_agent_filters.node_kinds = Some(non_agent_kinds(filters.node_kinds.as_deref()));
@@ -299,7 +340,7 @@ pub async fn read_effective_space_snapshot_filtered(
     )
     .await;
     let applicability = match state
-        .key_for_project_space_id(project, space_id.as_deref())
+        .key_for_project_space_id(project, physical_space_id.as_deref())
         .await
     {
         Ok(key) => match state.existing_pool(&key).await {
@@ -308,10 +349,10 @@ pub async fn read_effective_space_snapshot_filtered(
                 Err(error) => {
                     tracing::warn!(
                         "prepared Agent Context applicability read failed for {:?}: {error}",
-                        space_id
+                        physical_space_id
                     );
                     primary.diagnostics.push(KnowledgeDiagnostic {
-                        space_id: space_id.clone(),
+                        space_id: public_space_id.clone(),
                         code: "agent_applicability_unavailable".to_string(),
                         message: "The prepared Agent Context scope could not be read".to_string(),
                     });
@@ -328,14 +369,14 @@ pub async fn read_effective_space_snapshot_filtered(
     let current_sources = applicability_sources(
         &applicability,
         "current",
-        space_id.as_deref(),
+        public_space_id.as_deref(),
         filters.source.as_ref(),
         filters.sources.as_deref(),
     );
     let current_edge_sources = applicability_sources(
         &applicability,
         "current",
-        space_id.as_deref(),
+        public_space_id.as_deref(),
         None,
         filters.edge_sources.as_deref(),
     );
@@ -361,10 +402,15 @@ pub async fn read_effective_space_snapshot_filtered(
             current_filters,
         )
         .await;
-        apply_prepared_applicability(&mut current, &applicability, "current", space_id.as_deref());
+        apply_prepared_applicability(
+            &mut current,
+            &applicability,
+            "current",
+            public_space_id.as_deref(),
+        );
         primary = merge_same_pool_responses(primary, current, node_limit, edge_limit, search_limit);
     }
-    let Some(space_id) = space_id else {
+    let Some(space_id) = public_space_id else {
         return primary;
     };
 
@@ -425,11 +471,26 @@ pub async fn read_scoped_snapshot_filtered(
     filters: KnowledgeFilters,
 ) -> KnowledgeResponse {
     match scope {
-        KnowledgeScope::Project => {
+        KnowledgeScope::AddressedRoot {
+            effective: true, ..
+        } => {
+            read_effective_space_snapshot(
+                state,
+                project,
+                scope,
+                query,
+                node_limit,
+                edge_limit,
+                search_limit,
+                filters,
+            )
+            .await
+        }
+        KnowledgeScope::Project | KnowledgeScope::AddressedRoot { .. } => {
             read_project_snapshot_filtered(
                 state,
                 project,
-                Some(KnowledgeScope::Project),
+                Some(scope),
                 query,
                 None,
                 None,
@@ -836,8 +897,53 @@ pub async fn read_project_snapshot_filtered(
     node_limit: Option<usize>,
     edge_limit: Option<usize>,
     search_limit: Option<usize>,
-    filters: KnowledgeFilters,
+    mut filters: KnowledgeFilters,
 ) -> KnowledgeResponse {
+    let addressed_root = match &scope {
+        Some(KnowledgeScope::AddressedRoot {
+            physical_space_id,
+            name,
+            ..
+        }) => Some((physical_space_id.clone(), name.clone())),
+        _ => None,
+    };
+    if let Some((physical_space_id, _)) = &addressed_root {
+        // These are public selectors: a physical child id must not work
+        // as an alternate spelling of the addressed root.
+        if filters
+            .neighbor
+            .as_ref()
+            .is_some_and(|source| source.space_id.is_some())
+        {
+            filters.edge_kinds = Some(Vec::new());
+        }
+        if filters
+            .source
+            .as_ref()
+            .is_some_and(|source| source.space_id.is_some())
+        {
+            filters.node_kinds = Some(Vec::new());
+        }
+        let remap =
+            |source: &mut KnowledgeSource| source.space_id = Some(physical_space_id.clone());
+        for source in [&mut filters.source, &mut filters.neighbor]
+            .into_iter()
+            .flatten()
+        {
+            if source.space_id.is_none() {
+                remap(source);
+            }
+        }
+        for sources in [&mut filters.sources, &mut filters.edge_sources]
+            .into_iter()
+            .flatten()
+        {
+            sources.retain(|source| source.space_id.is_none());
+            for source in sources {
+                remap(source);
+            }
+        }
+    }
     let node_offset = node_offset.unwrap_or(0);
     let edge_offset = edge_offset.unwrap_or(0);
     let node_limit = node_limit
@@ -1089,7 +1195,7 @@ pub async fn read_project_snapshot_filtered(
             space_names.insert(key.clone(), state.space_name(key).await);
         }
     }
-    let nodes = nodes
+    let mut nodes = nodes
         .into_iter()
         .map(|row| {
             let source = source_for(&row.key, &row.path, &row.kind);
@@ -1109,9 +1215,9 @@ pub async fn read_project_snapshot_filtered(
         .collect::<Vec<_>>();
     let mut edges = Vec::with_capacity(raw_edges.len());
     for row in raw_edges {
-        edges.push(resolve_edge(state, project, row).await);
+        edges.push(resolve_edge(state, project, row, addressed_root.is_some()).await);
     }
-    let search_items = searches
+    let mut search_items = searches
         .into_iter()
         .map(|row| {
             let source = source_for(&row.key, &row.path, &row.kind);
@@ -1130,7 +1236,40 @@ pub async fn read_project_snapshot_filtered(
                 snippet_truncated: row.snippet_truncated,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if let Some((physical_space_id, name)) = addressed_root {
+        let remap = |source: &mut KnowledgeSource| source.space_id = None;
+        for node in &mut nodes {
+            remap(&mut node.source);
+            node.id = node_id(&node.source);
+            node.space_name = name.clone();
+        }
+        for item in &mut search_items {
+            remap(&mut item.source);
+            item.node_id = node_id(&item.source);
+            item.space_name = name.clone();
+        }
+        for edge in &mut edges {
+            remap(&mut edge.source);
+            edge.source_id = node_id(&edge.source);
+            if let Some(target) = &mut edge.target {
+                remap(target);
+            }
+            edge.target_id = edge.target.as_ref().map(node_id);
+        }
+        for item in &mut freshness {
+            item.space_id = None;
+        }
+        for item in &mut diagnostics {
+            // The unavailable-registration diagnostics already use public
+            // ids, and must not be relabelled as the addressed root.
+            if item.code != "space_unavailable"
+                && item.space_id.as_deref() == Some(&physical_space_id)
+            {
+                item.space_id = None;
+            }
+        }
+    }
     let omitted_node_count = total_nodes.saturating_sub(nodes.len());
     let omitted_edge_count = total_edges.saturating_sub(edges.len());
     let next_node_cursor = node_offset.saturating_add(node_limit).min(total_nodes);
@@ -1172,7 +1311,12 @@ pub async fn read_project_snapshot_filtered(
     }
 }
 
-async fn resolve_edge(state: &IndexState, project: &Path, row: PoolEdge) -> KnowledgeEdge {
+async fn resolve_edge(
+    state: &IndexState,
+    project: &Path,
+    row: PoolEdge,
+    current_only: bool,
+) -> KnowledgeEdge {
     let source = source_for(&row.key, &row.source_path, &row.source_kind);
     let resolved = if row.target_scope == "resolve" {
         state
@@ -1195,25 +1339,26 @@ async fn resolve_edge(state: &IndexState, project: &Path, row: PoolEdge) -> Know
         )
         .await
     };
-    let (target, target_status) = match resolved {
-        Some((target_key, target_path)) => {
-            let kind = match state.existing_pool(&target_key).await {
-                Some(pool) => node_kind_for(&pool, &target_path).await.ok().flatten(),
-                None => None,
-            };
-            match kind {
-                Some(kind) => (Some(source_for(&target_key, &target_path, &kind)), "ready"),
-                None => {
-                    let target = row
-                        .target_kind
-                        .as_deref()
-                        .map(|kind| source_for(&target_key, &target_path, kind));
-                    (target, "broken")
+    let (target, target_status) =
+        match resolved.filter(|(target_key, _)| !current_only || target_key == &row.key) {
+            Some((target_key, target_path)) => {
+                let kind = match state.existing_pool(&target_key).await {
+                    Some(pool) => node_kind_for(&pool, &target_path).await.ok().flatten(),
+                    None => None,
+                };
+                match kind {
+                    Some(kind) => (Some(source_for(&target_key, &target_path, &kind)), "ready"),
+                    None => {
+                        let target = row
+                            .target_kind
+                            .as_deref()
+                            .map(|kind| source_for(&target_key, &target_path, kind));
+                        (target, "broken")
+                    }
                 }
             }
-        }
-        None => (None, "broken"),
-    };
+            None => (None, "broken"),
+        };
     KnowledgeEdge {
         kind: row.kind,
         source_id: node_id(&source),
@@ -1716,6 +1861,28 @@ async fn scoped_keys(
     scope: Option<KnowledgeScope>,
 ) -> (Vec<IndexKey>, Vec<KnowledgeDiagnostic>, usize) {
     match scope {
+        Some(KnowledgeScope::AddressedRoot {
+            physical_space_id,
+            unavailable,
+            ..
+        }) => {
+            let total = 1 + unavailable.len();
+            let mut diagnostics = unavailable;
+            match state
+                .key_for_project_space_id(project, Some(&physical_space_id))
+                .await
+            {
+                Ok(key) => (vec![key], diagnostics, total),
+                Err(_) => {
+                    diagnostics.push(KnowledgeDiagnostic {
+                        space_id: None,
+                        code: "space_unavailable".into(),
+                        message: "The addressed root is not ready".into(),
+                    });
+                    (Vec::new(), diagnostics, total)
+                }
+            }
+        }
         Some(KnowledgeScope::Space { space_id }) => {
             let key = match space_id.as_deref() {
                 None => Some(IndexKey::Root(project.to_path_buf())),

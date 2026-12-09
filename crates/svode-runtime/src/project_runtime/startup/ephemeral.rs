@@ -199,6 +199,24 @@ impl PreparedLocalMcpClaim {
         self.current_candidate_source(candidate)
     }
 
+    /// The original candidate's ready public keys, not its owner's broader
+    /// ready tree. The caller must resolve each key through the same claim.
+    pub(crate) fn requested_keys(&self) -> Vec<IndexKey> {
+        let project = self.snapshot.candidate.root().path.clone();
+        self.snapshot
+            .candidate
+            .sources
+            .iter()
+            .map(|source| match &source.id {
+                Some(space_id) => IndexKey::Space {
+                    project: project.clone(),
+                    space_id: space_id.clone(),
+                },
+                None => IndexKey::Root(project.clone()),
+            })
+            .collect()
+    }
+
     /// Map an explicit ready source of the original target to its exact
     /// physical owner. Never select a sibling of an alias target.
     pub(crate) fn current_requested_source(

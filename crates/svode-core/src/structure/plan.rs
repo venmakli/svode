@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::collections::engine::{self, CollectionSchema};
-use crate::index::state::IndexRuntimeState;
+use crate::index::{state::IndexRuntimeState, update::IndexUpdateState};
 use crate::page::store;
 use crate::page::{PageError, disk_spelling, ensure_path_in_space};
 use crate::storage::routes::{
@@ -17,6 +17,17 @@ pub async fn move_mutation_paths(
     project_path: Option<&str>,
     from: &str,
     to: &str,
+) -> Result<Vec<PathBuf>, PageError> {
+    move_mutation_paths_with_updates(state, space, project_path, from, to, None).await
+}
+
+pub async fn move_mutation_paths_with_updates(
+    state: &IndexRuntimeState,
+    space: &str,
+    project_path: Option<&str>,
+    from: &str,
+    to: &str,
+    updates: Option<&IndexUpdateState<'_>>,
 ) -> Result<Vec<PathBuf>, PageError> {
     ensure_path_in_space(space, from)?;
     ensure_path_in_space(space, to)?;
@@ -31,11 +42,21 @@ pub async fn move_mutation_paths(
     let space_id = state.space_id_for_dir(Path::new(space)).await;
     let link_plan = if Path::new(space).join(from).is_dir() {
         state
-            .plan_links_on_folder_rename_project(Path::new(project), space_id.as_deref(), from)
+            .plan_links_on_folder_rename_project_with_updates(
+                Path::new(project),
+                space_id.as_deref(),
+                from,
+                updates,
+            )
             .await?
     } else {
         state
-            .plan_links_on_rename_project(Path::new(project), space_id.as_deref(), from)
+            .plan_links_on_rename_project_with_updates(
+                Path::new(project),
+                space_id.as_deref(),
+                from,
+                updates,
+            )
             .await?
     };
     paths.extend_from_slice(link_plan.mutation_paths());
@@ -57,13 +78,29 @@ pub async fn move_page_mutation_paths(
     from: &str,
     to_parent: &str,
 ) -> Result<Vec<PathBuf>, PageError> {
+    move_page_mutation_paths_with_updates(state, space, project_path, from, to_parent, None).await
+}
+
+pub async fn move_page_mutation_paths_with_updates(
+    state: &IndexRuntimeState,
+    space: &str,
+    project_path: Option<&str>,
+    from: &str,
+    to_parent: &str,
+    updates: Option<&IndexUpdateState<'_>>,
+) -> Result<Vec<PathBuf>, PageError> {
     ensure_path_in_space(space, from)?;
     ensure_path_in_space(space, to_parent)?;
     let from: &str = &disk_spelling(space, from);
     let plan = super::move_parent::plan_move(space, from, to_parent)?;
-    let mut paths = move_mutation_paths(state, space, project_path, from, &plan.planned).await?;
+    let mut paths =
+        move_mutation_paths_with_updates(state, space, project_path, from, &plan.planned, updates)
+            .await?;
     for (old, new) in plan.conversions() {
-        paths.extend(move_mutation_paths(state, space, project_path, &old, &new).await?);
+        paths.extend(
+            move_mutation_paths_with_updates(state, space, project_path, &old, &new, updates)
+                .await?,
+        );
     }
     paths.sort();
     paths.dedup();
@@ -79,8 +116,19 @@ pub async fn rename_mutation_paths(
     from: &str,
     to: &str,
 ) -> Result<Vec<PathBuf>, PageError> {
+    rename_mutation_paths_with_updates(state, space, project_path, from, to, None).await
+}
+
+pub async fn rename_mutation_paths_with_updates(
+    state: &IndexRuntimeState,
+    space: &str,
+    project_path: Option<&str>,
+    from: &str,
+    to: &str,
+    updates: Option<&IndexUpdateState<'_>>,
+) -> Result<Vec<PathBuf>, PageError> {
     let (from, to) = super::rename_target::ensure_renamable_folder(space, from, to)?;
-    move_mutation_paths(state, space, project_path, &from, &to).await
+    move_mutation_paths_with_updates(state, space, project_path, &from, &to, updates).await
 }
 
 pub async fn backlink_mutation_paths(
@@ -90,6 +138,18 @@ pub async fn backlink_mutation_paths(
     from: &str,
     folder_rename: bool,
 ) -> Result<Vec<PathBuf>, PageError> {
+    backlink_mutation_paths_with_updates(state, space, project_path, from, folder_rename, None)
+        .await
+}
+
+pub async fn backlink_mutation_paths_with_updates(
+    state: &IndexRuntimeState,
+    space: &str,
+    project_path: Option<&str>,
+    from: &str,
+    folder_rename: bool,
+    updates: Option<&IndexUpdateState<'_>>,
+) -> Result<Vec<PathBuf>, PageError> {
     ensure_path_in_space(space, from)?;
     let from: &str = &disk_spelling(space, from);
     let Some(project) = project_path.filter(|path| !path.is_empty()) else {
@@ -98,11 +158,21 @@ pub async fn backlink_mutation_paths(
     let space_id = state.space_id_for_dir(Path::new(space)).await;
     let plan = if folder_rename {
         state
-            .plan_links_on_folder_rename_project(Path::new(project), space_id.as_deref(), from)
+            .plan_links_on_folder_rename_project_with_updates(
+                Path::new(project),
+                space_id.as_deref(),
+                from,
+                updates,
+            )
             .await?
     } else {
         state
-            .plan_links_on_rename_project(Path::new(project), space_id.as_deref(), from)
+            .plan_links_on_rename_project_with_updates(
+                Path::new(project),
+                space_id.as_deref(),
+                from,
+                updates,
+            )
             .await?
     };
     let mut paths = plan.mutation_paths().to_vec();
@@ -114,12 +184,21 @@ pub async fn backlink_mutation_paths(
 /// authorization taken before the operation started.
 pub(crate) async fn revalidate_backlink_plan(
     state: &IndexRuntimeState,
+    updates: &IndexUpdateState<'_>,
     space: &str,
     project_path: Option<&str>,
     from: &str,
     folder_rename: bool,
 ) -> Result<(), PageError> {
-    let paths = backlink_mutation_paths(state, space, project_path, from, folder_rename).await?;
+    let paths = backlink_mutation_paths_with_updates(
+        state,
+        space,
+        project_path,
+        from,
+        folder_rename,
+        Some(updates),
+    )
+    .await?;
     Ok(crate::git::access::ensure_mutation_paths_were_authorized(
         &paths,
     )?)

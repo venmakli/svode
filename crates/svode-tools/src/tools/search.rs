@@ -143,22 +143,37 @@ pub(crate) async fn search_pages(
             },
         )
         .await?;
+    let physical = host.physical_index_key(&key)?;
     let response = service::search_content(
         host.read_runtime().index,
-        PathBuf::from(&target.project_path),
+        physical.project().to_path_buf(),
         args.query,
         None,
         None,
-        Some(SearchScope::Space { space_id }),
+        Some(SearchScope::Space {
+            space_id: IndexRuntimeState::space_id_for_key(&physical),
+        }),
         Some(limit.saturating_add(start as i64)),
     )
     .await?;
+    let alias_name = if physical != key {
+        Some(svode_core::content_tree::read_space_display(Path::new(&target.project_path))?.name)
+    } else {
+        None
+    };
     let total = response.items.len();
     let results = response
         .items
         .into_iter()
         .skip(start)
         .take(limit as usize)
+        .map(|mut item| {
+            item.space_id = space_id.clone();
+            if let Some(name) = &alias_name {
+                item.space_name = name.clone();
+            }
+            item
+        })
         .collect::<Vec<_>>();
     Ok(ToolCallResult::ok(
         format!("Found {} matching Pages.", results.len()),
@@ -429,6 +444,48 @@ async fn resolve_scope(
         }
     };
     let index = host.prepare_index(&project, &scope).await?;
+    let physical = host.physical_index_key(&index_key(target, Some(ROOT_SPACE_ID)))?;
+    let (project, scope) = if physical.project() != project {
+        let physical_space_id =
+            IndexRuntimeState::space_id_for_key(&physical).ok_or_else(|| {
+                ToolError::new(
+                    "RUNTIME_UNAVAILABLE",
+                    "The addressed root has no physical source",
+                )
+            })?;
+        // The prepared host must already have proved the complete selected
+        // alias candidate. Do not use the physical parent's Project scope.
+        let name = svode_core::content_tree::read_space_display(&project)?.name;
+        let effective = matches!(scope, KnowledgeScope::Space { .. });
+        let unavailable = if effective {
+            Vec::new()
+        } else {
+            svode_core::content_tree::list_project_children(&project)?
+                .into_iter()
+                .map(|child| {
+                    // The prepared alias host has refused any multi-ready
+                    // candidate. The remaining registrations are public
+                    // unavailable diagnostics, not a parent's child pools.
+                    svode_core::index::knowledge::KnowledgeDiagnostic {
+                        space_id: Some(child.id),
+                        code: "space_unavailable".into(),
+                        message: format!("Space status is {:?}", child.status),
+                    }
+                })
+                .collect()
+        };
+        (
+            physical.project().to_path_buf(),
+            KnowledgeScope::AddressedRoot {
+                physical_space_id,
+                name,
+                effective,
+                unavailable,
+            },
+        )
+    } else {
+        (project, scope)
+    };
     Ok(ResolvedScope {
         project,
         scope,
