@@ -9,9 +9,10 @@ use svode_core::{
     routines::{
         authority,
         model::{
-            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineLaunchLink,
-            RoutineManualDispatchResult, RoutineOwnerDescriptor, RoutineOwnerInputKind,
-            RoutineOwnerKind, RoutineRunReasonCode, RoutineRunRecord, RoutineRunTerminalStatus,
+            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineHistoryCursor,
+            RoutineHistoryPage, RoutineLaunchLink, RoutineManualDispatchResult,
+            RoutineOwnerDescriptor, RoutineOwnerInputKind, RoutineOwnerKind, RoutineRunReasonCode,
+            RoutineRunRecord, RoutineRunTerminalStatus,
         },
         operational::RoutineRunAdmitResult,
         service,
@@ -78,6 +79,40 @@ fn durable_result(record: &RoutineRunRecord) -> Option<RoutineManualDispatchResu
         });
     }
     None
+}
+
+// The original typed Space address fixes the immutable history/admission
+// descriptor. A vanished definition or collection is not authority to
+// choose another Space or owner.
+fn routine_descriptor(
+    project_path: &str,
+    space_path: &str,
+    space_id: String,
+    owner_path: String,
+    owner_kind: RoutineOwnerInputKind,
+) -> Result<RoutineOwnerDescriptor, RuntimeError> {
+    Ok(match owner_kind {
+        RoutineOwnerInputKind::RegisteredSpace
+            if owner_path == "." && (space_id == "root") == (project_path == space_path) =>
+        {
+            RoutineOwnerDescriptor {
+                kind: if project_path == space_path {
+                    RoutineOwnerKind::Project
+                } else {
+                    RoutineOwnerKind::Space
+                },
+                space_id,
+                owner_path,
+            }
+        }
+        RoutineOwnerInputKind::CollectionDirectory => RoutineOwnerDescriptor {
+            kind: RoutineOwnerKind::Collection,
+            space_id,
+            owner_path: normalize_repo_relative(&owner_path, RootMode::Reject)
+                .map_err(|_| RuntimeError::AddressDenied)?,
+        },
+        _ => return Err(RuntimeError::AddressDenied),
+    })
 }
 
 impl ClientPlacement {
@@ -173,6 +208,51 @@ impl RoutineExecutionOperations for ClientPlacement {
         .await?)
     }
 
+    async fn routines_read_history(
+        &self,
+        project_path: String,
+        space_path: String,
+        space_id: String,
+        owner_path: String,
+        owner_kind: RoutineOwnerInputKind,
+        routine_id: String,
+        cursor: Option<RoutineHistoryCursor>,
+        limit: u32,
+        context: Option<&ChannelCallContext>,
+    ) -> Result<RoutineHistoryPage, RuntimeError> {
+        let context = self.routine_context(context)?;
+        let RequestAddress::Space {
+            project,
+            space_id: target_space,
+        } = context.target()
+        else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        if space_id != target_space.as_deref().unwrap_or("root") {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let descriptor =
+            routine_descriptor(&project_path, &space_path, space_id, owner_path, owner_kind)?;
+        self.placement
+            .projects()
+            .read_current_routine_history(
+                &self.lifecycle,
+                context.caller(),
+                project,
+                &descriptor,
+                &routine_id,
+                cursor.as_ref(),
+                limit,
+            )
+            .await
+            .map_err(|error| match error {
+                CurrentRoutinePreflightError::Store(error) => {
+                    RuntimeError::from(AppError::from(error))
+                }
+                _ => RuntimeError::AddressDenied,
+            })
+    }
+
     async fn routines_get_automatic_consent(
         &self,
         project_path: String,
@@ -264,24 +344,8 @@ impl RoutineExecutionOperations for ClientPlacement {
         let operation = context.key().ok_or(RuntimeError::OperationKeyRequired)?;
         // The descriptor is immutable original request scope. In particular
         // do not resolve a possibly deleted Collection before keyed replay.
-        let descriptor = match owner_kind {
-            RoutineOwnerInputKind::RegisteredSpace if owner_path == "." => RoutineOwnerDescriptor {
-                kind: if project_path == space_path {
-                    RoutineOwnerKind::Project
-                } else {
-                    RoutineOwnerKind::Space
-                },
-                space_id,
-                owner_path,
-            },
-            RoutineOwnerInputKind::CollectionDirectory => RoutineOwnerDescriptor {
-                kind: RoutineOwnerKind::Collection,
-                space_id,
-                owner_path: normalize_repo_relative(&owner_path, RootMode::Reject)
-                    .map_err(|_| RuntimeError::AddressDenied)?,
-            },
-            _ => return Err(RuntimeError::AddressDenied),
-        };
+        let descriptor =
+            routine_descriptor(&project_path, &space_path, space_id, owner_path, owner_kind)?;
 
         match self
             .placement

@@ -100,6 +100,151 @@ async fn record(pool: &SqlitePool, id: &str) -> RoutineRunRecord {
 }
 
 #[tokio::test]
+async fn history_page_keeps_qualified_cursor_same_timestamp_legacy_skip_and_remote_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    let admission = metadata();
+    let scope = RoutineHistorySource {
+        machine_id: admission.runtime.machine_id,
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        routine_id: "routine".into(),
+    };
+    let def = definition();
+    let definition_json = serde_json::to_string(&def).unwrap();
+    let legacy = |id| NewRoutineRun {
+        routine_run_id: id,
+        routine_id: "routine",
+        owner_path: ".",
+        trigger_type: "manual",
+        definition_fingerprint: "old",
+        definition_json: &definition_json,
+        launch_id: id,
+        source: "codex",
+        source_session_id: None,
+        agent_session_id: "same-native-id",
+        created_at: ACCEPTED,
+        launch: &RoutineRunLaunch::Acp,
+    };
+    for id in ["legacy-a", "legacy-b"] {
+        create_run(&db, legacy(id)).await.unwrap();
+    }
+    record_terminal_outcome(
+        &db,
+        "legacy-a",
+        RoutineRunTerminalStatus::Stopped,
+        None,
+        "cancelled",
+        ENDED,
+    )
+    .await
+    .unwrap();
+    admit_run(&db, run("new-run", &def, &admission, Some(Uuid::new_v4())))
+        .await
+        .unwrap();
+    let skip = RoutineSkipRecord::new(time(LATER), RoutineSkipReason::ActiveRunOverlap);
+    let mut tx = db.begin().await.unwrap();
+    record_skip_on(&mut tx, ".", "routine", &skip)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let page = read_history_page(&db, scope.clone(), None, 1, |_| false)
+        .await
+        .unwrap();
+    assert!(!page.complete);
+    assert_eq!(page.entries[0].routine_run_id, "new-run");
+    assert_eq!(page.latest_skip, Some(skip.clone()));
+    assert_eq!(page.entries[0].outcome, None);
+    assert_eq!(page.entries[0].live_state, None);
+    assert_eq!(page.entries[0].runtime, Some(admission.runtime));
+    assert!(
+        matches!(&page.latest, Some(RoutineHistoryLatest::Local { run }) if **run == page.entries[0])
+    );
+    let live = read_history_page(&db, scope.clone(), None, 1, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(
+        live.entries[0].live_state,
+        Some(RoutineRunLiveState::Running)
+    );
+
+    let page_two = read_history_page(&db, scope.clone(), page.next_cursor.as_ref(), 1, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(page_two.entries[0].routine_run_id, "legacy-b");
+    assert_eq!(
+        page_two.entries[0].outcome,
+        Some(RoutineRunTerminalStatus::Unknown)
+    );
+    assert!(page_two.entries[0].runtime.is_none());
+    assert!(page_two.entries[0].initiator.is_none());
+    let final_page =
+        read_history_page(&db, scope.clone(), page_two.next_cursor.as_ref(), 1, |_| {
+            false
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_page.entries[0].routine_run_id, "legacy-a");
+    assert_eq!(
+        final_page.entries[0].outcome,
+        Some(RoutineRunTerminalStatus::Stopped)
+    );
+    assert!(final_page.complete && final_page.next_cursor.is_none());
+
+    record_remote_claim(&db, ".", "routine", "remote-key", "fp", "other", ENDED)
+        .await
+        .unwrap();
+    let remote = read_history_page(&db, scope.clone(), None, 100, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.latest,
+        Some(RoutineHistoryLatest::Remote {
+            claimed_at: ENDED.into()
+        })
+    );
+    assert_eq!(remote.entries.len(), 3);
+    let mut other = scope.clone();
+    other.machine_id = Uuid::new_v4();
+    assert!(
+        read_history_page(&db, other.clone(), None, 100, |_| false)
+            .await
+            .is_err()
+    );
+    assert!(
+        read_history_page(&db, other.clone(), page.next_cursor.as_ref(), 1, |_| false)
+            .await
+            .is_err()
+    );
+    assert!(
+        read_history_page(&db, scope.clone(), None, 101, |_| false)
+            .await
+            .is_err()
+    );
+    let other_db = pool(&temp.path().join("other.db")).await;
+    create_run(&other_db, legacy("legacy-b")).await.unwrap();
+    let other_page = read_history_page(&other_db, other, None, 1, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(
+        other_page.entries[0].routine_run_id,
+        page_two.entries[0].routine_run_id
+    );
+    assert_ne!(other_page.source, page_two.source);
+    let before_close = read_history_page(&db, scope.clone(), None, 100, |_| false)
+        .await
+        .unwrap();
+    db.close().await;
+    let db = pool(&temp.path().join("routines.db")).await;
+    assert_eq!(
+        read_history_page(&db, scope, None, 100, |_| false)
+            .await
+            .unwrap(),
+        before_close
+    );
+}
+
+#[tokio::test]
 async fn durable_key_returns_original_attempt_after_restart_and_rejects_mismatch() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("routines.db");
@@ -731,6 +876,26 @@ async fn property_action_keeps_trigger_target_and_has_no_session_link() {
         record(&pool, "property-run").await.terminal_status,
         Some(RoutineRunTerminalStatus::Done)
     );
+    let page = read_history_page(
+        &pool,
+        RoutineHistorySource {
+            machine_id: admission.runtime.machine_id,
+            project_id: admission.project_id.clone(),
+            owner: admission.owner.clone(),
+            routine_id: "routine".into(),
+        },
+        None,
+        8,
+        |_| false,
+    )
+    .await
+    .unwrap();
+    let entry = &page.entries[0];
+    assert_eq!(entry.action, Some(RoutineActionType::UpdateProperties));
+    assert_eq!(entry.trigger, Some(admission.trigger));
+    assert_eq!(entry.executor, Some(RoutineExecutionAgent::Runtime));
+    assert!(entry.session.is_none());
+    assert_eq!(entry.outcome, Some(RoutineRunTerminalStatus::Done));
 }
 
 #[tokio::test]

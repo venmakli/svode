@@ -14,8 +14,8 @@ use crate::index::IndexState;
 use crate::runtime::LocalRuntime;
 use svode_core::routines::authority;
 use svode_core::routines::model::{
-    ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult,
-    RoutineOwnerInputKind,
+    ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineHistoryCursor, RoutineHistoryPage,
+    RoutineHistorySource, RoutineLaunchLink, RoutineManualDispatchResult, RoutineOwnerInputKind,
 };
 use svode_core::routines::service;
 use svode_runtime::terminal::TerminalManager;
@@ -37,6 +37,56 @@ impl RoutineExecutionOperations for LocalRuntime<'_> {
             &session_ids,
         )
         .await?)
+    }
+
+    async fn routines_read_history(
+        &self,
+        project_path: String,
+        space_path: String,
+        space_id: String,
+        owner_path: String,
+        owner_kind: RoutineOwnerInputKind,
+        routine_id: String,
+        cursor: Option<RoutineHistoryCursor>,
+        limit: u32,
+        _context: Option<&ChannelCallContext>,
+    ) -> Result<RoutineHistoryPage, RuntimeError> {
+        let owner = RoutineOwnerInput {
+            project_path,
+            space_path,
+            space_id,
+            owner_path,
+            owner_kind,
+        }
+        .resolve()?;
+        if owner.project_path == owner.space_path && owner.descriptor.space_id != "root" {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let index = self.routine_index();
+        if index
+            .dir_for_key(&owner.index_key)
+            .await
+            .map_err(AppError::from)?
+            != owner.space_path
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let project = svode_core::project::registry::find_by_path(
+            self.host.config_dir(),
+            &owner.project_path,
+        )
+        .map_err(AppError::from)?;
+        let source = RoutineHistorySource {
+            machine_id: self.host.identity().machine.id,
+            project_id: project.id,
+            owner: owner.descriptor.clone(),
+            routine_id,
+        };
+        let live = self.routine_live_evidence();
+        self.routine_stores()
+            .read_cached_history(&owner, source, cursor.as_ref(), limit, &live)
+            .await
+            .map_err(|error| RuntimeError::from(AppError::from(error)))
     }
 
     async fn routines_get_automatic_consent(

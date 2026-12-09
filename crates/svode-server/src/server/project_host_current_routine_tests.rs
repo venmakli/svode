@@ -2244,6 +2244,186 @@ async fn current_routine_r2(
 }
 
 #[tokio::test]
+async fn actual_prepared_server_r2_history_reads_same_recovery_and_served_source() {
+    use svode_core::routines::{
+        model::{
+            RoutineHistoryLatest, RoutineHistoryPage, RoutineRunLaunch, RoutineRunTerminalStatus,
+        },
+        operational::{NewRoutineRun, create_run, record_remote_claim, record_terminal_outcome},
+    };
+    use svode_runtime::routine_execution::Operation;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, _, routine_id) = seed_current_fixture(&f).await;
+    let previous = RoutineStoreState::new();
+    let db = previous
+        .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    for id in ["legacy-a", "legacy-b"] {
+        create_run(
+            &db,
+            NewRoutineRun {
+                routine_run_id: id,
+                routine_id: &routine_id,
+                owner_path: ".",
+                trigger_type: "manual",
+                definition_fingerprint: "old",
+                definition_json: "{}",
+                launch_id: id,
+                source: "codex",
+                source_session_id: None,
+                agent_session_id: "old-session",
+                created_at: "2026-12-01T01:00:00Z",
+                launch: &RoutineRunLaunch::Acp,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    record_terminal_outcome(
+        &db,
+        "legacy-a",
+        RoutineRunTerminalStatus::Stopped,
+        None,
+        "cancelled",
+        "2026-12-01T01:00:01Z",
+    )
+    .await
+    .unwrap();
+    record_remote_claim(
+        &db,
+        ".",
+        &routine_id,
+        "remote-key",
+        "old",
+        "another",
+        "2026-12-01T01:00:02Z",
+    )
+    .await
+    .unwrap();
+    previous.close_all().await;
+    let address = f.host.local_project_address("unopened".into());
+    f.placement
+        .projects()
+        .claim_startup_project(&address)
+        .await
+        .unwrap();
+    let (_socket, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
+    let recovery = f
+        .placement
+        .projects()
+        .read_current_routine_history(
+            &f.lifecycle,
+            &caller,
+            &address,
+            &current_descriptor(),
+            &routine_id,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(!f.project.join(".svode/index.db").exists());
+    assert!(!recovery.complete && recovery.next_cursor.is_some());
+    assert_eq!(
+        recovery.entries[0].outcome,
+        Some(RoutineRunTerminalStatus::Unknown)
+    );
+    assert!(recovery.entries[0].runtime.is_none());
+    assert!(matches!(
+        recovery.latest,
+        Some(RoutineHistoryLatest::Remote { .. })
+    ));
+    let mut wrong_machine = address.clone();
+    wrong_machine.machine_id = "a09a8b07-bcd7-4a9d-b347-d1008c187fdd".parse().unwrap();
+    assert!(
+        f.placement
+            .projects()
+            .read_current_routine_history(
+                &f.lifecycle,
+                &caller,
+                &wrong_machine,
+                &current_descriptor(),
+                &routine_id,
+                None,
+                1,
+            )
+            .await
+            .is_err()
+    );
+    drop((_socket, _accepted, caller));
+
+    open_clean_current_fixture(&f).await;
+    let (client, server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let target = RequestAddress::Space {
+        project: address,
+        space_id: None,
+    };
+    let params = object(json!({
+        "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+        "routineId": routine_id, "limit": 1,
+    }));
+    let first: RoutineHistoryPage = serde_json::from_value(
+        client
+            .call(
+                target.clone(),
+                Operation::ReadHistory.name(),
+                params.clone(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first, recovery);
+    let mut next = params.clone();
+    next.insert("cursor".into(), json!(first.next_cursor));
+    let page: RoutineHistoryPage = serde_json::from_value(
+        client
+            .call(target.clone(), Operation::ReadHistory.name(), next)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page.entries[0].routine_run_id, "legacy-a");
+    assert_eq!(
+        page.entries[0].outcome,
+        Some(RoutineRunTerminalStatus::Stopped)
+    );
+    assert!(page.complete && page.next_cursor.is_none());
+    let mut wrong = params.clone();
+    wrong.insert("spaceId".into(), json!("not-root"));
+    assert!(
+        client
+            .call(target.clone(), Operation::ReadHistory.name(), wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong = params.clone();
+    let mut cursor = first.next_cursor.unwrap();
+    cursor.source.machine_id = "a09a8b07-bcd7-4a9d-b347-d1008c187fdd".parse().unwrap();
+    wrong.insert("cursor".into(), json!(cursor));
+    assert!(
+        client
+            .call(target.clone(), Operation::ReadHistory.name(), wrong)
+            .await
+            .is_err()
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+    fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    assert!(
+        client
+            .call(target, Operation::ReadHistory.name(), params)
+            .await
+            .is_err()
+    );
+    assert!(!database_path(&f.replacement).exists());
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"
@@ -2355,6 +2535,33 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
             .len(),
         1
     );
+    let mut history_params = params.clone();
+    history_params.insert("limit".into(), json!(10));
+    let running: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
+        client
+            .call(
+                target.clone(),
+                Operation::ReadHistory.name(),
+                history_params.clone(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(running.entries[0].routine_run_id, run.routine_run_id);
+    assert_eq!(
+        running.entries[0].live_state,
+        Some(svode_core::routines::model::RoutineRunLiveState::Running)
+    );
+    assert!(running.entries[0].outcome.is_none());
+    assert_eq!(
+        running.entries[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .agent_session_id,
+        run.agent_session_id
+    );
     drop(client);
     drop(second);
     server.await.unwrap();
@@ -2387,9 +2594,22 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     let (reconnected, reconnected_server) =
         current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
     assert!(matches!(
-        reconnected.operation_outcome(target, operation, key).await.unwrap(),
+        reconnected.operation_outcome(target.clone(), operation, key).await.unwrap(),
         OperationOutcome::Completed { value } if value == first
     ));
+    let terminal: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
+        reconnected
+            .call(target, Operation::ReadHistory.name(), history_params)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal.entries[0].routine_run_id, run.routine_run_id);
+    assert_eq!(
+        terminal.entries[0].outcome,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.entries[0].live_state.is_none());
     drop(reconnected);
     reconnected_server.await.unwrap();
 }

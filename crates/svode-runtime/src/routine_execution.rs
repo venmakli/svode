@@ -5,7 +5,8 @@ pub mod property_action;
 
 use crate::{Address, RuntimeError, error::AppError, registry::operations};
 use svode_core::routines::model::{
-    RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult, RoutineOwnerInputKind,
+    RoutineAutomaticConsent, RoutineHistoryCursor, RoutineHistoryPage, RoutineLaunchLink,
+    RoutineManualDispatchResult, RoutineOwnerInputKind,
 };
 
 macro_rules! routine_space {
@@ -24,6 +25,12 @@ operations! {
           session_ids: Vec<String>)
           -> Vec<RoutineLaunchLink>, AppError; Project, Read; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
+        ReadHistory => routines_read_history(project_path: String, space_path: String,
+          space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind, routine_id: String,
+          cursor: Option<RoutineHistoryCursor>, limit: u32)
+          -> RoutineHistoryPage, RuntimeError; Space, Read; |p| routine_space!(p);
+          @channel ["projectPath" => project_path, "spacePath" => space_path];
+          @call_context context;
         GetAutomaticConsent => routines_get_automatic_consent(project_path: String,
           space_path: String, space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind)
           -> RoutineAutomaticConsent, AppError; Space, Read; |p| routine_space!(p);

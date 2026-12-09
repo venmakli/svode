@@ -59,7 +59,8 @@ use svode_core::{
         model::{
             ResolvedRoutineOwner, RoutineAction, RoutineCatalogSnapshot, RoutineDefinition,
             RoutineDispatchBlockedCode, RoutineExecutionAgent, RoutineExecutionOwner,
-            RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineManualProjection,
+            RoutineExecutionTrigger, RoutineHistoryCursor, RoutineHistoryPage,
+            RoutineHistorySource, RoutineLaunchRefusal, RoutineManualProjection,
             RoutineManualRequest, RoutineOwnerInputKind, RoutineRunAdmission, RoutineRunInitiator,
             RoutineRunRecord, RoutineTrigger,
         },
@@ -1072,6 +1073,80 @@ impl CurrentRoutineDispatch {
     }
 }
 
+/// Exact read scope for both keyed readback and history. It may refer
+/// to an existing startup/recovery store without a current serving index.
+struct CurrentRoutineReadSource {
+    registration: Registration,
+    lease: ProjectLease,
+    source: ResolvedRoutineOwner,
+    binding: RoutinePhysicalBootBinding,
+    ordinary: bool,
+}
+
+impl CurrentRoutineReadSource {
+    fn observe(
+        gate: &StartupGate,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+    ) -> Result<Self, CurrentRoutinePreflightError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let registration = gate
+            .registration_for_recovery_claim(address)
+            .map_err(|_| denied())?;
+        let lease = gate.recovery_claim(&registration).ok_or_else(denied)?;
+        let (source, binding) = resolve_registered_routine_source(
+            &gate.host,
+            &gate.owner,
+            &lease,
+            &address.project_id,
+            address.machine_id,
+            descriptor,
+        )?;
+        if source.project_path != registration.root
+            || !binding.matches_project_key(&registration.physical)
+        {
+            return Err(denied());
+        }
+        // Current-work fences must not turn an ordinary store into a
+        // startup recovery attempt.
+        let ordinary = gate.inventory.lock().unwrap().clean.contains_key(address);
+        Ok(Self {
+            registration,
+            lease,
+            source,
+            binding,
+            ordinary,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.registration == other.registration
+            && self
+                .lease
+                .matches_generation(&other.lease.observe_generation())
+            && self.source.index_key == other.source.index_key
+            && self.source.space_path == other.source.space_path
+            && self.binding == other.binding
+            && self.ordinary == other.ordinary
+    }
+
+    async fn hold_store<'a>(
+        &'a self,
+        routines: &'a RoutineStoreState,
+    ) -> Result<svode_core::routines::store_state::VerifiedDiscoveryStore<'a>, RoutineStoreError>
+    {
+        if self.ordinary {
+            routines
+                .hold_verified_discovery_store(&self.source.index_key, &self.source.space_path)
+                .await
+        } else {
+            routines
+                .hold_startup_discovery_store(&self.source.index_key, &self.source.space_path)
+                .await
+        }
+    }
+}
+
 /// Original retained claim and actual current source, never acquired as a
 /// consequence of dispatch. The core resolver of registered sources is
 /// also the recovery/marked execution resolver.
@@ -2047,53 +2122,21 @@ impl ProjectRuntime {
             if !caller.is_current_local_interface(&gate.host) {
                 return Err(CurrentManualDispatchError::CallerUnavailable);
             }
-            let registration = gate
-                .registration_for_recovery_claim(address)
-                .map_err(|_| denied())?;
-            let lease = gate.recovery_claim(&registration).ok_or_else(denied)?;
-            let (source, binding) = resolve_registered_routine_source(
-                &gate.host,
-                &gate.owner,
-                &lease,
-                &address.project_id,
-                address.machine_id,
-                descriptor,
-            )
-            .map_err(CurrentRoutinePreflightError::from)?;
-            if source.project_path != registration.root
-                || !binding.matches_project_key(&registration.physical)
-            {
-                return Err(denied().into());
-            }
-            // Current-work and retained-execution fences must not turn an
-            // existing ordinary store into a startup recovery attempt.
-            let ordinary = gate.inventory.lock().unwrap().clean.contains_key(address);
-            Ok((registration, lease, source, binding, ordinary))
+            Ok(CurrentRoutineReadSource::observe(
+                gate, address, descriptor,
+            )?)
         };
-        let (registration, lease, source, binding, ordinary) = observe()?;
+        let original = observe()?;
         let recheck = || -> Result<(), CurrentManualDispatchError> {
-            let (current, claim, resolved, physical, clean) = observe()?;
-            if current != registration
-                || !lease.matches_generation(&claim.observe_generation())
-                || source.index_key != resolved.index_key
-                || source.space_path != resolved.space_path
-                || binding != physical
-                || ordinary != clean
-            {
+            if !original.matches(&observe()?) {
                 return Err(denied().into());
             }
             Ok(())
         };
-        let store = if ordinary {
-            self.routines()
-                .hold_verified_discovery_store(&source.index_key, &source.space_path)
-                .await
-        } else {
-            self.routines()
-                .hold_startup_discovery_store(&source.index_key, &source.space_path)
-                .await
-        }
-        .map_err(CurrentRoutinePreflightError::from)?;
+        let store = original
+            .hold_store(self.routines())
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
         recheck()?;
         let runtime = RoutineExecutionOwner {
             machine_id: address.machine_id,
@@ -2110,7 +2153,7 @@ impl ProjectRuntime {
                         runtime,
                         caller.identity(),
                         manual_projection(caller),
-                        &binding,
+                        &original.binding,
                     )
                     .await
             }
@@ -2123,7 +2166,7 @@ impl ProjectRuntime {
                         runtime,
                         caller.identity(),
                         manual_projection(caller),
-                        &binding,
+                        &original.binding,
                     )
                     .await
             }
@@ -2134,6 +2177,58 @@ impl ProjectRuntime {
             .recheck_incarnation()
             .map_err(CurrentRoutinePreflightError::from)?;
         Ok(record)
+    }
+
+    /// Read one exact machine-owned Routine history. Existing retained
+    /// recovery and ordinary sources share their verified database hold.
+    /// No source or definition is created, opened as a writer, or restored.
+    pub async fn read_current_routine_history(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        routine_id: &str,
+        cursor: Option<&RoutineHistoryCursor>,
+        limit: u32,
+    ) -> Result<RoutineHistoryPage, CurrentRoutinePreflightError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(denied)?;
+        let observe = || {
+            if !caller.is_current_local_interface(&gate.host) {
+                return Err(denied());
+            }
+            CurrentRoutineReadSource::observe(gate, address, descriptor)
+        };
+        let original = observe()?;
+        let recheck = || {
+            if !original.matches(&observe()?) {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        let store = original.hold_store(self.routines()).await?;
+        recheck()?;
+        let page = store
+            .read_history(
+                RoutineHistorySource {
+                    machine_id: address.machine_id,
+                    project_id: address.project_id.clone(),
+                    owner: descriptor.clone(),
+                    routine_id: routine_id.to_owned(),
+                },
+                cursor,
+                limit,
+                |record| lifecycle.has_current_routine_work(address, record, &original.lease),
+            )
+            .await?;
+        recheck()?;
+        store.recheck_incarnation()?;
+        Ok(page)
     }
 
     /// Inspect an actual protected placement's existing source without

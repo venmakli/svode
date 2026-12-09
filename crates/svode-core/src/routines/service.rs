@@ -765,11 +765,7 @@ pub async fn read_catalog_with_source(
                     routine_id,
                 )
                 .await?;
-                if remote.as_ref().is_some_and(|claim| {
-                    local
-                        .as_ref()
-                        .is_none_or(|run| claim.claimed_at > run.created_at)
-                }) {
+                if operational::remote_claim_is_latest(remote.as_ref(), local.as_ref()) {
                     let claim = remote.expect("checked remote claim");
                     item.last_run_at = Some(claim.claimed_at);
                     item.last_run_origin = Some(RoutineRunOrigin::Remote);

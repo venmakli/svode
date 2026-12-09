@@ -175,6 +175,34 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(())
     }
 
+    /// Read history under the original verified physical store hold. Both
+    /// startup and ordinary observations use this same reader, not an
+    /// admission, migration or store initializer.
+    pub async fn read_history(
+        &self,
+        source: super::model::RoutineHistorySource,
+        cursor: Option<&super::model::RoutineHistoryCursor>,
+        limit: u32,
+        is_live: impl Fn(&super::model::RoutineRunRecord) -> bool,
+    ) -> Result<super::model::RoutineHistoryPage, RoutineStoreError> {
+        let _scope = if self.startup_scope.is_none() {
+            Some(self.store.hold_scope(&self.key, self.space_dir).await?)
+        } else {
+            None
+        };
+        self.recheck_incarnation()?;
+        let history =
+            super::operational::read_history_page(&self.entry.pool, source, cursor, limit, is_live)
+                .await?;
+        let _scope = if self.startup_scope.is_none() {
+            Some(self.store.hold_scope(&self.key, self.space_dir).await?)
+        } else {
+            None
+        };
+        self.recheck_incarnation()?;
+        Ok(history)
+    }
+
     /// Read only an exact original scoped manual admission from this same
     /// verified store. Startup and ordinary holds both allow history; they
     /// retain their distinct scope checks. No row proves live execution,
@@ -1715,6 +1743,55 @@ impl RoutineStoreState {
         // behind this async boundary rather than embedding it in every
         // consumer's future layout.
         Box::pin(self.open_inner(key, space_dir, ReopenPolicy::OrdinaryCreate))
+    }
+
+    /// The embedded compatibility reader uses only the already opened
+    /// shared operational pool. It never creates, reopens or resets a store
+    /// to display history. Protected placements must use their exact hold.
+    pub async fn read_cached_history(
+        &self,
+        owner: &super::model::ResolvedRoutineOwner,
+        source: super::model::RoutineHistorySource,
+        cursor: Option<&super::model::RoutineHistoryCursor>,
+        limit: u32,
+        live: &super::model::RoutineLiveEvidence,
+    ) -> Result<super::model::RoutineHistoryPage, RoutineStoreError> {
+        if self.is_protected() || owner.descriptor != source.owner {
+            return Err(unavailable_file());
+        }
+        let lock = self
+            .open_locks
+            .lock()
+            .await
+            .get(&owner.index_key)
+            .cloned()
+            .ok_or_else(unavailable_file)?;
+        let _guard = lock.lock_owned().await;
+        let entry = self
+            .cached(&owner.index_key)
+            .await
+            .ok_or_else(unavailable_file)?;
+        let identity = observe_database_file(&owner.space_path).ok_or_else(unavailable_file)?;
+        let check = || {
+            if entry.pool.is_closed()
+                || authority::recovery_required(&owner.space_path)?
+                || observe_database_file(&owner.space_path) != Some(identity)
+                || entry
+                    .verified_file
+                    .is_some_and(|expected| expected != identity)
+            {
+                return Err(unavailable_file());
+            }
+            Ok(())
+        };
+        check()?;
+        let page =
+            super::operational::read_history_page(&entry.pool, source, cursor, limit, |record| {
+                record.has_live_writer(live)
+            })
+            .await?;
+        check()?;
+        Ok(page)
     }
 
     /// Reconnect a lifecycle sink to the current operational store without

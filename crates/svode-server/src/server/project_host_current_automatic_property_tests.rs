@@ -840,6 +840,44 @@ async fn actual_property_effect_local_readback_recursion_git_and_exact_signal() 
         x.property_dispatch().await,
         Ok(PropertyDispatch::NotReady(_)) | Err(_)
     ));
+    let (history_client, history_server) = current_routine_r2(
+        &x.f.config,
+        &x.f.listener,
+        &x.f.host,
+        &x.f.placement,
+        &x.f.lifecycle,
+    )
+    .await;
+    let history: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
+        history_client
+            .call(
+                RequestAddress::Space {
+                    project: x.f.host.local_project_address("unopened".into()),
+                    space_id: None,
+                },
+                svode_runtime::routine_execution::Operation::ReadHistory.name(),
+                object(json!({
+                    "spaceId": "root", "ownerKind": "collection_directory",
+                    "ownerPath": "tasks", "routineId": x.routine_id, "limit": 10,
+                })),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entry = &history.entries[0];
+    assert_eq!(entry.routine_run_id, id);
+    assert_eq!(
+        entry.action,
+        Some(svode_core::routines::model::RoutineActionType::UpdateProperties)
+    );
+    assert_eq!(entry.outcome, Some(Done));
+    assert!(entry.session.is_none());
+    assert!(matches!(&entry.trigger,
+        Some(RoutineExecutionTrigger::Event { entry_path, .. }) if entry_path == "tasks/item.md"
+    ));
+    drop(history_client);
+    history_server.await.unwrap();
     assert_eq!(x.run_count().await, 1);
     assert_eq!(x.property_git(&["rev-parse", "HEAD"]).await, committed);
 }

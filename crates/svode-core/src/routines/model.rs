@@ -854,6 +854,90 @@ pub struct RoutineRunRecord {
     pub scope_cessation_at: Option<String>,
 }
 
+/// Source identity of a machine-owned Routine history. A native run ID is
+/// only meaningful within this source; it is not a project-wide ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutineHistorySource {
+    pub machine_id: Uuid,
+    pub project_id: String,
+    pub owner: RoutineOwnerDescriptor,
+    pub routine_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutineHistoryCursor {
+    pub source: RoutineHistorySource,
+    pub created_at: String,
+    pub routine_run_id: String,
+}
+
+/// A session reference establishes history linkage, not access to the chat.
+/// A legacy launch may have no provable participant or native session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineHistorySession {
+    pub launch_id: String,
+    pub agent_session_id: String,
+    pub source_session_id: Option<String>,
+    pub launch: RoutineRunLaunch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineHistoryEntry {
+    pub routine_run_id: String,
+    pub created_at: String,
+    pub trigger_type: String,
+    pub trigger: Option<RoutineExecutionTrigger>,
+    pub action: Option<RoutineActionType>,
+    pub executor: Option<RoutineExecutionAgent>,
+    pub source_agent: Option<String>,
+    pub initiator: Option<RoutineRunInitiator>,
+    pub runtime: Option<RoutineExecutionOwner>,
+    pub session: Option<RoutineHistorySession>,
+    pub first_prompt_at: Option<String>,
+    pub outcome: Option<RoutineRunTerminalStatus>,
+    /// An admitted run with no proven liveness and no outcome remains
+    /// unresolved (both fields absent), rather than falsely reporting Running.
+    pub live_state: Option<RoutineRunLiveState>,
+    pub terminal_observed_at: Option<String>,
+    pub reason_code: Option<RoutineRunReasonCode>,
+    pub reason: Option<String>,
+    pub refusal: Option<RoutineLaunchRefusal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "origin",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoutineHistoryLatest {
+    Local {
+        run: Box<RoutineHistoryEntry>,
+    },
+    /// Only a time is known from the shared claim. No invented run, session,
+    /// participant, or outcome can be obtained from it.
+    Remote {
+        claimed_at: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineHistoryPage {
+    pub source: RoutineHistorySource,
+    pub entries: Vec<RoutineHistoryEntry>,
+    pub latest: Option<RoutineHistoryLatest>,
+    pub latest_skip: Option<RoutineSkipRecord>,
+    /// Complete traversal of this machine's history only, not other machines.
+    /// The last page of a continued traversal has no next cursor.
+    pub complete: bool,
+    pub next_cursor: Option<RoutineHistoryCursor>,
+}
+
 /// The host's evidence of live launches: runs whose ACP session holds its
 /// writer in the writer registry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

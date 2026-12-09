@@ -4,14 +4,14 @@ use uuid::Uuid;
 
 use super::RoutineStoreError;
 use super::boot_witness::{LocalBootObservation, RoutineBootScope, RoutinePhysicalBootBinding};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::model::RoutineActionType;
 use super::model::{
-    RoutineAction, RoutineCatalogSnapshot, RoutineDefinition, RoutineExecutionAgent,
-    RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
-    RoutineOwnerKind, RoutineRunAdmission, RoutineRunInitiator, RoutineRunLaunch,
-    RoutineRunLiveState, RoutineRunReasonCode, RoutineRunRecord, RoutineRunRow,
-    RoutineRunTerminalStatus, RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
+    RoutineAction, RoutineActionType, RoutineCatalogSnapshot, RoutineDefinition,
+    RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger, RoutineHistoryCursor,
+    RoutineHistoryEntry, RoutineHistoryLatest, RoutineHistoryPage, RoutineHistorySession,
+    RoutineHistorySource, RoutineLaunchRefusal, RoutineOwnerDescriptor, RoutineOwnerKind,
+    RoutineRunAdmission, RoutineRunInitiator, RoutineRunLaunch, RoutineRunLiveState,
+    RoutineRunReasonCode, RoutineRunRecord, RoutineRunRow, RoutineRunTerminalStatus,
+    RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -158,10 +158,18 @@ pub async fn latest_confirmed_skip(
     routine_id: &str,
 ) -> Result<Option<RoutineSkipRecord>, RoutineStoreError> {
     let mut transaction = pool.begin().await?;
+    latest_confirmed_skip_on(&mut transaction, owner_path, routine_id).await
+}
+
+async fn latest_confirmed_skip_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineSkipRecord>, RoutineStoreError> {
     let present: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routine_latest_skip')",
     )
-    .fetch_one(&mut *transaction)
+    .fetch_one(&mut *connection)
     .await?;
     if present == 0 {
         return Ok(None);
@@ -169,7 +177,7 @@ pub async fn latest_confirmed_skip(
     let row = sqlx::query("SELECT nominal_at, reason FROM routine_latest_skip WHERE owner_path = ? AND routine_id = ?")
         .bind(owner_path)
         .bind(routine_id)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *connection)
         .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -633,6 +641,14 @@ pub async fn latest_remote_claim(
     owner_path: &str,
     routine_id: &str,
 ) -> Result<Option<RemoteRoutineClaim>, sqlx::Error> {
+    latest_remote_claim_on(&mut *pool.acquire().await?, owner_path, routine_id).await
+}
+
+async fn latest_remote_claim_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RemoteRoutineClaim>, sqlx::Error> {
     let row = sqlx::query(
         r#"
         SELECT run_key, claimed_by, claimed_at
@@ -644,7 +660,7 @@ pub async fn latest_remote_claim(
     )
     .bind(owner_path)
     .bind(routine_id)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?;
     row.map(|row| {
         Ok(RemoteRoutineClaim {
@@ -2739,12 +2755,20 @@ pub async fn latest_run(
     owner_path: &str,
     routine_id: &str,
 ) -> Result<Option<RoutineRunRow>, sqlx::Error> {
+    latest_run_on(&mut *pool.acquire().await?, owner_path, routine_id).await
+}
+
+async fn latest_run_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineRunRow>, sqlx::Error> {
     let row = sqlx::query(&format!(
         "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? ORDER BY created_at DESC, routine_run_id DESC LIMIT 1"
     ))
     .bind(owner_path)
     .bind(routine_id)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?;
     row.map(routine_run_from_row).transpose()
 }
@@ -2756,6 +2780,208 @@ pub async fn latest_run_record(
     routine_id: &str,
 ) -> Result<Option<RoutineRunRecord>, RoutineStoreError> {
     Ok(latest_run(pool, owner_path, routine_id).await?)
+}
+
+/// The shared latest-run rule: a newer claim without an observed local
+/// run contributes only its remote time. Do not infer a terminal outcome.
+pub fn remote_claim_is_latest(
+    remote: Option<&RemoteRoutineClaim>,
+    local: Option<&RoutineRunRecord>,
+) -> bool {
+    remote.is_some_and(|claim| local.is_none_or(|run| claim.claimed_at > run.created_at))
+}
+
+/// One bounded, read-only page and its latest/skip projection from the same
+/// SQLite snapshot. Scope and liveness come from the accepting host, never
+/// from a current definition, a historic agent ID or a caller claim.
+pub(super) async fn read_history_page(
+    pool: &SqlitePool,
+    source: RoutineHistorySource,
+    cursor: Option<&RoutineHistoryCursor>,
+    limit: u32,
+    is_live: impl Fn(&RoutineRunRecord) -> bool,
+) -> Result<RoutineHistoryPage, RoutineStoreError> {
+    if !(1..=100).contains(&limit)
+        || source.routine_id.is_empty()
+        || source.project_id.is_empty()
+        || source.machine_id.is_nil()
+        || cursor.is_some_and(|cursor| {
+            cursor.source != source
+                || cursor.created_at.is_empty()
+                || cursor.routine_run_id.is_empty()
+        })
+    {
+        return Err(RoutineStoreError::General(
+            "invalid Routine history page".into(),
+        ));
+    }
+    let owner = &source.owner.owner_path;
+    let id = &source.routine_id;
+    let mut tx = pool.begin().await?;
+    let latest_record = latest_run_on(&mut tx, owner, id).await?;
+    let remote = latest_remote_claim_on(&mut tx, owner, id).await?;
+    let latest_skip = latest_confirmed_skip_on(&mut tx, owner, id).await?;
+    let rows = if let Some(cursor) = cursor {
+        sqlx::query(&format!(
+            "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND (created_at < ? OR (created_at = ? AND routine_run_id < ?)) ORDER BY created_at DESC, routine_run_id DESC LIMIT ?"
+        ))
+        .bind(owner)
+        .bind(id)
+        .bind(&cursor.created_at)
+        .bind(&cursor.created_at)
+        .bind(&cursor.routine_run_id)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(&format!(
+            "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? ORDER BY created_at DESC, routine_run_id DESC LIMIT ?"
+        ))
+        .bind(owner)
+        .bind(id)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    tx.commit().await?;
+
+    let remote_latest = remote_claim_is_latest(remote.as_ref(), latest_record.as_ref());
+    let complete = rows.len() <= limit as usize;
+    let entries = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|row| project_history_entry(&source, routine_run_from_row(row)?, &is_live))
+        .collect::<Result<Vec<_>, RoutineStoreError>>()?;
+    // The first page and its latest reference must agree even when the
+    // host's live Work changes immediately after the database snapshot.
+    let latest_local = latest_record
+        .map(|row| {
+            entries
+                .iter()
+                .find(|entry| entry.routine_run_id == row.routine_run_id)
+                .cloned()
+                .map(Ok)
+                .unwrap_or_else(|| project_history_entry(&source, row, &is_live))
+        })
+        .transpose()?;
+    let latest = if remote_latest {
+        Some(RoutineHistoryLatest::Remote {
+            claimed_at: remote.expect("checked remote claim").claimed_at,
+        })
+    } else {
+        latest_local.map(|run| RoutineHistoryLatest::Local { run: Box::new(run) })
+    };
+    let next_cursor = (!complete).then(|| {
+        let last = entries.last().expect("positive page limit");
+        RoutineHistoryCursor {
+            source: source.clone(),
+            created_at: last.created_at.clone(),
+            routine_run_id: last.routine_run_id.clone(),
+        }
+    });
+    Ok(RoutineHistoryPage {
+        source,
+        entries,
+        latest,
+        latest_skip,
+        complete,
+        next_cursor,
+    })
+}
+
+fn project_history_entry(
+    source: &RoutineHistorySource,
+    row: RoutineRunRecord,
+    is_live: &impl Fn(&RoutineRunRecord) -> bool,
+) -> Result<RoutineHistoryEntry, RoutineStoreError> {
+    if row.routine_id != source.routine_id
+        || row.owner_path != source.owner.owner_path
+        || row.admission.as_ref().is_some_and(|admission| {
+            admission.project_id != source.project_id
+                || admission.runtime.machine_id != source.machine_id
+                || admission.owner != source.owner
+        })
+    {
+        return Err(RoutineStoreError::General(
+            "Routine history source mismatch".into(),
+        ));
+    }
+    let live = row.terminal_status.is_none() && is_live(&row);
+    let outcome = row.terminal_status.or_else(|| {
+        (row.admission.is_none() && !live).then_some(RoutineRunTerminalStatus::Unknown)
+    });
+    let live_state = if live {
+        match row.session_status.as_deref() {
+            Some("requires_action") => Some(RoutineRunLiveState::RequiresAction),
+            Some("running") => Some(RoutineRunLiveState::Running),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // A legacy record may retain a definition snapshot, but must not
+    // pretend the current definition or serving participant admitted it.
+    let legacy_definition = row
+        .admission
+        .is_none()
+        .then(|| serde_json::from_str::<RoutineDefinition>(&row.definition_json).ok())
+        .flatten();
+    let action = row
+        .admission
+        .as_ref()
+        .map(|admission| match admission.executor {
+            RoutineExecutionAgent::Agent { .. } => RoutineActionType::RunAgent,
+            RoutineExecutionAgent::Runtime => RoutineActionType::UpdateProperties,
+        })
+        .or_else(|| {
+            legacy_definition
+                .as_ref()
+                .map(|definition| definition.action.kind())
+        });
+    let source_agent = (!row.source.is_empty()).then(|| row.source.clone());
+    let executor = row
+        .admission
+        .as_ref()
+        .map(|admission| admission.executor.clone())
+        .or_else(|| {
+            let actor_id = legacy_definition.as_ref()?.action.executor()?.to_owned();
+            Some(RoutineExecutionAgent::Agent {
+                actor_id,
+                agent: source_agent.clone(),
+            })
+        });
+    let session = (row.launch != RoutineRunLaunch::Runtime && !row.agent_session_id.is_empty())
+        .then(|| RoutineHistorySession {
+            launch_id: row.launch_id.clone(),
+            agent_session_id: row.agent_session_id.clone(),
+            source_session_id: row.source_session_id.clone(),
+            launch: row.launch.clone(),
+        });
+    Ok(RoutineHistoryEntry {
+        routine_run_id: row.routine_run_id,
+        created_at: row.created_at,
+        trigger_type: row.trigger_type,
+        trigger: row
+            .admission
+            .as_ref()
+            .map(|metadata| metadata.trigger.clone()),
+        action,
+        executor,
+        source_agent,
+        initiator: row
+            .admission
+            .as_ref()
+            .map(|metadata| metadata.initiator.clone()),
+        runtime: row.admission.as_ref().map(|metadata| metadata.runtime),
+        session,
+        first_prompt_at: row.first_prompt_at,
+        outcome,
+        live_state,
+        terminal_observed_at: row.terminal_observed_at,
+        reason_code: row.reason_code,
+        reason: row.terminal_reason,
+        refusal: row.launch_refusal,
+    })
 }
 
 /// A run found by the launch identity of its session: the launch id the
