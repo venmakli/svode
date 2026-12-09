@@ -164,7 +164,7 @@ async fn authorize_checked(
     if let Some(first) = first {
         return Err(MutationError::AccessDenied { first, blockers });
     }
-    host.prepare_mutation(&paths).await;
+    host.prepare_mutation(&paths).await?;
     Ok(paths)
 }
 

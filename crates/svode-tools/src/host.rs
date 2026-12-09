@@ -241,10 +241,14 @@ pub trait ToolHost: Sync {
     /// Prepares the index pools and Routine observation a managed mutation
     /// of `paths` publishes into, once its repositories are authorized and
     /// before its source phase. A host whose watcher keeps its open pools
-    /// current needs nothing; a failure leaves the mutation to publish with
-    /// a projection warning.
-    fn prepare_mutation(&self, _paths: &[PathBuf]) -> impl Future<Output = ()> + Send {
-        async {}
+    /// current needs nothing. A projection-only preparation failure may be
+    /// reported as a warning by a host, but a lost admission must refuse
+    /// before the source phase.
+    fn prepare_mutation(
+        &self,
+        _paths: &[PathBuf],
+    ) -> impl Future<Output = Result<(), ToolError>> + Send {
+        async { Ok(()) }
     }
 
     /// Explicit verification of the repository access of a Space through

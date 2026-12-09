@@ -724,3 +724,201 @@ async fn local_mcp_work_native_actual_server_placement_admits_one_private_operat
 
 #[path = "project_host_local_active_context_tests.rs"]
 mod local_active_context;
+
+async fn admitted_tool_request(
+    f: &RecoveryClaimFixture,
+    project: &Path,
+    cwd: Option<&Path>,
+) -> svode_runtime::project_sessions::AdmittedLocalMcpRequest {
+    use svode_runtime::mcp::context::{CallerPaths, resolve_context};
+    let target = resolve_context(
+        Some(&f.config),
+        CallerPaths {
+            project_path: Some(project),
+            caller_cwd: cwd,
+        },
+        || None,
+    )
+    .unwrap()
+    .unwrap();
+    let claim = f
+        .placement
+        .projects()
+        .prepare_local_mcp_claim(&target)
+        .await
+        .unwrap();
+    let request = f.placement.prepare_local_mcp_request(claim).await.unwrap();
+    f.placement.admit_local_mcp_request(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn prepared_tool_host_uses_actual_short_read_owner_and_refuses_unprepared_writes() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.prior, Some(vec![]));
+    let root = &f.replacement;
+    fs::write(
+        root.join("needle.md"),
+        "---\ntitle: Needle\n---\nExisting note body\n",
+    )
+    .unwrap();
+    let request = admitted_tool_request(&f, root, None).await;
+    let work = f.placement.git_service().local_turn_work();
+    let call = |name, args| {
+        f.placement
+            .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+    };
+    let read = call("read_page", json!({"path":"needle.md"})).await;
+    assert!(!read.is_error, "{read:?}");
+    assert_eq!(
+        read.structured_content.unwrap()["page"]["body"],
+        "Existing note body\n"
+    );
+    // Ordinary filesystem read did not open any index or store.
+    assert!(!root.join(".svode/index.db").exists());
+    assert!(!database_path(root).exists());
+    let search = call("search_pages", json!({"query":"Needle"})).await;
+    assert!(!search.is_error, "{search:?}");
+    assert!(
+        !search.structured_content.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(root.join(".svode/index.db").exists());
+    assert!(database_path(root).exists());
+    assert!(!f.placement.serves(root));
+    assert!(f.placement.projects().routines().is_protected());
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    let write = call("create_page", json!({"title":"Forbidden","parentPath":""})).await;
+    assert!(write.is_error);
+    assert_eq!(
+        write.structured_content.unwrap()["error"]["code"],
+        "UNKNOWN_TOOL"
+    );
+    let history = call("run_routine", json!({})).await;
+    assert!(history.is_error);
+    assert!(!root.join("forbidden.md").exists());
+    // Physical retarget cannot be read through an admitted original
+    // request, even while its short session and Work remain retained.
+    let moved = root.with_extension("old");
+    fs::rename(root, &moved).unwrap();
+    scaffold::scaffold(root, "Retarget", "", "", scaffold::Storage::Own).unwrap();
+    fs::write(
+        root.join("needle.md"),
+        "---
+title: Needle
+---
+Different source
+",
+    )
+    .unwrap();
+    let refused = call("read_page", json!({"path":"needle.md"})).await;
+    assert!(refused.is_error);
+    assert_eq!(
+        refused.structured_content.unwrap()["error"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
+    fs::remove_dir_all(root).unwrap();
+    fs::rename(moved, root).unwrap();
+    drop(request);
+    f.placement.projects().sessions().close(root).await;
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(f.listener.owner().project_owner(root).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn prepared_tool_host_uses_served_owner_for_tools_and_app_status() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    // Git is the existing authority of local tool writes. This is a test
+    // repository only, using repository-local author settings.
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&f.project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&f.project)
+                .args(["config", key, value])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let child = local_active_context::clean_open_project(&f).await;
+    let app = child.join("demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("app.yaml"), "runtime:\n  type: process\n  start:\n    argv: [echo, fixture]\n  url: http://127.0.0.1:1\n").unwrap();
+    let request = admitted_tool_request(&f, &f.project, Some(&child)).await;
+    assert!(request.uses_served_index());
+    let work = f.placement.git_service().local_turn_work();
+    let call = |name, args| {
+        f.placement
+            .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+    };
+    let create = call(
+        "create_page",
+        json!({"title":"Tool Leaf","parentPath":"","spaceId":"root","content":"Tool note"}),
+    )
+    .await;
+    assert!(!create.is_error, "{create:?}");
+    let result = create.structured_content.unwrap();
+    let path = result["path"]
+        .as_str()
+        .or_else(|| result["page"]["path"].as_str())
+        .unwrap_or("tool-leaf.md");
+    assert!(f.project.join(path).exists(), "{result:?}");
+    assert!(!child.join(path).exists());
+    let read = call("read_page", json!({"path":path,"spaceId":"root"})).await;
+    assert!(!read.is_error, "{read:?}");
+    assert_eq!(
+        read.structured_content.unwrap()["page"]["body"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "Tool note"
+    );
+    let status = call(
+        "get_app_status",
+        json!({"ownerPath":"demo","spaceId":"child"}),
+    )
+    .await;
+    assert!(!status.is_error, "{status:?}");
+    assert!(!f.placement.projects().apps().retained_app(&f.project, &app));
+    let stop = call(
+        "control_app",
+        json!({"ownerPath":"demo","spaceId":"child","action":"stop"}),
+    )
+    .await;
+    assert!(!stop.is_error, "{stop:?}");
+    assert!(!f.placement.projects().apps().retained_app(&f.project, &app));
+    // Other native placement cannot use this request even with the
+    // current host's version authority; no second writer is created.
+    let other = RecoveryClaimFixture::new_with_anchor(true).await;
+    let denied = other
+        .placement
+        .call_admitted_local_tool(
+            &request,
+            None,
+            work.as_ref(),
+            "read_page",
+            json!({"path":path}),
+        )
+        .await;
+    assert!(denied.is_error);
+    assert_eq!(
+        denied.structured_content.unwrap()["error"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
+    drop(request);
+    f.placement.projects().sessions().close(&f.project).await;
+}

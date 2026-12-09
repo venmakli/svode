@@ -166,8 +166,9 @@ impl ToolHost for BridgeHost<'_> {
         true
     }
 
-    async fn prepare_mutation(&self, paths: &[PathBuf]) {
+    async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
         self.session.prepare_mutation(paths).await;
+        Ok(())
     }
 
     async fn prepare_index(

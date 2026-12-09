@@ -7,6 +7,7 @@ use crate::mcp::context::ActiveProjectContext;
 use crate::project_sessions::{
     AdmittedLocalMcpRequest, PreparedLocalMcpRequest, ProtectedSessionError,
 };
+use svode_core::index::state::IndexRuntimeState;
 use svode_core::runtime::session::SharedProjectSessionServices;
 use svode_core::{page::resolve_space_target, system_path};
 
@@ -195,6 +196,33 @@ impl PreparedLocalMcpClaim {
                     && system_path::user_facing_path(&source.path) == self.target.active_space_path
             })
             .ok_or(RoutineDiscoveryError::Unverified)?;
+        self.current_candidate_source(candidate)
+    }
+
+    /// Map an explicit ready source of the original target to its exact
+    /// physical owner. Never select a sibling of an alias target.
+    pub(crate) fn current_requested_source(
+        &self,
+        key: &IndexKey,
+    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
+        if key.project() != self.snapshot.candidate.root().path {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let id = IndexRuntimeState::space_id_for_key(key);
+        let candidate = self
+            .snapshot
+            .candidate
+            .sources
+            .iter()
+            .find(|source| source.id == id)
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        self.current_candidate_source(candidate)
+    }
+
+    fn current_candidate_source(
+        &self,
+        candidate: &ReadySource,
+    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
         let tree = self
             .snapshot
             .registered_owner()

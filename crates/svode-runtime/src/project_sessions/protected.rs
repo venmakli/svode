@@ -126,6 +126,10 @@ impl AdmittedLocalMcpRequest {
         self.request.owner_project()
     }
 
+    pub fn uses_served_index(&self) -> bool {
+        self.request.uses_served_index()
+    }
+
     pub(crate) fn prepared(&self) -> &PreparedLocalMcpRequest {
         &self.request
     }
@@ -148,6 +152,7 @@ struct AdmittedShortSource<'a> {
     lifecycle: &'a Lifecycle,
     request: &'a AdmittedLocalMcpRequest,
     index: &'a IndexRuntimeState,
+    requested: Option<IndexKey>,
     key: IndexKey,
     dir: PathBuf,
     storage: same_file::Handle,
@@ -168,9 +173,12 @@ impl AdmittedShortSource<'_> {
         self.runtime
             .recheck_admitted_local_mcp_request(self.lifecycle, self.request)
             .await?;
-        if self.request.prepared().claim().current_active_source()?
-            != (self.key.clone(), self.dir.clone())
-        {
+        let claim = self.request.prepared().claim();
+        let observed = match &self.requested {
+            Some(key) => claim.current_requested_source(key)?,
+            None => claim.current_active_source()?,
+        };
+        if observed != (self.key.clone(), self.dir.clone()) {
             return Err(ProtectedSessionError::Unavailable);
         }
         // Verify that this exact selected cache still resolves the one
@@ -226,10 +234,60 @@ impl ProjectRuntime {
         lifecycle: &Lifecycle,
         request: &AdmittedLocalMcpRequest,
     ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
+        self.prepare_admitted_local_mcp_key(lifecycle, request, None)
+            .await
+    }
+
+    /// Bind the retained short cache (not an index pool or store). This
+    /// is an actual admitted source operation, not a new request/session.
+    pub async fn bind_admitted_local_mcp_cache<'a>(
+        &'a self,
+        lifecycle: &Lifecycle,
+        request: &'a AdmittedLocalMcpRequest,
+    ) -> Result<MutationRuntime<'a>, ProtectedSessionError> {
+        self.recheck_admitted_local_mcp_request(lifecycle, request)
+            .await?;
+        if let Some(session) = &request.prepared().lease().entry.session {
+            session.open_project(request.owner_project()).await?;
+        }
+        self.recheck_admitted_local_mcp_request(lifecycle, request)
+            .await?;
+        let entry = &request.prepared().lease().entry;
+        Ok(match &entry.session {
+            Some(session) => MutationRuntime {
+                index: session.index(),
+                updates: session.index_updates(),
+                nonces: session.nonces(),
+            },
+            None => MutationRuntime {
+                index: self.index(),
+                updates: self.index_updates(),
+                nonces: &entry
+                    .protected
+                    .as_ref()
+                    .ok_or(ProtectedSessionError::Unavailable)?
+                    .services
+                    .nonces,
+            },
+        })
+    }
+
+    /// Same guarded source preparation for an explicitly addressed ready
+    /// Space of the frozen project. The request supplies no claim or source
+    /// identity; both are re-observed from its original snapshot.
+    pub async fn prepare_admitted_local_mcp_key(
+        &self,
+        lifecycle: &Lifecycle,
+        request: &AdmittedLocalMcpRequest,
+        requested: Option<IndexKey>,
+    ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
         self.recheck_admitted_local_mcp_request(lifecycle, request)
             .await?;
         let prepared = request.prepared();
-        let (key, dir) = prepared.claim().current_active_source()?;
+        let (key, dir) = match &requested {
+            Some(key) => prepared.claim().current_requested_source(key)?,
+            None => prepared.claim().current_active_source()?,
+        };
         // Capture storage identity before the potentially awaited short
         // cache binding; never adopt a replacement seen only afterwards.
         let storage = AdmittedShortSource::storage_identity(&dir)?;
@@ -257,6 +315,7 @@ impl ProjectRuntime {
             lifecycle,
             request,
             index,
+            requested,
             key,
             dir,
             storage,

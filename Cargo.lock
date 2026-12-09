@@ -5402,6 +5402,7 @@ dependencies = [
  "svode-install",
  "svode-runtime",
  "svode-testkit",
+ "svode-tools",
  "tempfile",
  "tokio",
  "tracing",

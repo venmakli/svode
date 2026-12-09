@@ -1334,12 +1334,7 @@ impl svode_runtime::app_process::ProcessControlHost for ClientPlacement {
     }
 
     fn app_process_notifier(&self) -> svode_runtime::apps::process::AppProcessNotification {
-        let signals = self.placement.signals().clone();
-        Arc::new(move |project, owner| {
-            if let Some(signal) = Signal::app_process(project, owner) {
-                signals.publish(&signal);
-            }
-        })
+        self.placement.app_process_notifier()
     }
 
     fn allows_local_app_open(&self) -> bool {
@@ -1351,62 +1346,8 @@ impl svode_runtime::app_process::ProcessControlHost for ClientPlacement {
         target: &svode_runtime::app_process::AppProcessTarget,
         action: Option<svode_runtime::apps::control::ProcessControlAction>,
     ) -> Result<svode_runtime::apps::process::AppProcessAdmission, AppError> {
-        use svode_runtime::apps::control::ProcessControlAction;
-        // The channel already resolved the exact issued project, not a
-        // client-supplied filesystem path. The work lease additionally
-        // fences retirement, idle exit and update for the process lifetime.
-        if !self.placement.serves(&target.project_path) {
-            return Err(AppError::AppProjectNotOpen);
-        }
-        let work = if matches!(
-            action,
-            Some(
-                ProcessControlAction::Start
-                    | ProcessControlAction::Restart
-                    | ProcessControlAction::RerunSetup
-            )
-        ) {
-            let entry = svode_core::project::registry::find_by_path(
-                self.placement.identity().config_dir(),
-                &target.project_path,
-            )?;
-            let project = self.placement.identity().local_project_address(entry.id);
-            let relative = target
-                .owner_path
-                .strip_prefix(&target.project_path)
-                .map_err(|_| {
-                    AppError::PathNotAccessible("App owner is outside the project".into())
-                })?;
-            let owner = svode_core::git::path::path_to_repo_path(
-                relative,
-                svode_core::git::path::RootMode::Allow,
-            )?;
-            // The existing work list shows the exact App within its Project.
-            // No second background manager or connection-owned process lease.
-            Some(Arc::new(
-                self.lifecycle
-                    .admit(Work::Operation {
-                        operation: format!("app_process: {owner}"),
-                        address: svode_runtime::channel::RequestAddress::Space {
-                            project,
-                            space_id: target.space_id.clone(),
-                        },
-                    })
-                    .map_err(|_| AppError::AppProjectNotOpen)?,
-            ))
-        } else {
-            None
-        };
         self.placement
-            .projects()
-            .admit_app_process(
-                &target.project_path,
-                target.space_id.as_deref(),
-                &target.owner_path,
-                || self.placement.serves(&target.project_path),
-                work,
-                self.app_process_notifier(),
-            )
+            .admit_process_control(&self.lifecycle, target, action)
             .await
     }
 }
@@ -1449,7 +1390,10 @@ impl svode_runtime::storage::host::StorageHost for ClientPlacement {
     }
 }
 
-fn notify_navigation(signals: &SignalSubscriptions, result: Result<Option<PathBuf>, AppError>) {
+pub(super) fn notify_navigation(
+    signals: &SignalSubscriptions,
+    result: Result<Option<PathBuf>, AppError>,
+) {
     match result {
         Ok(Some(project)) => signals.publish(&Signal::navigation_changed(
             svode_core::system_path::user_facing_path(&project),

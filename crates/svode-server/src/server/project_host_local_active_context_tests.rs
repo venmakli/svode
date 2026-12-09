@@ -167,7 +167,7 @@ async fn no_context(f: &RecoveryClaimFixture) {
     );
 }
 
-async fn clean_open_project(f: &RecoveryClaimFixture) -> PathBuf {
+pub(super) async fn clean_open_project(f: &RecoveryClaimFixture) -> PathBuf {
     // Explicit setup of the actual served root and ready child; the
     // projection itself must never create any source, store or Work.
     let child = f.project.join("child");
