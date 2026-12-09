@@ -1819,6 +1819,11 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         (
             "attachments/import.rs",
             "plan_managed_import",
+            Via("plan_managed_import_with_updates"),
+        ),
+        (
+            "attachments/import.rs",
+            "plan_managed_import_with_updates",
             Via("resolve_managed_import_destination"),
         ),
         (
@@ -1829,7 +1834,7 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         (
             "attachments/import.rs",
             "execute_managed_import_cancellable",
-            Via("plan_managed_import"),
+            Via("plan_managed_import_with_updates"),
         ),
         ("attachments/import.rs", "validate_import_file_name", PURE),
         ("page/changes.rs", "field_changes", PURE),
@@ -1976,14 +1981,46 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         ("structure/ops.rs", "rename", Via("ensure_renamable_folder")),
         ("structure/ops.rs", "move_page", Direct),
         ("structure/ops.rs", "duplicate", Direct),
-        ("structure/plan.rs", "move_mutation_paths", Direct),
-        ("structure/plan.rs", "move_page_mutation_paths", Direct),
+        (
+            "structure/plan.rs",
+            "move_mutation_paths",
+            Via("move_mutation_paths_with_updates"),
+        ),
+        (
+            "structure/plan.rs",
+            "move_mutation_paths_with_updates",
+            Direct,
+        ),
+        (
+            "structure/plan.rs",
+            "move_page_mutation_paths",
+            Via("move_page_mutation_paths_with_updates"),
+        ),
+        (
+            "structure/plan.rs",
+            "move_page_mutation_paths_with_updates",
+            Direct,
+        ),
         (
             "structure/plan.rs",
             "rename_mutation_paths",
+            Via("rename_mutation_paths_with_updates"),
+        ),
+        (
+            "structure/plan.rs",
+            "rename_mutation_paths_with_updates",
             Via("ensure_renamable_folder"),
         ),
-        ("structure/plan.rs", "backlink_mutation_paths", Direct),
+        (
+            "structure/plan.rs",
+            "backlink_mutation_paths",
+            Via("backlink_mutation_paths_with_updates"),
+        ),
+        (
+            "structure/plan.rs",
+            "backlink_mutation_paths_with_updates",
+            Direct,
+        ),
         ("structure/plan.rs", "delete_mutation_paths", Direct),
         (
             "structure/plan.rs",
@@ -2220,11 +2257,17 @@ fn operation_name(file: &str, name: &str) -> &'static str {
         other => panic!("no operation name for {other}"),
     };
     // The import executors re-plan through the guarded destination resolver;
-    // the behavior test runs that same plan before any publication.
+    // the behavior test runs that same plan before any publication. The
+    // ordinary planners delegate to the update-aware guarded implementations.
     let name = match name {
         "resolve_managed_import_destination"
+        | "plan_managed_import_with_updates"
         | "execute_managed_import"
         | "execute_managed_import_cancellable" => "plan_managed_import",
+        "move_mutation_paths_with_updates" => "move_mutation_paths",
+        "move_page_mutation_paths_with_updates" => "move_page_mutation_paths",
+        "rename_mutation_paths_with_updates" => "rename_mutation_paths",
+        "backlink_mutation_paths_with_updates" => "backlink_mutation_paths",
         name => name,
     };
     Box::leak(format!("{module}::{name}").into_boxed_str())
