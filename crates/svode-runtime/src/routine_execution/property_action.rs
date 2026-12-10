@@ -43,7 +43,7 @@ use crate::{
     project_runtime::ProjectRuntime,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     channel::RequestAddress,
     git::service::GitService,
@@ -57,9 +57,9 @@ use crate::{
         BootSessionReadError, PreparedRemoteRefusal, observe_local_boot_session,
     },
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::sync::Arc;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::routines::{
     automatic_admission::{
         AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination,
@@ -71,7 +71,7 @@ use svode_core::routines::{
     store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreState},
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::git::{
     GitError,
     access::{
@@ -83,7 +83,7 @@ use svode_core::git::{
 
 /// Internal operation identity for the actual accepted property Work, not a
 /// public command or an authority inferred from a connection/readback.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub const PROPERTY_ACTION_WORK_OPERATION: &str = "routine_update_properties";
 
 #[derive(Debug, thiserror::Error)]
@@ -96,13 +96,13 @@ pub enum PropertyActionError {
     Store(#[from] RoutineStoreError),
     #[error(transparent)]
     Mutation(#[from] AppError),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     Discovery(#[from] RoutineDiscoveryError),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     Git(#[from] GitError),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     Boot(#[from] BootSessionReadError),
 }
@@ -131,7 +131,7 @@ struct PropertySpace {
     physical: [String; 4],
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl PropertySpace {
     fn physical_binding(&self) -> Option<RoutinePhysicalBootBinding> {
         let [installation, ownership, project, space] = self.physical.clone();
@@ -139,7 +139,7 @@ impl PropertySpace {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 type PropertyBootObserver<'a> =
     &'a (dyn Fn() -> Result<LocalBootObservation, BootSessionReadError> + Sync);
 
@@ -156,15 +156,15 @@ struct AcceptingSource<'a> {
     runtime: &'a ProjectRuntime,
     address: &'a ProjectAddress,
     space_id: Option<&'a str>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     retained: Option<&'a RetainedProperty<'a>>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     unmarked_run_id: Option<&'a str>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     read_boot: PropertyBootObserver<'a>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct RetainedProperty<'a> {
     protection: RoutineWorkProtection,
     intent: PropertyRoutineIntent,
@@ -176,7 +176,7 @@ struct RetainedProperty<'a> {
     current: Option<Box<CurrentPropertyHold<'a>>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 enum PropertyRepositoryBinding<'a> {
     Local(Box<PreparedRoutineRepository<'a>>),
     Remote {
@@ -185,7 +185,7 @@ enum PropertyRepositoryBinding<'a> {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct CurrentPropertyHold<'a> {
     selection: CurrentPropertySelection<'a>,
     // Dropping the original WorkLease would retain but make the existing
@@ -193,7 +193,7 @@ struct CurrentPropertyHold<'a> {
     _work: WorkLease,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl PropertyRepositoryBinding<'_> {
     fn repository(&self) -> &PreparedRoutineRepository<'_> {
         match self {
@@ -212,13 +212,13 @@ impl PropertyRepositoryBinding<'_> {
 
 /// Created only after descriptor-bound clearance by the exact accepting
 /// owner, whether a definite non-admission or committed property terminal.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct VerifiedPropertyRoutineClearance<'a> {
     protection: &'a RoutineWorkProtection,
     intent: &'a PropertyRoutineIntent,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl VerifiedPropertyRoutineClearance<'_> {
     pub(crate) fn protection(&self) -> &RoutineWorkProtection {
         self.protection
@@ -228,7 +228,7 @@ impl VerifiedPropertyRoutineClearance<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl RetainedProperty<'_> {
     fn repository(&self) -> Option<&PreparedRoutineRepository<'_>> {
         self.repository
@@ -250,7 +250,7 @@ impl RetainedProperty<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum PreparedPropertyAdmissionResult {
     ClearancePending {
         record: Box<RoutineRunRecord>,
@@ -263,7 +263,7 @@ pub enum PreparedPropertyAdmissionResult {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum PreparedRemotePropertyAdmissionResult<'a> {
     Admitted(Box<AdmittedPreparedPropertyExecution<'a>>),
     Refused {
@@ -272,7 +272,7 @@ pub enum PreparedRemotePropertyAdmissionResult<'a> {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 enum PreparedPropertyKind<'a> {
     Local {
         repository_id: String,
@@ -286,21 +286,21 @@ enum PreparedPropertyKind<'a> {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct SelectedLocalPropertyRepository<'a> {
     access: &'a RepositoryAccessState,
     cli: &'a GitCli,
     snapshot: Box<RepositoryAccessSnapshot>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) enum PreparedPropertyRefusal {
     ClearancePending(Box<RoutineRunRecord>),
     Local(AutomaticAdmitResult),
     Remote(PreparedRemoteRefusal),
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) enum PreparedPropertyResult<'a> {
     Admitted(Box<AdmittedPreparedPropertyExecution<'a>>),
     Refused {
@@ -312,13 +312,13 @@ pub(crate) enum PreparedPropertyResult<'a> {
 /// The one-shot actual admitted marked property action, with its original
 /// operation Work and physical discovery identity. Dropping it retains the
 /// fence; an ordinary saved-row read cannot recreate this handoff.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct AdmittedPreparedPropertyExecution<'a> {
     action: MarkedAdmittedPropertyAction,
     retained: RetainedProperty<'a>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl AdmittedPreparedPropertyExecution<'_> {
     pub fn record(&self) -> &svode_core::routines::model::RoutineRunRecord {
         self.action.action().record()
@@ -525,7 +525,7 @@ impl AdmittedPreparedPropertyExecution<'_> {
 /// Prepare exactly the already accepted local automatic Collection action.
 /// The ordinary addressed Operation must already exist in Lifecycle; no
 /// additional Work/claim or process scope is invented here.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub async fn admit_prepared_local_property_action(
     host: &RuntimeHost,
     owner: &LocalOwner,
@@ -584,7 +584,7 @@ pub async fn admit_prepared_local_property_action(
 
 /// The original accepted property Operation now uses the actual shared
 /// remote prepare/permit/submit/resolve path. No process or ACP scope.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub async fn admit_prepared_remote_property_action<'a>(
     host: &RuntimeHost,
     owner: &LocalOwner,
@@ -638,7 +638,7 @@ pub async fn admit_prepared_remote_property_action<'a>(
 /// The elected current dispatcher brings its original locked selection
 /// and accepted addressed Work. Both local and remote use the same
 /// existing marked property admission, not a separate action owner.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) async fn admit_current_property_action<'a>(
     host: &RuntimeHost,
     owner: &LocalOwner,
@@ -694,7 +694,7 @@ pub(crate) async fn admit_current_property_action<'a>(
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn admit_prepared_property_action<'a>(
     host: &RuntimeHost,
     owner: &LocalOwner,
@@ -1068,7 +1068,7 @@ async fn admit_prepared_property_action<'a>(
 // The old isolated unmarked path remains available until cutover.
 enum PropertyAdmission {
     Ordinary(Box<AdmittedPropertyAction>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Marked(Box<MarkedAdmittedPropertyAction>),
 }
 
@@ -1076,7 +1076,7 @@ impl PropertyAdmission {
     fn action(&self) -> &AdmittedPropertyAction {
         match self {
             Self::Ordinary(action) => action,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Self::Marked(action) => action.action(),
         }
     }
@@ -1136,7 +1136,7 @@ impl AcceptingSource<'_> {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn matches_property_boot(
         &self,
         admission: &svode_core::routines::model::RoutineRunAdmission,
@@ -1157,7 +1157,7 @@ impl AcceptingSource<'_> {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn current_retained(&self) -> bool {
         self.retained.is_some_and(|retained| {
             retained
@@ -1192,7 +1192,7 @@ impl AcceptingSource<'_> {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn verify_current_property_action(
         &self,
         action: &AdmittedPropertyAction,
@@ -1205,7 +1205,7 @@ impl AcceptingSource<'_> {
         Ok(space)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn current_selection_before_action(&self) -> bool {
         self.retained
             .and_then(|retained| retained.current.as_ref())
@@ -1213,7 +1213,7 @@ impl AcceptingSource<'_> {
     }
 
     async fn verify_retained(&self) -> Result<(), PropertyActionError> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(retained) = self.retained {
             if !self.current_retained() {
                 return Err(PropertyActionError::Unavailable);
@@ -1230,7 +1230,7 @@ impl AcceptingSource<'_> {
                 return Err(PropertyActionError::Unavailable);
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(run_id) = self.unmarked_run_id {
             self.owner
                 .verify_unmarked_property_run(self.host, &self.address.project_id, run_id)?;
@@ -1349,7 +1349,7 @@ impl AcceptingSource<'_> {
         permit: &PermittedPropertyAction,
     ) -> Result<(), PropertyActionError> {
         let pool = self.checked_pool(space).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if !self.current_selection_before_action() {
             return Err(PropertyActionError::Unavailable);
         }
@@ -1363,7 +1363,7 @@ impl AcceptingSource<'_> {
             return Err(PropertyActionError::Unavailable);
         }
         self.verify_retained().await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if !self.current_selection_before_action() {
             return Err(PropertyActionError::Unavailable);
         }
@@ -1388,7 +1388,7 @@ impl AcceptingSource<'_> {
                 )
                 .await?,
             )?,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             PropertyAdmission::Marked(action) => {
                 let retained = self.retained.ok_or(PropertyActionError::Unavailable)?;
                 self.owner
@@ -1445,11 +1445,11 @@ where
         runtime,
         address: project,
         space_id,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         retained: None,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         unmarked_run_id: Some(run_id),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         read_boot: &|| observe_local_boot_session(host),
     };
     let space = source.observe_space()?;
@@ -1469,7 +1469,7 @@ where
         nonces,
         git_dates,
         authorize,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         None,
     )
     .await
@@ -1482,7 +1482,7 @@ async fn execute_property_action_on<E, F, Fut>(
     nonces: &WriteNonceRegistry,
     git_dates: Option<&E>,
     authorize: F,
-    #[cfg(any(target_os = "macos", target_os = "linux"))] git: Option<&GitService>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] git: Option<&GitService>,
 ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
 where
     E: GitDateExecutor,
@@ -1512,7 +1512,7 @@ where
         PropertyAdmission::Ordinary(action) => {
             permit_admitted_property_action(&pool, *action, source.execution_owner()).await?
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         PropertyAdmission::Marked(action) => {
             let retained = source.retained.ok_or(PropertyActionError::Unavailable)?;
             source
@@ -1535,7 +1535,7 @@ where
     source
         .verify_before_mutation(&space, &live, &permit)
         .await?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(git) = git {
         let current = source
             .retained
@@ -1634,7 +1634,7 @@ where
                 (&source, &space, &live, &permit, &authorize);
             async move {
                 source.verify_before_mutation(space, live, permit).await?;
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if source
                     .retained
                     .and_then(|r| r.current.as_ref())
@@ -1678,7 +1678,7 @@ async fn settle_property_execution(
         None => Ok(()),
         Some(error) => Err(error),
     };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(retained) = source.retained {
         source
             .owner
@@ -1750,15 +1750,17 @@ mod tests {
     }
 
     struct Fixture {
-        _root: tempfile::TempDir,
         project: PathBuf,
-        host: RuntimeHost,
+        host: Arc<RuntimeHost>,
         owner: LocalOwner,
         claim: ProjectLease,
         runtime: ProjectRuntime,
         address: ProjectAddress,
         pool: SqlitePool,
         nonces: WriteNonceRegistry,
+        #[cfg(windows)]
+        startup_lifecycle: Option<Lifecycle>,
+        _root: tempfile::TempDir,
     }
 
     struct SeededAction {
@@ -1798,6 +1800,15 @@ mod tests {
         }
 
         async fn new_with_remote(remote: Option<&Path>) -> Self {
+            Self::new_inner(remote, cfg!(windows) && remote.is_some()).await
+        }
+
+        #[cfg(windows)]
+        async fn new_protected_windows() -> Self {
+            Self::new_inner(None, true).await
+        }
+
+        async fn new_inner(remote: Option<&Path>, _protected_startup: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("project");
             // Real independent local clone; no cross-filesystem relocation
@@ -1831,16 +1842,55 @@ mod tests {
             .unwrap();
             let project = project.canonicalize().unwrap();
             let config = root.path().join("config");
-            let host = RuntimeHost::open(&config).unwrap();
+            let host = Arc::new(RuntimeHost::open(&config).unwrap());
             let id = registry::register(&config, &project).unwrap();
             let address = host.local_project_address(id);
+            #[cfg(windows)]
+            let startup_lock = if _protected_startup {
+                let fixture_storage = RoutineStoreState::new();
+                let pool = fixture_storage
+                    .get_or_create(&IndexKey::Root(project.clone()), &project)
+                    .await
+                    .unwrap();
+                drop(pool);
+                fixture_storage.close_all().await;
+                Some(crate::local::lock_startup(&config).await.unwrap())
+            } else {
+                None
+            };
             let owner = LocalOwner::elect_for_test(&host).unwrap();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             owner
                 .initialize_fresh_routine_discovery_for_test(&host)
                 .unwrap();
             let claim = owner.claim_project(&project).unwrap();
+            #[cfg(unix)]
             let runtime = ProjectRuntime::prepared_routines();
+            #[cfg(windows)]
+            let (runtime, startup_lifecycle) = if let Some(startup) = startup_lock {
+                let (runtime, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+                    host.clone(),
+                    owner.clone(),
+                    Self::fixture_guarantees(),
+                )
+                .unwrap();
+                runtime
+                    .initialize_fresh_routine_discovery_for_test(&lifecycle, &startup)
+                    .await
+                    .unwrap();
+                drop(startup);
+                let report = runtime
+                    .recover_complete_startup(&Default::default(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    report.state,
+                    crate::project_runtime::StartupRecoveryState::Clean
+                );
+                (runtime, Some(lifecycle))
+            } else {
+                (ProjectRuntime::prepared_routines(), None)
+            };
             runtime
                 .open_claimed_project(&NoEffects, &project, claim.clone())
                 .await
@@ -1870,6 +1920,8 @@ mod tests {
                 address,
                 pool,
                 nonces: WriteNonceRegistry::new(),
+                #[cfg(windows)]
+                startup_lifecycle,
             }
         }
 
@@ -1972,26 +2024,32 @@ mod tests {
             ));
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        fn lifecycle(&self) -> Lifecycle {
+        #[cfg(any(unix, windows))]
+        fn fixture_guarantees() -> crate::lifecycle::Guarantees {
             use crate::lifecycle::{
                 BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode,
                 Supervisor,
             };
-            Lifecycle::new(
-                self.host.identity().instance_id,
-                Guarantees {
-                    mode: RuntimeMode::OnDemand,
-                    supervisor: Supervisor::Detached,
-                    last_logout: LoginSurvival::Unknown,
-                    boot_start: BootStart::NotStarted,
-                    condition: HostCondition::NoUserManager,
-                    action: OwnerAction::ConfigureSupervisor,
-                },
-            )
+            Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
+        fn lifecycle(&self) -> Lifecycle {
+            #[cfg(windows)]
+            if let Some(lifecycle) = &self.startup_lifecycle {
+                return lifecycle.clone();
+            }
+            Lifecycle::new(self.host.identity().instance_id, Self::fixture_guarantees())
+        }
+
+        #[cfg(any(unix, windows))]
         fn work_address(&self) -> RequestAddress {
             RequestAddress::Space {
                 project: self.address.clone(),
@@ -1999,7 +2057,7 @@ mod tests {
             }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         fn work(&self, lifecycle: &Lifecycle) -> WorkLease {
             lifecycle
                 .admit(Work::Operation {
@@ -2009,7 +2067,7 @@ mod tests {
                 .unwrap()
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         async fn prepared(
             &self,
             lifecycle: &Lifecycle,
@@ -2035,7 +2093,7 @@ mod tests {
             .await
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         async fn admit_prepared(
             &self,
             lifecycle: &Lifecycle,
@@ -2052,12 +2110,12 @@ mod tests {
             execution
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         fn markers(&self) -> Vec<RoutineDiscoveryMarker> {
             self.owner.routine_discovery_inventory(&self.host).unwrap()
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         async fn execute_prepared<F, Fut>(
             &self,
             execution: Box<AdmittedPreparedPropertyExecution<'_>>,
@@ -2082,7 +2140,7 @@ mod tests {
                 .await
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(unix, windows))]
         fn assert_fenced(&self, lifecycle: &Lifecycle) {
             assert!(lifecycle.has_pending_work());
             assert!(!lifecycle.stop_if_idle());
@@ -3231,7 +3289,7 @@ mod tests {
 
     // These are actual local bare Git repositories and independent clone
     // directories, each with its existing protected Collection/store owner.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     struct RemotePropertyFixture {
         _root: tempfile::TempDir,
         bare: PathBuf,
@@ -3244,7 +3302,7 @@ mod tests {
         second_snapshot: RepositoryAccessSnapshot,
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     impl RemotePropertyFixture {
         async fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
@@ -3312,6 +3370,7 @@ mod tests {
             .await
         }
 
+        #[cfg(unix)]
         fn hook(&self, body: &str) {
             svode_testkit::write_executable(
                 self.bare.join("hooks/pre-receive"),
@@ -3350,6 +3409,7 @@ mod tests {
             .await
         }
 
+        #[cfg(unix)]
         async fn admitted<'a>(
             &'a self,
             lifecycle: &Lifecycle,
@@ -3378,6 +3438,7 @@ mod tests {
                 .fetch_one(&f.pool).await.unwrap()
         }
 
+        #[cfg(unix)]
         async fn assert_unresolved(f: &Fixture, lifecycle: &Lifecycle, phase: &str, old: &[u8]) {
             assert_eq!(Self::phase(f).await, phase);
             assert_eq!(Self::queue(f).await, ("pending".into(), None));
@@ -3486,7 +3547,7 @@ mod tests {
         assert_eq!(fs::read_to_string(trace).unwrap(), "submitted");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test]
     async fn remote_property_native_competing_real_clones_exact_loss_never_replays() {
         let remote = RemotePropertyFixture::new().await;
@@ -3921,8 +3982,9 @@ mod tests {
         return LocalBootObservation::from_linux_read(machine, uuid::Uuid::new_v4()).unwrap();
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(unix, windows))]
     impl Fixture {
+        #[cfg(unix)]
         async fn prepared_with_boot(
             &self,
             lifecycle: &Lifecycle,
@@ -3978,6 +4040,7 @@ mod tests {
                 .await
         }
 
+        #[cfg(unix)]
         fn assert_witness(&self, witness: &PropertyOwnerBootWitness, intent: uuid::Uuid) {
             let [installation, ownership, project, space] = self
                 .owner
@@ -4514,6 +4577,11 @@ mod tests {
         assert_eq!(f.markers().len(), 1);
         drop(work);
         f.assert_fenced(&lifecycle);
+    }
+
+    #[cfg(windows)]
+    mod windows_startup_property_recovery {
+        include!("property_action/windows_startup_property_recovery_tests.rs");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

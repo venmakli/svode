@@ -22,16 +22,16 @@ use super::operational::{
     RoutineRunChangeResult, RoutineScheduleState,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) mod remote_marked;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) mod remote_recovery;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use remote_marked::{
     MarkedRemoteAction, MarkedRemoteLoss, MarkedRemoteObservation, MarkedRemoteSubmission,
     MarkedRemoteSubmitted,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use remote_recovery::PriorRemoteRecovery;
 
 /// The scheduler's already evaluated coordination transition. This is
@@ -503,7 +503,7 @@ pub(super) async fn has_pending_intent(
 /// The same journal must not contain an automatic claim/intent belonging
 /// to a proposed marked run. Even a pending CAS has no committed run row
 /// yet, so absence from routine_runs alone is not sufficient evidence.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn conflicts_with_marked_no_effect(
     connection: &mut SqliteConnection,
     owner_path: &str,
@@ -823,7 +823,7 @@ async fn admit_local_automatic_effect(
     Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn validate_marked_local_request(
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
@@ -832,7 +832,7 @@ fn validate_marked_local_request(
     validate_marked_automatic_request(request)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn validate_marked_automatic_request(
     request: &AutomaticAdmission,
 ) -> Result<(), RoutineStoreError> {
@@ -878,7 +878,7 @@ fn validate_marked_automatic_request(
 /// The same local claim/coordination/admission transaction, with the
 /// verified host recheck after acquiring SQLite's writer. A distinct
 /// definite non-admission may clear only its own marker.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn admit_marked_local_automatic<
     F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
 >(
@@ -969,14 +969,14 @@ pub(super) async fn admit_marked_local_automatic<
     Ok((result, no_effect, property))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 enum LegacyLease {
     Absent,
     Exact,
     Unknown,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn legacy_lease_observation(
     connection: &mut SqliteConnection,
     request: &AutomaticAdmission,
@@ -998,7 +998,7 @@ async fn legacy_lease_observation(
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn marked_attempt_absent(
     connection: &mut SqliteConnection,
     request: &AutomaticAdmission,
@@ -1022,7 +1022,7 @@ async fn marked_attempt_absent(
 /// read the actual journal and its associated old row, or the exact legacy
 /// local lease consumed by the existing claim algorithm. Foreign/unknown
 /// journal or blocking row keeps the candidate fenced.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn marked_nonadmission_is_known(
     connection: &mut SqliteConnection,
     request: &AutomaticAdmission,
@@ -1086,7 +1086,7 @@ async fn marked_nonadmission_is_known(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn known_previous_automatic_run(
     connection: &mut SqliteConnection,
     row: &JournalRow,
@@ -1317,11 +1317,11 @@ pub async fn recover_unsubmitted_claim(
 #[derive(Clone, Copy)]
 struct ExpectedRemoteResolution<'a> {
     request: &'a AutomaticAdmission,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     prior_property_event: Option<&'a remote_recovery::PriorPropertyEvent>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ExpectedRemoteResolution<'_> {
     async fn event_matches(
         self,
@@ -1357,7 +1357,7 @@ async fn recover_unsubmitted_claim_inner(
     {
         return Ok(false);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(expected) = expected {
         if !remote_recovery::exact_pending_before_row(&mut transaction, &row, expected, candidate)
             .await?
@@ -1373,14 +1373,14 @@ async fn recover_unsubmitted_claim_inner(
     if deleted.rows_affected() != 1 {
         return Ok(false);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(expected) = expected {
         if !remote_recovery::exact_unsubmitted_no_effect(&mut transaction, expected).await? {
             return Err(invalid("exact recovered remote prepare not confirmed"));
         }
         recheck().await?;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = expected;
     transaction.commit().await?;
     Ok(true)
@@ -1437,7 +1437,7 @@ async fn resolve_remote_automatic_inner<
         return Ok((AutomaticAdmitResult::Consumed, false, None));
     }
     let recovering = matches!(resolver, RemoteClaimResolver::Recovery(_));
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if recovering && let Some(expected) = expected {
         if !remote_recovery::exact_pending_before_row(&mut transaction, &row, expected, candidate)
             .await?
@@ -1483,7 +1483,7 @@ async fn resolve_remote_automatic_inner<
     }
     if !won {
         advance_coordination(&mut transaction, &request, false).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(expected) = expected
             && (!remote_marked::exact_resolved_loss(&mut transaction, &request, proof).await?
                 || !expected
@@ -1506,7 +1506,7 @@ async fn resolve_remote_automatic_inner<
             .await?
             .ok_or_else(|| invalid("settled automatic run missing"))?;
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(expected) = expected
         && !(if recovering {
             record.terminal_observed_at.as_deref()
@@ -1649,7 +1649,7 @@ impl ExpectedLocalAutomatic<'_> {
 
 pub(super) enum ExpectedMarkedAutomatic<'a> {
     Local(ExpectedLocalAutomatic<'a>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Remote(remote_marked::ExpectedRemoteAutomatic<'a>),
 }
 
@@ -1662,13 +1662,13 @@ impl ExpectedMarkedAutomatic<'_> {
     ) -> Result<bool, RoutineStoreError> {
         match self {
             Self::Local(expected) => expected.matches(connection, row, record).await,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Self::Remote(expected) => expected.matches(connection, row, record).await,
         }
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn permit_marked_local_automatic_action<
     F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
 >(
@@ -1710,7 +1710,7 @@ pub(super) async fn exact_marked_action_permitted(
 /// Read the actual already-bound run under the same committed local
 /// action permit, using the original admitted request/lease. Pending
 /// scheduler selection is deliberately not consulted after admission.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub async fn verify_scoped_marked_local_automatic_action(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
@@ -1741,7 +1741,7 @@ pub async fn verify_scoped_marked_local_automatic_action(
     Ok(exact)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn scoped_action_pending(record: &RoutineRunRecord) -> bool {
     record.execution_scope.is_some()
         && record.terminal_status.is_none()
@@ -1864,13 +1864,16 @@ pub struct PermittedPropertyAction(AdmittedPropertyAction, Option<Box<MarkedProp
 enum MarkedPropertyClaim {
     // The ordinary receipt also exists on hosts where the prepared marked
     // constructor is not enabled yet.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", windows)),
+        allow(dead_code)
+    )]
     Local {
         expires_at: DateTime<Utc>,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         repository_witness: Option<uuid::Uuid>,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Remote {
         proof: Box<RoutineClaimProof>,
         repository_witness: uuid::Uuid,
@@ -1879,9 +1882,9 @@ enum MarkedPropertyClaim {
 struct MarkedPropertyIdentity {
     request: AutomaticAdmission,
     claim: MarkedPropertyClaim,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     database: super::store_state::DatabaseIncarnation,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     intent_id: uuid::Uuid,
 }
 
@@ -1895,7 +1898,7 @@ impl MarkedPropertyIdentity {
                     record: action.record(),
                 })
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             MarkedPropertyClaim::Remote { proof, .. } => {
                 ExpectedMarkedAutomatic::Remote(remote_marked::ExpectedRemoteAutomatic {
                     request: &self.request,
@@ -1909,7 +1912,7 @@ impl MarkedPropertyIdentity {
     // At terminal readback the exact active event has settled; check the
     // same durable claim identity and let the exact terminal queue snapshot
     // below prove its new state, not the earlier active state.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn settled_matches(
         &self,
         action: &AdmittedPropertyAction,
@@ -1927,7 +1930,7 @@ impl MarkedPropertyIdentity {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn repository_candidate(
         &self,
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
@@ -1968,10 +1971,10 @@ impl MarkedPropertyIdentity {
 
 /// Successful admission handoff from the actual marked transaction. The
 /// ordinary property reader cannot construct this owned value.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct MarkedAdmittedPropertyAction(AdmittedPropertyAction, MarkedPropertyIdentity);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl MarkedAdmittedPropertyAction {
     pub(super) fn committed(
         action: AdmittedPropertyAction,
@@ -2049,7 +2052,7 @@ impl PermittedPropertyAction {
         &self.0
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn repository_candidate(
         &self,
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
@@ -2060,7 +2063,7 @@ impl PermittedPropertyAction {
             .repository_candidate(repository)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn matches_marker(
         &self,
         database: super::store_state::DatabaseIncarnation,
@@ -2193,7 +2196,7 @@ async fn property_snapshot_on(
 
 /// A terminal property row is definitive only together with its exact
 /// durable event and journal. No missing-row or inferred no-effect proof.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn definitive_property_settlement(
     connection: &mut SqliteConnection,
     record: &RoutineRunRecord,
@@ -2287,7 +2290,7 @@ pub async fn permit_admitted_property_action(
     Ok(permitted.then_some(PermittedPropertyAction(expected, None)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn permit_marked_property_action<
     F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
 >(
@@ -2360,7 +2363,7 @@ pub async fn fail_admitted_property_action(
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn fail_marked_property_action(
     pool: &SqlitePool,
     expected: MarkedAdmittedPropertyAction,
@@ -2480,7 +2483,7 @@ async fn settle_property_action(
         false,
     )
     .await?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(identity) = marked
         && result == RoutineRunChangeResult::Applied
     {
@@ -2730,7 +2733,7 @@ pub(super) async fn finish_admitted_event(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) mod property_recovery;
 
 #[cfg(test)]

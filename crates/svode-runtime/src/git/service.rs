@@ -125,7 +125,7 @@ impl GitService {
         &self.state.runtime
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn serves_project_runtime(&self, projects: &ProjectRuntime) -> bool {
         std::ptr::eq(self.state.effects.project_runtime(), projects)
     }

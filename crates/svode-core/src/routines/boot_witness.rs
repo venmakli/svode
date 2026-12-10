@@ -396,9 +396,22 @@ impl RoutineBootWitness {
         observed.valid() && self.physical_binding.as_ref() == Some(observed)
     }
 
+    /// Recheck a witness already selected from the exact prior admission
+    /// within the protected recovery transaction. This is a native sample
+    /// comparison, not authority to select a row or release a scope.
+    pub fn prior_boot_ended_by(&self, observation: LocalBootObservation) -> bool {
+        self.scope.valid()
+            && self
+                .physical_binding
+                .as_ref()
+                .is_some_and(RoutinePhysicalBootBinding::valid)
+            && self.scope.runtime.machine_id == observation.machine_id
+            && self.boot.ended_by(observation.boot)
+    }
+
     /// Validate the immutable prior boot before an ACP row exists. This
     /// observation is not release evidence for a bound execution scope.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn matches_prior_admission_boot(
         &self,
         admission: &RoutineRunAdmission,

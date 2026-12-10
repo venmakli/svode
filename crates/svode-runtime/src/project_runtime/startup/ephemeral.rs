@@ -531,6 +531,7 @@ impl StartupGate {
 
 /// A volatile observation, never a hold. Retain the same weak native
 /// generation and source snapshot for later re-observation.
+#[cfg(unix)]
 pub(super) struct ObservedLocalActiveSource {
     pub(super) address: ProjectAddress,
     pub(super) target: ActiveProjectContext,
@@ -543,6 +544,7 @@ impl ProjectRuntime {
     /// native and lifecycle owner as local MCP claim admission. This never
     /// acquires a claim, opens a source or admits Work. The projection's
     /// synchronous publication/recheck runs before releasing these guards.
+    #[cfg(unix)]
     pub(super) async fn with_observed_local_active_source<T>(
         &self,
         address: &ProjectAddress,
@@ -810,5 +812,5 @@ impl ProjectRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

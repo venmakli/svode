@@ -7,7 +7,9 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::os::unix::fs::MetadataExt;
+#[cfg(any(unix, test, feature = "test-support"))]
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
@@ -18,14 +20,14 @@ use svode_core::{
     },
     routines::{
         RoutineStoreError,
-        boot_witness::{PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
+        boot_witness::{PropertyOwnerBootWitness, RoutineBootWitness, RoutinePhysicalBootBinding},
         model::{
             RoutineActionType, RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind,
         },
         store_state::DatabaseIncarnation,
     },
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use svode_core::{
     git::{
         access::{
@@ -59,13 +61,13 @@ use svode_core::{
 use uuid::Uuid;
 
 use super::{Folder, LocalOwner, LockedFile, StateDir, lock_ownership_transaction};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::{ProjectLease, instance_alive_locked, try_exclusive};
 use crate::{
     identity::RuntimeHost, local::LocalError,
     routine_execution::boot_witness::RoutineBootRecoveryError,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::{
     lifecycle::{Lifecycle, ObservedRoutineProtections, RoutineWorkProtection},
     project_runtime::ProjectRuntime,
@@ -108,7 +110,7 @@ pub enum RoutineDiscoveryError {
 /// recovery/admission credential. `None` means even the currently visible
 /// reserved marker records could not all be read; `Some(empty)` without
 /// continuity is not proof that no original marker existed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct RoutineDiscoveryDiagnostics {
     pub continuity_verified: bool,
     pub observed_intent_ids: Option<Vec<Uuid>>,
@@ -116,10 +118,10 @@ pub struct RoutineDiscoveryDiagnostics {
 
 /// Host-generated identity of one intended admission; exact retries use the
 /// same intent, and no request or persisted record can construct one.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct RoutineDiscoveryIntent(Uuid);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RoutineDiscoveryIntent {
     pub fn generate() -> Self {
         Self(Uuid::new_v4())
@@ -136,20 +138,20 @@ impl RoutineDiscoveryIntent {
 pub struct RoutineDiscoveryMarker(MarkerRecord);
 
 /// Non-persistable observation of the exact installation anchor and set.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct RoutineDiscoveryCut(AnchorObservation);
 
 /// Borrowed only while the same owner transaction retains the verified
 /// complete cut. The startup admission recheck can reuse it, rather than
 /// trying to acquire the native transaction already held by this reader.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct HeldRoutineDiscovery<'a> {
     owner: &'a LocalOwner,
     inventory: &'a continuity::VerifiedInventory,
     _transaction: &'a LockedFile,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl HeldRoutineDiscovery<'_> {
     pub(crate) fn matches_anchor(
         &self,
@@ -168,22 +170,24 @@ impl HeldRoutineDiscovery<'_> {
 // A single borrow lifetime for the existing transaction recheck. Rust
 // cannot generalize the separate reference/object lifetimes of a bare
 // &dyn Fn in a Send lending async closure; no effect or ownership lives here.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct MarkedStoreRecheck<'a>(&'a (dyn Fn() -> Result<(), RoutineStoreError> + Sync + 'a));
 
 /// Only a current startup inventory's original anchor and local boot
 /// observation can open the historical counterpart of the marked store.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PriorRecoveryBoot<'a> {
     anchor: &'a RoutineDiscoveryCut,
+    #[cfg(unix)]
     observation: LocalBootObservation,
+    witness: &'a std::sync::Mutex<Option<RoutineBootWitness>>,
     observe: &'a (dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
     // Optional complete-driver diagnostic latch. Namespace/anchor failures
     // are global unknown, unlike an individual old-owner or SQL refusal.
     on_inventory_unknown: Option<&'a (dyn Fn() + Sync)>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RoutineDiscoveryCut {
     pub(crate) fn same_incarnation(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
         self.0.same_incarnation(&other.0)
@@ -194,43 +198,43 @@ impl RoutineDiscoveryMarker {
     pub fn intent_id(&self) -> Uuid {
         self.0.binding.intent_id
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn project_id(&self) -> &str {
         &self.0.binding.project_id
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn routine_id(&self) -> &str {
         &self.0.binding.routine_id
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn routine_run_id(&self) -> &str {
         &self.0.binding.routine_run_id
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn owner(&self) -> &RoutineOwnerDescriptor {
         &self.0.binding.owner
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn runtime(&self) -> RoutineExecutionOwner {
         self.0.binding.runtime
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn action(&self) -> RoutineActionType {
         self.0.binding.action
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn execution_scope_id(&self) -> Option<Uuid> {
         self.0.binding.execution_scope_id
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn property_owner_boot_witness(&self) -> Option<&PropertyOwnerBootWitness> {
         self.0.binding.property_owner_boot_witness.as_deref()
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn physical_binding(&self) -> &RoutinePhysicalBootBinding {
         &self.0.binding.physical
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn database_incarnation(&self) -> DatabaseIncarnation {
         self.0.binding.database
     }
@@ -525,14 +529,14 @@ fn collect_reserved_name(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum MarkedRemotePrepareResult {
     ClearancePending(Box<RoutineRunRecord>),
     Submit(Box<MarkedRemoteSubmission>),
     Refused(PrepareRemoteResult),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) enum MarkedRemoteResolution {
     ClearancePending(Box<RoutineRunRecord>),
     Admitted(Box<MarkedRemoteAction>),
@@ -542,7 +546,7 @@ pub(crate) enum MarkedRemoteResolution {
     Unresolved(RepositoryAccessReason),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) enum MarkedPropertySettlement<'a> {
     BeforeAction {
         action: Box<MarkedAdmittedPropertyAction>,
@@ -554,7 +558,7 @@ pub(crate) enum MarkedPropertySettlement<'a> {
     },
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl MarkerBinding {
     fn clearance_source(&self) -> RoutineClearanceSource<'_> {
         RoutineClearanceSource {
@@ -590,7 +594,7 @@ impl MarkerBinding {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn relevant_clearance_markers<'a>(
     source: &RoutineClearanceSource<'_>,
     markers: &'a [RoutineDiscoveryMarker],
@@ -610,7 +614,7 @@ fn relevant_clearance_markers<'a>(
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn retained_clearance_unknown(
     source: &RoutineClearanceSource<'_>,
     database: DatabaseIncarnation,
@@ -710,10 +714,11 @@ impl LocalOwner {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl LocalOwner {
     /// Read-only precondition for the installed prepared client route.
     /// Full continuity verification remains the elected startup owner's job.
+    #[cfg(unix)]
     pub(crate) fn require_existing_discovery_anchor(
         config: &Path,
     ) -> Result<(), RoutineDiscoveryError> {
@@ -733,6 +738,7 @@ impl LocalOwner {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(super) fn require_initial_anchor_absent(
         config: &Path,
     ) -> Result<(), RoutineDiscoveryError> {
@@ -749,6 +755,7 @@ impl LocalOwner {
 
     /// Only the explicit first-open operation calls this with the actual
     /// startup transaction and complete held native project claims.
+    #[cfg(unix)]
     pub(crate) fn initialize_first_owned_discovery(
         &self,
         host: &RuntimeHost,
@@ -784,9 +791,75 @@ impl LocalOwner {
         self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)
     }
 
+    /// Windows isolated prepared fixtures only. The current startup
+    /// transaction, complete native claim set and each separately protected
+    /// owner-record sibling must all agree; unknown evidence never creates
+    /// an anchor. Installed first-open remains a separate, unselected route.
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    pub(crate) fn initialize_fresh_owned_discovery_for_test(
+        &self,
+        host: &RuntimeHost,
+        startup: &super::LocalStartup,
+        projects: &[(&Path, &ProjectLease)],
+        recheck_sources: impl Fn() -> Result<(), RoutineDiscoveryError>,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        if startup.dir.physical_folder()? != namespace.identity
+            || !namespace.dir.matches_lock("start", &startup._lock)?
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let mut expected = BTreeSet::from([
+            "start".to_owned(),
+            "d".to_owned(),
+            "p".to_owned(),
+            super::instance_file(self.identity().instance_id),
+        ]);
+        for (_, lease) in projects {
+            let name = lease._claim.folder.lock_name();
+            if !expected.insert(format!("{name}.owner")) || !expected.insert(name) {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+        }
+        let check = || -> Result<(), RoutineDiscoveryError> {
+            self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+            if !namespace.dir.matches_lock("start", &startup._lock)? {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            for (project, lease) in projects {
+                lease.validate(project)?;
+                let claim = &lease._claim;
+                let name = claim.folder.lock_name();
+                if !std::sync::Arc::ptr_eq(&claim._instance, &self.0)
+                    || !namespace.dir.matches_lock(&name, &claim._file)?
+                    || self.read_owner(&claim._file, &name, project)? != self.identity()
+                {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+            }
+            let actual = std::fs::read_dir(namespace.dir.directory())?
+                .map(|entry| {
+                    entry?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| io::Error::other("unknown owner evidence"))
+                })
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if actual != expected {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            recheck_sources()
+        };
+        check()?;
+        let anchor = namespace.initialize_fresh()?;
+        check()?;
+        self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)
+    }
+
     /// Isolated fresh fixture only (including the server dev-dependency).
     /// Not compiled into an ordinary production runtime.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     pub fn initialize_fresh_routine_discovery_for_test(
         &self,
         host: &RuntimeHost,
@@ -1693,9 +1766,28 @@ impl LocalOwner {
                 if instance_alive_locked(&namespace.dir, binding.runtime.instance_id)? {
                     return Err(RoutineBootRecoveryError::OldOwnerLive.into());
                 }
-                if (prior.observe)()? != prior.observation {
+                let observation = (prior.observe)()?;
+                #[cfg(unix)]
+                if observation != prior.observation {
                     return Err(RoutineDiscoveryError::Unverified);
                 }
+                if let Some(witness) = &*prior.witness.lock().unwrap() {
+                    if !witness.prior_boot_ended_by(observation) {
+                        return Err(RoutineDiscoveryError::Unverified);
+                    }
+                } else if cfg!(windows)
+                    && binding.action == RoutineActionType::UpdateProperties
+                    && !binding
+                        .property_owner_boot_witness
+                        .as_ref()
+                        .is_some_and(|witness| {
+                            witness.matches_prior_owner(&binding.physical, observation)
+                        })
+                {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                // Before reading the exact ACP row/remote intent, an old
+                // owner's absent lock is not process cessation evidence.
             }
             Ok(())
         };
@@ -1706,8 +1798,7 @@ impl LocalOwner {
         if current != marker.0 {
             return Err(inventory_error(RoutineDiscoveryError::Unverified));
         }
-        let snapshot = observed
-            .metadata()
+        let observed_snapshot = snapshot(&observed)
             .map_err(RoutineDiscoveryError::from)
             .map_err(inventory_error)?;
         let check = || {
@@ -1724,9 +1815,8 @@ impl LocalOwner {
                 let (actual, file) = namespace.read(&name, false).map_err(inventory_error)?;
                 if actual != current
                     || !same_snapshot(
-                        &snapshot,
-                        &file
-                            .metadata()
+                        &observed_snapshot,
+                        &snapshot(&file)
                             .map_err(RoutineDiscoveryError::from)
                             .map_err(inventory_error)?,
                     )
@@ -1753,8 +1843,22 @@ impl LocalOwner {
         )
         .map_err(inventory_error)?;
         if clear {
+            if let Some(prior) = &prior_boot
+                && binding.action == RoutineActionType::RunAgent
+                && prior.witness.lock().unwrap().is_none()
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            #[cfg(windows)]
+            recheck_prior_owner()?;
             let after_anchor = namespace
-                .unlink_observed(&inventory.anchor, &name, &current, &observed, &snapshot)
+                .unlink_observed(
+                    &inventory.anchor,
+                    &name,
+                    &current,
+                    &observed,
+                    &observed_snapshot,
+                )
                 .map_err(inventory_error)?;
             recheck()?;
             self.recheck_verified_discovery_namespace(
@@ -1764,15 +1868,16 @@ impl LocalOwner {
                 &after_anchor,
             )
             .map_err(inventory_error)?;
+            #[cfg(windows)]
+            recheck_prior_owner()?;
             after_clear()?;
             return Ok((result, true));
         }
         let (after, after_file) = namespace.read(&name, false).map_err(inventory_error)?;
         if after != current
             || !same_snapshot(
-                &snapshot,
-                &after_file
-                    .metadata()
+                &observed_snapshot,
+                &snapshot(&after_file)
                     .map_err(RoutineDiscoveryError::from)
                     .map_err(inventory_error)?,
             )
@@ -2057,6 +2162,7 @@ impl LocalOwner {
         cli: &GitCli,
         verified: &VerifiedDiscoveryStore<'_>,
         check: &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        recheck_prior_boot: &(dyn Fn(&RoutineBootWitness) -> Result<(), RoutineStoreError> + Sync),
     ) -> Result<bool, RoutineDiscoveryError> {
         let binding = &marker.0.binding;
         let exact = binding.discovery_identity();
@@ -2077,7 +2183,14 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let Some(proof) = verified
-            .recover_marked_remote(marker.intent_id(), &exact, observation, &repository, check)
+            .recover_marked_remote(
+                marker.intent_id(),
+                &exact,
+                observation,
+                &repository,
+                check,
+                recheck_prior_boot,
+            )
             .await?
         else {
             return Ok(false);
@@ -2111,6 +2224,23 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let observation = observe_boot()?;
+        let witness = std::sync::Mutex::new(None::<RoutineBootWitness>);
+        let recheck_prior_boot = |exact: &RoutineBootWitness| {
+            let unavailable =
+                || RoutineStoreError::General("prior ACP boot evidence changed".into());
+            let mut retained = witness.lock().unwrap();
+            #[cfg(unix)]
+            let current = observation;
+            #[cfg(windows)]
+            let current = observe_boot().map_err(|_| unavailable())?;
+            if retained.as_ref().is_some_and(|prior| prior != exact)
+                || !exact.prior_boot_ended_by(current)
+            {
+                return Err(unavailable());
+            }
+            *retained = Some(exact.clone());
+            Ok(())
+        };
         let binding = &marker.0.binding;
         let exact = binding.discovery_identity();
         let (result, _) = self
@@ -2121,7 +2251,9 @@ impl LocalOwner {
                 marker,
                 Some(PriorRecoveryBoot {
                     anchor,
+                    #[cfg(unix)]
                     observation,
+                    witness: &witness,
                     observe: observe_boot,
                     on_inventory_unknown,
                 }),
@@ -2134,6 +2266,7 @@ impl LocalOwner {
                             observation,
                             chrono::Utc::now(),
                             check,
+                            &recheck_prior_boot,
                         )
                         .await?;
                     if result == RoutineRunChangeResult::NotFound
@@ -2150,6 +2283,7 @@ impl LocalOwner {
                                 cli,
                                 verified,
                                 check,
+                                &recheck_prior_boot,
                             )
                             .await?
                         {
@@ -2200,6 +2334,23 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let observation = observe_boot()?;
+        let witness = std::sync::Mutex::new(None::<RoutineBootWitness>);
+        let recheck_prior_boot = |exact: &RoutineBootWitness| {
+            let unavailable =
+                || RoutineStoreError::General("prior ACP boot evidence changed".into());
+            let mut retained = witness.lock().unwrap();
+            #[cfg(unix)]
+            let current = observation;
+            #[cfg(windows)]
+            let current = observe_boot().map_err(|_| unavailable())?;
+            if retained.as_ref().is_some_and(|prior| prior != exact)
+                || !exact.prior_boot_ended_by(current)
+            {
+                return Err(unavailable());
+            }
+            *retained = Some(exact.clone());
+            Ok(())
+        };
         let exact = marker.0.binding.discovery_identity();
         let (result, _) = self
             .with_verified_marked_store(
@@ -2209,7 +2360,9 @@ impl LocalOwner {
                 marker,
                 Some(PriorRecoveryBoot {
                     anchor,
+                    #[cfg(unix)]
                     observation,
+                    witness: &witness,
                     observe: observe_boot,
                     on_inventory_unknown,
                 }),
@@ -2238,6 +2391,7 @@ impl LocalOwner {
                                 cli,
                                 verified,
                                 check,
+                                &recheck_prior_boot,
                             )
                             .await?
                         {
@@ -2430,7 +2584,7 @@ impl LocalOwner {
         if current != marker.0 {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let snapshot = observed.metadata()?;
+        let observed_snapshot = snapshot(&observed)?;
         let exact = binding.discovery_identity();
         if !verified.read_exact_settlement(&exact).await? {
             return Err(RoutineDiscoveryError::Unverified);
@@ -2442,8 +2596,13 @@ impl LocalOwner {
             &namespace,
             &inventory.anchor,
         )?;
-        let after_anchor =
-            namespace.unlink_observed(&inventory.anchor, &name, &current, &observed, &snapshot)?;
+        let after_anchor = namespace.unlink_observed(
+            &inventory.anchor,
+            &name,
+            &current,
+            &observed,
+            &observed_snapshot,
+        )?;
         recheck()?;
         self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &after_anchor)?;
         Ok(())

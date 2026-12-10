@@ -17,6 +17,7 @@ use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
 
+#[cfg(unix)]
 use crate::RuntimeError;
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
@@ -31,7 +32,9 @@ use crate::routine_execution::boot_witness::{
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod active_projection;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 mod current_dispatch;
 pub use current_dispatch::{
@@ -48,7 +51,9 @@ pub use current_dispatch::{
 pub(crate) use current_dispatch::{CurrentPropertySelection, CurrentRoutineExecutionCustody};
 mod driver;
 mod ephemeral;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod managed_agent;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use managed_agent::ManagedAgentOrigin;
 mod topology;
 pub use driver::{
@@ -196,6 +201,7 @@ pub(crate) struct StartupGate {
     claims: Weak<Claims>,
     inventory: Mutex<Inventory>,
     scan: tokio::sync::Mutex<()>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     active_projection: Mutex<active_projection::ActiveProjectionState>,
 }
 
@@ -207,6 +213,7 @@ impl StartupGate {
             claims: Arc::downgrade(claims),
             inventory: Mutex::default(),
             scan: tokio::sync::Mutex::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             active_projection: Mutex::default(),
         }
     }
@@ -1004,10 +1011,99 @@ impl ProjectRuntime {
         Ok((projects, lifecycle))
     }
 
+    /// Explicit Windows fixture bootstrap only: the exact registered
+    /// sources and existing protected stores must be present before the
+    /// same native startup owner may initialize a previously absent anchor.
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    pub async fn initialize_fresh_routine_discovery_for_test(
+        &self,
+        lifecycle: &Lifecycle,
+        startup: &crate::local::LocalStartup,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(unverified)?;
+        let _scan = gate.scan.lock().await;
+        let registrations = gate.registrations()?;
+        let mut targets = Vec::new();
+        let mut physical = HashSet::new();
+        for registration in &registrations {
+            let address = gate.host.local_project_address(registration.id.clone());
+            gate.retain_registered_claim_locked(&address, registration.clone())
+                .await?;
+            let lease = gate.recovery_claim(registration).ok_or_else(unverified)?;
+            let target = gate.target(&address, &registrations, &lease)?;
+            if target
+                .spaces
+                .iter()
+                .any(|space| space.readiness == SpaceReadiness::Broken)
+            {
+                return Err(unverified());
+            }
+            for source in &target.stores {
+                if !physical.insert(LocalOwner::physical_directory_key(&source.dir)?) {
+                    return Err(unverified());
+                }
+            }
+            targets.push((address, lease, target));
+        }
+        let mut stores = Vec::new();
+        for (_, _, target) in &targets {
+            for source in &target.stores {
+                stores.push(
+                    self.routines
+                        .hold_startup_discovery_store(&source.key, &source.dir)
+                        .await?,
+                );
+            }
+        }
+        let recheck_sources = || -> Result<(), RoutineDiscoveryError> {
+            if gate.registrations()? != registrations {
+                return Err(unverified());
+            }
+            for (address, lease, target) in &targets {
+                if gate.target(address, &registrations, lease)? != *target
+                    || !gate
+                        .recovery_claim(&target.registration)
+                        .is_some_and(|current| {
+                            current.matches_generation(&lease.observe_generation())
+                        })
+                {
+                    return Err(unverified());
+                }
+            }
+            for store in &stores {
+                store.recheck_incarnation()?;
+            }
+            Ok(())
+        };
+        recheck_sources()?;
+        for store in &stores {
+            if store.has_recovery_blockers().await? {
+                return Err(unverified());
+            }
+        }
+        let projects = targets
+            .iter()
+            .map(|(_, lease, target)| (target.registration.root.as_path(), lease))
+            .collect::<Vec<_>>();
+        gate.owner.initialize_fresh_owned_discovery_for_test(
+            &gate.host,
+            startup,
+            &projects,
+            recheck_sources,
+        )?;
+        Ok(())
+    }
+
     /// Before the first controlled anchor only: retain the same recovery
     /// claims and exact registered Project/Space inventory used by the
     /// protected startup driver. Inspect all predecessor stores before
     /// changing any schema; never infer an absent old file is fresh.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) async fn prepare_controlled_legacy_sources(
         &self,
         lifecycle: &Lifecycle,
@@ -1114,6 +1210,7 @@ impl ProjectRuntime {
     /// placement's protected owner and exact Lifecycle. The listener
     /// remains dormant to normal server startup; no second registry,
     /// tool, Work or route is created.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn bind_prepared_agent_listener(
         &self,
         lifecycle: &Lifecycle,
@@ -1132,6 +1229,7 @@ impl ProjectRuntime {
     /// exact startup composition and its frozen native candidate union.
     /// Absence of positive managed proof is a refusal, not external origin.
     /// A successful observation is weak evidence, not authority or dispatch.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn classify_automatic_agent_origin<'a>(
         &self,
         accepted: &'a crate::local::AcceptedAgent,
@@ -1382,7 +1480,7 @@ impl ProjectRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::future::{Future, poll_fn};
     use std::task::Poll;

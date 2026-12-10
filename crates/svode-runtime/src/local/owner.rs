@@ -13,13 +13,13 @@ use crate::identity::RuntimeHost;
 use super::platform::{Folder, StateDir};
 use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
 
-#[cfg(any(target_os = "macos", target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod routine_discovery;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use routine_discovery::{
     HeldRoutineDiscovery, MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryCut,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use routine_discovery::{
     RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
     RoutineDiscoveryMarker,

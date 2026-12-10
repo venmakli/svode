@@ -348,6 +348,10 @@ pub(in crate::routines) async fn recover_prior_remote(
     space: &Path,
     repository: &PreparedRoutineRepository<'_>,
     recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+    recheck_prior_boot: impl Fn(
+        &super::super::boot_witness::RoutineBootWitness,
+    ) -> Result<(), RoutineStoreError>
+    + Sync,
 ) -> Result<Option<PriorRemoteRecovery>, RoutineStoreError> {
     recheck()?;
     let mut read = pool.begin().await?;
@@ -389,6 +393,9 @@ pub(in crate::routines) async fn recover_prior_remote(
     }
     read.commit().await?;
     let verify = || async {
+        if let Some(witness) = request.admission.boot_witness.as_ref() {
+            recheck_prior_boot(witness)?;
+        }
         recheck()?;
         if !repository
             .verify_current(Some(candidate))
@@ -397,7 +404,11 @@ pub(in crate::routines) async fn recover_prior_remote(
         {
             return Err(invalid("prior remote repository changed"));
         }
-        recheck()
+        recheck()?;
+        if let Some(witness) = request.admission.boot_witness.as_ref() {
+            recheck_prior_boot(witness)?;
+        }
+        Ok(())
     };
     verify().await?;
     let ended = EndedRoutineOwner {

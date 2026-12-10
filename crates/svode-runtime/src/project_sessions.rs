@@ -31,11 +31,11 @@ use svode_tools::error::ToolError;
 use svode_tools::host::{MutationRuntime, open_index_freshness};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod protected;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use protected::LocalMcpAdmission;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use protected::{
     AdmittedLocalMcpRequest, AdmittedShortSource, LocalMcpSourceObservation,
     PreparedLocalMcpRequest, ProtectedSessionError,
@@ -62,7 +62,7 @@ struct Entry {
     // None only for a protected request borrowing the existing served
     // index owner; there is no separate ProjectSession in that case.
     session: Option<Arc<ProjectSession>>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     protected: Option<protected::ProtectedEntry>,
     /// Held shared by every request on the session, exclusively by close.
     in_use: Arc<RwLock<()>>,
@@ -124,7 +124,7 @@ impl ProjectSessions {
         Self::with_policy(idle, false)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn protected() -> Self {
         Self::with_policy(IDLE_CLOSE, true)
     }
@@ -184,7 +184,7 @@ impl ProjectSessions {
         }
         let entry = Arc::new(Entry {
             session: Some(Arc::new(ProjectSession::new())),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             protected: None,
             in_use: Arc::new(RwLock::new(())),
             last_use: Arc::new(StdMutex::new(Instant::now())),
@@ -212,7 +212,7 @@ impl ProjectSessions {
         let Some(entry) = sessions.get(key).cloned() else {
             return true;
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(wait) = entry.begin_protected_close(&self.inner, key) {
             drop(sessions);
             drop(entry);
@@ -238,7 +238,7 @@ impl ProjectSessions {
             }
             return true;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             let sessions = self.inner.sessions.lock().await;
             let mut waits = Vec::with_capacity(sessions.len());
@@ -255,7 +255,7 @@ impl ProjectSessions {
             }
             closed
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         false
     }
 
@@ -319,7 +319,7 @@ async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, lease: Weak<En
         {
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if entry.protected_closing() {
             return;
         }
@@ -333,7 +333,7 @@ async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, lease: Weak<En
         if idle_for(&entry.last_use) < idle {
             continue;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if entry.begin_protected_close(&inner, &project).is_some() {
             // The same close owner retains the entry even while resources
             // close. Returning releases this idle observer's guard.

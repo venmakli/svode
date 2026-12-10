@@ -1,13 +1,9 @@
 use super::*;
 use crate::project_runtime::{ProjectHost, ProjectRuntime};
 use std::fs;
-use std::os::windows::fs::{OpenOptionsExt, symlink_dir, symlink_file};
+use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
-use svode_core::{index::IndexKey, project::registry, routines::storage::database_path};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
-};
+use svode_core::{index::IndexKey, project::registry};
 
 struct NoEffects;
 impl ProjectHost for NoEffects {
@@ -41,8 +37,8 @@ impl Fixture {
         let host = RuntimeHost::open(&config).unwrap();
         let project_id = registry::register(&config, &project).unwrap();
         let owner = LocalOwner::elect_for_test(&host).unwrap();
-        // This is only an isolated test fixture initializer. Production
-        // Windows first-open inventory including .owner files is not enabled.
+        // Storage primitive tests only. The actual prepared runtime
+        // bootstrap and complete owner inventory are covered separately.
         {
             let tx = owner.discovery_transaction(&host).unwrap();
             let ns = owner.checked_discovery_namespace(&host, &tx).unwrap();
@@ -64,26 +60,13 @@ impl Fixture {
             .await
             .unwrap();
 
-        // The actual current DB incarnation is only fixture data here, not
-        // a Windows verified discovery store/recovery API. Attribute access
-        // does not contend with SQLite or open a second pool.
-        let db_path = database_path(&project);
-        let file = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&db_path)
+        // The very same current verified store used by marked admission.
+        let database = runtime
+            .routines()
+            .observe_verified_incarnation(&IndexKey::Root(project.clone()), &project)
+            .await
             .unwrap();
-        let (volume, id) = crate::local::platform::discovery::identity(&file, &db_path).unwrap();
-        let info = crate::local::platform::discovery::attributes(&file).unwrap();
-        let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
-            | u64::from(info.ftCreationTime.dwLowDateTime);
-        let database: DatabaseIncarnation = serde_json::from_value(serde_json::json!({
-            "volume": volume, "fileId": id.to_le_bytes(), "created": created
-        }))
-        .unwrap();
         assert!(database.is_complete_for_discovery());
-        drop(file);
         let [installation, ownership, project_key, space] = owner
             .physical_project_keys(&host, &lease, &project, &project)
             .unwrap();

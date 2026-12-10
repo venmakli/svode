@@ -199,7 +199,7 @@ pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, R
 /// the base v1 schema with the four legacy launch columns and none of
 /// the protected admission/skip schema. A partial former migration is
 /// unknown, not a fresh predecessor.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn verify_controlled_legacy_schema(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     let unavailable = || {
         RoutineStoreError::General(
@@ -269,7 +269,7 @@ async fn verify_controlled_legacy_schema(pool: &SqlitePool) -> Result<(), Routin
     super::operational::verify_controlled_legacy_run_inventory(pool).await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn inspect_controlled_legacy_pool(
     db_path: &Path,
 ) -> Result<(), RoutineStoreError> {
@@ -279,7 +279,7 @@ pub(super) async fn inspect_controlled_legacy_pool(
     result
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn migrate_controlled_legacy_pool(
     db_path: &Path,
     recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
@@ -639,7 +639,7 @@ pub fn database_path(space_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn controlled_legacy_fixture(path: &Path) -> SqlitePool {
         // v0.0.11 uses exactly the shared base schema minus the protected
         // columns. Use its original predecessor DDL, not a current DB with
@@ -662,7 +662,7 @@ mod tests {
         pool
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test]
     async fn controlled_legacy_additive_open_retains_original_rows_and_refuses_repeat() {
         let temp = tempfile::tempdir().unwrap();
@@ -704,7 +704,7 @@ mod tests {
         assert!(inspect_controlled_legacy_pool(&path).await.is_err());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test]
     async fn controlled_legacy_refuses_unknown_schema_and_rolls_back_changed_source() {
         let temp = tempfile::tempdir().unwrap();

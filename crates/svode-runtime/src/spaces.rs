@@ -98,7 +98,7 @@ where
         .git()
         .ok_or_else(|| AppError::General("Git service unavailable".into()))?;
     let parent = request.project.clone();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let topology = host
         .project_runtime()
         .begin_protected_topology(&parent)
@@ -107,7 +107,7 @@ where
     // The same topology owner then refuses before the core creator writes.
     check_origin.await?;
     let created = space_create::create(runtime, git, request).await?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(mut change) = topology {
         change.created_space(
             &created.id,
@@ -219,12 +219,12 @@ impl<T: SpaceHost> SpaceOperations for T {
         let git_state = self.space_git_runtime();
 
         let parent = Path::new(&parent_path);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = host
             .project_runtime()
             .begin_protected_topology(parent)
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology.as_mut() {
             change.expect_space(&space_id);
         }
@@ -253,7 +253,7 @@ impl<T: SpaceHost> SpaceOperations for T {
                     AppError::from,
                 )
                 .await?;
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let Some(change) = topology {
                     change.finish().await?;
                 }
@@ -295,7 +295,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         )
         .await?;
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology {
             change.finish().await?;
         }
@@ -339,12 +339,12 @@ impl<T: SpaceHost> SpaceOperations for T {
         };
 
         let space_dir = svode_core::git::path::contained_file(path, &folder_name)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let topology = host
             .project_runtime()
             .begin_protected_topology(path)
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = &topology {
             change.require_existing_space(&space_dir)?;
         }
@@ -359,7 +359,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             .iter()
             .flatten()
             .any(|space| space.path == folder_name);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let existing = if let Some(change) = &topology
             && !already_registered
         {
@@ -369,7 +369,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         };
         let connected =
             scaffold::connect_child(path, &folder_name, &fallback_name, &fallback_icon, repo)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(mut change) = topology {
             if let Some(existing) = existing {
                 change.bind_verified_space(&connected.id, existing);
@@ -444,12 +444,12 @@ impl<T: SpaceHost> SpaceOperations for T {
             return Err(AppError::PathNotAccessible(space_path));
         }
         self.authorize_mutation(path).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = host
             .project_runtime()
             .begin_protected_topology(Path::new(&project_path))
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology.as_mut() {
             change.expect_scaffold(path).await?;
         }
@@ -463,7 +463,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             scaffold::scaffold(path, &fallback_name, "", "", Storage::of_folder(path))?;
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology {
             change.finish().await?;
         }
@@ -502,7 +502,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         let path = Path::new(&space_path);
         self.authorize_mutation(path).await?;
         let host = self.watch_host();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let topology = if let Some(root) = host
             .project_runtime()
             .project_for_path(path)
@@ -524,7 +524,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             None
         };
         space_config::write(path, &config_data)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology {
             change.finish().await?;
         }
@@ -576,12 +576,12 @@ impl<T: SpaceHost> SpaceOperations for T {
 
         let folder = normalize_space_folder(&space_ref.path)?;
         let space_dir = svode_core::git::path::contained_file(&parent, &folder)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = host
             .project_runtime()
             .begin_protected_topology(&parent)
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology.as_mut() {
             change.expect_space(&space_id);
             if space_ref.repo.is_some() {
@@ -599,9 +599,9 @@ impl<T: SpaceHost> SpaceOperations for T {
                 progress.as_ref(),
                 url,
                 &space_dir,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 topology.as_ref().and_then(|change| change.reserved_child()),
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 None,
             )
             .await?;
@@ -624,7 +624,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             let _space_guard = space_lock.lock().await;
             let root_lock = git_state.get_lock(&parent).await;
             let _root_guard = root_lock.lock().await;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(change) = topology.as_mut() {
                 change
                     .reserve_missing_gitlink(&cli, &space_id, &space_dir, &space_ref.path)
@@ -635,9 +635,9 @@ impl<T: SpaceHost> SpaceOperations for T {
                 &parent,
                 &space_dir,
                 &space_ref.path,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 topology.as_ref().and_then(|change| change.reserved_child()),
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 None,
             )
             .await?;
@@ -677,7 +677,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(mut change) = topology {
             change.expect_space(&space_id);
             change.finish().await?;
@@ -699,13 +699,13 @@ impl<T: SpaceHost> SpaceOperations for T {
 
         let parent = Path::new(&project_path);
         self.authorize_mutation(parent).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let topology = host
             .project_runtime()
             .begin_protected_topology(parent)
             .await?;
         space_create::remove_missing(parent, &space_id)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(mut change) = topology {
             change.expect_space(&space_id);
             change.finish().await?;
@@ -763,12 +763,12 @@ impl<T: SpaceHost> SpaceOperations for T {
         let target = project_probe_path(&project_path, &target_path)?;
         let target_folder = repo_relative_from_base(&project_dir, &target, RootMode::Reject)?;
         let space_folder = svode_core::git::path::normalize_space_folder(&target_folder)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = host
             .project_runtime()
             .begin_protected_topology(&project_dir)
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology.as_mut() {
             change.reserve_child(&target)?;
         }
@@ -791,9 +791,9 @@ impl<T: SpaceHost> SpaceOperations for T {
                 &project_dir,
                 &url,
                 &space_folder,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 topology.as_ref().and_then(|change| change.reserved_child()),
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 None,
             )
             .await;
@@ -844,9 +844,9 @@ impl<T: SpaceHost> SpaceOperations for T {
                 progress.as_ref(),
                 &url,
                 &target,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 topology.as_ref().and_then(|change| change.reserved_child()),
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 None,
             )
             .await;
@@ -860,7 +860,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             drop(_guard);
             git.repair_scope_best_effort(&project_dir, &target).await;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology {
             change.prepare_detached_child().await?;
             change.finish().await?;

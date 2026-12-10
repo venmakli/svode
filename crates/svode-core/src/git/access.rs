@@ -143,7 +143,7 @@ impl RoutineClaimAttempt {
         self.payload.claimed_at
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn claimed_by(&self) -> &str {
         &self.payload.claimed_by
     }
@@ -324,7 +324,7 @@ pub trait RepositoryAccessObserver: Send + Sync {
 /// owner and never probes the remote or supplies a new mutation authority.
 /// Local and writable observations share the physical repository proof;
 /// only the writable path can prepare or submit a remote candidate.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct PreparedRoutineRepository<'a> {
     access: &'a RepositoryAccessState,
     cli: &'a GitCli,
@@ -337,16 +337,94 @@ pub struct PreparedRoutineRepository<'a> {
     physical: PhysicalRoutineRepository,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+// The Unix handle already retains its exact physical incarnation. Windows
+// uses the same directory role, with full native FileIdInfo (not the older
+// truncated file index) and a no-follow final descriptor.
+#[cfg(unix)]
+type RoutineRepositoryDirectory = same_file::Handle;
+
+#[cfg(windows)]
+struct RoutineRepositoryDirectory {
+    _held: std::fs::File,
+    volume: u64,
+    file: [u8; 16],
+}
+
+#[cfg(windows)]
+impl PartialEq for RoutineRepositoryDirectory {
+    fn eq(&self, other: &Self) -> bool {
+        (self.volume, self.file) == (other.volume, other.file)
+    }
+}
+
+#[cfg(windows)]
+impl Eq for RoutineRepositoryDirectory {}
+
+#[cfg(windows)]
+impl RoutineRepositoryDirectory {
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetFileType,
+        };
+        let held = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let handle = held.as_raw_handle();
+        let mut metadata = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the retained live handle and initialized output have the
+        // native layouts. No directory contents or lock bytes are accessed.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
+            || unsafe { GetFileInformationByHandle(handle, &mut metadata) } == 0
+            || metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || metadata.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+                != 0
+        {
+            return Err(std::io::Error::other(
+                "unverified Routine repository directory",
+            ));
+        }
+        let mut id = FILE_ID_INFO::default();
+        // SAFETY: FileIdInfo receives its initialized exact output buffer.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+            || id.VolumeSerialNumber == 0
+            || id.FileId.Identifier == [0; 16]
+        {
+            return Err(std::io::Error::other(
+                "unverified Routine repository directory identity",
+            ));
+        }
+        Ok(Self {
+            _held: held,
+            volume: id.VolumeSerialNumber,
+            file: id.FileId.Identifier,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(PartialEq, Eq)]
 pub struct PhysicalRoutineRepository {
     root: PathBuf,
-    root_identity: same_file::Handle,
-    git_dir: same_file::Handle,
-    common_dir: same_file::Handle,
+    root_identity: RoutineRepositoryDirectory,
+    git_dir: RoutineRepositoryDirectory,
+    common_dir: RoutineRepositoryDirectory,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl PhysicalRoutineRepository {
     /// Read-only native repository continuity; never an access or claim permit.
     pub fn root(&self) -> &Path {
@@ -372,7 +450,7 @@ impl PhysicalRoutineRepository {
             ));
         }
         let mut paths = dirs.stdout.lines();
-        let lookup = |path: Option<&str>| -> Result<same_file::Handle, GitError> {
+        let lookup = |path: Option<&str>| -> Result<RoutineRepositoryDirectory, GitError> {
             let path = Path::new(path.ok_or_else(|| {
                 GitError::General("missing actual Routine repository directory".into())
             })?);
@@ -381,7 +459,7 @@ impl PhysicalRoutineRepository {
                     "invalid actual Routine repository directory".into(),
                 ));
             }
-            Ok(same_file::Handle::from_path(path)?)
+            Ok(RoutineRepositoryDirectory::from_path(path)?)
         };
         let git_dir = lookup(paths.next())?;
         let common_dir = lookup(paths.next())?;
@@ -390,7 +468,7 @@ impl PhysicalRoutineRepository {
                 "ambiguous actual Routine repository directories".into(),
             ));
         }
-        let root_identity = same_file::Handle::from_path(&root)?;
+        let root_identity = RoutineRepositoryDirectory::from_path(&root)?;
         Ok(Self {
             root,
             root_identity,
@@ -400,7 +478,7 @@ impl PhysicalRoutineRepository {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl<'a> PreparedRoutineRepository<'a> {
     pub async fn observe(
         access: &'a RepositoryAccessState,
@@ -672,7 +750,7 @@ impl<'a> PreparedRoutineRepository<'a> {
         Ok(observation)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn submit_candidate(
         &self,
         permit: RoutineClaimPermit,
@@ -1173,7 +1251,7 @@ impl RepositoryAccessState {
     /// Re-read the exact accepted access generation and configured remote
     /// from the existing passive access owner. No network capability probe
     /// and no new snapshot/identity inferred from the caller's values.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn verify_prepared_routine_repository(
         &self,
         cli: &GitCli,
@@ -1649,7 +1727,7 @@ impl RepositoryAccessState {
         Self::ensure_installation_id_locked(store_path, &mut store)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn ensure_fresh_claim_installation_id(
         &self,
         repository: &Path,
@@ -3016,7 +3094,7 @@ mod tests {
         RepositoryAccessState::with_clock(clock)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test]
     async fn fresh_routine_claim_identity_requires_existing_exact_writable_evidence_and_source() {
         let temp = TempDir::new().unwrap();

@@ -15,7 +15,7 @@ use svode_core::index::state::IndexRuntimeState;
 use svode_core::index::update::{IndexUpdateError, IndexUpdateState};
 use svode_core::page::PageSourceError;
 use svode_core::routines::RoutineStoreError;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::routines::store_state::StartupRoutineStoreHold;
 use svode_core::routines::store_state::{RoutineStoreScopeGuard, RoutineStoreState};
 use svode_core::runtime::session::SessionError;
@@ -31,25 +31,28 @@ use crate::project_sessions::{ProjectSessions, RequestSession};
 use crate::signals::{ActorSignal, ProjectSignal, Signal};
 use crate::watcher::FileWatcher;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod startup;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use startup::{
     AcceptedCurrentRoutineExecution, CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest,
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
     CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
-    CurrentSchedulerDispatches, LocalMcpActiveContextUpdate, ManagedAgentOrigin,
-    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
+    CurrentSchedulerDispatches, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
     PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
     ProtectedTopology, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
     StartupRecoveryState,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use startup::{
+    LocalMcpActiveContextUpdate, ManagedAgentOrigin, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+};
 
 const REINDEX_PARALLELISM: usize = 4;
 
@@ -89,7 +92,7 @@ pub struct ProjectRuntime {
     claims: Arc<Claims>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     startup: Option<Arc<StartupGate>>,
 }
 
@@ -101,9 +104,9 @@ struct ProjectClaim {
     // Bind only a recovery-only acquisition to its exact current registry
     // identity. Keep this witness beside the sole physical claim, never in
     // a second owner or logical-project registry.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     startup_registration: Option<startup::Registration>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     ephemeral: Option<startup::EphemeralClaimEntry>,
 }
 
@@ -111,9 +114,9 @@ impl ProjectClaim {
     fn ordinary(lease: crate::local::ProjectLease) -> Self {
         Self {
             lease,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             startup_registration: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             ephemeral: None,
         }
     }
@@ -160,7 +163,7 @@ impl Default for ProjectRuntime {
         Self::with_routine_policy(
             false,
             Arc::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             None,
         )
     }
@@ -172,7 +175,7 @@ impl Default for ProjectRuntime {
 struct ClaimedRoutineStoreScope {
     claims: Weak<Claims>,
     index: IndexRuntimeState,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     startup: Weak<StartupGate>,
 }
 
@@ -189,7 +192,7 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
                     "Routines source is not a claimed, ready standalone Project or Space".into(),
                 )
             };
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if self
                 .startup
                 .upgrade()
@@ -244,7 +247,7 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
             {
                 return Err(denied());
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if self
                 .startup
                 .upgrade()
@@ -255,7 +258,7 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
             Ok(Box::new(claim) as Box<dyn Send + Sync>)
         })
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn hold_startup(
         &self,
         key: &IndexKey,
@@ -277,7 +280,7 @@ impl ProjectRuntime {
         Self::with_routine_policy(
             true,
             Arc::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             None,
         )
     }
@@ -285,34 +288,36 @@ impl ProjectRuntime {
     fn with_routine_policy(
         protected: bool,
         claims: Arc<Claims>,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] startup: Option<Arc<StartupGate>>,
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))] startup: Option<
+            Arc<StartupGate>,
+        >,
     ) -> Self {
         let index = IndexRuntimeState::default();
         let routines = Arc::new(if protected {
             let scope = Arc::new(ClaimedRoutineStoreScope {
                 claims: Arc::downgrade(&claims),
                 index: index.clone(),
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 startup: startup.as_ref().map(Arc::downgrade).unwrap_or_default(),
             });
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if startup.is_some() {
                 RoutineStoreState::protected_startup_recovery(scope)
             } else {
                 RoutineStoreState::protected_initial_open(scope)
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             RoutineStoreState::protected_initial_open(scope)
         } else {
             RoutineStoreState::new()
         });
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let sessions = if startup.is_some() {
             ProjectSessions::protected()
         } else {
             ProjectSessions::new()
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let sessions = ProjectSessions::new();
         Self {
             index,
@@ -326,7 +331,7 @@ impl ProjectRuntime {
             claims,
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             startup,
         }
     }
@@ -350,7 +355,7 @@ impl Drop for PreparationClaim<'_> {
 
 impl ProjectRuntime {
     fn startup_allows_path(&self, _path: &Path) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(gate) = &self.startup {
             return gate.allows_path(_path);
         }
@@ -575,7 +580,7 @@ impl ProjectRuntime {
     ) -> Result<PreparationClaim<'_>, crate::error::AppError> {
         let path = project.canonicalize()?;
         if !self.startup_allows_path(&path) {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if !self
                 .startup
                 .as_ref()
@@ -583,14 +588,14 @@ impl ProjectRuntime {
             {
                 return Err(crate::local::LocalError::UnknownOwner(path).into());
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             return Err(crate::local::LocalError::UnknownOwner(path).into());
         }
         claim.validate(&path)?;
         let mut claims = self.claims.lock().unwrap();
         let inserted = if let Some(existing) = claims.get(&path) {
             existing.lease.validate(&path)?;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if existing.startup_registration.is_some()
                 && !existing
                     .lease
@@ -625,7 +630,7 @@ impl ProjectRuntime {
         })
         .await
         .map_err(crate::local::LocalError::from)??;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .startup
             .as_ref()
@@ -636,7 +641,7 @@ impl ProjectRuntime {
         // A protected ordinary open is a real writer handover. The
         // existing short/served request owner must drain before any pool
         // is opened or replaced; a bounded wait is not permission.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(gate) = &self.startup
             && (!self.sessions.close_at(project).await
                 || !gate.allows_project_open(project, &claim))
@@ -781,7 +786,7 @@ impl ProjectRuntime {
         }
         if self.startup_allows_path(project) {
             let mut claims = self.claims.lock().unwrap();
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if claims
                 .get(project)
                 .is_some_and(|claim| claim.startup_registration.is_some())
@@ -824,7 +829,7 @@ impl ProjectRuntime {
     /// Called once the host has stopped accepting work and its scheduler has
     /// released its stores. Include caches opened without a served project.
     pub async fn close_all(&self, host: &impl ProjectHost) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .startup
             .as_ref()
@@ -845,7 +850,7 @@ impl ProjectRuntime {
         }
         if self.sessions.drain_all().await {
             self.routines.close_all().await;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 let served_closed = self.served_roots.lock().unwrap().is_empty();
                 if served_closed
@@ -897,7 +902,7 @@ impl ProjectRuntime {
         let canonical_repository = repository.canonicalize().ok();
         let overlaps =
             |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.startup.is_some()
             && claims.keys().any(|root| {
                 let matched = overlaps(root, repository)
@@ -968,7 +973,7 @@ impl ProjectRuntime {
         if self.startup_allows_path(&root) {
             return Some(root);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(gate) = &self.startup {
             let claim = self.claims.lock().unwrap().get(&root)?.lease.clone();
             if gate.allows_preparation(&root, &claim) {

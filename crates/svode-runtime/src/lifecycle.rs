@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 use svode_agents::identity::SessionKey;
 use svode_core::routines::boot_witness::RoutineBootScope;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::routines::{
     automatic_admission::AutomaticAdmission,
     boot_witness::RoutinePhysicalBootBinding,
@@ -29,15 +29,15 @@ use crate::channel::{RequestAddress, ResolvedAddress};
 use crate::error::AppError;
 use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_runtime::CurrentRoutineExecutionCustody;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, ProtectedSessionError};
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
 use crate::routine_execution::boot_witness::{RoutinePromptProducer, VerifiedRoutineScopeRelease};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::routine_execution::property_action::VerifiedPropertyRoutineClearance;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::terminal::AcceptedTerminalPublication;
@@ -47,7 +47,7 @@ pub mod local_automation;
 
 pub const STATUS_OPERATION: &str = "runtime_lifecycle_status";
 pub const STOP_OPERATION: &str = "runtime_lifecycle_stop";
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const LOCAL_MCP_WORK_OPERATION: &str = "local_mcp_request";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,7 +190,7 @@ struct WorkEntry {
     // The one original current execution with its Git settlement state.
     // Attached only with successful actual scoped publication. It has no
     // WorkLease/strong Lifecycle link, and snapshots never clone this hold.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     routine_custody: Option<Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>>,
     // Positively observed native direct command on the original terminal
     // Operation. No new Work, claim, process or status authority.
@@ -198,21 +198,21 @@ struct WorkEntry {
     terminal_capture: Option<AcceptedTerminalPublication>,
     // One actual ordinary Operation, with a private source hold. In
     // particular an unregistered target is never serialized as an address.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     local_mcp: Option<Arc<PreparedLocalMcpRequest>>,
     // A pre-row marked attempt may be retained with no durable operation
     // row yet. Keep its exact accepted key on this original Work, not in
     // a second replay map. An own no-effect clearance removes the entry.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     manual_operation: Option<CurrentManualOperation>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     automatic_operation: Option<CurrentAutomaticOperation>,
 }
 
 /// The exact local Interface operation accepted by the prepared current
 /// dispatcher. The wire replay owner remains OperationOutcomes; this
 /// binds only a still-retained actual Work before the durable row exists.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(PartialEq, Eq)]
 pub(crate) struct CurrentManualOperation {
     pub key: crate::channel::OperationKey,
@@ -228,7 +228,7 @@ pub(crate) struct CurrentManualOperation {
 /// second claim store: committed and pending claim outcomes still belong
 /// to the actual automatic journal. Schedule observation timestamps and
 /// freshly generated run/launch ids are not a second operation identity.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(PartialEq, Eq)]
 struct CurrentAutomaticOperation {
     repository_id: String,
@@ -249,15 +249,15 @@ impl WorkEntry {
             protection: None,
             exclusive_turn: None,
             routine_prompt: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             routine_custody: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             terminal_capture: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_mcp: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             manual_operation: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             automatic_operation: None,
         }
     }
@@ -270,7 +270,7 @@ impl WorkEntry {
         {
             return true;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .local_mcp
             .as_ref()
@@ -290,14 +290,14 @@ struct RetainedRoutineWork {
     project_root: PathBuf,
     intent: RetainedRoutineIntent,
     actionable: bool,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     marker_stage: RoutineMarkerStage,
 }
 
 /// BeforeAttempt is a positive local observation: the owner has not yet
 /// crossed the same namespace transaction into a marker write. A dropped
 /// or failed marker attempt cannot turn back into this stage.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, PartialEq, Eq)]
 enum RoutineMarkerStage {
     Unmarked,
@@ -315,7 +315,7 @@ enum RetainedRoutineIntent {
         scope: RoutineBootScope,
         scope_id: Uuid,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Property(Box<PropertyRoutineIntent>),
 }
 
@@ -327,7 +327,7 @@ impl RetainedRoutineIntent {
 
 /// Distinct no-process identity of one exact property action. It is bound
 /// to the original ordinary addressed operation, marker and claim generation.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PropertyRoutineIntent {
     pub(crate) intent_id: Uuid,
@@ -343,7 +343,7 @@ impl RetainedRoutineWork {
 }
 
 impl State {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn check_manual_operation(
         &self,
         operation: &CurrentManualOperation,
@@ -418,7 +418,7 @@ impl State {
         Some(project)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn property_work_is_current(
         &self,
         id: u64,
@@ -513,12 +513,12 @@ struct Inner {
     state: Mutex<State>,
     shutdown: watch::Sender<bool>,
     observations_drained: watch::Sender<bool>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     startup: Option<Arc<crate::project_runtime::StartupGate>>,
 }
 
 impl Lifecycle {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -530,12 +530,12 @@ impl Lifecycle {
             state: Mutex::default(),
             shutdown: watch::Sender::new(false),
             observations_drained: watch::Sender::new(true),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             startup: None,
         }))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn with_startup_gate(
         instance_id: Uuid,
         guarantees: Guarantees,
@@ -548,7 +548,7 @@ impl Lifecycle {
         owner
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn has_startup_gate(
         &self,
         startup: &Arc<crate::project_runtime::StartupGate>,
@@ -560,7 +560,7 @@ impl Lifecycle {
     }
 
     fn startup_blocks_shutdown(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(startup) = &self.0.startup {
             return !startup.allows_shutdown();
         }
@@ -570,7 +570,7 @@ impl Lifecycle {
     /// A neutral current admission check under the existing Lifecycle lock.
     /// It must concern the same StartupGate as the actual project service
     /// and never increments the work counter or grants a WorkLease.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn check_current_routine_admission(
         &self,
         startup: &Arc<crate::project_runtime::StartupGate>,
@@ -595,7 +595,7 @@ impl Lifecycle {
 
     /// Neutral read of the same retained generations as actual marked
     /// admission. No candidate exists to exclude and no Work is created.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn observe_current_routine_protections(
         &self,
         claim: &ProjectLease,
@@ -620,7 +620,7 @@ impl Lifecycle {
 
     /// Only a matching retained original current Work is live authority.
     /// A row with this instance ID but no such Work is an unknown fence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn has_current_routine_work(
         &self,
         project: &ProjectAddress,
@@ -686,7 +686,7 @@ impl Lifecycle {
 
     /// Check the existing Work's exact original request when the durable
     /// lookup has no row yet. The atomic admission repeats the same check.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn check_current_manual_operation(
         &self,
         operation: &CurrentManualOperation,
@@ -698,7 +698,7 @@ impl Lifecycle {
             .check_manual_operation(operation)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn admit_current_manual_work(
         &self,
         work: Work,
@@ -720,7 +720,7 @@ impl Lifecycle {
     /// Accept one exact current automatic intent into the same Work map.
     /// The accepting dispatcher has already selected the real source;
     /// this is an in-process replay guard, not the admission permit.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn admit_current_automatic_work(
         &self,
         work: Work,
@@ -780,7 +780,7 @@ impl Lifecycle {
         self.admit_work_entry(entry, Some(project.clone()), Some(service_approved))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn check_automatic_project(
         &self,
         project: &ProjectAddress,
@@ -816,11 +816,11 @@ impl Lifecycle {
         if let Some(approved) = automatic_service {
             self.automatic_project_allowed(&state, approved)?;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(operation) = &entry.manual_operation {
             state.check_manual_operation(operation)?;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(operation) = &entry.automatic_operation
             && let Some(previous) = state
                 .work
@@ -837,7 +837,7 @@ impl Lifecycle {
                 RuntimeError::OperationKeyMismatch
             });
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .0
             .startup
@@ -861,7 +861,7 @@ impl Lifecycle {
     /// entry. The map and owner-root lifecycle gate are already held; the
     /// live startup/physical/source check is repeated under this same
     /// Lifecycle lock, where Stop and retirement compete with admission.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn admit_local_mcp_work(
         &self,
         admission: &LocalMcpAdmission<'_>,
@@ -913,6 +913,7 @@ impl Lifecycle {
                 exclusive_turn: None,
                 routine_prompt: None,
                 routine_custody: None,
+                #[cfg(unix)]
                 terminal_capture: None,
                 local_mcp: Some(request.clone()),
                 manual_operation: None,
@@ -928,7 +929,7 @@ impl Lifecycle {
     /// Observe this exact held ordinary Work, not a new admission and not
     /// an outcome. Confirmation of Stop leaves its actual task responsible
     /// for releasing it; a matching public operation/ID is insufficient.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_local_mcp_work(
         &self,
         lease: &WorkLease,
@@ -1014,7 +1015,7 @@ impl Lifecycle {
     /// accepting Work/protection generation. Native/row/source validation
     /// will run after State is released, on the exact execution allocation
     /// and physical claim retained here (never on an execution rebuilt by ID).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn current_routine_custody(
         &self,
         publication: &RoutinePromptProducer,
@@ -1030,7 +1031,7 @@ impl Lifecycle {
     /// Receipt settlement alone may find the original protected entry after
     /// its task and WorkLease are gone. This is not a live producer lookup
     /// and never reactivates the Work or supplies new dispatch authority.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn retained_routine_custody(
         &self,
         publication: &RoutinePromptProducer,
@@ -1042,7 +1043,7 @@ impl Lifecycle {
         Self::match_routine_custody(&state, publication)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn match_routine_custody(
         state: &State,
         publication: &RoutinePromptProducer,
@@ -1334,12 +1335,12 @@ impl Lifecycle {
             project_root,
             scope,
             scope_id,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             RoutineMarkerStage::Unmarked,
         )
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn protect_marked_routine_work(
         &self,
         work: &WorkLease,
@@ -1375,7 +1376,8 @@ impl Lifecycle {
         project_root: &Path,
         scope: &RoutineBootScope,
         scope_id: Uuid,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] marker_stage: RoutineMarkerStage,
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        marker_stage: RoutineMarkerStage,
     ) -> Option<RoutineWorkProtection> {
         if self.0.instance_id != scope.runtime.instance_id
             || expected_project.machine_id != scope.runtime.machine_id
@@ -1394,7 +1396,7 @@ impl Lifecycle {
                 scope: scope.clone(),
                 scope_id,
             },
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             marker_stage,
         )
     }
@@ -1402,7 +1404,7 @@ impl Lifecycle {
     /// Before any fresh remote claim identity preparation, the property
     /// owner must already possess its exact ordinary addressed Work. The
     /// same predicate is then rechecked atomically when protection binds.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_provisional_property_work(
         &self,
         work: &WorkLease,
@@ -1418,7 +1420,7 @@ impl Lifecycle {
                 .is_some_and(|state| state.property_work_is_current(work.id, project, expected))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn protect_property_routine_work(
         &self,
         work: &WorkLease,
@@ -1463,7 +1465,8 @@ impl Lifecycle {
         claim: &ProjectLease,
         project_root: &Path,
         intent: RetainedRoutineIntent,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] marker_stage: RoutineMarkerStage,
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        marker_stage: RoutineMarkerStage,
     ) -> Option<RoutineWorkProtection> {
         if !Arc::ptr_eq(&self.0, &work.owner.0) || claim.validate(project_root).is_err() {
             return None;
@@ -1473,7 +1476,7 @@ impl Lifecycle {
             RetainedRoutineIntent::Agent { .. } => {
                 state.agent_work(work.id) == Some((expected_project, expected_work))
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             RetainedRoutineIntent::Property(_) => {
                 state.property_work_is_current(work.id, expected_project, expected_work)
             }
@@ -1504,7 +1507,7 @@ impl Lifecycle {
             project_root: project_root.to_path_buf(),
             intent,
             actionable: true,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             marker_stage,
         });
         // Confirmation must not survive a change in interruptibility,
@@ -1526,7 +1529,7 @@ impl Lifecycle {
             }
             RequestAddress::Host => return Err(RuntimeError::AddressDenied),
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .0
             .startup
@@ -1559,7 +1562,7 @@ impl Lifecycle {
         operation: &str,
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .0
             .startup
@@ -1604,7 +1607,7 @@ impl Lifecycle {
     ) -> Result<ProjectRetirement, AppError> {
         let physical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut state = self.0.state.lock().unwrap();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self
             .0
             .startup
@@ -1923,13 +1926,13 @@ impl RoutineProducerGeneration {
 /// An immutable observation of the existing retained entries, not another
 /// guard or lease. The same writer recheck compares the exact generations
 /// after waiting for BEGIN IMMEDIATE.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct ObservedRoutineProtections {
     entries: Vec<ObservedRoutineProtection>,
     unknown: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct ObservedRoutineProtection {
     work_id: u64,
     generation: Weak<()>,
@@ -1937,7 +1940,7 @@ struct ObservedRoutineProtection {
     stage: RoutineMarkerStage,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ObservedRoutineProtections {
     /// A same-run marker must be the one whose exact attempt crossed
     /// this retained generation. An attempted entry with no such marker
@@ -1993,7 +1996,7 @@ impl ObservedRoutineProtections {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl State {
     fn observe_routine_protections(
         &self,
@@ -2075,7 +2078,7 @@ impl State {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl RetainedRoutineIntent {
     fn routine_identity(&self) -> (&str, &RoutineOwnerDescriptor, &str) {
         match self {
@@ -2110,7 +2113,7 @@ impl RetainedRoutineIntent {
 }
 
 impl RoutineWorkProtection {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn original_work_id(&self) -> u64 {
         self.work_id
     }
@@ -2124,7 +2127,7 @@ impl RoutineWorkProtection {
 
     /// Called only under the actual LocalOwner namespace transaction,
     /// immediately before attempting the exact marker write.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn begin_marker_attempt(
         &self,
         claim: &ProjectLease,
@@ -2167,7 +2170,7 @@ impl RoutineWorkProtection {
     /// accepting Lifecycle. No second inventory or protection is created.
     /// The actual namespace transaction holds marker-attempt transitions
     /// closed until the writer and its no-effect/clearance check finish.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn observe_other_routine_protections(
         &self,
         claim: &ProjectLease,
@@ -2219,7 +2222,7 @@ impl RoutineWorkProtection {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_property(
         &self,
         claim: &ProjectLease,
@@ -2279,7 +2282,7 @@ impl RoutineWorkProtection {
         work: &AgentWorkWitness,
         claim: &ProjectLease,
         producer: RoutinePromptProducer,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] custody: Option<
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))] custody: Option<
             Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
         >,
     ) -> bool {
@@ -2306,7 +2309,7 @@ impl RoutineWorkProtection {
         if entry.routine_prompt.is_some() {
             return false;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if entry.routine_custody.is_some() {
                 return false;
@@ -2368,7 +2371,7 @@ impl RoutineWorkProtection {
     /// Distinct from a terminal outcome or positive cessation, this is the
     /// same never-started manual intent's definite non-admission and
     /// durable marker clearance. No other retained Work can be released.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn release_never_started(&self, proof: &VerifiedNeverStartedRoutine<'_>) -> bool {
         if !self.same_generation(proof.protection()) {
             return false;
@@ -2376,7 +2379,7 @@ impl RoutineWorkProtection {
         self.release_generation(|intent| intent.matches_agent(proof.scope(), proof.scope_id()))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn release_property(&self, proof: &VerifiedPropertyRoutineClearance<'_>) -> bool {
         if !self.same_generation(proof.protection()) {
             return false;
@@ -2417,7 +2420,7 @@ pub struct WorkLease {
     id: u64,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl WorkLease {
     /// Receipt-only custody for the actual original task owner, not a
     /// producer lookup: terminal or unknown fences no longer authorize live

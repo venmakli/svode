@@ -162,7 +162,7 @@ impl PropertyOwnerBootWitness {
             && &self.physical == physical
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(in crate::routines) fn matches_physical(
         &self,
         physical: &RoutinePhysicalBootBinding,
@@ -175,8 +175,8 @@ impl PropertyOwnerBootWitness {
     /// is released under the same namespace transaction. Boot generation
     /// need not change because this action has no child execution scope.
     /// This predicate is neither ACP cessation nor action permission.
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-    pub(in crate::routines) fn matches_prior_owner(
+    #[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
+    pub fn matches_prior_owner(
         &self,
         physical: &RoutinePhysicalBootBinding,
         observation: LocalBootObservation,

@@ -84,7 +84,7 @@ impl PreparedLocalMcpRequest {
         self.lease().entry.session.is_none()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn same_entry(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.lease().entry, &other.lease().entry)
     }
@@ -115,6 +115,7 @@ impl PreparedLocalMcpRequest {
 pub struct AdmittedLocalMcpRequest {
     request: Arc<PreparedLocalMcpRequest>,
     work: WorkLease,
+    #[cfg(unix)]
     managed_origin: Option<(
         crate::project_runtime::ManagedAgentOrigin,
         svode_core::git::version_context::VersionWork,
@@ -147,6 +148,7 @@ impl AdmittedLocalMcpRequest {
         self.request.claim.requested_keys()
     }
 
+    #[cfg(unix)]
     pub(crate) fn managed_origin(
         &self,
     ) -> Option<(
@@ -158,6 +160,7 @@ impl AdmittedLocalMcpRequest {
             .map(|(origin, work)| (origin, work))
     }
 
+    #[cfg(unix)]
     pub(crate) fn bind_managed_origin(
         &mut self,
         origin: crate::project_runtime::ManagedAgentOrigin,
@@ -578,6 +581,7 @@ impl ProjectSessions {
         Ok(AdmittedLocalMcpRequest {
             request,
             work,
+            #[cfg(unix)]
             managed_origin: None,
         })
     }
@@ -660,5 +664,5 @@ pub(super) async fn wait_closed(mut wait: watch::Receiver<bool>) -> bool {
     closed
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

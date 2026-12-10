@@ -2,10 +2,14 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_runtime::CurrentRoutineExecutionCustody;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use svode_agents::ScopedNoSendRefusal;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_agents::SessionConnectionRootObservation;
 use svode_agents::{
     AcpLaunch, AgentRuntime, AgentRuntimeError, ConnectionLease, LaunchRefused, LaunchValues,
     ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt, SessionTurnWitness,
@@ -15,9 +19,7 @@ use svode_agents::{
     status::StopReason,
     turns::{TurnHold, TurnMark},
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use svode_agents::{ScopedNoSendRefusal, SessionConnectionRootObservation};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::routines::operational::{RoutineScopedNoSendReason, RoutineScopedNoSendSettlement};
 use svode_core::routines::{
     RoutineStoreError,
@@ -152,28 +154,28 @@ fn prepare_with_observation(
         .ok_or(RoutineBootRecoveryError::WrongScope)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod marked_admission;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use marked_admission::{
     AdmittedPreparedRoutineExecution, PreparedAutomaticAdmissionResult,
     PreparedManualAdmissionResult, PreparedRemoteAdmissionResult, PreparedRemoteRefusal,
     PreparedRoutineAdmissionError,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use marked_admission::{MarkedAutomaticStart, VerifiedNeverStartedRoutine};
 
 struct ScopedStartHandoff<'a> {
     execution: StartedLocalRoutineExecution,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     automatic: Option<MarkedAutomaticStart<'a>>,
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     lifetime: std::marker::PhantomData<&'a ()>,
 }
 
 enum PreparedStart<'a> {
     Legacy(std::marker::PhantomData<&'a ()>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Marked(Box<marked_admission::MarkedStart<'a>>),
 }
 
@@ -379,7 +381,7 @@ impl PreparedLocalRoutineExecution {
         let launch_folder = same_file::Handle::from_path(&cwd)
             .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
         let agent = launch.agent.clone();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let PreparedStart::Marked(marked) = &start {
             marked
                 .verify_marker(host, owner, lease, project_runtime)
@@ -417,9 +419,9 @@ impl PreparedLocalRoutineExecution {
         }
         host.validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
             .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut retained_marker = None;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut marked_automatic = None;
         let (accepted, protection) = match start {
             PreparedStart::Legacy(_) => {
@@ -436,7 +438,7 @@ impl PreparedLocalRoutineExecution {
                     .ok_or_else(|| refuse(RoutineBootRecoveryError::WrongScope))?;
                 (accepted, protection)
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             PreparedStart::Marked(marked) => {
                 if marked.accepted.work_id() != accepted.work_id()
                     || marked.accepted.work() != accepted.work()
@@ -475,9 +477,9 @@ impl PreparedLocalRoutineExecution {
         let bind_cwd = &cwd;
         let bind_source = &source;
         let bind_pool = &pool;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let marker = retained_marker.as_ref();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let bind_automatic = marked_automatic.as_ref();
         let verify_source = || {
             let current = observe()?;
@@ -503,7 +505,7 @@ impl PreparedLocalRoutineExecution {
                 .reopen_current_verified(&current.index_key, &current.space_path)
                 .await?;
             verify_source()?;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(marker) = marker {
                 owner
                     .verify_routine_discovery(host, lease, project_runtime, marker)
@@ -549,7 +551,7 @@ impl PreparedLocalRoutineExecution {
             .map_err(origin_failure)?;
         verify_origin_source(false).await.map_err(refuse)?;
         let bind = |witness: ExecutionScopeWitness| async move {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(marker) = marker {
                 owner
                     .verify_routine_discovery(host, lease, project_runtime, marker)
@@ -572,14 +574,14 @@ impl PreparedLocalRoutineExecution {
             {
                 return Err(refuse(RoutineBootRecoveryError::UnboundExecution).error);
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(marker) = marker {
                 owner
                     .verify_routine_discovery(host, lease, project_runtime, marker)
                     .await
                     .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             let result = match bind_automatic {
                 Some(marked_admission::MarkedAutomaticStart::Local {
                     automatic: local,
@@ -614,7 +616,7 @@ impl PreparedLocalRoutineExecution {
                     bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await
                 }
             };
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             let result =
                 bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await;
             let result = result.map_err(|error| refuse(error.into()).error)?;
@@ -624,7 +626,7 @@ impl PreparedLocalRoutineExecution {
             // Binding may also have waited for SQLite. The actual marked
             // process gate must still observe the same marker/store/Work
             // after commit, before allowing the agent to activate.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(marker) = marker {
                 if let Some(automatic) = bind_automatic
                     && !automatic.verify_repository().await
@@ -714,7 +716,7 @@ impl PreparedLocalRoutineExecution {
                 admitted: record,
                 accepted,
                 protected: protection,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 discovery_marker: retained_marker,
                 store: project_runtime.routines().clone(),
                 key: source.index_key,
@@ -726,9 +728,9 @@ impl PreparedLocalRoutineExecution {
                 #[cfg(feature = "test-support")]
                 link_wait_for_test: None,
             },
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             automatic: marked_automatic,
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             lifetime: std::marker::PhantomData,
         })
     }
@@ -747,7 +749,7 @@ pub struct StartedLocalRoutineExecution {
     admitted: RoutineRunRecord,
     accepted: AcceptedHostWorkWitness,
     protected: RoutineWorkProtection,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     discovery_marker: Option<crate::local::RoutineDiscoveryMarker>,
     store: Arc<RoutineStoreState>,
     key: IndexKey,
@@ -978,7 +980,7 @@ enum LocalRoutineTurn {
         observed_at: DateTime<Utc>,
         receipt: Box<ScopedTerminalReceipt>,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Refused(Box<RetainedNoSendRefusal>),
     Consumed,
 }
@@ -1030,7 +1032,7 @@ impl RoutineTerminalWait {
 // The one actual irreversible no-send proof and immutable core settlement
 // data remain on this original execution. They permit settlement-only
 // retries, not a new task, protocol receipt, scope release or marker removal.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct RetainedNoSendRefusal {
     proof: ScopedNoSendRefusal,
     settlement: RoutineScopedNoSendSettlement,
@@ -1040,7 +1042,7 @@ impl StartedLocalRoutineExecution {
     /// The durable marker of a prepared admission is carried forward
     /// for the existing exact positive clearance owner. It conveys no scope
     /// release authority, even after the turn has settled.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn discovery_marker(&self) -> Option<&crate::local::RoutineDiscoveryMarker> {
         self.discovery_marker.as_ref()
     }
@@ -1049,7 +1051,7 @@ impl StartedLocalRoutineExecution {
         &self.session
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn original_work_id(&self) -> u64 {
         self.accepted.work_id()
     }
@@ -1267,7 +1269,7 @@ impl StartedLocalRoutineExecution {
                 .is_some_and(|scope| scope.id == scope_id)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn ready_for_first_prompt(&self) -> bool {
         matches!(self.turn, LocalRoutineTurn::Ready)
     }
@@ -1276,7 +1278,7 @@ impl StartedLocalRoutineExecution {
     /// Later GitWork preparation failures use this path, not a fabricated
     /// ACP terminal response. Cancellation/unknown during verification
     /// cannot return this original Ready execution to dispatch.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn abort_before_prompt(
         &mut self,
         host: &RuntimeHost,
@@ -1321,7 +1323,7 @@ impl StartedLocalRoutineExecution {
             .await
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn retain_no_send(
         &mut self,
         proof: ScopedNoSendRefusal,
@@ -1356,7 +1358,7 @@ impl StartedLocalRoutineExecution {
     /// Retry only the immutable retained local no-send refusal's terminal
     /// transaction/readback. A different row/link, missing marker/source,
     /// new claim or unverified attempt leaves the existing scope fenced.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn settle_no_send_refusal(
         &self,
         host: &RuntimeHost,
@@ -1394,7 +1396,7 @@ impl StartedLocalRoutineExecution {
         let witness = self.scope_witness()?;
         // The same native marker/cache transaction remains held through
         // the refusal, but this continuation can never clear a marker.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let result = if let Some(marker) = &self.discovery_marker {
             owner
                 .record_live_marked_scoped_no_send(
@@ -1441,7 +1443,7 @@ impl StartedLocalRoutineExecution {
         Ok(result)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn record_unmarked_no_send(
         &self,
         host: &RuntimeHost,
@@ -1473,7 +1475,7 @@ impl StartedLocalRoutineExecution {
 
     /// The actual original Prepared handoff observes the current unprompted
     /// scope and the same Work, never a newly admitted lifecycle entry.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn verify_ready_prompt(
         &self,
         host: &RuntimeHost,
@@ -1504,7 +1506,7 @@ impl StartedLocalRoutineExecution {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn verify_current_prompt_work(
         &self,
         host: &RuntimeHost,
@@ -1553,7 +1555,7 @@ impl StartedLocalRoutineExecution {
             parts,
             mark,
             hold,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             None,
             None::<fn(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
             async |_, _| Ok(()),
@@ -1583,7 +1585,7 @@ impl StartedLocalRoutineExecution {
             parts,
             mark,
             hold,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             None,
             Some(observe),
             async |_, _| Ok(()),
@@ -1593,7 +1595,7 @@ impl StartedLocalRoutineExecution {
 
     /// Prepared current dispatch adds a final current-source/action
     /// observation after the actual canonical link writer has waited.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn accept_current_prompt_observed(
         &mut self,
         host: &RuntimeHost,
@@ -1633,7 +1635,7 @@ impl StartedLocalRoutineExecution {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] custody: Option<
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))] custody: Option<
             Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
         >,
         observe: Option<impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
@@ -1745,7 +1747,7 @@ impl StartedLocalRoutineExecution {
                         self.accepted.agent_work_witness(),
                         lease,
                         producer,
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                         custody,
                     ) {
                         return Err(AgentRuntimeError::WriterRequired);
@@ -1761,9 +1763,9 @@ impl StartedLocalRoutineExecution {
             Ok(prompt) => prompt,
             Err(rejection) => {
                 let (error, proof) = rejection.into_parts();
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 let _ = proof;
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let Some(proof) = proof
                     && self
                         .retain_no_send(
@@ -1955,7 +1957,7 @@ impl StartedLocalRoutineExecution {
             .verified_record(host, owner, lease, project_runtime)
             .await?;
         self.require_link(&record, &catalog_id)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(marker) = &self.discovery_marker {
             let current = || {
                 self.observe_binding(host, owner, lease, project_runtime)
@@ -2072,7 +2074,7 @@ impl StartedLocalRoutineExecution {
     /// settled, end only its original scoped connection. Closing a
     /// connection is not proof of process cessation; the existing release
     /// owner must independently observe that native scope's proof.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn close_confirmed_terminal_connection(
         &self,
         host: &RuntimeHost,
@@ -2111,7 +2113,7 @@ impl StartedLocalRoutineExecution {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         };
         let observed_at = Utc::now();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(marker) = &self.discovery_marker {
             // The marked path retains the original cache and marker
             // namespace across the checked row release and exact clearance.
@@ -2349,7 +2351,7 @@ fn resolve_physical_source(
     lease: &ProjectLease,
     scope: &RoutineBootScope,
 ) -> Result<(ResolvedRoutineOwner, RoutinePhysicalBootBinding), RoutineBootRecoveryError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         resolve_registered_routine_source(
             host,
@@ -2360,7 +2362,7 @@ fn resolve_physical_source(
             &scope.owner,
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (host, owner, lease, scope);
         Err(BootSessionReadError::UnsupportedPlatform.into())
@@ -2370,7 +2372,7 @@ fn resolve_physical_source(
 /// Resolve the existing operational store of a registered physical Space.
 /// Neither a historic run nor a discovery marker is authority to reopen a
 /// removed/retargeted source.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn resolve_registered_routine_source(
     host: &RuntimeHost,
     owner: &LocalOwner,

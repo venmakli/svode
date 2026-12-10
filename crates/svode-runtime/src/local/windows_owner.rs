@@ -181,7 +181,6 @@ impl StateDir {
         Self::from_existing_path(path, owner_sid()?)
     }
 
-    #[cfg(test)]
     pub(in crate::local) fn discovery_principal(&self) -> &str {
         &self.owner
     }
@@ -321,9 +320,6 @@ impl Folder {
     }
 }
 
-// Only the isolated prepared discovery owner consumes these primitives
-// until the Windows protected-startup and first-open gates are implemented.
-#[cfg(test)]
 pub(in crate::local) mod discovery {
     use super::*;
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, DELETE};

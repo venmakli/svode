@@ -45,7 +45,6 @@ use super::{
 
 #[path = "windows_owner.rs"]
 mod windows_owner;
-#[cfg(test)]
 pub(in crate::local) use windows_owner::discovery;
 pub(super) use windows_owner::{Folder, StateDir};
 

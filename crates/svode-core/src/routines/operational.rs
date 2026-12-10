@@ -14,7 +14,7 @@ use super::model::{
     RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod clearance_pending;
 
 pub struct DefinitionRow {
@@ -903,7 +903,7 @@ pub async fn admit_run(
 /// owner. Only a definite returned non-admission, with the proposed *new*
 /// run/launch absent and no matching automatic claim in this transaction,
 /// can establish no-effect evidence. A failed commit returns no evidence.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn admit_marked_manual(
     pool: &SqlitePool,
     run: NewAdmittedRoutineRun<'_>,
@@ -968,7 +968,7 @@ pub(super) async fn admit_marked_manual(
 /// Exact candidate absence in the actual concluded marked admission
 /// transaction. Neither an absent run nor an absent marker suffices alone:
 /// a prepared/CAS intent in the existing automatic journal also blocks.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn marked_candidate_absent(
     connection: &mut SqliteConnection,
     owner_path: &str,
@@ -985,7 +985,7 @@ pub(super) async fn marked_candidate_absent(
 /// Prior remote recovery has independently validated its own exact pending
 /// journal. Use the existing absence/conflict owner for all other rows,
 /// excluding only that one key before its checked recovery transaction.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn marked_candidate_absent_except_pending(
     connection: &mut SqliteConnection,
     owner_path: &str,
@@ -1170,7 +1170,7 @@ pub(super) async fn blocking_run(
 
 /// The durable reason admission cannot insert another run. This is not
 /// evidence of a live process, nor a new terminal status.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoutineAdmissionBlocker {
     PendingAutomaticIntent,
@@ -1178,7 +1178,7 @@ pub enum RoutineAdmissionBlocker {
     RetainedExecutionFence(Box<RoutineRunRecord>),
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn read_admission_blocker(
     connection: &mut SqliteConnection,
     owner_path: &str,
@@ -1279,7 +1279,7 @@ pub async fn read_recovery_blockers(
 /// Decode the original v0.0.11 run inventory through the existing bounded
 /// historical row decoder before any additive schema write. The caller has
 /// already checked the exact predecessor schema and settled old status.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn verify_controlled_legacy_run_inventory(
     pool: &SqlitePool,
 ) -> Result<(), RoutineStoreError> {
@@ -1372,7 +1372,7 @@ fn decode_inventory_row(
 
 /// Exact identity originally persisted by the host's discovery marker.
 /// This is not execution permission, evidence of absence or a recovery request.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct DiscoveryRunIdentity<'a> {
     pub project_id: &'a str,
     pub owner: &'a RoutineOwnerDescriptor,
@@ -1385,7 +1385,7 @@ pub struct DiscoveryRunIdentity<'a> {
     pub property_owner_boot_witness: Option<&'a super::boot_witness::PropertyOwnerBootWitness>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn read_discovery_inventory_row(
     connection: &mut SqliteConnection,
     run_id: &str,
@@ -1400,7 +1400,7 @@ pub(super) async fn read_discovery_inventory_row(
     row.map(decode_inventory_row).transpose()
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) fn matches_discovery_identity(
     record: &RoutineRunRecord,
     expected: &DiscoveryRunIdentity<'_>,
@@ -1420,7 +1420,7 @@ pub(super) fn matches_discovery_identity(
 /// Positive readback of one exact durable settled row. The verified pool
 /// owner independently protects the original database incarnation; this
 /// operation never settles a row, infers no effect or authorizes dispatch.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn read_exact_discovery_settlement(
     pool: &SqlitePool,
     expected: &DiscoveryRunIdentity<'_>,
@@ -1816,7 +1816,7 @@ impl RoutineScopedNoSendSettlement {
 /// native scope binding under one SQLite writer. Optional original session
 /// link and terminal history commit atomically; no release or marker
 /// change is authorized. The recheck belongs to the actual physical host.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn record_admitted_scoped_no_send_checked(
     pool: &SqlitePool,
     writer: RoutineExecutionOwner,
@@ -2268,7 +2268,7 @@ pub async fn bind_admitted_execution_scope(
 /// The exact committed marked local automatic handoff must still own
 /// the one-use automatic permission when the actual process scope is
 /// crash-durably bound. Ordinary manual/legacy binding shares this owner.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub async fn bind_marked_local_automatic_execution_scope(
     pool: &SqlitePool,
     scope: &RoutineBootScope,
@@ -2294,7 +2294,7 @@ pub async fn bind_marked_local_automatic_execution_scope(
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub async fn bind_marked_remote_automatic_execution_scope(
     pool: &SqlitePool,
     scope: &RoutineBootScope,
@@ -2498,13 +2498,16 @@ async fn release_boot_on(
 /// Derive the exact old ACP scope from the validated durable row within
 /// the same writer transaction; no caller scope or changed-boot proof can
 /// replace that row. Both outcome cases use the existing recovery writers.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn recover_marked_acp_after_boot(
     pool: &SqlitePool,
     expected: &DiscoveryRunIdentity<'_>,
     observation: LocalBootObservation,
     observed_at: DateTime<Utc>,
     recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    recheck_prior_boot: impl Fn(
+        &super::boot_witness::RoutineBootWitness,
+    ) -> Result<(), RoutineStoreError>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2535,6 +2538,17 @@ pub(super) async fn recover_marked_acp_after_boot(
         routine_run_id: record.routine_run_id.clone(),
         launch_id: record.launch_id.clone(),
     };
+    if record.boot_cessation(&scope, Some(observation)).is_none() {
+        return Ok(InvalidTransition);
+    }
+    let witness = admission
+        .boot_witness
+        .as_ref()
+        .ok_or_else(|| RoutineStoreError::General("missing prior ACP admission witness".into()))?;
+    if !witness.matches_physical(expected.physical) {
+        return Ok(InvalidTransition);
+    }
+    recheck_prior_boot(witness)?;
     recheck()?;
     let result = if record.terminal_status.is_some() {
         release_boot_on(
@@ -2560,6 +2574,7 @@ pub(super) async fn recover_marked_acp_after_boot(
     // If proof changed after the update, roll back rather than emit that
     // update under a stale marker, boot, owner or source observation.
     recheck()?;
+    recheck_prior_boot(witness)?;
     transaction.commit().await?;
     Ok(result)
 }

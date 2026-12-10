@@ -1326,6 +1326,20 @@ fn windows_uptime_witness_has_strict_bound_format_and_live_recheck() {
     assert!(witness.matches_reobservation_for_live_owner(&current(8000)));
     assert!(witness.matches_reobservation_for_live_owner(&current(8001)));
     assert!(!witness.matches_reobservation_for_live_owner(&current(7999)));
+    // A fresh prior-owner recheck always compares to the original admitted
+    // witness, never to the previous observation of the attempted recovery.
+    for ms in [1, 7998, 7999] {
+        assert!(witness.prior_boot_ended_by(observe(ms)));
+    }
+    for ms in [8000, 8001, u64::MAX] {
+        assert!(!witness.prior_boot_ended_by(observe(ms)));
+    }
+    assert!(!witness.prior_boot_ended_by(
+        LocalBootObservation::from_windows_uptime_read(Uuid::new_v4(), 1).unwrap()
+    ));
+    assert!(!witness.prior_boot_ended_by(
+        LocalBootObservation::from_macos_read(machine, Uuid::new_v4()).unwrap()
+    ));
     // The live-owner predicate neither changes the pre-effect sample nor
     // relaxes literal equality of an immutable stored receipt.
     assert_ne!(witness, current(8001));

@@ -255,6 +255,8 @@ impl<'a> AdmittedPreparedRoutineExecution<'a> {
         // Persisted fixture scope data only, never a process witness.
         #[cfg(target_os = "macos")]
         let kind = ExecutionScopeKind::UnixBootOnly;
+        #[cfg(windows)]
+        let kind = ExecutionScopeKind::WindowsJob;
         #[cfg(target_os = "linux")]
         let kind: ExecutionScopeKind = {
             let unit = format!("svode-execution-{}.scope", scope_id.simple());
@@ -1268,3 +1270,7 @@ impl PreparedLocalRoutineExecution {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "windows_protected_tests.rs"]
+mod windows_protected_tests;

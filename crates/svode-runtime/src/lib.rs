@@ -83,15 +83,17 @@ pub struct Connection {
     identity: CallerIdentity,
     author_source: AuthorSource,
     device_name: Option<String>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     local_interface: Option<std::sync::Arc<LocalInterfaceAcceptance>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct LocalInterfaceAcceptance {
     host: std::sync::Weak<identity::RuntimeHost>,
     stream: std::sync::Weak<()>,
+    #[cfg(unix)]
     generation: Option<u64>,
+    #[cfg(unix)]
     publisher_bound: std::sync::atomic::AtomicBool,
 }
 
@@ -103,7 +105,7 @@ impl Connection {
             identity,
             author_source: AuthorSource::GitConfig,
             device_name: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_interface: None,
         }
     }
@@ -117,7 +119,7 @@ impl Connection {
             identity,
             author_source: AuthorSource::ParticipantProfile,
             device_name: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_interface: None,
         }
     }
@@ -140,7 +142,7 @@ impl Connection {
         connection
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn is_current_local_interface(
         &self,
         host: &std::sync::Arc<identity::RuntimeHost>,
@@ -184,7 +186,7 @@ impl Connection {
             identity: self.identity,
             author_source: self.author_source,
             device_name: self.device_name.clone(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_interface: self.local_interface.clone(),
         }
     }

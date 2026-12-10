@@ -21,7 +21,7 @@ pub trait RoutineStoreScopeGuard: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>>;
 
     /// Default/ordinary hosts cannot authorize startup-only source recovery.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn hold_startup(
         &self,
         _key: &IndexKey,
@@ -33,7 +33,7 @@ pub trait RoutineStoreScopeGuard: Send + Sync {
 
 /// A retained exact registered source claim, independently reobserved
 /// during the same startup store hold. It grants no ordinary store access.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub trait StartupRoutineStoreHold: Send + Sync {
     fn recheck(&self) -> Result<(), RoutineStoreError>;
 }
@@ -93,7 +93,7 @@ impl CurrentShortRoutineStore<'_> {
 
 /// Narrow discovery guard retaining the actual protected cache entry,
 /// not a second pool or an independent dispatch/marker authority.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct VerifiedDiscoveryStore<'a> {
     store: &'a RoutineStoreState,
     space_dir: &'a Path,
@@ -105,7 +105,7 @@ pub struct VerifiedDiscoveryStore<'a> {
     startup_scope: Option<Box<dyn StartupRoutineStoreHold>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn verify_marked_property_intent(
     admission: &super::model::RoutineRunAdmission,
     intent_id: uuid::Uuid,
@@ -123,7 +123,7 @@ fn verify_marked_property_intent(
 
 /// A read of the existing exact key scope, not an admission permit. A
 /// mismatching or unbound row can never be treated as an absent row.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScopedManualKeyRead {
     Absent,
@@ -131,7 +131,7 @@ pub enum ScopedManualKeyRead {
     Mismatch,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl VerifiedDiscoveryStore<'_> {
     pub fn incarnation(&self) -> DatabaseIncarnation {
         self.identity
@@ -875,6 +875,10 @@ impl VerifiedDiscoveryStore<'_> {
         observation: super::boot_witness::LocalBootObservation,
         observed_at: chrono::DateTime<chrono::Utc>,
         recheck: impl Fn() -> Result<(), RoutineStoreError>,
+        recheck_prior_boot: impl Fn(
+            &super::boot_witness::RoutineBootWitness,
+        ) -> Result<(), RoutineStoreError>
+        + Sync,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
         self.require_startup()?;
         self.recheck_incarnation()?;
@@ -888,6 +892,7 @@ impl VerifiedDiscoveryStore<'_> {
             observation,
             observed_at,
             verify,
+            recheck_prior_boot,
         )
         .await
     }
@@ -1112,6 +1117,10 @@ impl VerifiedDiscoveryStore<'_> {
         observation: super::boot_witness::LocalBootObservation,
         repository: &crate::git::access::PreparedRoutineRepository<'_>,
         recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+        recheck_prior_boot: impl Fn(
+            &super::boot_witness::RoutineBootWitness,
+        ) -> Result<(), RoutineStoreError>
+        + Sync,
     ) -> Result<Option<super::automatic_admission::PriorRemoteRecovery>, RoutineStoreError> {
         self.require_startup()?;
         if intent_id.is_nil() {
@@ -1130,6 +1139,7 @@ impl VerifiedDiscoveryStore<'_> {
             self.space_dir,
             repository,
             verify,
+            recheck_prior_boot,
         )
         .await
     }
@@ -1156,7 +1166,7 @@ impl VerifiedDiscoveryStore<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum MarkedRemotePrepareStoreResult {
     ClearancePending {
         record: Box<super::model::RoutineRunRecord>,
@@ -1169,7 +1179,7 @@ pub enum MarkedRemotePrepareStoreResult {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct MarkedRemoteNoEffect {
     database: DatabaseIncarnation,
     intent_id: uuid::Uuid,
@@ -1177,7 +1187,7 @@ pub struct MarkedRemoteNoEffect {
     attempt: crate::git::access::RoutineClaimAttempt,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl MarkedRemoteNoEffect {
     pub fn matches(
         self,
@@ -1193,7 +1203,7 @@ impl MarkedRemoteNoEffect {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum MarkedRemoteResolveStoreResult {
     Admitted(Box<super::automatic_admission::MarkedRemoteAction>),
     PropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),
@@ -1203,7 +1213,7 @@ pub enum MarkedRemoteResolveStoreResult {
 /// One actual prepared admission request. The automatic branch retains
 /// the existing immutable coordination request rather than substituting
 /// a manual key or computing a second claim identity.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum MarkedRoutineAdmission<'a> {
     Manual(super::operational::NewAdmittedRoutineRun<'a>),
     LocalAutomatic {
@@ -1212,7 +1222,7 @@ pub enum MarkedRoutineAdmission<'a> {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl MarkedRoutineAdmission<'_> {
     pub fn run(&self) -> Result<super::operational::NewAdmittedRoutineRun<'_>, RoutineStoreError> {
         match self {
@@ -1237,7 +1247,7 @@ impl MarkedRoutineAdmission<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub enum MarkedRoutineAdmitResult {
     ClearancePending(Box<super::model::RoutineRunRecord>),
     Manual(Box<super::operational::RoutineRunAdmitResult>),
@@ -1248,7 +1258,7 @@ pub enum MarkedRoutineAdmitResult {
 /// Opaque observation produced only by the definite non-admission branch
 /// of an actual concluded transaction in the exact verified database.
 /// A later absent-row read cannot construct this observation.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct MarkedAdmissionNoEffect {
     database: DatabaseIncarnation,
     intent_id: uuid::Uuid,
@@ -1264,7 +1274,7 @@ pub struct MarkedAdmissionNoEffect {
     )>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl MarkedAdmissionNoEffect {
     pub fn matches(
         self,
@@ -1305,18 +1315,6 @@ pub struct DatabaseIncarnation {
 
 #[cfg(not(windows))]
 impl DatabaseIncarnation {
-    /// Reobserve the exact existing source without opening a competing SQLite
-    /// descriptor or creating/recovering storage. This is not a row or
-    /// settlement proof; it only preserves a prepared startup cut's source.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn matches_existing_recovery_store(&self, space_dir: &Path) -> bool {
-        self.is_complete_for_discovery()
-            && verify_storage_directory(space_dir).is_ok()
-            && authority::storage_was_created(space_dir).is_ok_and(|ready| ready)
-            && authority::recovery_required(space_dir).is_ok_and(|required| !required)
-            && observe_database_file(space_dir) == Some(*self)
-    }
-
     /// Durable discovery needs creation identity as well as the live cache's
     /// device and inode. Missing native creation evidence cannot distinguish
     /// a reused inode after an owner restart.
@@ -1432,6 +1430,20 @@ impl DatabaseIncarnation {
             Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl DatabaseIncarnation {
+    /// Reobserve the exact existing source without opening a competing SQLite
+    /// descriptor or creating/recovering storage. This is not a row or
+    /// settlement proof; it only preserves a prepared startup cut's source.
+    pub fn matches_existing_recovery_store(&self, space_dir: &Path) -> bool {
+        self.is_complete_for_discovery()
+            && verify_storage_directory(space_dir).is_ok()
+            && authority::storage_was_created(space_dir).is_ok_and(|ready| ready)
+            && authority::recovery_required(space_dir).is_ok_and(|required| !required)
+            && observe_database_file(space_dir) == Some(*self)
     }
 }
 
@@ -1840,7 +1852,7 @@ impl RoutineStoreState {
     /// Observe only the incarnation already verified by this protected
     /// store owner. No opening, initialization, fallback or extra SQLite
     /// file descriptor. This is discovery evidence, not admission authority.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn observe_verified_incarnation(
         &self,
         key: &IndexKey,
@@ -1855,7 +1867,7 @@ impl RoutineStoreState {
     /// Retain the existing per-key open/close lock and physical source
     /// hold across positive discovery readback and its immediate native
     /// clearance effect. Never reopen, create or recover a store.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn hold_verified_discovery_store<'a>(
         &'a self,
         key: &IndexKey,
@@ -1896,7 +1908,7 @@ impl RoutineStoreState {
     /// Obtain only an existing, verified current store under the same
     /// physical claim and cache lock, before ordinary index readiness.
     /// The resulting guard has recovery/inspection, never live admission.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn hold_startup_discovery_store<'a>(
         &'a self,
         key: &IndexKey,
@@ -2066,7 +2078,7 @@ impl RoutineStoreState {
     /// An exact, positively created topology source uses the same strict
     /// initializer as the current guarded source owner. The caller retains
     /// its native creation evidence and verifies topology through the guard.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn prepare_verified_topology_initial(
         &self,
         source: &dyn CurrentShortSourceGuard,
@@ -2079,7 +2091,7 @@ impl RoutineStoreState {
     /// initialize its verified database before the separate registration
     /// call. This uses the same owner/key lock and initializer, closes the
     /// candidate pool before returning, and publishes no extra cache key.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn prepare_verified_detached_topology_initial(
         &self,
         source: &dyn CurrentShortSourceGuard,
@@ -2116,7 +2128,7 @@ impl RoutineStoreState {
     /// it. Unlike fresh creation, this never creates a file or changes
     /// local authority. The unpublished inspection pool closes before the
     /// actual registered key consumes the exact same incarnation.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn observe_verified_detached_topology_existing(
         &self,
         source: &dyn CurrentShortSourceGuard,
@@ -2155,7 +2167,7 @@ impl RoutineStoreState {
 
     /// Inspect an exact retained predecessor source without authorizing an
     /// ordinary pool, initializing an absent file or altering authority.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn inspect_controlled_legacy_existing(
         &self,
         source: &dyn CurrentShortSourceGuard,
@@ -2194,7 +2206,7 @@ impl RoutineStoreState {
 
     /// Add only the existing current schema to the exact inspected
     /// predecessor. Ordinary startup cannot call this implicitly.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn migrate_controlled_legacy_existing(
         &self,
         source: &dyn CurrentShortSourceGuard,

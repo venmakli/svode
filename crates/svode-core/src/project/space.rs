@@ -50,7 +50,7 @@ pub struct SpaceCreated {
     pub path: PathBuf,
     /// Retained native identity of this operation's exclusive mkdir.
     /// Never serialized as part of the public creation response.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub created_directory: std::sync::Arc<same_file::Handle>,
     /// Every repository the creation touched: the Project repository and
     /// the new one of an Independent or Submodule Space.
@@ -220,7 +220,7 @@ async fn write(
         }
         Err(error) => return Err(error.into()),
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let created_directory = std::sync::Arc::new(same_file::Handle::from_path(&space_dir)?);
     // The new repository is guarded as well, from its first file on.
     let _space_guard = match cli {
@@ -326,7 +326,7 @@ async fn write(
         folder: folder.to_string(),
         git_type: request.git_type,
         path: space_dir,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         created_directory,
         repositories,
         storage,

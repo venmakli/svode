@@ -436,6 +436,7 @@ impl ProtectedTopology<'_> {
         path: &Path,
         folder: &str,
     ) -> Result<(), crate::error::AppError> {
+        #[cfg(unix)]
         use std::{
             ffi::CString,
             fs::{File, OpenOptions},
@@ -479,6 +480,9 @@ impl ProtectedTopology<'_> {
         match path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
+            #[cfg(windows)]
+            Ok(_) => return Err(denied(unverified())),
+            #[cfg(unix)]
             Ok(metadata) => {
                 if !metadata.is_dir() || path.canonicalize()? != path {
                     return Err(denied(unverified()));
