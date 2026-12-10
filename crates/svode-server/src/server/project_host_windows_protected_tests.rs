@@ -587,6 +587,15 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
     let outside = f._root.path().canonicalize().unwrap().join("outside");
     scaffold::scaffold(&outside, "Outside Home", "", "", scaffold::Storage::Own).unwrap();
     let outside = outside.canonicalize().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     fs::write(
         outside.join("external.md"),
         "---\ntitle: External\n---\nWindows outside Home\n",
@@ -661,6 +670,30 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
             ext_res["structuredContent"]["page"]["body"],
             "Windows outside Home\n"
         );
+        // Unregistered project refuses run_routine cleanly without creating any store.
+        let ext_run_routine = tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "run_routine")
+            .expect("run_routine in Windows Agent catalogue");
+        let ext_refused = external
+            .call(
+                ext_run_routine.address.clone(),
+                "run_routine",
+                object(json!({
+                    "spaceId": "root",
+                    "routineId": routine_id,
+                    "expectedFingerprint": "any-fingerprint",
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_refused["isError"], true, "{ext_refused:?}");
+        assert_eq!(
+            ext_refused["structuredContent"]["error"]["code"],
+            "PROJECT_UNAVAILABLE"
+        );
+        assert!(!outside.join(".svode/index.db").exists());
+        assert!(!outside.join(".svode/routines.db").exists());
         assert!(registry::find_by_path(&config, &outside).is_err());
         external.close().await.unwrap();
 
@@ -818,6 +851,32 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
             after_detach["structuredContent"]["page"]["body"],
             "Windows active window\n"
         );
+        // Live Routine token cannot recurse via run_routine.
+        let managed_run_routine = managed_tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "run_routine")
+            .expect("run_routine in Windows managed Agent catalogue");
+        let recursive = managed
+            .call(
+                managed_run_routine.address.clone(),
+                "run_routine",
+                object(json!({
+                    "spaceId": "root",
+                    "routineId": routine_id,
+                    "expectedFingerprint": "any-fingerprint",
+                })),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !recursive["isError"].as_bool().unwrap_or(false),
+            "{recursive:?}"
+        );
+        assert_eq!(recursive["structuredContent"]["status"], "blocked");
+        assert_eq!(
+            recursive["structuredContent"]["code"],
+            "ROUTINE_RECURSION_GUARD"
+        );
 
         // Release the Routine and wait for settlement + Work clearance.
         fs::remove_file(&hold_prompt).unwrap();
@@ -866,6 +925,74 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         ));
         stale.close().await.unwrap();
 
+        // 5. External OS-local MCP on the served project launches run_routine and settles cleanly.
+        let served_external = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-served-run-routine",
+            AgentHelloContext {
+                project_path: Some(user_facing_path(&project)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let served_tools = served_external.agent_catalogue().await.unwrap();
+        let list_routines = served_tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "list_routines")
+            .unwrap();
+        let run_routine = served_tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "run_routine")
+            .unwrap();
+        let listed = served_external
+            .call(
+                list_routines.address.clone(),
+                "list_routines",
+                object(json!({"spaceId": "root"})),
+            )
+            .await
+            .unwrap();
+        let fp = listed["structuredContent"]["routines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["routineId"].as_str() == Some(routine_id.as_str()))
+            .unwrap()["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mcp_started = served_external
+            .call(
+                run_routine.address.clone(),
+                "run_routine",
+                object(json!({
+                    "spaceId": "root",
+                    "routineId": routine_id,
+                    "expectedFingerprint": fp,
+                })),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !mcp_started["isError"].as_bool().unwrap_or(false),
+            "{mcp_started:?}"
+        );
+        assert_eq!(mcp_started["structuredContent"]["status"], "started");
+        let settle_deadline_2 = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if status(&second).await.unwrap().work.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < settle_deadline_2,
+                "Windows MCP run_routine Work did not settle"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        served_external.close().await.unwrap();
+
         params.insert("limit".into(), json!(10));
         let history: RoutineHistoryPage = serde_json::from_value(
             second
@@ -874,8 +1001,13 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
                 .unwrap(),
         )
         .unwrap();
+        assert_eq!(history.entries.len(), 2);
         assert_eq!(
             history.entries[0].outcome,
+            Some(RoutineRunTerminalStatus::Done)
+        );
+        assert_eq!(
+            history.entries[1].outcome,
             Some(RoutineRunTerminalStatus::Done)
         );
         assert!(matches!(

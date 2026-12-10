@@ -85,6 +85,106 @@ fn manual_projection(caller: &Connection) -> RoutineManualProjection {
     }
 }
 
+fn agent_manual_recheck_error(
+    error: crate::project_sessions::ProtectedSessionError,
+) -> CurrentManualDispatchError {
+    match error {
+        crate::project_sessions::ProtectedSessionError::Work(error) => {
+            CurrentManualDispatchError::Work(error)
+        }
+        _ => CurrentRoutinePreflightError::SourceUnavailable.into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ManualDispatchCaller<'a> {
+    LocalInterface {
+        caller: &'a Connection,
+        operation: OperationKey,
+    },
+    AdmittedLocalAgent {
+        request: &'a crate::project_sessions::AdmittedLocalMcpRequest,
+        operation: OperationKey,
+    },
+}
+
+impl ManualDispatchCaller<'_> {
+    fn operation(self) -> OperationKey {
+        match self {
+            Self::LocalInterface { operation, .. } | Self::AdmittedLocalAgent { operation, .. } => {
+                operation
+            }
+        }
+    }
+
+    fn projection(self) -> RoutineManualProjection {
+        match self {
+            Self::LocalInterface { caller, .. } => manual_projection(caller),
+            Self::AdmittedLocalAgent { .. } => RoutineManualProjection::Agent,
+        }
+    }
+
+    fn identity(self, gate: &StartupGate) -> CallerIdentity {
+        match self {
+            Self::LocalInterface { caller, .. } => caller.identity(),
+            Self::AdmittedLocalAgent { .. } => gate.host.identity().owner(),
+        }
+    }
+
+    fn is_sync_current(self, lifecycle: &Lifecycle, gate: &StartupGate) -> bool {
+        match self {
+            Self::LocalInterface { caller, .. } => caller.is_current_local_interface(&gate.host),
+            Self::AdmittedLocalAgent { request, .. } => {
+                // Physical/discovery continuity is verified outside the held
+                // discovery transaction by `verify_async_current` and inside
+                // it by `with_verified_marked_store_then`; never re-acquire
+                // the non-blocking `"p"` discovery lock from `still_current`.
+                request.uses_served_index()
+                    && request.matches_work(lifecycle)
+                    && request
+                        .managed_origin()
+                        .is_none_or(|(origin, _)| origin.routine().is_none())
+            }
+        }
+    }
+
+    async fn verify_async_current(
+        self,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        gate: &StartupGate,
+    ) -> Result<(), CurrentManualDispatchError> {
+        match self {
+            Self::LocalInterface { caller, .. } => {
+                if caller.is_current_local_interface(&gate.host) {
+                    Ok(())
+                } else {
+                    Err(CurrentManualDispatchError::CallerUnavailable)
+                }
+            }
+            Self::AdmittedLocalAgent { request, .. } => {
+                if request
+                    .managed_origin()
+                    .is_some_and(|(origin, _)| origin.routine().is_some())
+                {
+                    return Err(CurrentManualDispatchError::CallerUnavailable);
+                }
+                if !request.uses_served_index() {
+                    return Err(CurrentRoutinePreflightError::SourceUnavailable.into());
+                }
+                runtime
+                    .recheck_admitted_managed_invocation(lifecycle, request)
+                    .await
+                    .map_err(agent_manual_recheck_error)?;
+                if !request.matches_work(lifecycle) {
+                    return Err(CurrentManualDispatchError::CallerUnavailable);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// For a concrete queued event the caller supplies its observed event, not
 /// an invented fingerprint or a claim/permission for that event.
 pub enum CurrentRoutineDispatchRequest<'a> {
@@ -312,7 +412,10 @@ impl CurrentAcpOrigin<'_> {
                             && admission.initiator
                                 == RoutineRunInitiator::Explicit { caller: *caller }
                             && admission.manual_request.as_ref() == Some(request)
-                            && request.projection == RoutineManualProjection::Interface
+                            && matches!(
+                                request.projection,
+                                RoutineManualProjection::Interface | RoutineManualProjection::Agent
+                            )
                             && request
                                 .expected_fingerprint
                                 .as_ref()
@@ -2364,6 +2467,107 @@ impl ProjectRuntime {
         routine_id: &str,
         expected_fingerprint: Option<&str>,
     ) -> Result<PreparedCurrentManualDispatch<'a>, CurrentManualDispatchError> {
+        Box::pin(self.prepare_current_manual_dispatch_inner(
+            lifecycle,
+            git_service,
+            access,
+            setup,
+            agents,
+            ManualDispatchCaller::LocalInterface { caller, operation },
+            address,
+            descriptor,
+            routine_id,
+            expected_fingerprint,
+        ))
+        .await
+    }
+
+    /// Prepared local Agent manual dispatch over the single protected manual
+    /// Routine dispatcher. Requires an already admitted local MCP request on a
+    /// clean, registered, served project and never admits a Routine-launched
+    /// caller or unregistered short session.
+    pub async fn prepare_current_agent_manual_dispatch<'a>(
+        self: &'a Arc<Self>,
+        lifecycle: &'a Lifecycle,
+        git_service: &'a Arc<GitService>,
+        access: &'a RepositoryAccessState,
+        setup: &'a AgentSetupHost,
+        agents: &AgentSessionHost,
+        request: &crate::project_sessions::AdmittedLocalMcpRequest,
+        descriptor: &RoutineOwnerDescriptor,
+        routine_id: &str,
+        expected_fingerprint: &str,
+    ) -> Result<PreparedCurrentManualDispatch<'a>, CurrentManualDispatchError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(denied)?;
+        if request
+            .managed_origin()
+            .is_some_and(|(origin, _)| origin.routine().is_some())
+        {
+            return Err(CurrentManualDispatchError::CallerUnavailable);
+        }
+        if !request.uses_served_index() {
+            return Err(denied().into());
+        }
+        self.recheck_admitted_managed_invocation(lifecycle, request)
+            .await
+            .map_err(agent_manual_recheck_error)?;
+        let address = request
+            .prepared()
+            .claim()
+            .registered_address()
+            .map_err(|_| denied())?
+            .ok_or_else(denied)?;
+        let admitted_space = request.requested_keys().into_iter().any(|key| {
+            request
+                .current_requested_source(&key)
+                .is_ok_and(|(physical, _)| {
+                    physical.project() == request.owner_project()
+                        && svode_core::index::state::IndexRuntimeState::space_id_for_key(&physical)
+                            .as_deref()
+                            .unwrap_or("root")
+                            == descriptor.space_id
+                })
+        });
+        if !admitted_space {
+            return Err(denied().into());
+        }
+        let operation = OperationKey {
+            instance_id: gate.host.identity().instance_id,
+            key: uuid::Uuid::new_v4(),
+        };
+        Box::pin(self.prepare_current_manual_dispatch_inner(
+            lifecycle,
+            git_service,
+            access,
+            setup,
+            agents,
+            ManualDispatchCaller::AdmittedLocalAgent { request, operation },
+            &address,
+            descriptor,
+            routine_id,
+            Some(expected_fingerprint),
+        ))
+        .await
+    }
+
+    async fn prepare_current_manual_dispatch_inner<'a>(
+        self: &'a Arc<Self>,
+        lifecycle: &'a Lifecycle,
+        git_service: &'a Arc<GitService>,
+        access: &'a RepositoryAccessState,
+        setup: &'a AgentSetupHost,
+        agents: &AgentSessionHost,
+        caller: ManualDispatchCaller<'_>,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        routine_id: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<PreparedCurrentManualDispatch<'a>, CurrentManualDispatchError> {
         let git = git_service.runtime().as_ref();
         let host = CurrentAcpHost {
             runtime: self,
@@ -2373,42 +2577,51 @@ impl ProjectRuntime {
             setup,
         };
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
-        let gate = self.startup.as_ref().ok_or_else(denied)?;
-        let current_caller = || caller.is_current_local_interface(&gate.host);
-        if !current_caller() {
-            return Err(CurrentManualDispatchError::CallerUnavailable);
-        }
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(denied)?;
+        caller.verify_async_current(self, lifecycle, gate).await?;
+        let operation = caller.operation();
         if operation.instance_id.is_nil() || operation.key.is_nil() {
             return Err(CurrentManualDispatchError::InvalidOperationKey);
         }
+        let caller_identity = caller.identity(gate);
         let request = RoutineManualRequest {
-            projection: manual_projection(caller),
+            projection: caller.projection(),
             expected_fingerprint: expected_fingerprint.map(str::to_owned),
         };
-        let lookup = async || match self
-            .lookup_current_manual_key(
-                lifecycle,
-                caller,
+        let lookup = async || match caller {
+            ManualDispatchCaller::LocalInterface {
+                caller: connection,
                 operation,
-                address,
-                descriptor,
-                Some(routine_id),
-            )
-            .await?
-        {
-            ScopedManualKeyRead::Existing(record)
-                if record
-                    .admission
-                    .as_ref()
-                    .and_then(|admission| admission.manual_request.as_ref())
-                    == Some(&request) =>
+            } => match self
+                .lookup_current_manual_key(
+                    lifecycle,
+                    connection,
+                    operation,
+                    address,
+                    descriptor,
+                    Some(routine_id),
+                )
+                .await?
             {
-                Ok(Some(record))
-            }
-            ScopedManualKeyRead::Absent => Ok(None),
-            ScopedManualKeyRead::Existing(_) | ScopedManualKeyRead::Mismatch => Err(
-                CurrentManualDispatchError::Work(RuntimeError::OperationKeyMismatch),
-            ),
+                ScopedManualKeyRead::Existing(record)
+                    if record
+                        .admission
+                        .as_ref()
+                        .and_then(|admission| admission.manual_request.as_ref())
+                        == Some(&request) =>
+                {
+                    Ok(Some(record))
+                }
+                ScopedManualKeyRead::Absent => Ok(None),
+                ScopedManualKeyRead::Existing(_) | ScopedManualKeyRead::Mismatch => Err(
+                    CurrentManualDispatchError::Work(RuntimeError::OperationKeyMismatch),
+                ),
+            },
+            ManualDispatchCaller::AdmittedLocalAgent { .. } => Ok(None),
         };
         if let Some(record) = lookup().await? {
             return Ok(PreparedCurrentManualDispatch::Existing(record));
@@ -2420,7 +2633,7 @@ impl ProjectRuntime {
         }
         let manual_operation = CurrentManualOperation {
             key: operation,
-            participant: caller.identity().participant_id,
+            participant: caller_identity.participant_id,
             project: address.clone(),
             owner: descriptor.clone(),
             routine_id: routine_id.to_owned(),
@@ -2446,9 +2659,7 @@ impl ProjectRuntime {
             }),
         ))
         .await;
-        if !current_caller() {
-            return Err(CurrentManualDispatchError::CallerUnavailable);
-        }
+        caller.verify_async_current(self, lifecycle, gate).await?;
         // A concurrent first request may have accepted its row while we
         // waited for the actual project/repository guards. If ready, both
         // original guards are still held. A neutral refusal is not an
@@ -2488,10 +2699,10 @@ impl ProjectRuntime {
         if physical.root() != selected.common.repository {
             return Err(denied().into());
         }
-        let still_current = || current_caller() && selected.matches_current_definition(setup);
-        if !current_caller() {
-            return Err(CurrentManualDispatchError::CallerUnavailable);
-        }
+        caller.verify_async_current(self, lifecycle, gate).await?;
+        let still_current = || {
+            caller.is_sync_current(lifecycle, gate) && selected.matches_current_definition(setup)
+        };
         if !still_current() {
             return Err(denied().into());
         }
@@ -2517,7 +2728,7 @@ impl ProjectRuntime {
             },
             trigger: RoutineExecutionTrigger::Manual,
             initiator: RoutineRunInitiator::Explicit {
-                caller: caller.identity(),
+                caller: caller_identity,
             },
             manual_request: Some(request.clone()),
             boot_witness: None,
@@ -2621,7 +2832,7 @@ impl ProjectRuntime {
             work,
             prompt,
             Some(CurrentAcpOrigin::Manual {
-                caller: caller.identity(),
+                caller: caller_identity,
                 operation,
                 request,
                 physical,

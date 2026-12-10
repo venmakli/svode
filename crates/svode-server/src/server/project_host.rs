@@ -322,6 +322,33 @@ impl ProjectPlacement {
         .await
     }
 
+    /// Prepared local Agent manual Routine dispatch over the single protected
+    /// manual Routine dispatcher (existing Desktop MCP `run_routine` parity).
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(super) async fn prepare_current_agent_manual_dispatch<'a>(
+        &'a self,
+        request: &svode_runtime::project_sessions::AdmittedLocalMcpRequest,
+        descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+        routine_id: &str,
+        expected_fingerprint: &str,
+    ) -> Result<
+        svode_runtime::project_runtime::PreparedCurrentManualDispatch<'a>,
+        svode_runtime::project_runtime::CurrentManualDispatchError,
+    > {
+        Box::pin(self.0.projects.prepare_current_agent_manual_dispatch(
+            &self.0.lifecycle,
+            self.git_service(),
+            self.actor_access(),
+            self.setup(),
+            self.agents(),
+            request,
+            descriptor,
+            routine_id,
+            expected_fingerprint,
+        ))
+        .await
+    }
+
     /// Prepared read-only history lookup on the actual local Interface.
     /// No production operation registry entry or dispatch retry.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

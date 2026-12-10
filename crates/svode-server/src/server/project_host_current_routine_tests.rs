@@ -7563,7 +7563,15 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
             "create_page",
             serde_json::json!({"parentPath":"","title":"Native MCP proof","content":"Written by native stdio"}),
         ),
-        call(5, "run_routine", serde_json::json!({})),
+        call(
+            5,
+            "run_routine",
+            serde_json::json!({
+                "spaceId": "root",
+                "routineId": "missing-routine",
+                "expectedFingerprint": "stale-fingerprint",
+            }),
+        ),
         call(
             6,
             "write_page",
@@ -7651,10 +7659,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
         responses_mcp[0]["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    let expected: Vec<_> = svode_tools::catalog::definitions()
-        .into_iter()
-        .filter(|tool| tool.name != "run_routine")
-        .collect();
+    let expected = svode_tools::catalog::definitions();
     assert_eq!(
         responses_mcp[1]["result"]["tools"],
         serde_json::to_value(expected).unwrap()
@@ -7676,8 +7681,20 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
         fs::read_to_string(f.project.join(path.as_str().unwrap()))
             .is_ok_and(|text| text.contains("Written by native stdio"))
     }));
-    assert_eq!(responses_mcp[4]["error"]["code"], -32602);
-    assert_eq!(responses_mcp[4]["error"]["data"]["code"], "UNKNOWN_TOOL");
+    assert!(
+        !responses_mcp[4]["result"]["isError"]
+            .as_bool()
+            .unwrap_or(false),
+        "{responses_mcp:?}"
+    );
+    assert_eq!(
+        responses_mcp[4]["result"]["structuredContent"]["status"],
+        "blocked"
+    );
+    assert_eq!(
+        responses_mcp[4]["result"]["structuredContent"]["code"],
+        "ROUTINE_NOT_FOUND"
+    );
     assert_eq!(
         responses_mcp[5]["result"]["structuredContent"]["error"]["code"],
         "SOURCE_STALE"
@@ -9121,6 +9138,1215 @@ done
             .await,
     );
     agent_2.close().await.unwrap();
+
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+async fn wait_for_work_empty(lifecycle: &svode_runtime::lifecycle::Lifecycle) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !lifecycle.status().work.is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn agent_routine_fingerprint(
+    agent: &svode_runtime::channel::ChannelClient,
+    space_id: &str,
+    routine_id: &str,
+) -> String {
+    let catalogue = agent.agent_catalogue().await.unwrap();
+    let list_routines = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "list_routines")
+        .expect("list_routines in agent catalogue");
+    let listed = agent
+        .call(
+            list_routines.address.clone(),
+            "list_routines",
+            object(json!({"spaceId": space_id})),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !listed["isError"].as_bool().unwrap_or(false),
+        "list_routines failed: {listed:?}"
+    );
+    listed["structuredContent"]["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["routineId"].as_str() == Some(routine_id))
+        .expect("routine present in list_routines")
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn contextual_external_agent_run_routine_parity_and_settlement() {
+    use svode_core::routines::{
+        model::{RoutineManualProjection, RoutineRunTerminalStatus},
+        operational::read_run_by_id,
+    };
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    let hold_prompt = provider.with_extension("hold-prompt");
+    fs::write(&hold_prompt, "").unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let external = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "external-run-routine-fixture",
+        AgentHelloContext {
+            project_path: Some(svode_core::system_path::user_facing_path(&f.project)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = external.agent_catalogue().await.unwrap();
+    let run_routine = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .expect("run_routine served in Agent catalogue");
+    let fingerprint = agent_routine_fingerprint(&external, "root", &routine_id).await;
+
+    // 1. Launch via external OS-local unmanaged MCP.
+    let started = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": fingerprint,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !started["isError"].as_bool().unwrap_or(false),
+        "{started:?}"
+    );
+    let body = &started["structuredContent"];
+    assert_eq!(body["status"], "started", "{started:?}");
+    assert_eq!(body["routineId"], routine_id);
+    let run_id_1 = body["routineRunId"].as_str().unwrap().to_owned();
+    let launch_id_1 = body["launchId"].as_str().unwrap().to_owned();
+    let agent_session_1 = body["agentSessionId"].as_str().unwrap().to_owned();
+    assert!(!run_id_1.is_empty());
+    assert!(!launch_id_1.is_empty());
+    assert!(!agent_session_1.is_empty());
+    assert_eq!(body["sourceSessionId"], "current-fixture-session");
+
+    // 2. Second run_routine while active returns already_running with no duplicate launch.
+    let already = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": fingerprint,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !already["isError"].as_bool().unwrap_or(false),
+        "{already:?}"
+    );
+    assert_eq!(already["structuredContent"]["status"], "already_running");
+    assert_eq!(already["structuredContent"]["routineRunId"], run_id_1);
+    assert_eq!(already["structuredContent"]["launchId"], launch_id_1);
+    assert_eq!(
+        already["structuredContent"]["agentSessionId"],
+        agent_session_1
+    );
+    assert_eq!(
+        already["structuredContent"]["sourceSessionId"],
+        "current-fixture-session"
+    );
+    assert_eq!(
+        fs::read_to_string(provider.with_extension("started"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // 3. Release and verify normal 4.G1 settlement + fence release + Agent projection metadata.
+    fs::remove_file(&hold_prompt).unwrap();
+    wait_for_work_empty(&f.lifecycle).await;
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let stored = read_run_by_id(&pool, &run_id_1).await.unwrap().unwrap();
+    assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
+    assert!(!stored.has_unreleased_execution_scope());
+    assert_eq!(
+        stored
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.manual_request.as_ref())
+            .map(|request| request.projection),
+        Some(RoutineManualProjection::Agent)
+    );
+
+    // 4. After fence release, a fresh manual run succeeds with a distinct run id.
+    let second = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": fingerprint,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(!second["isError"].as_bool().unwrap_or(false), "{second:?}");
+    assert_eq!(second["structuredContent"]["status"], "started");
+    let run_id_2 = second["structuredContent"]["routineRunId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(run_id_2, run_id_1);
+    wait_for_work_empty(&f.lifecycle).await;
+
+    external.close().await.unwrap();
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refusal() {
+    use svode_core::routines::{
+        model::RoutineRunTerminalStatus,
+        operational::{RoutineRunChangeResult, read_run_by_id},
+    };
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let external = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "external-refusals-fixture",
+        AgentHelloContext {
+            project_path: Some(svode_core::system_path::user_facing_path(&f.project)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = external.agent_catalogue().await.unwrap();
+    let run_routine = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .unwrap();
+    let actual_fp = agent_routine_fingerprint(&external, "root", &routine_id).await;
+
+    // 1. Stale fingerprint returns ROUTINE_FINGERPRINT_CONFLICT with currentFingerprint, no run/Work.
+    let stale = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": "stale-fingerprint",
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(!stale["isError"].as_bool().unwrap_or(false), "{stale:?}");
+    assert_eq!(stale["structuredContent"]["status"], "blocked");
+    assert_eq!(
+        stale["structuredContent"]["code"],
+        "ROUTINE_FINGERPRINT_CONFLICT"
+    );
+    assert_eq!(stale["structuredContent"]["currentFingerprint"], actual_fp);
+    assert!(!provider.with_extension("started").exists());
+    assert!(f.lifecycle.status().work.is_empty());
+
+    // 2. Missing routine returns ROUTINE_NOT_FOUND, no run/Work.
+    let missing = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": "01arz3ndektsv4rrffq69g9999",
+                "expectedFingerprint": actual_fp,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !missing["isError"].as_bool().unwrap_or(false),
+        "{missing:?}"
+    );
+    assert_eq!(missing["structuredContent"]["status"], "blocked");
+    assert_eq!(missing["structuredContent"]["code"], "ROUTINE_NOT_FOUND");
+    assert!(!provider.with_extension("started").exists());
+
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // 3. Retained execution fence (macOS live group member) refuses with ROUTINE_EXECUTION_FENCED
+    //    and starts no second dispatch.
+    #[cfg(target_os = "macos")]
+    {
+        use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+        fs::write(provider.with_extension("hold-prompt"), "").unwrap();
+        let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+        let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected prepared scope for fenced test");
+        };
+        let fenced_run_id = handoff.record().routine_run_id.clone();
+        let CurrentRoutineTaskStart::Accepted { completion, .. } = f
+            .placement
+            .start_current_routine_task(handoff)
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted prompt for fenced test");
+        };
+        let pid_file = provider.with_extension("pid");
+        let prompted_file = provider.with_extension("prompted");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let pgid: libc::pid_t = loop {
+            if prompted_file.exists()
+                && let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut member = tokio::process::Command::new("/bin/sleep");
+        member.arg("30");
+        // SAFETY: `setpgid` is async-signal-safe and touches no parent memory.
+        unsafe {
+            member.pre_exec(move || {
+                if libc::setpgid(0, pgid) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut member = member.spawn().unwrap();
+        let member_pid = libc::pid_t::try_from(member.id().unwrap()).unwrap();
+        let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::getpgid(member_pid) } != pgid {
+            assert!(tokio::time::Instant::now() < join_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
+        let stored = read_run_by_id(&pool, &fenced_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
+        assert!(stored.has_unreleased_execution_scope());
+
+        let fenced = external
+            .call(
+                run_routine.address.clone(),
+                "run_routine",
+                object(json!({
+                    "spaceId": "root",
+                    "routineId": routine_id,
+                    "expectedFingerprint": actual_fp,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fenced["isError"], true, "{fenced:?}");
+        assert_eq!(
+            fenced["structuredContent"]["error"]["code"],
+            "ROUTINE_EXECUTION_FENCED"
+        );
+        let count_after: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count_after, 1);
+
+        let _ = member.kill().await;
+        let _ = member.wait().await;
+    }
+
+    external.close().await.unwrap();
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_managed_ordinary_acp_pty_and_alias_space_run_routine() {
+    use svode_agents::prompt::PromptPart;
+    use svode_core::routines::model::RoutineRunTerminalStatus;
+    use svode_core::routines::operational::read_run_by_id;
+    use svode_runtime::agent_sessions::operations_host::{
+        AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
+    };
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    use svode_runtime::terminal::TerminalPlacement;
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (root_def, provider, routine_id) = seed_current_fixture(&f).await;
+
+    // Add a registered child Space with its own Routine and store before opening.
+    let child_dir = f.project.join("child");
+    fs::create_dir_all(child_dir.join(".svode")).unwrap();
+    fs::write(
+        child_dir.join(".svode/config.json"),
+        r#"{"name":"Child Space"}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.project.join(".svode/config.json"),
+        r#"{"name":"Root","spaces":[{"id":"child-space","path":"child"}]}"#,
+    )
+    .unwrap();
+    let child_routine_id = "01arz3ndektsv4rrffq69g5fb1";
+    fs::create_dir_all(child_dir.join(".routines")).unwrap();
+    fs::write(
+        child_dir.join(".routines/child-review.md"),
+        parser::serialize_definition(&root_def, child_routine_id).unwrap(),
+    )
+    .unwrap();
+    let child_store = RoutineStoreState::new();
+    child_store
+        .get_or_create(
+            &IndexKey::Space {
+                project: f.project.clone(),
+                space_id: "child-space".into(),
+            },
+            &child_dir,
+        )
+        .await
+        .unwrap();
+    child_store.close_all().await;
+
+    // Script captures ordinary ACP token on turn hold while letting Routine prompts finish.
+    svode_testkit::write_executable(
+        &provider,
+        r#"#!/bin/sh
+printf 'entered\n' >> "$0.started"
+while IFS= read -r line; do
+    id=${line#'{"id":'}; id=${id%%,*}
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+        *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"managed-run-session-%s"}}\n' "$id" "$$";;
+        *'"method":"session/prompt"'*)
+            case "$line" in
+                *"ordinary-acp-caller"*)
+                    printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" >> "$0.ordinary-tokens"
+                    i=0
+                    while [ -f "$0.hold-ordinary" ] && [ "$i" -lt 750 ]; do
+                        sleep 0.02; i=$((i+1))
+                    done;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    // 1. Managed ordinary ACP token calls run_routine on its admitted project.
+    let hold_ordinary = provider.with_extension("hold-ordinary");
+    fs::write(&hold_ordinary, "").unwrap();
+    let default = f.placement.setup().default_agent().unwrap().unwrap();
+    let client = ClientPlacement::new(
+        f.placement.clone(),
+        None,
+        f.lifecycle.clone(),
+        None,
+        CallerAuthority::Local,
+        f.host.identity().owner().device_id.to_string(),
+        f.host.identity().owner(),
+    );
+    let acp_work = f
+        .lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: default.agent.to_string(),
+                session: None,
+                cwd: f.project.clone(),
+            },
+            Some(managed_agent_project(&f)),
+        )
+        .unwrap();
+    let acp_claim = f.listener.owner().claim_project(&f.project).unwrap();
+    let acp_version = f.placement.git_service().local_turn_work().unwrap();
+    let AcceptedExclusiveManagedStart::Started(_) = acp_version
+        .scope(start_provisional_managed_exclusive(
+            &client,
+            f.host.clone(),
+            &f.lifecycle,
+            f.listener.owner(),
+            acp_work,
+            acp_claim,
+            &[],
+            &[PromptPart::text("ordinary-acp-caller")],
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected exclusive ordinary ACP turn");
+    };
+    let acp_token = wait_for_nonempty_lines(&provider.with_extension("ordinary-tokens"), 1)
+        .await
+        .remove(0);
+
+    let acp_agent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "managed-acp-run-routine",
+        AgentHelloContext {
+            managed_token: Some(acp_token),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let acp_cat = acp_agent.agent_catalogue().await.unwrap();
+    let acp_run = acp_cat
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .unwrap();
+    let root_fp = agent_routine_fingerprint(&acp_agent, "root", &routine_id).await;
+    let acp_started = acp_agent
+        .call(
+            acp_run.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": root_fp,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !acp_started["isError"].as_bool().unwrap_or(false),
+        "{acp_started:?}"
+    );
+    assert_eq!(acp_started["structuredContent"]["status"], "started");
+    let acp_run_id = acp_started["structuredContent"]["routineRunId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::remove_file(&hold_ordinary).unwrap();
+    wait_for_work_empty(&f.lifecycle).await;
+    acp_agent.close().await.unwrap();
+
+    // 2. Managed PTY token calls run_routine on its admitted project.
+    let token_file = f.config.join("pty-run.token");
+    let end_file = f.config.join("pty-run.end");
+    let pty_helper = f.config.join("pty-run-helper");
+    svode_testkit::write_executable(
+        &pty_helper,
+        r#"#!/bin/sh
+printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" > "$1"
+i=0
+while [ ! -f "$2" ] && [ "$i" -lt 750 ]; do
+    sleep 0.02
+    i=$((i+1))
+done
+"#,
+    )
+    .unwrap();
+    let hold = f.placement.projects().hold_project(&f.project).unwrap();
+    let pty_work = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "terminal".into(),
+            address: RequestAddress::Project {
+                project: managed_agent_project(&f),
+            },
+        })
+        .unwrap();
+    let (pty_session, spawn) = f
+        .placement
+        .terminals()
+        .prepare_native_agent_bridge_fixture(
+            client.terminal_host(),
+            &f.host,
+            &f.project,
+            hold,
+            pty_work,
+            pty_helper.to_string_lossy().into_owned(),
+            vec![
+                token_file.to_string_lossy().into_owned(),
+                end_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    let pty_version = f.placement.git_service().local_turn_work().unwrap();
+    pty_version
+        .scope(f.placement.git_service().begin_terminal_resume(
+            &f.project,
+            &pty_session.pty_id,
+            "2000-01-01T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+    f.placement
+        .terminals()
+        .start_agent_command_observed(pty_session.clone(), spawn, |_| Ok(()))
+        .unwrap();
+    f.placement
+        .git_service()
+        .terminal_resume_command_delivered(&pty_session.pty_id);
+    let pty_token = wait_for_nonempty_lines(&token_file, 1).await.remove(0);
+
+    let pty_agent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "managed-pty-run-routine",
+        AgentHelloContext {
+            managed_token: Some(pty_token),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pty_cat = pty_agent.agent_catalogue().await.unwrap();
+    let pty_run = pty_cat
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .unwrap();
+    let pty_started = pty_agent
+        .call(
+            pty_run.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": root_fp,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !pty_started["isError"].as_bool().unwrap_or(false),
+        "{pty_started:?}"
+    );
+    assert_eq!(pty_started["structuredContent"]["status"], "started");
+    let pty_run_id = pty_started["structuredContent"]["routineRunId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(pty_run_id, acp_run_id);
+    fs::write(&end_file, "done").unwrap();
+    f.placement.terminals().kill(&pty_session.pty_id).unwrap();
+    wait_for_work_empty(&f.lifecycle).await;
+    pty_agent.close().await.unwrap();
+
+    // 3. Child-as-root alias maps public spaceId="root" to physical child-space
+    //    and refuses to escape to the parent root's Routine.
+    let alias = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "alias-child-run-routine",
+        AgentHelloContext {
+            project_path: Some(svode_core::system_path::user_facing_path(&child_dir)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let alias_cat = alias.agent_catalogue().await.unwrap();
+    let alias_list = alias_cat
+        .iter()
+        .find(|tool| tool.definition["name"] == "list_routines")
+        .unwrap();
+    let alias_run = alias_cat
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .unwrap();
+    let alias_listed = alias
+        .call(
+            alias_list.address.clone(),
+            "list_routines",
+            object(json!({"spaceId": "root"})),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !alias_listed["isError"].as_bool().unwrap_or(false),
+        "{alias_listed:?}"
+    );
+    let alias_routines = alias_listed["structuredContent"]["routines"]
+        .as_array()
+        .unwrap();
+    assert_eq!(alias_routines.len(), 1, "{alias_listed:?}");
+    assert_eq!(alias_routines[0]["filename"], "child-review.md");
+    let child_routine_id = alias_routines[0]["routineId"].as_str().unwrap().to_owned();
+    let child_fp = alias_routines[0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alias_started = alias
+        .call(
+            alias_run.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": child_routine_id,
+                "expectedFingerprint": child_fp,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !alias_started["isError"].as_bool().unwrap_or(false),
+        "{alias_started:?}"
+    );
+    assert_eq!(alias_started["structuredContent"]["status"], "started");
+    let child_run_id = alias_started["structuredContent"]["routineRunId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for_work_empty(&f.lifecycle).await;
+
+    let child_pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(
+            &IndexKey::Space {
+                project: f.project.clone(),
+                space_id: "child-space".into(),
+            },
+            &child_dir,
+        )
+        .await
+        .unwrap();
+    let child_stored = read_run_by_id(&child_pool, &child_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        child_stored.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert_eq!(
+        child_stored
+            .admission
+            .as_ref()
+            .map(|admission| admission.owner.space_id.as_str()),
+        Some("child-space")
+    );
+
+    // Alias cannot address parent's Routine or parent's space id.
+    let parent_escape = alias
+        .call(
+            alias_run.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": root_fp,
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_escape["structuredContent"]["status"], "blocked");
+    assert_eq!(
+        parent_escape["structuredContent"]["code"],
+        "ROUTINE_NOT_FOUND"
+    );
+
+    alias.close().await.unwrap();
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_routine_token_recursion_guard_blocks_nested_run_routine() {
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    svode_testkit::write_executable(
+        &provider,
+        r#"#!/bin/sh
+printf 'entered\n' >> "$0.started"
+while IFS= read -r line; do
+    id=${line#'{"id":'}; id=${id%%,*}
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+        *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"routine-recursion-session"}}\n' "$id";;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" >> "$0.tokens"
+            i=0
+            while [ -f "$0.hold-prompt" ] && [ "$i" -lt 750 ]; do
+                sleep 0.02; i=$((i+1))
+            done
+            [ ! -f "$0.hold-prompt" ] || exit 73
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    let hold_prompt = provider.with_extension("hold-prompt");
+    fs::write(&hold_prompt, "").unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let (_manual_client, _manual_server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("expected prepared Routine scope");
+    };
+    let CurrentRoutineTaskStart::Accepted { completion, .. } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted Routine prompt");
+    };
+
+    let routine_token = wait_for_nonempty_lines(&provider.with_extension("tokens"), 1)
+        .await
+        .remove(0);
+
+    let agent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "routine-recursion-guard-fixture",
+        AgentHelloContext {
+            managed_token: Some(routine_token),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = agent.agent_catalogue().await.unwrap();
+    let run_routine = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .expect("run_routine in catalogue");
+    let create_routine = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "create_routine")
+        .expect("create_routine in catalogue");
+    let fingerprint = agent_routine_fingerprint(&agent, "root", &routine_id).await;
+
+    // 1. Nested run_routine is blocked with ROUTINE_RECURSION_GUARD before any dispatch.
+    let nested = agent
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": fingerprint,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(!nested["isError"].as_bool().unwrap_or(false), "{nested:?}");
+    assert_eq!(nested["structuredContent"]["status"], "blocked");
+    assert_eq!(
+        nested["structuredContent"]["code"],
+        "ROUTINE_RECURSION_GUARD"
+    );
+
+    // 2. Enabling automatic execution from a Routine caller is also blocked with ROUTINE_RECURSION_GUARD.
+    let auto_enable = agent
+        .call(
+            create_routine.address.clone(),
+            "create_routine",
+            object(json!({
+                "spaceId": "root",
+                "confirmAutomaticExecution": true,
+                "definition": {
+                    "name": "Nested Auto",
+                    "enabled": true,
+                    "trigger": {
+                        "type": "schedule",
+                        "cron": "0 9 * * *",
+                        "timeBasis": { "mode": "local" },
+                        "missedRuns": "skip",
+                    },
+                    "action": {
+                        "type": "run_agent",
+                        "executor": format!("agent:{CURRENT_ACTOR_ID}"),
+                    },
+                    "body": "Must be refused",
+                },
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_enable["isError"], true, "{auto_enable:?}");
+    assert_eq!(
+        auto_enable["structuredContent"]["error"]["code"],
+        "ROUTINE_RECURSION_GUARD"
+    );
+
+    // Verify no second run row or process was created.
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 1);
+    assert_eq!(
+        fs::read_to_string(provider.with_extension("started"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    fs::remove_file(&hold_prompt).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome.ordinary,
+        Some(svode_core::routines::operational::RoutineRunChangeResult::Applied)
+    );
+    agent.close().await.unwrap();
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_unregistered_short_project_run_routine_refuses_without_store() {
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (def, _, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+
+    let outside = f.project.parent().unwrap().join("unregistered-outside");
+    scaffold::scaffold(&outside, "Outside", "", "", scaffold::Storage::Own).unwrap();
+    let outside = outside.canonicalize().unwrap();
+    let cli = f.placement.git_runtime().require_cli().unwrap();
+    assert_eq!(
+        cli.exec_redacted(&outside, &["init"])
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    fs::create_dir_all(outside.join(".routines")).unwrap();
+    fs::write(
+        outside.join(".routines/review.md"),
+        parser::serialize_definition(&def, &routine_id).unwrap(),
+    )
+    .unwrap();
+    assert!(!outside.join(".svode/index.db").exists());
+    assert!(!outside.join(".svode/routines.db").exists());
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let external = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "unregistered-run-routine-fixture",
+        AgentHelloContext {
+            project_path: Some(svode_core::system_path::user_facing_path(&outside)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = external.agent_catalogue().await.unwrap();
+    let run_routine = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "run_routine")
+        .expect("run_routine in catalogue");
+
+    let refused = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root",
+                "routineId": routine_id,
+                "expectedFingerprint": "any-fingerprint",
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused["isError"], true, "{refused:?}");
+    assert_eq!(
+        refused["structuredContent"]["error"]["code"],
+        "PROJECT_UNAVAILABLE"
+    );
+    assert!(!outside.join(".svode/index.db").exists());
+    assert!(!outside.join(".svode/routines.db").exists());
+    assert!(registry::find_by_path(&f.config, &outside).is_err());
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .is_empty()
+    );
+
+    external.close().await.unwrap();
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires exact built svode-mcp binary"]
+async fn actual_prepared_mcp_stdio_run_routine_end_to_end() {
+    use svode_core::routines::{
+        model::{RoutineManualProjection, RoutineRunTerminalStatus},
+        operational::read_run_by_id,
+    };
+
+    let binary = PathBuf::from(
+        std::env::var_os("SVODE_TEST_MCP_BIN").expect("exact built svode-mcp binary"),
+    );
+    assert!(binary.is_absolute() && binary.is_file());
+    #[cfg(target_os = "macos")]
+    let config = Path::new("Library/Application Support/config");
+    #[cfg(target_os = "linux")]
+    let config = Path::new("config");
+    let f = RecoveryClaimFixture::new_with_config_relative(
+        Path::new("/tmp"),
+        true,
+        foreground_spec(vec![]).guarantees,
+        config,
+    )
+    .await;
+    let home = f.project.parent().unwrap();
+    let (_, _, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+
+    let owner = service::resolve_owner(
+        &f.project,
+        &f.project,
+        "root",
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )
+    .unwrap();
+    let fingerprint = service::discover_owner(&owner)
+        .await
+        .unwrap()
+        .routines
+        .remove(0)
+        .fingerprint;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_routine",
+                "arguments": {
+                    "spaceId": "root",
+                    "routineId": routine_id,
+                    "expectedFingerprint": fingerprint,
+                }
+            }
+        }),
+    ];
+    let input = f.config.join("stdio-run-routine.stdin");
+    fs::write(
+        &input,
+        requests
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let mut command = std::process::Command::new(&binary);
+    command
+        .args(["--app", "server"])
+        .current_dir(&f.project)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("SVODE_PRODUCT_IDENTIFIER", "config")
+        .env("SVODE_MCP_PROJECT_PATH", &f.project)
+        .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
+        .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
+        .env("SVODE_MCP_DISCOVERY", f.config.join("missing-old-wire"))
+        .env("PATH", "")
+        .stdin(fs::File::open(&input).unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    let responses: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), requests.len(), "{stdout}\n{stderr}");
+    assert_eq!(
+        responses[1]["result"]["tools"],
+        serde_json::to_value(svode_tools::catalog::definitions()).unwrap()
+    );
+    assert!(
+        !responses[2]["result"]["isError"].as_bool().unwrap_or(false),
+        "{responses:?}"
+    );
+    let launched = &responses[2]["result"]["structuredContent"];
+    assert_eq!(launched["status"], "started", "{launched:?}");
+    assert_eq!(launched["routineId"], routine_id);
+    assert_eq!(launched["sourceSessionId"], "current-fixture-session");
+    let run_id = launched["routineRunId"].as_str().unwrap().to_owned();
+
+    wait_for_work_empty(&f.lifecycle).await;
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let stored = read_run_by_id(&pool, &run_id).await.unwrap().unwrap();
+    assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
+    assert!(!stored.has_unreleased_execution_scope());
+    assert_eq!(
+        stored
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.manual_request.as_ref())
+            .map(|request| request.projection),
+        Some(RoutineManualProjection::Agent)
+    );
 
     agent_server.abort();
     f.placement.agents().shutdown().await;

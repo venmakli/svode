@@ -7,16 +7,25 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
+use svode_core::agent_adapters::AgentId;
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::git::version_context::{VERSION_AUTHORITY_ACTIVE, VersionWork, scope_project};
 use svode_core::index::{
     CurrentShortSourceGuard, freshness::IndexFreshness, knowledge::KnowledgeScope,
 };
-use svode_core::routines::model::{
-    ResolvedRoutineOwner, RoutineInvalidationPayload, RoutineLiveEvidence,
+use svode_core::routines::{
+    model::{
+        ResolvedRoutineOwner, RoutineDispatchResult, RoutineInvalidationPayload,
+        RoutineLiveEvidence, RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunReasonCode,
+        RoutineRunRecord, RoutineRunTerminalStatus,
+    },
+    operational::{RoutineRunAdmitResult, RoutineRunChangeResult},
 };
 use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths, resolve_context};
-use svode_runtime::project_runtime::ManagedAgentOrigin;
+use svode_runtime::project_runtime::{
+    CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,
+    CurrentRoutinePreflightError, ManagedAgentOrigin, PreparedCurrentManualDispatch,
+};
 use svode_runtime::project_sessions::{
     AdmittedLocalMcpRequest, AdmittedShortSource, ProtectedSessionError,
 };
@@ -74,9 +83,61 @@ fn path_within(child: &Path, parent: &Path) -> bool {
             .starts_with(svode_core::system_path::user_facing_path(parent))
 }
 
-fn serves_prepared_tool(name: &str, _served: bool) -> bool {
-    // Routine execution parity is still a gate before production publication.
-    name != "run_routine"
+fn manual_dispatch_error(error: CurrentManualDispatchError) -> ToolError {
+    match error {
+        CurrentManualDispatchError::CallerUnavailable => ToolError::new(
+            "AGENT_CALLER_ORIGIN_UNVERIFIED",
+            "The origin of this automatic Agent call could not be verified.",
+        ),
+        CurrentManualDispatchError::Work(svode_runtime::RuntimeError::Operation {
+            code, ..
+        }) if code == "AGENT_CALLER_ORIGIN_UNVERIFIED" => ToolError::new(
+            "AGENT_CALLER_ORIGIN_UNVERIFIED",
+            "The origin of this automatic Agent call could not be verified.",
+        ),
+        CurrentManualDispatchError::Preflight(CurrentRoutinePreflightError::SourceUnavailable) => {
+            ToolError::new(
+                "PROJECT_UNAVAILABLE",
+                "Routine execution requires an open, registered Svode project on this server.",
+            )
+        }
+        CurrentManualDispatchError::Preflight(CurrentRoutinePreflightError::Owner(error)) => {
+            error.into()
+        }
+        CurrentManualDispatchError::Preflight(CurrentRoutinePreflightError::Store(error)) => {
+            error.into()
+        }
+        error => ToolError::new("RUNTIME_UNAVAILABLE", error.to_string()),
+    }
+}
+
+fn routine_fenced_error() -> ToolError {
+    ToolError::new(
+        "ROUTINE_EXECUTION_FENCED",
+        "Routine execution is fenced until the previous execution scope clears.",
+    )
+}
+
+fn settled_failed_dispatch(record: &RoutineRunRecord) -> Option<RoutineDispatchResult> {
+    if record.first_prompt_at.is_none()
+        && record.terminal_status == Some(RoutineRunTerminalStatus::Failed)
+        && matches!(
+            record.reason_code,
+            Some(RoutineRunReasonCode::LaunchRefused { .. } | RoutineRunReasonCode::DispatchFailed)
+        )
+        && !record.agent_session_id.is_empty()
+    {
+        return Some(RoutineDispatchResult::Failed {
+            routine_id: record.routine_id.clone(),
+            routine_run_id: record.routine_run_id.clone(),
+            launch_id: record.launch_id.clone(),
+            agent_session_id: record.agent_session_id.clone(),
+            source_session_id: record.source_session_id.clone(),
+            message: record.terminal_reason.clone().unwrap_or_default(),
+            refusal: record.launch_refusal.clone(),
+        });
+    }
+    None
 }
 
 // Only the four targetless/topology tools avoid the short data session.
@@ -159,8 +220,11 @@ impl ProjectPlacement {
         // Mutations require the complete ready-source snapshot; a definition
         // read may omit an unavailable unrelated source, never adopt it on demand.
         let mutating = svode_tools::catalog::is_mutating_tool(name) == Some(true);
+        // Explicit `run_routine` requires an already open, registered project
+        // and never opens or creates a short index/Routine store.
         let needs_short_sources = !request.uses_served_index()
-            && (mutating || matches!(name, "get_routine" | "list_routines"));
+            && ((mutating && name != "run_routine")
+                || matches!(name, "get_routine" | "list_routines"));
         let mut short_sources = Vec::new();
         if needs_short_sources {
             for key in public_keys {
@@ -447,10 +511,7 @@ impl ToolHost for ServerToolHost<'_> {
 
     fn serves_tool(&self, name: &str) -> bool {
         match self.authority {
-            ToolAuthority::Data(request) => {
-                !matches!(name, "create_project" | "create_space")
-                    && serves_prepared_tool(name, request.uses_served_index())
-            }
+            ToolAuthority::Data(_) => !matches!(name, "create_project" | "create_space"),
             ToolAuthority::Provisioning { .. } => provisioning_or_guidance(name),
         }
     }
@@ -667,7 +728,7 @@ impl ToolHost for ServerToolHost<'_> {
     }
 
     fn routine_runner(&self) -> Option<&dyn RoutineRunner> {
-        None
+        matches!(self.authority, ToolAuthority::Data(_)).then_some(self)
     }
 
     fn app_process(&self) -> Option<&dyn AppProcessHost> {
@@ -771,6 +832,173 @@ impl ToolHost for ServerToolHost<'_> {
             svode_core::system_path::user_facing_path(space),
             Some(relocations),
         ));
+    }
+}
+
+impl RoutineRunner for ServerToolHost<'_> {
+    fn run(
+        &self,
+        owner: ResolvedRoutineOwner,
+        routine_id: String,
+        expected_fingerprint: String,
+    ) -> Pin<Box<dyn Future<Output = Result<RoutineDispatchResult, ToolError>> + Send + '_>> {
+        Box::pin(async move {
+            self.recheck().await?;
+            let request = self.data_request()?;
+            if !request.uses_served_index() || !self.placement.serves(request.owner_project()) {
+                return Err(ToolError::new(
+                    "PROJECT_UNAVAILABLE",
+                    "Routine execution requires an open, registered Svode project on this server.",
+                ));
+            }
+            // Resolve the public owner (including a child-as-root alias) to the
+            // exact physical Space proved by this admitted request.
+            let (physical_key, physical_space) = request
+                .current_requested_source(&owner.index_key)
+                .map_err(source_error)?;
+            if svode_core::system_path::user_facing_path(&physical_space)
+                != svode_core::system_path::user_facing_path(&owner.space_path)
+            {
+                return Err(ToolError::new(
+                    "PROJECT_UNAVAILABLE",
+                    "The Routine owner does not match the admitted Space source.",
+                ));
+            }
+            let physical_space_id =
+                svode_core::index::state::IndexRuntimeState::space_id_for_key(&physical_key);
+            let descriptor = RoutineOwnerDescriptor {
+                kind: match owner.descriptor.kind {
+                    RoutineOwnerKind::Collection => RoutineOwnerKind::Collection,
+                    RoutineOwnerKind::Project | RoutineOwnerKind::Space => {
+                        if physical_space_id.is_some() {
+                            RoutineOwnerKind::Space
+                        } else {
+                            RoutineOwnerKind::Project
+                        }
+                    }
+                },
+                space_id: physical_space_id.unwrap_or_else(|| "root".to_owned()),
+                owner_path: owner.descriptor.owner_path.clone(),
+            };
+            // Run protected dispatch outside the caller's VersionWork: the new
+            // Routine owns its own independent Git turn and Work lifecycle.
+            let prepared =
+                VersionWork::unscoped(self.placement.prepare_current_agent_manual_dispatch(
+                    request,
+                    &descriptor,
+                    &routine_id,
+                    &expected_fingerprint,
+                ))
+                .await
+                .map_err(manual_dispatch_error)?;
+            match prepared {
+                PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Blocked {
+                    code,
+                    message,
+                    current_fingerprint,
+                    refusal,
+                }) => Ok(RoutineDispatchResult::Blocked {
+                    routine_id,
+                    code,
+                    message,
+                    current_fingerprint,
+                    refusal,
+                }),
+                PreparedCurrentManualDispatch::NotReady(
+                    CurrentRoutineDispatch::AlreadyRunning(record),
+                ) => Ok(RoutineDispatchResult::AlreadyRunning {
+                    routine_id: record.routine_id,
+                    routine_run_id: record.routine_run_id,
+                    launch_id: record.launch_id,
+                    agent_session_id: record.agent_session_id,
+                    source_session_id: record.source_session_id,
+                }),
+                PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(_)) => {
+                    Err(routine_fenced_error())
+                }
+                PreparedCurrentManualDispatch::Refused {
+                    refusal,
+                    never_started_cleared,
+                } => {
+                    if !never_started_cleared {
+                        return Err(ToolError::new(
+                            "RUNTIME_UNAVAILABLE",
+                            "Routine dispatch outcome could not be confirmed.",
+                        ));
+                    }
+                    match refusal {
+                        CurrentManualAdmissionRefusal::Ordinary(result) => match *result {
+                            RoutineRunAdmitResult::Fenced(_)
+                            | RoutineRunAdmitResult::Unsettled(_) => Err(routine_fenced_error()),
+                            _ => Err(ToolError::new(
+                                "RUNTIME_UNAVAILABLE",
+                                "Routine dispatch was refused before launch.",
+                            )),
+                        },
+                        CurrentManualAdmissionRefusal::ClearancePending(_) => {
+                            Err(routine_fenced_error())
+                        }
+                    }
+                }
+                PreparedCurrentManualDispatch::ScopePrepared(handoff) => {
+                    let run = handoff.record().clone();
+                    let started =
+                        VersionWork::unscoped(self.placement.start_current_routine_task(handoff))
+                            .await
+                            .map_err(|error| {
+                                ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
+                            })?;
+                    match started {
+                        CurrentRoutineTaskStart::Accepted { publication, .. } => {
+                            let session = publication.session();
+                            let agent = AgentId::parse(&session.agent).map_err(|error| {
+                                ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
+                            })?;
+                            Ok(RoutineDispatchResult::Started {
+                                routine_id: run.routine_id,
+                                routine_run_id: run.routine_run_id,
+                                launch_id: run.launch_id,
+                                agent_session_id: svode_runtime::agent_sessions::catalog_session_id(
+                                    &agent, session,
+                                ),
+                                source_session_id: Some(session.session_id.clone()),
+                            })
+                        }
+                        CurrentRoutineTaskStart::Refused(refusal) => {
+                            if matches!(
+                                refusal.ready_abort,
+                                Some(Ok(RoutineRunChangeResult::Applied))
+                            ) {
+                                let record = refusal.record().clone();
+                                Ok(RoutineDispatchResult::Failed {
+                                    routine_id: record.routine_id,
+                                    routine_run_id: record.routine_run_id,
+                                    launch_id: record.launch_id,
+                                    agent_session_id: record.agent_session_id,
+                                    source_session_id: record.source_session_id,
+                                    message: refusal.detail,
+                                    refusal: record.launch_refusal,
+                                })
+                            } else {
+                                Err(ToolError::new("RUNTIME_UNAVAILABLE", refusal.detail))
+                            }
+                        }
+                    }
+                }
+                PreparedCurrentManualDispatch::StartUnconfirmed { record, refusal } => {
+                    settled_failed_dispatch(&record).ok_or_else(|| {
+                        ToolError::new("RUNTIME_UNAVAILABLE", refusal.error.to_string())
+                    })
+                }
+                PreparedCurrentManualDispatch::Existing(_)
+                | PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Ready(_)) => {
+                    Err(ToolError::new(
+                        "RUNTIME_UNAVAILABLE",
+                        "Routine dispatch did not produce a launch outcome.",
+                    ))
+                }
+            }
+        })
     }
 }
 
@@ -1058,9 +1286,8 @@ impl ProjectPlacement {
             .as_ref()
             .map(|target| PathBuf::from(&target.project_path));
         let owner = self.clone();
-        let served = root.as_ref().is_some_and(|root| self.serves(root));
         let group = ChannelCapability::bind_prepared_agent_tools(
-            move |name| serves_prepared_tool(name, served),
+            |_| true,
             move |name, params, address| {
                 let owner = owner.clone();
                 let authority = authority.clone();
