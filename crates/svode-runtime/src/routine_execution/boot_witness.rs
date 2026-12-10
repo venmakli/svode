@@ -65,12 +65,15 @@ pub fn observe_local_boot_session(
     let boot = read_native_boot_session()?;
     let machine = host.identity().machine.id;
     match boot.platform() {
-        NativeBootPlatform::Macos => {
-            LocalBootObservation::from_macos_read(machine, boot.kernel_uuid())
-        }
-        NativeBootPlatform::Linux => {
-            LocalBootObservation::from_linux_read(machine, boot.kernel_uuid())
-        }
+        NativeBootPlatform::Macos => boot
+            .kernel_uuid()
+            .and_then(|id| LocalBootObservation::from_macos_read(machine, id)),
+        NativeBootPlatform::Linux => boot
+            .kernel_uuid()
+            .and_then(|id| LocalBootObservation::from_linux_read(machine, id)),
+        NativeBootPlatform::Windows => boot
+            .windows_uptime_ms()
+            .and_then(|ms| LocalBootObservation::from_windows_uptime_read(machine, ms.get())),
     }
     .ok_or(BootSessionReadError::InvalidIdentity)
 }
@@ -176,7 +179,8 @@ enum PreparedStart<'a> {
 
 /// Re-observe the same accepting owner, original physical source and
 /// protected store for pre-admission and scoped start. This never opens
-/// a new source or accepts a different boot/lease generation.
+/// a new source or accepts a different owner/lease generation. Windows
+/// may advance the native sample of this exact verified live owner.
 fn recheck_prepared_source(
     host: &RuntimeHost,
     owner: &LocalOwner,
@@ -188,7 +192,13 @@ fn recheck_prepared_source(
     observation: impl FnOnce() -> Result<LocalBootObservation, BootSessionReadError>,
 ) -> Result<ResolvedRoutineOwner, RoutineBootRecoveryError> {
     if !lease.matches_generation(lease_generation)
-        || prepare_with_observation(host, owner, lease, scope, observation()?)? != *boot
+        || !boot.matches_reobservation_for_live_owner(&prepare_with_observation(
+            host,
+            owner,
+            lease,
+            scope,
+            observation()?,
+        )?)
     {
         return Err(RoutineBootRecoveryError::WrongScope);
     }
@@ -1091,7 +1101,7 @@ impl StartedLocalRoutineExecution {
         )
         .ok_or(RoutineBootRecoveryError::WrongScope)?;
         if source.index_key != self.key
-            || boot != self.boot
+            || !self.boot.matches_reobservation_for_live_owner(&boot)
             || !project_runtime.owns_project_lease(&source.project_path, lease)
         {
             return Err(RoutineBootRecoveryError::WrongScope);
@@ -2404,7 +2414,7 @@ pub(crate) fn resolve_registered_routine_source(
 mod tests {
     use super::*;
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[test]
     fn unverified_platform_has_no_observation() {
         let temp = tempfile::tempdir().unwrap();
@@ -2413,6 +2423,15 @@ mod tests {
             observe_local_boot_session(&host),
             Err(BootSessionReadError::UnsupportedPlatform)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_uptime_observation_reads_current_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::open(temp.path()).unwrap();
+        assert!(observe_local_boot_session(&host).is_ok());
+        assert!(observe_local_boot_session(&host).is_ok());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2431,7 +2450,7 @@ mod tests {
             assert_eq!(direct_boot.platform(), NativeBootPlatform::Macos);
             LocalBootObservation::from_macos_read(
                 host.identity().machine.id,
-                direct_boot.kernel_uuid(),
+                direct_boot.kernel_uuid().unwrap(),
             )
         };
         #[cfg(target_os = "linux")]
@@ -2439,7 +2458,7 @@ mod tests {
             assert_eq!(direct_boot.platform(), NativeBootPlatform::Linux);
             LocalBootObservation::from_linux_read(
                 host.identity().machine.id,
-                direct_boot.kernel_uuid(),
+                direct_boot.kernel_uuid().unwrap(),
             )
         };
         assert_eq!(Some(after), direct);

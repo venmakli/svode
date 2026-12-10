@@ -1,7 +1,7 @@
 //! Read-only kernel boot identity for Routine recovery. No persisted
 //! installation state or operational authority is established here.
 
-use std::fmt;
+use std::{fmt, num::NonZeroU64};
 
 use uuid::Uuid;
 
@@ -9,33 +9,55 @@ use uuid::Uuid;
 pub enum NativeBootPlatform {
     Macos,
     Linux,
+    Windows,
 }
 
-/// A kernel boot session observed directly on this OS. Only the trusted
-/// source constructs it; the unredacted UUID is needed by existing Routine
-/// receipts, not by diagnostic output or client input.
+/// A kernel boot observation from the trusted read-only OS source. The
+/// sample is for in-process Routine witnesses, never for diagnostic output
+/// or client input. Windows supplies uptime, not a stable generation ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct NativeBootSession {
-    platform: NativeBootPlatform,
-    id: Uuid,
+pub struct NativeBootSession(NativeBootSample);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeBootSample {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Macos(Uuid),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Linux(Uuid),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsUptime(NonZeroU64),
 }
 
 impl fmt::Debug for NativeBootSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeBootSession")
-            .field("platform", &self.platform)
+            .field("platform", &self.platform())
             .finish_non_exhaustive()
     }
 }
 
 impl NativeBootSession {
     pub fn platform(&self) -> NativeBootPlatform {
-        self.platform
+        match self.0 {
+            NativeBootSample::Macos(_) => NativeBootPlatform::Macos,
+            NativeBootSample::Linux(_) => NativeBootPlatform::Linux,
+            NativeBootSample::WindowsUptime(_) => NativeBootPlatform::Windows,
+        }
     }
 
-    /// The canonical UUID for existing in-process Routine boot witnesses.
-    pub fn kernel_uuid(&self) -> Uuid {
-        self.id
+    /// The canonical UUID for Unix Routine boot witnesses.
+    pub fn kernel_uuid(&self) -> Option<Uuid> {
+        match self.0 {
+            NativeBootSample::Macos(id) | NativeBootSample::Linux(id) => Some(id),
+            NativeBootSample::WindowsUptime(_) => None,
+        }
+    }
+
+    pub fn windows_uptime_ms(&self) -> Option<NonZeroU64> {
+        match self.0 {
+            NativeBootSample::WindowsUptime(ms) => Some(ms),
+            _ => None,
+        }
     }
 }
 
@@ -55,19 +77,25 @@ pub enum BootSessionReadError {
 pub fn read_native_boot_session() -> Result<NativeBootSession, BootSessionReadError> {
     #[cfg(target_os = "macos")]
     {
-        Ok(NativeBootSession {
-            platform: NativeBootPlatform::Macos,
-            id: read_macos_boot_session()?,
-        })
+        Ok(NativeBootSession(NativeBootSample::Macos(
+            read_macos_boot_session()?,
+        )))
     }
     #[cfg(target_os = "linux")]
     {
-        Ok(NativeBootSession {
-            platform: NativeBootPlatform::Linux,
-            id: read_linux_boot_id()?,
-        })
+        Ok(NativeBootSession(NativeBootSample::Linux(
+            read_linux_boot_id()?,
+        )))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        // SAFETY: GetTickCount64 takes no arguments and reads a kernel
+        // counter. It needs no privileges or process/installation state.
+        let uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let sample = NonZeroU64::new(uptime).ok_or(BootSessionReadError::InvalidIdentity)?;
+        Ok(NativeBootSession(NativeBootSample::WindowsUptime(sample)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(BootSessionReadError::UnsupportedPlatform)
     }
@@ -136,13 +164,26 @@ mod tests {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[test]
     fn unverified_native_sources_refuse_without_a_fallback() {
         assert!(matches!(
             read_native_boot_session(),
             Err(BootSessionReadError::UnsupportedPlatform)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_uptime_is_positive_and_nondecreasing() {
+        let before = read_native_boot_session().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let after = read_native_boot_session().unwrap();
+        assert_eq!(before.platform(), NativeBootPlatform::Windows);
+        assert_eq!(after.platform(), NativeBootPlatform::Windows);
+        assert!(before.kernel_uuid().is_none());
+        assert!(after.kernel_uuid().is_none());
+        assert!(after.windows_uptime_ms().unwrap() >= before.windows_uptime_ms().unwrap());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -167,7 +208,8 @@ mod tests {
             );
             let boot = read_native_boot_session().unwrap();
             assert_eq!(boot, read_native_boot_session().unwrap());
-            assert!(!boot.kernel_uuid().is_nil());
+            assert!(!boot.kernel_uuid().unwrap().is_nil());
+            assert!(boot.windows_uptime_ms().is_none());
 
             assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
 

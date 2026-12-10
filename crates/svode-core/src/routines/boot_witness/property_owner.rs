@@ -175,7 +175,7 @@ impl PropertyOwnerBootWitness {
     /// is released under the same namespace transaction. Boot generation
     /// need not change because this action has no child execution scope.
     /// This predicate is neither ACP cessation nor action permission.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(in crate::routines) fn matches_prior_owner(
         &self,
         physical: &RoutinePhysicalBootBinding,
@@ -189,12 +189,13 @@ impl PropertyOwnerBootWitness {
                 (self.boot, observation.boot),
                 (BootSession::MacOs(_), BootSession::MacOs(_))
                     | (BootSession::Linux(_), BootSession::Linux(_))
+                    | (BootSession::WindowsUptime(_), BootSession::WindowsUptime(_))
             )
     }
 
-    /// The actual accepting owner still has the same native boot and
-    /// original physical source. No comparison to a later boot here grants
-    /// cessation or a property outcome.
+    /// Recheck the actual independently verified live accepting owner
+    /// and original physical source. Nondecreasing Windows uptime grants
+    /// neither cessation nor proof of boot identity after owner loss.
     pub fn matches_current(
         &self,
         runtime: RoutineExecutionOwner,
@@ -207,6 +208,6 @@ impl PropertyOwnerBootWitness {
             && self.account == account
             && &self.physical == physical
             && self.runtime.machine_id == observation.machine_id
-            && self.boot == observation.boot
+            && self.boot.matches_live_reobservation(observation.boot)
     }
 }

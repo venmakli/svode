@@ -1,7 +1,7 @@
-//! Prepared local evidence for macOS and Linux Routine recovery. This is a proof of
-//! cessation across a boot boundary, not authority to settle or admit work.
+//! Prepared local evidence for Routine recovery. A positive native boot
+//! boundary is cessation evidence, not authority to settle or admit work.
 
-use std::fmt;
+use std::{fmt, num::NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,8 +58,8 @@ impl RoutineBootScope {
     }
 }
 
-// Keep the platform in the identity, not just in the reader. A different
-// UUID from another kernel implementation is not a reboot observation.
+// Keep the platform in the evidence, not just in the reader. Windows
+// supplies an elapsed-time sample, not a stable boot identifier.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "platform",
@@ -70,12 +70,14 @@ impl RoutineBootScope {
 enum BootSession {
     MacOs(Uuid),
     Linux(Uuid),
+    WindowsUptime(NonZeroU64),
 }
 
 impl BootSession {
     fn valid(self) -> bool {
         match self {
             Self::MacOs(id) | Self::Linux(id) => !id.is_nil(),
+            Self::WindowsUptime(_) => true,
         }
     }
 
@@ -86,13 +88,26 @@ impl BootSession {
         match (self, current) {
             (Self::MacOs(previous), Self::MacOs(now))
             | (Self::Linux(previous), Self::Linux(now)) => previous != now,
+            (Self::WindowsUptime(previous), Self::WindowsUptime(now)) => now < previous,
             _ => false,
         }
+    }
+
+    // Only for re-observing an independently verified exact live owner.
+    // A higher/equal Windows sample cannot identify any boot by itself.
+    fn matches_live_reobservation(self, current: Self) -> bool {
+        self.valid()
+            && current.valid()
+            && match (self, current) {
+                (Self::WindowsUptime(previous), Self::WindowsUptime(now)) => now >= previous,
+                // Unix observations are still stable exact boot UUIDs.
+                _ => self == current,
+            }
     }
 }
 
 /// A current observation, not deserializable or part of a request. Only the
-/// accepting local host supplies this from its read-only kernel UUID.
+/// accepting local host supplies this from its read-only native source.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LocalBootObservation {
     machine_id: Uuid,
@@ -114,6 +129,13 @@ impl LocalBootObservation {
 
     pub fn from_linux_read(machine_id: Uuid, boot_id: Uuid) -> Option<Self> {
         Self::from_local_read(machine_id, BootSession::Linux(boot_id))
+    }
+
+    pub fn from_windows_uptime_read(machine_id: Uuid, uptime_ms: u64) -> Option<Self> {
+        Self::from_local_read(
+            machine_id,
+            BootSession::WindowsUptime(NonZeroU64::new(uptime_ms)?),
+        )
     }
 
     fn from_local_read(machine_id: Uuid, boot: BootSession) -> Option<Self> {
@@ -230,6 +252,11 @@ enum StoredBootWitness {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         physical_binding: Option<RoutinePhysicalBootBinding>,
     },
+    Windows {
+        scope: RoutineBootScope,
+        windows_uptime_ms: NonZeroU64,
+        physical_binding: RoutinePhysicalBootBinding,
+    },
 }
 
 impl From<StoredBootWitness> for RoutineBootWitness {
@@ -253,6 +280,15 @@ impl From<StoredBootWitness> for RoutineBootWitness {
                 boot: BootSession::Linux(linux_boot_id),
                 physical_binding,
             },
+            StoredBootWitness::Windows {
+                scope,
+                windows_uptime_ms,
+                physical_binding,
+            } => Self {
+                scope,
+                boot: BootSession::WindowsUptime(windows_uptime_ms),
+                physical_binding: Some(physical_binding),
+            },
         }
     }
 }
@@ -275,6 +311,12 @@ impl From<RoutineBootWitness> for StoredBootWitness {
                 linux_boot_id,
                 physical_binding,
             },
+            BootSession::WindowsUptime(windows_uptime_ms) => Self::Windows {
+                scope,
+                windows_uptime_ms,
+                // Windows has no historic unbound witness format.
+                physical_binding: physical_binding.expect("Windows witnesses are bound"),
+            },
         }
     }
 }
@@ -289,6 +331,9 @@ impl fmt::Debug for RoutineBootWitness {
 
 impl RoutineBootWitness {
     pub fn new(scope: RoutineBootScope, boot: LocalBootObservation) -> Option<Self> {
+        if matches!(boot.boot, BootSession::WindowsUptime(_)) {
+            return None;
+        }
         (scope.valid() && scope.runtime.machine_id == boot.machine_id).then_some(Self {
             scope,
             boot: boot.boot,
@@ -303,12 +348,26 @@ impl RoutineBootWitness {
         boot: LocalBootObservation,
         physical_binding: RoutinePhysicalBootBinding,
     ) -> Option<Self> {
-        let mut witness = Self::new(scope, boot)?;
-        if !physical_binding.valid() {
-            return None;
-        }
-        witness.physical_binding = Some(physical_binding);
-        Some(witness)
+        (scope.valid() && scope.runtime.machine_id == boot.machine_id && physical_binding.valid())
+            .then_some(Self {
+                scope,
+                boot: boot.boot,
+                physical_binding: Some(physical_binding),
+            })
+    }
+
+    /// Recheck a bound native sample for the independently verified same
+    /// live owner. The original witness remains immutable. This predicate
+    /// grants neither cessation evidence nor authority to identify a boot
+    /// after owner loss.
+    pub fn matches_reobservation_for_live_owner(&self, current: &Self) -> bool {
+        self.scope == current.scope
+            && self.scope.valid()
+            && current
+                .physical_binding
+                .as_ref()
+                .is_some_and(|physical| self.matches_physical(physical))
+            && self.boot.matches_live_reobservation(current.boot)
     }
 
     pub(super) fn matches_execution_scope(
@@ -322,6 +381,10 @@ impl RoutineBootWitness {
                 | (
                     BootSession::Linux(_),
                     ExecutionScopeKind::UnixBootOnly | ExecutionScopeKind::LinuxSystemd(_)
+                )
+                | (
+                    BootSession::WindowsUptime(_),
+                    ExecutionScopeKind::WindowsJob
                 )
         ) && self
             .physical_binding
@@ -359,6 +422,9 @@ impl RoutineBootWitness {
         launch_id: Option<&str>,
     ) -> bool {
         self.boot.valid()
+            && (!matches!(self.boot, BootSession::WindowsUptime(_))
+                || self.physical_binding.is_some()
+                    && admission.execution_scope_id.is_some_and(|id| !id.is_nil()))
             && self
                 .physical_binding
                 .as_ref()
@@ -383,8 +449,8 @@ impl RoutineBootCessation {
 impl RoutineRunRecord {
     /// The host must independently verify the same physical project,
     /// installation and old owner under the project lease before supplying
-    /// the old scope. A different kernel boot UUID alone cannot prove
-    /// identity, and neither an unavailable read nor a snapshot is evidence.
+    /// the old scope. A changed UUID or lower Windows uptime alone cannot
+    /// prove source identity, and an unavailable read supplies no evidence.
     pub fn prior_boot_cessation(
         &self,
         verified_scope: &RoutineBootScope,
@@ -406,6 +472,17 @@ impl RoutineRunRecord {
         let admission = self.admission.as_ref()?;
         let witness = admission.boot_witness.as_ref()?;
         let observation = observation?;
+        // Windows has only the new pre-effect contract: a reset cannot
+        // recover an unbound/legacy run as if it had an exact Job scope.
+        if matches!(witness.boot, BootSession::WindowsUptime(_))
+            && self.execution_scope.as_ref().is_none_or(|scope| {
+                !scope.valid()
+                    || admission.execution_scope_id != Some(scope.id)
+                    || !witness.matches_execution_scope(scope)
+            })
+        {
+            return None;
+        }
         if self.launch != RoutineRunLaunch::Acp
             || self.owner_path != admission.owner.owner_path
             || !witness.matches(

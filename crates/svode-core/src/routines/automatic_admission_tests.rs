@@ -3044,6 +3044,101 @@ async fn marked_remote_property_core_captures_exact_snapshot_before_one_permissi
     assert_eq!(local_claim_count(&db).await, 0);
 }
 
+#[test]
+fn windows_uptime_property_owner_loss_needs_no_reset_but_live_recheck_is_exact() {
+    use crate::routines::boot_witness::PropertyOwnerBootWitness;
+    use crate::runtime::identity::CallerIdentity;
+
+    let template = event_request("repo", "property", runtime());
+    let execution = template.admission.runtime;
+    let account = CallerIdentity {
+        participant_id: template.admission.initiator.participant_id(),
+        device_id: Uuid::new_v4(),
+    };
+    let physical = physical_binding();
+    let observe =
+        |ms| LocalBootObservation::from_windows_uptime_read(execution.machine_id, ms).unwrap();
+    let witness = PropertyOwnerBootWitness::new(
+        &template.admission,
+        template.routine_id(),
+        &template.routine_run_id,
+        Uuid::new_v4(),
+        account,
+        physical.clone(),
+        observe(8000),
+    )
+    .unwrap();
+    let stored = serde_json::to_value(&witness).unwrap();
+    assert_eq!(
+        stored["boot"],
+        serde_json::json!({"platform": "windows_uptime", "generation": 8000})
+    );
+    assert_eq!(
+        serde_json::from_value::<PropertyOwnerBootWitness>(stored.clone()).unwrap(),
+        witness
+    );
+    for invalid in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(8.25),
+        serde_json::json!("8000"),
+        serde_json::Value::Null,
+    ] {
+        let mut bad = stored.clone();
+        bad["boot"]["generation"] = invalid;
+        assert!(serde_json::from_value::<PropertyOwnerBootWitness>(bad).is_err());
+    }
+    let mut mixed = stored.clone();
+    mixed["boot"]["linuxBootId"] = serde_json::json!(Uuid::new_v4());
+    assert!(serde_json::from_value::<PropertyOwnerBootWitness>(mixed).is_err());
+
+    for ms in [1, 8000, 8001] {
+        // The host must still independently verify the old owner's OS
+        // lock ended. The source/platform predicate never requires reset.
+        assert!(witness.matches_prior_owner(&physical, observe(ms)));
+        assert_eq!(
+            witness.matches_current(execution, account, &physical, observe(ms)),
+            ms >= 8000
+        );
+    }
+    assert!(!witness.matches_current(
+        RoutineExecutionOwner {
+            instance_id: Uuid::new_v4(),
+            ..execution
+        },
+        account,
+        &physical,
+        observe(8001)
+    ));
+    assert!(!witness.matches_current(
+        execution,
+        CallerIdentity {
+            device_id: Uuid::new_v4(),
+            ..account
+        },
+        &physical,
+        observe(8001)
+    ));
+    let wrong_physical = RoutinePhysicalBootBinding::new(
+        "p-2-1".into(),
+        "p-1-2".into(),
+        "p-1-3".into(),
+        "p-1-4".into(),
+    )
+    .unwrap();
+    assert!(!witness.matches_prior_owner(&wrong_physical, observe(1)));
+    assert!(!witness.matches_current(execution, account, &wrong_physical, observe(8001)));
+    for foreign in [
+        LocalBootObservation::from_windows_uptime_read(Uuid::new_v4(), 1).unwrap(),
+        LocalBootObservation::from_macos_read(execution.machine_id, Uuid::new_v4()).unwrap(),
+        LocalBootObservation::from_linux_read(execution.machine_id, Uuid::new_v4()).unwrap(),
+    ] {
+        assert!(!witness.matches_prior_owner(&physical, foreign));
+        assert!(!witness.matches_current(execution, account, &physical, foreign));
+    }
+    assert_eq!(serde_json::to_value(&witness).unwrap(), stored);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn property_owner_boot_core_exact_immutable_metadata_and_legacy_ordinary() {

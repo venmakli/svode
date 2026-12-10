@@ -1253,6 +1253,324 @@ fn boot_witness_preserves_exact_macos_json_and_distinguishes_linux() {
     }
 }
 
+#[test]
+fn windows_uptime_witness_has_strict_bound_format_and_live_recheck() {
+    use crate::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+    let admission = metadata();
+    let scope = boot_scope(&admission, "accepted");
+    let machine = scope.runtime.machine_id;
+    let observe = |ms| LocalBootObservation::from_windows_uptime_read(machine, ms).unwrap();
+    let sample = observe(8000);
+    let physical = physical_binding();
+    assert!(LocalBootObservation::from_windows_uptime_read(machine, 0).is_none());
+    assert!(LocalBootObservation::from_windows_uptime_read(Uuid::nil(), 8000).is_none());
+    assert!(RoutineBootWitness::new(scope.clone(), sample).is_none());
+    assert!(
+        RoutineBootWitness::new_bound(
+            scope.clone(),
+            LocalBootObservation::from_windows_uptime_read(Uuid::new_v4(), 8000).unwrap(),
+            physical.clone(),
+        )
+        .is_none()
+    );
+
+    let witness = RoutineBootWitness::new_bound(scope.clone(), sample, physical.clone()).unwrap();
+    let stored = serde_json::to_value(&witness).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "scope": scope, "windowsUptimeMs": 8000, "physicalBinding": physical,
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<RoutineBootWitness>(stored.clone()).unwrap(),
+        witness
+    );
+    for invalid in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(8.25),
+        serde_json::json!("8000"),
+        serde_json::Value::Null,
+        serde_json::json!(Uuid::new_v4()),
+    ] {
+        let mut bad = stored.clone();
+        bad["windowsUptimeMs"] = invalid;
+        assert!(serde_json::from_value::<RoutineBootWitness>(bad).is_err());
+    }
+    for field in ["scope", "physicalBinding", "windowsUptimeMs"] {
+        let mut missing = stored.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<RoutineBootWitness>(missing).is_err());
+    }
+    for field in ["linuxBootId", "macosBootSessionId", "unknown"] {
+        for extra in [serde_json::json!(Uuid::new_v4()), serde_json::Value::Null] {
+            let mut mixed = stored.clone();
+            mixed[field] = extra;
+            assert!(serde_json::from_value::<RoutineBootWitness>(mixed).is_err());
+        }
+    }
+    let duplicate = serde_json::to_string(&witness)
+        .unwrap()
+        .trim_end_matches('}')
+        .to_owned()
+        + ",\"windowsUptimeMs\":9000}";
+    assert!(serde_json::from_str::<RoutineBootWitness>(&duplicate).is_err());
+    assert!(
+        serde_json::from_value::<RoutineBootWitness>(serde_json::json!([scope, 8000, physical]))
+            .is_err()
+    );
+
+    let current =
+        |ms| RoutineBootWitness::new_bound(scope.clone(), observe(ms), physical.clone()).unwrap();
+    assert!(witness.matches_reobservation_for_live_owner(&current(8000)));
+    assert!(witness.matches_reobservation_for_live_owner(&current(8001)));
+    assert!(!witness.matches_reobservation_for_live_owner(&current(7999)));
+    // The live-owner predicate neither changes the pre-effect sample nor
+    // relaxes literal equality of an immutable stored receipt.
+    assert_ne!(witness, current(8001));
+    assert_eq!(serde_json::to_value(&witness).unwrap(), stored);
+    assert!(!format!("{witness:?}").contains("WindowsUptime"));
+    assert!(!format!("{sample:?}").contains("WindowsUptime"));
+    let foreign_binding = RoutinePhysicalBootBinding::new(
+        "p-2-1".into(),
+        "p-1-2".into(),
+        "p-1-3".into(),
+        "p-1-4".into(),
+    )
+    .unwrap();
+    assert!(!witness.matches_reobservation_for_live_owner(
+        &RoutineBootWitness::new_bound(scope.clone(), observe(8001), foreign_binding).unwrap()
+    ));
+    let mut foreign_scope = scope.clone();
+    foreign_scope.runtime.instance_id = Uuid::new_v4();
+    assert!(!witness.matches_reobservation_for_live_owner(
+        &RoutineBootWitness::new_bound(foreign_scope, observe(8001), physical.clone()).unwrap()
+    ));
+    let job = ExecutionScopeObservation {
+        id: Uuid::new_v4(),
+        kind: ExecutionScopeKind::WindowsJob,
+    };
+    let unix = ExecutionScopeObservation {
+        id: job.id,
+        kind: ExecutionScopeKind::UnixBootOnly,
+    };
+    assert!(witness.matches_execution_scope(&job));
+    assert!(!witness.matches_execution_scope(&unix));
+    for platform in BootPlatform::ALL {
+        let old = RoutineBootWitness::new_bound(
+            scope.clone(),
+            platform.observe(machine, Uuid::new_v4()).unwrap(),
+            physical.clone(),
+        )
+        .unwrap();
+        let changed = RoutineBootWitness::new_bound(
+            scope.clone(),
+            platform.observe(machine, Uuid::new_v4()).unwrap(),
+            physical.clone(),
+        )
+        .unwrap();
+        assert!(old.matches_reobservation_for_live_owner(&old));
+        assert!(!old.matches_reobservation_for_live_owner(&changed));
+        assert!(!old.matches_reobservation_for_live_owner(&current(8001)));
+        assert!(!witness.matches_reobservation_for_live_owner(&old));
+        assert!(!old.matches_execution_scope(&job));
+        assert!(old.matches_execution_scope(&unix));
+        let mut mixed = serde_json::to_value(&old).unwrap();
+        mixed["windowsUptimeMs"] = serde_json::json!(8000);
+        assert!(serde_json::from_value::<RoutineBootWitness>(mixed).is_err());
+    }
+}
+
+#[tokio::test]
+async fn windows_uptime_reset_recovery_requires_bound_exact_scope_and_strictly_lower_sample() {
+    use crate::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+    for terminal in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let db = pool(&path).await;
+        let mut admission = metadata();
+        let scope = boot_scope(&admission, "accepted");
+        let observe =
+            |ms| LocalBootObservation::from_windows_uptime_read(scope.runtime.machine_id, ms);
+        admission.boot_witness = RoutineBootWitness::new_bound(
+            scope.clone(),
+            observe(8000).unwrap(),
+            physical_binding(),
+        );
+        // No Windows witness may be retrofitted onto a historic unscoped row.
+        assert!(
+            admit_run(&db, run("accepted", &definition(), &admission, None))
+                .await
+                .is_err()
+        );
+        let job = ExecutionScopeObservation {
+            id: Uuid::new_v4(),
+            kind: ExecutionScopeKind::WindowsJob,
+        };
+        admission.execution_scope_id = Some(job.id);
+        let key = Some(Uuid::new_v4());
+        assert!(matches!(
+            admit_run(&db, run("accepted", &definition(), &admission, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Admitted(_)
+        ));
+        let unbound = record(&db, "accepted").await;
+        assert!(
+            unbound
+                .prior_boot_cessation(&scope, observe(7999))
+                .is_none()
+        );
+        assert_eq!(
+            recover_admitted_run_after_boot(
+                &db,
+                &scope,
+                &physical_binding(),
+                observe(7999),
+                time(RELEASED),
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition,
+        );
+        assert_eq!(record(&db, "accepted").await, unbound);
+        // Fixture the persisted already-bound scope; a native live proof
+        // still requires the actual owned Job, not this synthetic record.
+        sqlx::query(
+            "UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = 'accepted'",
+        )
+        .bind(serde_json::to_string(&job).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+        if terminal {
+            sqlx::query("UPDATE routine_runs SET terminal_status = 'done', terminal_reason = 'original protocol result', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = 'accepted'")
+                .bind(ENDED).bind(ENDED).execute(&db).await.unwrap();
+        }
+        db.close().await;
+        let db = pool(&path).await;
+        let original = record(&db, "accepted").await;
+        assert_eq!(original.admission.as_ref(), Some(&admission));
+        assert!(original.blocks_relaunch(&RoutineLiveEvidence::default()));
+
+        let recover = async |scope: &RoutineBootScope,
+                             physical: &RoutinePhysicalBootBinding,
+                             observation| {
+            if terminal {
+                release_admitted_scope_after_boot(&db, scope, physical, observation, time(RELEASED))
+                    .await
+            } else {
+                recover_admitted_run_after_boot(&db, scope, physical, observation, time(RELEASED))
+                    .await
+            }
+        };
+        for unknown in [
+            None,
+            observe(0),
+            observe(8000),
+            observe(8001),
+            observe(u64::MAX),
+            LocalBootObservation::from_windows_uptime_read(Uuid::new_v4(), 1),
+            LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4()),
+            LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()),
+        ] {
+            assert_eq!(
+                recover(&scope, &physical_binding(), unknown).await.unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+            assert_eq!(record(&db, "accepted").await, original);
+        }
+        let mut wrong_scope = scope.clone();
+        wrong_scope.launch_id.push_str("-other");
+        assert_eq!(
+            recover(&wrong_scope, &physical_binding(), observe(7999))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        for field in ["installation", "ownership", "project", "space"] {
+            let mut wrong = serde_json::to_value(physical_binding()).unwrap();
+            wrong[field] = serde_json::json!("p-2-a");
+            let wrong = serde_json::from_value::<RoutinePhysicalBootBinding>(wrong).unwrap();
+            assert_eq!(
+                recover(&scope, &wrong, observe(7999)).await.unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
+        let wrong_job = ExecutionScopeObservation {
+            kind: ExecutionScopeKind::UnixBootOnly,
+            ..job.clone()
+        };
+        sqlx::query(
+            "UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = 'accepted'",
+        )
+        .bind(serde_json::to_string(&wrong_job).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(read_run_by_id(&db, "accepted").await.is_err());
+        assert!(
+            recover(&scope, &physical_binding(), observe(7999))
+                .await
+                .is_err()
+        );
+        sqlx::query(
+            "UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = 'accepted'",
+        )
+        .bind(serde_json::to_string(&job).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(record(&db, "accepted").await, original);
+
+        let mut replacement = admission.clone();
+        replacement.runtime.instance_id = Uuid::new_v4();
+        replacement.boot_witness = RoutineBootWitness::new_bound(
+            boot_scope(&replacement, "another"),
+            observe(7999).unwrap(),
+            physical_binding(),
+        );
+        replacement.execution_scope_id = Some(Uuid::new_v4());
+        assert_eq!(
+            admit_run(&db, run("another", &definition(), &replacement, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Existing(original.clone())
+        );
+        assert_eq!(record(&db, "accepted").await, original);
+        assert_eq!(
+            recover(&scope, &physical_binding(), observe(7999))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let settled = record(&db, "accepted").await;
+        assert_eq!(settled.admission.as_ref(), Some(&admission));
+        assert!(!settled.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert_eq!(settled.scope_cessation_at.as_deref(), Some(RELEASED));
+        if terminal {
+            assert_eq!(settled.terminal_status, original.terminal_status);
+            assert_eq!(settled.terminal_reason, original.terminal_reason);
+            assert_eq!(settled.terminal_observed_at, original.terminal_observed_at);
+        } else {
+            assert_eq!(
+                settled.terminal_status,
+                Some(RoutineRunTerminalStatus::Interrupted)
+            );
+            assert_eq!(settled.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+        }
+        let again = recover(&scope, &physical_binding(), observe(1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            again,
+            RoutineRunChangeResult::Settled | RoutineRunChangeResult::InvalidTransition
+        ));
+        assert_eq!(record(&db, "accepted").await, settled);
+    }
+}
+
 #[tokio::test]
 async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission() {
     for platform in BootPlatform::ALL {
