@@ -10,7 +10,7 @@ use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 use super::{ProjectAddress, RuntimeHost};
 use crate::RuntimeError;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::lifecycle::TerminalWorkWitness;
 use crate::lifecycle::{
     AgentWorkWitness, Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease,
@@ -151,14 +151,18 @@ impl AcceptedHostWorkWitness {
 
 /// Same physical-source observation for the original terminal Operation
 /// Work, never promoted to agent Work or a managed caller credential.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct AcceptedTerminalHostWorkWitness {
     work: TerminalWorkWitness,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     claim: ProjectLeaseWitness,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     source: WorkSource,
+    #[cfg(windows)]
+    space_id: Option<String>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl AcceptedTerminalHostWorkWitness {
     pub(crate) fn terminal_work(&self) -> &TerminalWorkWitness {
         &self.work
@@ -169,7 +173,14 @@ impl AcceptedTerminalHostWorkWitness {
     }
 
     pub(crate) fn space_id(&self) -> Option<&str> {
-        self.source.space_id.as_deref()
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.source.space_id.as_deref()
+        }
+        #[cfg(windows)]
+        {
+            self.space_id.as_deref()
+        }
     }
 }
 
@@ -247,7 +258,7 @@ impl RuntimeHost {
     /// Derive only from the actual terminal-owner lease and already retained
     /// standalone claim. The terminal's own prepared command supplies cwd;
     /// it is not a request argument or a recovered session catalogue row.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn observe_accepted_terminal_work(
         &self,
         lifecycle: &Lifecycle,
@@ -271,8 +282,12 @@ impl RuntimeHost {
         }
         Ok(AcceptedTerminalHostWorkWitness {
             work: observed,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             claim: claim.observe_generation(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             source,
+            #[cfg(windows)]
+            space_id: source.space_id,
         })
     }
 

@@ -2,23 +2,34 @@
 //! The original TerminalProcess owns the only terminal Work and claim.
 
 use super::*;
-use crate::identity::{AcceptedTerminalHostWorkWitness, RuntimeHost};
-use crate::lifecycle::{Lifecycle, TerminalWorkWitness};
-use crate::local::{AcceptedAgent, LocalOwner};
-use crate::project_runtime::{ProjectRuntime, RetainedTerminalProject};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::identity::AcceptedTerminalHostWorkWitness;
+use crate::identity::RuntimeHost;
+use crate::lifecycle::Lifecycle;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::lifecycle::TerminalWorkWitness;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::local::AcceptedAgent;
+use crate::local::LocalOwner;
+use crate::project_runtime::ProjectRuntime;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::project_runtime::RetainedTerminalProject;
 
 /// Publication of the actual initial direct native command on its original
 /// terminal Operation Work. The Arc owns only immutable weak observation
 /// metadata, not a process, PTY, WorkLease or physical project claim.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone)]
 pub struct AcceptedTerminalPublication(Arc<TerminalPublication>);
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct TerminalPublication {
     command: ManagedTerminalCommandWitness,
     host_work: Arc<AcceptedTerminalHostWorkWitness>,
     native: native::NativeCaptureWitness,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl AcceptedTerminalPublication {
     pub fn command(&self) -> &ManagedTerminalCommandWitness {
         &self.0.command
@@ -63,7 +74,10 @@ impl<'a> PreparedTerminalHost<'a> {
             lifecycle,
         }
     }
+}
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl<'a> PreparedTerminalHost<'a> {
     fn held<'p>(
         &self,
         process: &'p TerminalProcess,
@@ -264,6 +278,7 @@ impl TerminalManager {
     /// literal generated write. Keep the ordinary generated and embedded
     /// paths unchanged. Physical/source observation is local synchronous
     /// work on the blocking host path; the callback cannot re-enter owners.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn start_agent_command_observed_with_host(
         &self,
         session: TerminalSession,
@@ -285,6 +300,7 @@ impl TerminalManager {
     /// request's immutable snapshot. This is individual candidate evidence,
     /// not unique classification among all producers or permission to use a
     /// tool. The old host/command/native caller proof remains the owner.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn matches_accepted_terminal_publication(
         &self,
         publication: &AcceptedTerminalPublication,
@@ -311,6 +327,7 @@ impl TerminalManager {
     /// physical registered source and actual accepted native peer in the
     /// same command generation. Sampled evidence only, never a tool route,
     /// caller authority, provider launch-plan or execution-fence proof.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn is_current_accepted_terminal_peer(
         &self,
         witness: &ManagedTerminalCommandWitness,

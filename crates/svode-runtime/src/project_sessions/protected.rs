@@ -115,7 +115,7 @@ impl PreparedLocalMcpRequest {
 pub struct AdmittedLocalMcpRequest {
     request: Arc<PreparedLocalMcpRequest>,
     work: WorkLease,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     managed_origin: Option<(
         crate::project_runtime::ManagedAgentOrigin,
         svode_core::git::version_context::VersionWork,
@@ -148,7 +148,7 @@ impl AdmittedLocalMcpRequest {
         self.request.claim.requested_keys()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn managed_origin(
         &self,
     ) -> Option<(
@@ -160,7 +160,7 @@ impl AdmittedLocalMcpRequest {
             .map(|(origin, work)| (origin, work))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn bind_managed_origin(
         &mut self,
         origin: crate::project_runtime::ManagedAgentOrigin,
@@ -581,7 +581,7 @@ impl ProjectSessions {
         Ok(AdmittedLocalMcpRequest {
             request,
             work,
-            #[cfg(unix)]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             managed_origin: None,
         })
     }

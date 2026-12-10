@@ -10128,3 +10128,93 @@ async fn scoped_no_send_opt_in_cannot_infer_refusal_from_active_or_closed_sessio
         .unwrap();
     assert!(error.into_parts().1.is_none());
 }
+
+#[tokio::test]
+async fn retired_exclusive_connection_revokes_managed_token_immediately() {
+    let runtime = AgentRuntime::default();
+    let plan = launch();
+    let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (agent_read, agent_write) = tokio::io::split(agent_io);
+    let token = "exclusive-managed-token-1".to_owned();
+    let id = runtime.attach(
+        &plan,
+        client_read,
+        client_write,
+        None,
+        true,
+        Some(token.clone()),
+    );
+    let connection = runtime.connection(id).unwrap();
+    let mut agent = ScriptedAgent {
+        lines: BufReader::new(agent_read).lines(),
+        output: agent_write,
+    };
+    let (init_result, ()) = tokio::join!(
+        runtime.initialize(&connection),
+        agent.initialize(json!({ "loadSession": true }))
+    );
+    init_result.unwrap();
+    let lease = ConnectionLease::new(id, connection.clone());
+
+    assert!(runtime.is_live_managed_token(&token));
+
+    let key = SessionKey::from_acp(&plan.agent, "ex-1", plan.acp_id_is_native);
+    let (opened, ()) = tokio::join!(
+        runtime.open_exclusive_session(
+            &lease,
+            &key,
+            &plan.cwd,
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[],
+        ),
+        async {
+            let req = agent.expect("session/load").await;
+            agent.reply(&req, json!({})).await;
+        }
+    );
+    let selected = opened.unwrap();
+    let mut observed = None;
+    let prompt_req = tokio::spawn(async move {
+        let req = agent.expect("session/prompt").await;
+        agent.reply(&req, json!({ "stopReason": "end_turn" })).await;
+        agent
+    });
+    runtime
+        .prompt_exclusive_continued_observed(
+            &selected,
+            &[PromptPart::text("turn 1")],
+            None,
+            None,
+            None,
+            || true,
+            |witness| observed = Some(witness),
+        )
+        .unwrap();
+    let witness = observed.unwrap();
+    assert!(runtime.is_live_managed_token(&token));
+    let _agent = prompt_req.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.is_current_session_turn(&witness) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!runtime.is_current_managed_token(&witness, &token));
+    assert!(runtime.is_live_managed_token(&token));
+
+    let idle = runtime
+        .observe_idle_exclusive_writer(&key)
+        .unwrap()
+        .expect("idle exclusive writer");
+    runtime.retire_idle_exclusive_writer(&idle).await.unwrap();
+
+    // Even before the retired connection's process closes on idle sweep,
+    // its managed token is permanently revoked.
+    assert!(connection.is_open());
+    assert!(!runtime.is_live_managed_token(&token));
+    assert!(!runtime.is_current_managed_token(&witness, &token));
+    drop(lease);
+}

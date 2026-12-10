@@ -223,7 +223,9 @@ impl PreparedLocalMcpClaim {
         &self,
         key: &IndexKey,
     ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
-        if key.project() != self.snapshot.candidate.root().path {
+        if key.project() != self.snapshot.candidate.root().path
+            && system_path::user_facing_path(key.project()) != self.target.project_path
+        {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let id = IndexRuntimeState::space_id_for_key(key);
@@ -531,7 +533,6 @@ impl StartupGate {
 
 /// A volatile observation, never a hold. Retain the same weak native
 /// generation and source snapshot for later re-observation.
-#[cfg(unix)]
 pub(super) struct ObservedLocalActiveSource {
     pub(super) address: ProjectAddress,
     pub(super) target: ActiveProjectContext,
@@ -544,7 +545,6 @@ impl ProjectRuntime {
     /// native and lifecycle owner as local MCP claim admission. This never
     /// acquires a claim, opens a source or admits Work. The projection's
     /// synchronous publication/recheck runs before releasing these guards.
-    #[cfg(unix)]
     pub(super) async fn with_observed_local_active_source<T>(
         &self,
         address: &ProjectAddress,

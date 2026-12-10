@@ -395,7 +395,7 @@ impl State {
         !self.work.is_empty() || !self.observations.is_empty()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn terminal_work(&self, id: u64) -> Option<&ProjectAddress> {
         let project = self.work_projects.get(&id)?;
         let entry = self.work.get(&id)?;
@@ -473,15 +473,21 @@ pub struct Lifecycle(Arc<Inner>);
 /// Weak identity of the existing host's actual Lifecycle owner. An Agent
 /// listener can sample publications at accept without keeping that owner
 /// (or its Work inventory) alive for an accepted stream.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct AgentLifecycleWitness(Weak<Inner>);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl AgentLifecycleWitness {
     pub(crate) fn same_owner(&self, owner: &Lifecycle) -> bool {
         self.0.ptr_eq(&Arc::downgrade(&owner.0))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_present(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn acceptance_snapshot(&self) -> Option<AgentAcceptancePublications> {
         let lifecycle = self.0.upgrade()?;
         let state = lifecycle.state.lock().ok()?;
@@ -1083,7 +1089,7 @@ impl Lifecycle {
             .collect()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn observe_agent_accepting_owner(
         &self,
         instance_id: Uuid,
@@ -1091,7 +1097,7 @@ impl Lifecycle {
         (self.0.instance_id == instance_id).then(|| AgentLifecycleWitness(Arc::downgrade(&self.0)))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_exclusive_publication(&self, turn: &AcceptedExclusiveTurn) -> bool {
         self.0.state.lock().ok().is_some_and(|state| {
             let id = turn.canonical().work_id();
@@ -1165,7 +1171,7 @@ impl Lifecycle {
 
     /// Exact original terminal Operation Work from its retained lease.
     /// Readback, maintenance, agent and other operations cannot stand in.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn observe_terminal_work(&self, lease: &WorkLease) -> Option<TerminalWorkWitness> {
         if !Arc::ptr_eq(&self.0, &lease.owner.0) {
             return None;
@@ -1180,7 +1186,7 @@ impl Lifecycle {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_terminal_work(
         &self,
         lease: &WorkLease,
@@ -1240,7 +1246,7 @@ impl Lifecycle {
             })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn matches_terminal_owner(&self, work: &TerminalWorkWitness) -> bool {
         work.lifecycle.ptr_eq(&Arc::downgrade(&self.0)) && work.instance_id == self.0.instance_id
     }
@@ -1888,7 +1894,7 @@ pub(crate) struct AgentWorkWitness {
 }
 
 /// Weak generation of a real terminal Operation Work, not an agent turn.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct TerminalWorkWitness {
     lifecycle: Weak<Inner>,
     pub(crate) instance_id: Uuid,
@@ -1896,7 +1902,7 @@ pub(crate) struct TerminalWorkWitness {
     pub(crate) project: ProjectAddress,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl TerminalWorkWitness {
     pub(crate) fn id(&self) -> u64 {
         self.id

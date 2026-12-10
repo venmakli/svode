@@ -177,13 +177,6 @@ struct Endpoint {
 
 impl Endpoint {
     async fn for_agent(config: &Path, placement: Placement) -> Result<Self, LocalError> {
-        // The Windows Desktop uses this primitive, but a standalone Windows
-        // service is not part of the supported placement contract.
-        if placement != Placement::Desktop {
-            return Err(
-                io::Error::new(io::ErrorKind::Unsupported, "unsupported local placement").into(),
-            );
-        }
         Self::new(config, agent_endpoint(placement)).await
     }
 
@@ -743,21 +736,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_windows_name_is_qualified_by_installation_and_supports_desktop() {
+    async fn internal_windows_name_is_qualified_by_installation_and_placement() {
         let root = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let placement = Placement::Desktop;
-        let first = Endpoint::for_agent(root.path(), placement).await.unwrap();
-        let alias = Endpoint::for_agent(&root.path().join("."), placement)
+        let desktop = Endpoint::for_agent(root.path(), Placement::Desktop)
             .await
             .unwrap();
-        let second = Endpoint::for_agent(other.path(), placement).await.unwrap();
-        assert_eq!(first.name, alias.name);
-        assert_eq!(first.owner, second.owner);
-        assert_ne!(first.name, second.name);
-        assert!(matches!(
-            Endpoint::for_agent(root.path(), Placement::Standalone).await,
-            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::Unsupported
-        ));
+        let alias = Endpoint::for_agent(&root.path().join("."), Placement::Desktop)
+            .await
+            .unwrap();
+        let standalone = Endpoint::for_agent(root.path(), Placement::Standalone)
+            .await
+            .unwrap();
+        let second = Endpoint::for_agent(other.path(), Placement::Standalone)
+            .await
+            .unwrap();
+        assert_eq!(desktop.name, alias.name);
+        assert_eq!(desktop.owner, standalone.owner);
+        assert_eq!(desktop.owner, second.owner);
+        assert_ne!(desktop.name, standalone.name);
+        assert_ne!(standalone.name, second.name);
+        assert!(standalone.name.starts_with(r"\\.\pipe\svode-r2-as-"));
     }
 }

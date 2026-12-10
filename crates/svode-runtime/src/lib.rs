@@ -91,9 +91,7 @@ pub struct Connection {
 struct LocalInterfaceAcceptance {
     host: std::sync::Weak<identity::RuntimeHost>,
     stream: std::sync::Weak<()>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     generation: Option<u64>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     publisher_bound: std::sync::atomic::AtomicBool,
 }
 
@@ -136,9 +134,7 @@ impl Connection {
         connection.local_interface = Some(std::sync::Arc::new(LocalInterfaceAcceptance {
             host: std::sync::Arc::downgrade(host),
             stream: std::sync::Arc::downgrade(stream),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             generation: host.next_local_interface_generation(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             publisher_bound: std::sync::atomic::AtomicBool::new(false),
         }));
         connection
@@ -162,7 +158,7 @@ impl Connection {
 
     /// One publisher can be bound to this actual accepted stream, not a
     /// delayed channel Hello or a caller-supplied identity.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn take_local_active_publisher(
         &self,
         host: &std::sync::Arc<identity::RuntimeHost>,

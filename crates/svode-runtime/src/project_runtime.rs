@@ -40,7 +40,8 @@ pub use startup::{
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
     CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
-    CurrentSchedulerDispatches, PreparedCurrentAutomaticAcpDispatch,
+    CurrentSchedulerDispatches, LocalMcpActiveContextUpdate, ManagedAgentOrigin,
+    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
     PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
@@ -49,10 +50,6 @@ pub use startup::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use startup::{
-    LocalMcpActiveContextUpdate, ManagedAgentOrigin, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
-};
 
 const REINDEX_PARALLELISM: usize = 4;
 
@@ -128,19 +125,19 @@ impl ProjectClaim {
 #[derive(Clone)]
 pub struct RetainedTerminalProject {
     lease: Arc<crate::local::ProjectLease>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     root: PathBuf,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     runtime_claims: Weak<Claims>,
 }
 
 impl RetainedTerminalProject {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn lease(&self) -> &crate::local::ProjectLease {
         &self.lease
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn belongs_to(&self, runtime: &ProjectRuntime, project: &Path) -> bool {
         self.root == project
             && self.runtime_claims.ptr_eq(&Arc::downgrade(&runtime.claims))
@@ -882,9 +879,9 @@ impl ProjectRuntime {
         claim.validate(project).ok()?;
         Some(RetainedTerminalProject {
             lease: Arc::new(claim.clone()),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             root: project.to_path_buf(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             runtime_claims: Arc::downgrade(&self.claims),
         })
     }

@@ -17,7 +17,6 @@ use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
 
-#[cfg(unix)]
 use crate::RuntimeError;
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
@@ -32,9 +31,7 @@ use crate::routine_execution::boot_witness::{
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod active_projection;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 mod current_dispatch;
 pub use current_dispatch::{
@@ -51,9 +48,7 @@ pub use current_dispatch::{
 pub(crate) use current_dispatch::{CurrentPropertySelection, CurrentRoutineExecutionCustody};
 mod driver;
 mod ephemeral;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod managed_agent;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use managed_agent::ManagedAgentOrigin;
 mod topology;
 pub use driver::{
@@ -201,7 +196,6 @@ pub(crate) struct StartupGate {
     claims: Weak<Claims>,
     inventory: Mutex<Inventory>,
     scan: tokio::sync::Mutex<()>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     active_projection: Mutex<active_projection::ActiveProjectionState>,
 }
 
@@ -213,7 +207,6 @@ impl StartupGate {
             claims: Arc::downgrade(claims),
             inventory: Mutex::default(),
             scan: tokio::sync::Mutex::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             active_projection: Mutex::default(),
         }
     }
@@ -1210,7 +1203,6 @@ impl ProjectRuntime {
     /// placement's protected owner and exact Lifecycle. The listener
     /// remains dormant to normal server startup; no second registry,
     /// tool, Work or route is created.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn bind_prepared_agent_listener(
         &self,
         lifecycle: &Lifecycle,

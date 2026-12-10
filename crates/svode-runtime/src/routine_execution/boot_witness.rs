@@ -796,7 +796,7 @@ impl RoutinePromptProducer {
         self.turn.turn_id()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_managed_token(&self, runtime: &AgentRuntime, token: &str) -> bool {
         runtime.is_current_managed_token(&self.turn, token)
     }
@@ -1056,7 +1056,7 @@ impl StartedLocalRoutineExecution {
         self.accepted.work_id()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn accepted_agent_work(&self) -> &AcceptedHostWorkWitness {
         &self.accepted
     }

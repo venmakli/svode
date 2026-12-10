@@ -75,10 +75,10 @@ pub struct LocalOwner(Arc<Instance>);
 
 /// The actual elected local owner at Agent listener binding. Retaining
 /// this evidence cannot retain the instance lock or any project claim.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) struct AgentOwnerWitness(Weak<Instance>);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl AgentOwnerWitness {
     pub(super) fn same_owner(&self, owner: &LocalOwner) -> bool {
         self.0.ptr_eq(&Arc::downgrade(&owner.0))
@@ -195,7 +195,7 @@ impl LocalOwner {
         self.0.identity
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn observe_agent_accepting_owner(
         &self,
         host: &RuntimeHost,

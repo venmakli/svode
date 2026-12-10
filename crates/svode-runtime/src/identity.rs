@@ -17,7 +17,7 @@ use crate::{Connection, Kind, Projection, RuntimeError};
 
 mod host_work;
 pub use host_work::AcceptedHostWorkWitness;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use host_work::AcceptedTerminalHostWorkWitness;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
@@ -57,7 +57,7 @@ pub struct RuntimeHost {
     identity: RuntimeIdentity,
     pub(crate) outcomes: OperationOutcomes,
     session_attachments: crate::session_attachments::SessionAttachments,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     local_interface_generation: std::sync::atomic::AtomicU64,
 }
 
@@ -81,12 +81,12 @@ impl RuntimeHost {
             identity,
             outcomes: OperationOutcomes::default(),
             session_attachments,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_interface_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn next_local_interface_generation(&self) -> Option<u64> {
         use std::sync::atomic::Ordering;
         self.local_interface_generation

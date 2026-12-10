@@ -180,7 +180,7 @@ impl AcceptedCanonicalTurn {
         &self.work
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_managed_token(&self, runtime: &AgentRuntime, token: &str) -> bool {
         runtime.is_current_managed_token(&self.turn, token)
     }
@@ -534,7 +534,7 @@ impl AcceptedExclusiveTurn {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn same_publication(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.publication, &other.publication)
     }

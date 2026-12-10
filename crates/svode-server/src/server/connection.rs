@@ -774,7 +774,7 @@ impl AgentHost for ClientPlacement {
         None
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn claim_managed_turn(
         &self,
         cwd: &Path,

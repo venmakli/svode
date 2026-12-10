@@ -1571,7 +1571,9 @@ impl AgentRuntime {
             .unwrap()
             .values()
             .any(|connection| {
-                connection.managed_token.as_deref() == Some(token) && connection.is_open()
+                connection.managed_token.as_deref() == Some(token)
+                    && connection.is_open()
+                    && !connection.is_exclusive_retired()
             })
     }
 
@@ -1584,7 +1586,10 @@ impl AgentRuntime {
                 .writer
                 .connection
                 .upgrade()
-                .is_some_and(|connection| connection.managed_token.as_deref() == Some(token))
+                .is_some_and(|connection| {
+                    connection.managed_token.as_deref() == Some(token)
+                        && !connection.is_exclusive_retired()
+                })
             && self.is_current_session_turn(witness)
     }
 
@@ -4872,6 +4877,18 @@ impl Connection {
             matches!(
                 state.load(Ordering::Acquire),
                 EXCLUSIVE_FIRST_RETIRING | EXCLUSIVE_FIRST_RETIRED
+            )
+        })
+    }
+
+    fn is_exclusive_retired(&self) -> bool {
+        self.exclusive.as_ref().is_some_and(|state| {
+            matches!(
+                state.load(Ordering::Acquire),
+                EXCLUSIVE_FIRST_RETIRING
+                    | EXCLUSIVE_FIRST_RETIRED
+                    | EXCLUSIVE_CONTINUED_RETIRING
+                    | EXCLUSIVE_CONTINUED_RETIRED
             )
         })
     }

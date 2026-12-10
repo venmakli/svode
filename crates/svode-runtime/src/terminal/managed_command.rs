@@ -9,13 +9,15 @@ use svode_agents::writer::WriterClaimWitness;
 #[path = "managed_command_native.rs"]
 mod native;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[path = "managed_command_host.rs"]
 mod host_work;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use host_work::AcceptedTerminalPublication;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use host_work::CurrentManagedPty;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use host_work::{AcceptedTerminalPublication, PreparedTerminalHost};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use host_work::PreparedTerminalHost;
 
 /// Facts of the generated command and the terminal that admitted it. The
 /// physical project/Work and active command child must be proved separately.

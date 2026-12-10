@@ -24,11 +24,13 @@ use crate::channel::{
 ))]
 use crate::channel::{ChannelResources, serve_channel};
 use crate::identity::RuntimeHost;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use crate::lifecycle::{AgentLifecycleWitness, Lifecycle};
 use crate::{ChannelRegistry, Connection};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
     agent_sessions::operations_host::AcceptedExclusiveTurn,
-    lifecycle::{AgentAcceptancePublications, AgentLifecycleWitness, Lifecycle},
+    lifecycle::AgentAcceptancePublications,
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{RoutinePromptProducer, StartedLocalRoutineExecution},
     terminal::{AcceptedTerminalPublication, PreparedTerminalHost, TerminalManager},
@@ -146,22 +148,23 @@ fn agent_endpoint(placement: Placement) -> &'static str {
 pub struct AgentListener {
     listener: platform::AgentListener,
     host: Arc<RuntimeHost>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     prepared: Option<Arc<PreparedAgentAcceptingOwner>>,
 }
 
 /// Only evidence of the existing owners, not a second Lifecycle or
 /// physical owner. This will also be the accepting boundary for the other
 /// producer kinds when their publications are ready.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct PreparedAgentAcceptingOwner {
     lifecycle: AgentLifecycleWitness,
     owner: owner::AgentOwnerWitness,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct AcceptedPeerEvidence {
     accepting: Arc<PreparedAgentAcceptingOwner>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     publications: AgentAcceptancePublications,
 }
 
@@ -171,7 +174,7 @@ impl AgentListener {
         Ok(Self {
             listener,
             host,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             prepared: None,
         })
     }
@@ -180,7 +183,7 @@ impl AgentListener {
     /// accepting owner. No alternate listener or startup/serving path.
     /// The placement is derived from the existing elected owner, and only
     /// this exact Lifecycle generation supplies later accept snapshots.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn bind_prepared(
         host: Arc<RuntimeHost>,
         owner: &LocalOwner,
@@ -217,12 +220,20 @@ impl AgentListener {
                 publications,
             })
         });
+        #[cfg(windows)]
+        let evidence = self.prepared.as_ref().and_then(|accepting| {
+            (accepting.owner.is_present() && accepting.lifecycle.is_present()).then(|| {
+                AcceptedPeerEvidence {
+                    accepting: accepting.clone(),
+                }
+            })
+        });
         Ok(AcceptedAgent {
             stream: Some(stream),
             host: self.host.clone(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             probe: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             evidence,
         })
     }
@@ -235,7 +246,7 @@ pub struct AcceptedAgent {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     probe: Option<platform::AgentPeerProbe>,
     host: Arc<RuntimeHost>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     evidence: Option<AcceptedPeerEvidence>,
 }
 
@@ -280,7 +291,7 @@ pub(crate) fn test_unique_verified_candidate<'a>(
 }
 
 impl AcceptedAgent {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn matches_prepared_owner(
         &self,
         host: &RuntimeHost,
@@ -744,10 +755,7 @@ mod tests {
     }
 
     fn placements() -> &'static [Placement] {
-        #[cfg(unix)]
-        return &[Placement::Desktop, Placement::Standalone];
-        #[cfg(windows)]
-        &[Placement::Desktop]
+        &[Placement::Desktop, Placement::Standalone]
     }
 
     async fn accept_one(listener: &mut AgentListener) -> JoinHandle<Result<(), ChannelError>> {

@@ -713,7 +713,7 @@ async fn serve(
     }
     // The protected composition owns both native projections. Never
     // publish the Agent endpoint alongside the former default runtime.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let mut agent_listener = if protected_prepared {
         Some(
             placement
@@ -724,7 +724,7 @@ async fn serve(
     } else {
         None
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let mut agent_listener: Option<svode_runtime::local::AgentListener> = None;
     let serve_agent = agent_listener.is_some();
     placement.follow_agents();
@@ -876,7 +876,7 @@ async fn serve(
                                     let registry = registry
                                         .with_project_catalogue(runtime.clone())
                                         .with_local_automation(runtime.clone());
-                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                                     let registry = placement.with_local_mcp_active_context(registry, &caller);
                                     registry
                                 },
@@ -899,7 +899,7 @@ async fn serve(
             accepted = async {
                 agent_listener.as_mut().expect("enabled Agent listener").accept().await
             }, if serve_agent && clients.len() < MAX_CLIENTS => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     let accepted = match accepted {
                         Ok(accepted) => accepted,
@@ -909,12 +909,12 @@ async fn serve(
                     let placement = placement.clone();
                     let access = access.clone();
                     clients.spawn(async move {
-                        if let Err(error) = placement.serve_contextual_prepared_agent(accepted, access).await {
+                        if let Err(error) = Box::pin(placement.serve_contextual_prepared_agent(accepted, access)).await {
                             tracing::debug!("local Agent connection ended: {error}");
                         }
                     });
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 {
                     let _ = accepted;
                     unreachable!("protected Agent serving is not prepared on this platform");

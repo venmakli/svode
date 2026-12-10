@@ -3,12 +3,14 @@
 
 use super::*;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
-use crate::local::{AcceptedAgent, AcceptedNativeCandidate};
+use crate::local::AcceptedAgent;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::local::AcceptedNativeCandidate;
 use crate::mcp::context::ActiveProjectContext;
 use crate::routine_execution::boot_witness::RoutinePromptProducer;
-use crate::terminal::{
-    AcceptedTerminalPublication, CurrentManagedPty, PreparedTerminalHost, TerminalManager,
-};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::terminal::AcceptedTerminalPublication;
+use crate::terminal::{CurrentManagedPty, PreparedTerminalHost, TerminalManager};
 use svode_agents::AgentRuntime;
 use svode_core::git::{version_context::VersionWork, versions::turns};
 use svode_tools::host::RoutineCaller;
@@ -17,11 +19,13 @@ use svode_tools::host::RoutineCaller;
 enum FrozenProducer {
     Ordinary(AcceptedExclusiveTurn),
     Routine(Arc<RoutinePromptProducer>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Terminal(AcceptedTerminalPublication),
     ManagedPty(CurrentManagedPty),
 }
 
 impl FrozenProducer {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_candidate(candidate: AcceptedNativeCandidate<'_>) -> Self {
         match candidate {
             AcceptedNativeCandidate::Ordinary(value) => Self::Ordinary(value.clone()),
@@ -30,11 +34,23 @@ impl FrozenProducer {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn matches(&self, candidate: AcceptedNativeCandidate<'_>) -> bool {
         match (self, candidate) {
             (Self::Ordinary(a), AcceptedNativeCandidate::Ordinary(b)) => a.same_publication(b),
             (Self::Routine(a), AcceptedNativeCandidate::Routine(b)) => a.same_publication(b),
             (Self::Terminal(a), AcceptedNativeCandidate::Terminal(b)) => a.same_publication(b),
+            _ => false,
+        }
+    }
+
+    fn same_producer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ordinary(a), Self::Ordinary(b)) => a.same_publication(b),
+            (Self::Routine(a), Self::Routine(b)) => a.same_publication(b),
+            (Self::ManagedPty(a), Self::ManagedPty(b)) => a == b,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            (Self::Terminal(a), Self::Terminal(b)) => a.same_publication(b),
             _ => false,
         }
     }
@@ -86,6 +102,7 @@ impl FrozenProducer {
                     Path::new(&publication.cwd),
                 )?,
             )),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Terminal(publication) => {
                 let command = publication.command();
                 let facts = command.facts()?;
@@ -119,6 +136,7 @@ pub struct ManagedAgentOrigin {
 
 #[derive(Clone)]
 enum ManagedProof {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Native(Arc<AcceptedAgent>),
     Token(Arc<str>),
 }
@@ -282,6 +300,7 @@ impl ProjectRuntime {
 
     /// Freeze exactly one positive native candidate at the actual accept.
     /// Any subsequent transition to a different publication is a refusal.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn bind_managed_agent_origin(
         &self,
         accepted: Arc<AcceptedAgent>,
@@ -453,6 +472,7 @@ impl ManagedAgentOrigin {
             .ok_or_else(unverified)?;
         let classify = async || {
             let matches = match &self.proof {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ManagedProof::Native(accepted) => {
                     let current = runtime
                         .classify_automatic_agent_origin(
@@ -468,20 +488,7 @@ impl ManagedAgentOrigin {
                     let current = runtime
                         .current_token_producer(lifecycle, &self.agents, &self.terminals, token)
                         .await?;
-                    match &current {
-                        FrozenProducer::Ordinary(value) => self
-                            .producer
-                            .matches(AcceptedNativeCandidate::Ordinary(value)),
-                        FrozenProducer::Routine(value) => self
-                            .producer
-                            .matches(AcceptedNativeCandidate::Routine(value)),
-                        FrozenProducer::Terminal(value) => self
-                            .producer
-                            .matches(AcceptedNativeCandidate::Terminal(value)),
-                        FrozenProducer::ManagedPty(value) => {
-                            matches!(&self.producer, FrozenProducer::ManagedPty(original) if original == value)
-                        }
-                    }
+                    self.producer.same_producer(&current)
                 }
             };
             matches.then_some(()).ok_or_else(unverified)

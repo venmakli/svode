@@ -63,6 +63,17 @@ fn source_error_for_key(error: ProtectedSessionError, public_key: &IndexKey) -> 
     }
 }
 
+fn is_alias_target(request: &AdmittedLocalMcpRequest) -> bool {
+    request.target().project_path
+        != svode_core::system_path::user_facing_path(request.owner_project())
+}
+
+fn path_within(child: &Path, parent: &Path) -> bool {
+    child.starts_with(parent)
+        || Path::new(&svode_core::system_path::user_facing_path(child))
+            .starts_with(svode_core::system_path::user_facing_path(parent))
+}
+
 fn serves_prepared_tool(name: &str, _served: bool) -> bool {
     // Routine execution parity is still a gate before production publication.
     name != "run_routine"
@@ -128,7 +139,7 @@ impl ProjectPlacement {
         // resolver enforces canonical *direct* children, so a child-as-root
         // alias's nested ready directory is outside its owner's ready tree.
         let public_keys = request.requested_keys();
-        if Path::new(&request.target().project_path) != request.owner_project() {
+        if is_alias_target(request) {
             for key in &public_keys {
                 if let Err(error) = request.current_requested_source(key) {
                     return ToolCallResult::business_error(source_error(error));
@@ -173,7 +184,7 @@ impl ProjectPlacement {
         let short_updates =
             needs_short_sources.then(|| runtime.updates.with_current_short_sources(&scoped));
         let updates = short_updates.as_ref().unwrap_or(runtime.updates);
-        let is_alias = Path::new(&request.target().project_path) != request.owner_project();
+        let is_alias = is_alias_target(request);
         let alias_source = if is_alias && short_sources.is_empty() {
             let public = IndexKey::Root(PathBuf::from(&request.target().project_path));
             match self
@@ -334,7 +345,7 @@ impl ServerToolHost<'_> {
             .data_request()?
             .current_requested_source(&key)
             .map_err(source_error)?;
-        if !target.owner_path.starts_with(path) {
+        if !path_within(&target.owner_path, &path) {
             return Err(AppError::AppProjectNotOpen.into());
         }
         target.project_path = physical.project().to_path_buf();
@@ -464,8 +475,11 @@ impl ToolHost for ServerToolHost<'_> {
                 "The request addresses another project",
             ));
         }
-        let public_keys = if project == request.owner_project() {
-            self.runtime.index.keys_for_scope(project, scope).await?
+        let public_keys = if !is_alias_target(request) {
+            self.runtime
+                .index
+                .keys_for_scope(request.owner_project(), scope)
+                .await?
         } else {
             match scope {
                 KnowledgeScope::Project => request.requested_keys(),
@@ -552,7 +566,7 @@ impl ToolHost for ServerToolHost<'_> {
         self.recheck().await?;
         let request = self.data_request()?;
         let public = Path::new(&request.target().project_path);
-        let route_policy = if public != request.owner_project() {
+        let route_policy = if is_alias_target(request) {
             let (physical, dir) = request
                 .current_requested_source(&IndexKey::Root(public.to_path_buf()))
                 .map_err(source_error)?;
@@ -696,7 +710,7 @@ impl ToolHost for ServerToolHost<'_> {
                 "The Space provisioning request was not admitted",
             ));
         };
-        if request.project != Path::new(&target.project_path) {
+        if svode_core::system_path::user_facing_path(&request.project) != target.project_path {
             return Err(ToolError::new(
                 "PROJECT_UNAVAILABLE",
                 "The request addresses another project",
@@ -790,7 +804,7 @@ impl AppProcessHost for ServerToolHost<'_> {
                 && request.requested_keys().iter().any(|key| {
                     request
                         .current_requested_source(key)
-                        .is_ok_and(|(_, path)| owner.starts_with(path))
+                        .is_ok_and(|(_, path)| path_within(owner, &path))
                 })
                 && self
                     .placement
@@ -883,6 +897,7 @@ impl AppProcessHost for ServerToolHost<'_> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ProjectPlacement {
     /// The actual server's prepared native Agent route. It authenticates
     /// the original accepted producer and binds the existing R2 Agent
@@ -947,6 +962,7 @@ impl ProjectPlacement {
 
 #[derive(Clone)]
 enum AgentCallAuthority {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Native(std::sync::Arc<ManagedAgentOrigin>),
     Token(std::sync::Arc<str>),
     External,
@@ -1069,6 +1085,7 @@ impl ProjectPlacement {
                         return Err(RuntimeError::AddressDenied);
                     }
                     let origin = match authority {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         AgentCallAuthority::Native(origin) => Some((*origin).clone()),
                         AgentCallAuthority::Token(token) => Some(
                             owner

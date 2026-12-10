@@ -26,7 +26,7 @@ use svode_runtime::subscriptions::SignalSubscriptions;
 use svode_runtime::watcher::{ByteSourceChanges, ByteSourceObservation, WatchHost};
 use tokio::runtime::Handle;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod tool_host;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -420,7 +420,7 @@ impl ProjectPlacement {
 
     /// Prepared short-owner composition with this placement's actual
     /// existing operational handles; Work admission follows separately.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_local_mcp_request(
         &self,
         claim: svode_runtime::project_runtime::PreparedLocalMcpClaim,
@@ -435,7 +435,7 @@ impl ProjectPlacement {
 
     /// In-process admission to this same placement's ordinary Lifecycle
     /// Work. The prepared Agent route binds the exact caller separately.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn admit_local_mcp_request(
         &self,
         request: svode_runtime::project_sessions::PreparedLocalMcpRequest,
@@ -448,7 +448,7 @@ impl ProjectPlacement {
             .await
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn short_session_services(&self) -> svode_core::runtime::session::SharedProjectSessionServices {
         svode_core::runtime::session::SharedProjectSessionServices {
             git: self.0.repositories.cli.clone(),
@@ -470,9 +470,9 @@ impl ProjectPlacement {
         if let Err(error) = setup.seed_default_agent() {
             tracing::warn!(%error, "could not seed the default agent on the host");
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let managed = projects.supports_managed_agent_tokens(&lifecycle);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let managed = false;
         let agents = Arc::new(if managed {
             AgentSessionHost::for_managed_installation(data, setup.clone(), executor.clone())
@@ -538,7 +538,7 @@ impl ProjectPlacement {
         self.0.identity.clone()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn with_local_mcp_active_context(
         &self,
         registry: svode_runtime::ChannelRegistry,

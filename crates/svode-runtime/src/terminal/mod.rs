@@ -7,12 +7,14 @@ pub use operations::{
 };
 mod managed_command;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use managed_command::AcceptedTerminalPublication;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use managed_command::CurrentManagedPty;
 use managed_command::GeneratedResume;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use managed_command::PreparedTerminalHost;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) use managed_command::tests::native::{NativeFixture, in_clean_fixture_shell_for};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use managed_command::{AcceptedTerminalPublication, PreparedTerminalHost};
 pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};
 mod process_tree;
 mod pty_ready;
@@ -856,7 +858,7 @@ impl TerminalManager {
 
         let mut cmd = shell_command(&shell, &cwd_path);
         let managed_token = (self.managed_connections
-            && cfg!(any(target_os = "macos", target_os = "linux"))
+            && cfg!(any(target_os = "macos", target_os = "linux", windows))
             && work.is_some()
             && panel.as_ref().is_some_and(|panel| {
                 matches!(

@@ -8397,3 +8397,731 @@ async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confir
         Some(libc::ESRCH)
     );
 }
+
+fn spawn_contextual_agent_server(
+    mut listener: svode_runtime::local::AgentListener,
+    placement: ProjectPlacement,
+    access: ProjectAccess,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        while let Ok(accepted) = listener.accept().await {
+            let placement = placement.clone();
+            let access = access.clone();
+            tasks.spawn(async move {
+                let _ = placement
+                    .serve_contextual_prepared_agent(accepted, access)
+                    .await;
+            });
+        }
+        tasks.shutdown().await;
+    })
+}
+
+async fn wait_for_nonempty_lines(path: &Path, expected: usize) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                let lines: Vec<String> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if lines.len() >= expected {
+                    break lines;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn assert_agent_origin_unverified<T: std::fmt::Debug>(
+    result: Result<T, svode_runtime::channel::ChannelError>,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(svode_runtime::channel::ChannelError::Operation(
+                svode_runtime::RuntimeError::Operation { ref code, .. }
+            )) if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
+        ),
+        "expected AGENT_CALLER_ORIGIN_UNVERIFIED, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn contextual_managed_token_routine_acp_survives_detach_and_revokes_on_settlement() {
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    // Overwrite the seeded fixture script with one that also records its
+    // runtime-issued SVODE_MCP_MANAGED_AGENT_TOKEN when prompt begins.
+    svode_testkit::write_executable(
+        &provider,
+        r#"#!/bin/sh
+printf 'entered\n' >> "$0.started"
+printf '%s\n' "$$" > "$0.pid"
+while IFS= read -r line; do
+    id=${line#'{"id":'}; id=${id%%,*}
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+        *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"routine-token-session"}}\n' "$id";;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" >> "$0.tokens"
+            printf '%s\n' "$line" >> "$0.prompted"
+            i=0
+            while [ -f "$0.hold-prompt" ] && [ "$i" -lt 750 ]; do
+                sleep 0.02; i=$((i+1))
+            done
+            [ ! -f "$0.hold-prompt" ] || exit 73
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    fs::write(
+        f.project.join("bridge.md"),
+        "---\ntitle: Bridge\n---\nRoutine token fixture\n",
+    )
+    .unwrap();
+    fs::write(provider.with_extension("hold-prompt"), "").unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let (manual_client, manual_server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("expected prepared Routine scope");
+    };
+    let CurrentRoutineTaskStart::Accepted { completion, .. } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted Routine prompt");
+    };
+
+    let tokens = wait_for_nonempty_lines(&provider.with_extension("tokens"), 1).await;
+    let routine_token = tokens[0].clone();
+
+    let agent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "routine-token-fixture",
+        AgentHelloContext {
+            managed_token: Some(routine_token.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = agent.agent_catalogue().await.unwrap();
+    let read_page = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    let first = agent
+        .call(
+            read_page.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["structuredContent"]["page"]["body"],
+        "Routine token fixture\n"
+    );
+
+    // Detach the originating local Interface client while the Routine runs.
+    // The Routine's runtime-bound token must remain valid across detach.
+    drop(manual_client);
+    drop(manual_server);
+    drop(caller);
+    let after_detach = agent
+        .call(
+            read_page.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_detach["structuredContent"]["page"]["body"],
+        "Routine token fixture\n"
+    );
+
+    // Let the Routine settle and confirm permanent revocation.
+    fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome.ordinary,
+        Some(svode_core::routines::operational::RoutineRunChangeResult::Applied)
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.accepted_routine_prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Existing connection with the settled token refuses (never downgrades).
+    assert_agent_origin_unverified(
+        agent
+            .call(
+                read_page.address.clone(),
+                "read_page",
+                object(json!({"path": "bridge.md"})),
+            )
+            .await,
+    );
+    agent.close().await.unwrap();
+
+    // A fresh connection presenting the settled token with unmanaged paths
+    // still refuses with AGENT_CALLER_ORIGIN_UNVERIFIED (never downgrades).
+    let stale = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "routine-token-stale",
+        AgentHelloContext {
+            managed_token: Some(routine_token),
+            project_path: Some(f.project.to_string_lossy().into_owned()),
+            caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_agent_origin_unverified(stale.agent_catalogue().await);
+    stale.close().await.unwrap();
+
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_managed_token_pty_survives_detach_and_revokes_on_exit() {
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    use svode_runtime::terminal::TerminalPlacement;
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    seed_current_fixture(&f).await;
+    fs::write(
+        f.project.join("bridge.md"),
+        "---\ntitle: Bridge\n---\nPTY token fixture\n",
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let token_file = f.config.join("pty-managed.token");
+    let end_file = f.config.join("pty-managed.end");
+    let program = f.config.join("pty-token-helper");
+    svode_testkit::write_executable(
+        &program,
+        r#"#!/bin/sh
+printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" > "$1"
+i=0
+while [ ! -f "$2" ] && [ "$i" -lt 750 ]; do
+    sleep 0.02
+    i=$((i+1))
+done
+"#,
+    )
+    .unwrap();
+
+    let client = ClientPlacement::new(
+        f.placement.clone(),
+        None,
+        f.lifecycle.clone(),
+        None,
+        CallerAuthority::Local,
+        f.host.identity().owner().device_id.to_string(),
+        f.host.identity().owner(),
+    );
+    let hold = f.placement.projects().hold_project(&f.project).unwrap();
+    let work = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "terminal".into(),
+            address: RequestAddress::Project {
+                project: managed_agent_project(&f),
+            },
+        })
+        .unwrap();
+    let (session, spawn) = f
+        .placement
+        .terminals()
+        .prepare_native_agent_bridge_fixture(
+            client.terminal_host(),
+            &f.host,
+            &f.project,
+            hold,
+            work,
+            program.to_string_lossy().into_owned(),
+            vec![
+                token_file.to_string_lossy().into_owned(),
+                end_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    let version = f.placement.git_service().local_turn_work().unwrap();
+    version
+        .scope(f.placement.git_service().begin_terminal_resume(
+            &f.project,
+            &session.pty_id,
+            "2000-01-01T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+    f.placement
+        .terminals()
+        .start_agent_command_observed(session.clone(), spawn, |_| Ok(()))
+        .unwrap();
+    f.placement
+        .git_service()
+        .terminal_resume_command_delivered(&session.pty_id);
+
+    let tokens = wait_for_nonempty_lines(&token_file, 1).await;
+    let pty_token = tokens[0].clone();
+
+    let agent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "pty-token-fixture",
+        AgentHelloContext {
+            managed_token: Some(pty_token.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue = agent.agent_catalogue().await.unwrap();
+    let read_page = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    let first = agent
+        .call(
+            read_page.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["structuredContent"]["page"]["body"],
+        "PTY token fixture\n"
+    );
+
+    // Detach the client handle while the managed PTY continues on the server.
+    drop(client);
+    let after_detach = agent
+        .call(
+            read_page.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_detach["structuredContent"]["page"]["body"],
+        "PTY token fixture\n"
+    );
+
+    // Terminate the managed PTY and wait for revocation.
+    fs::write(&end_file, "done").unwrap();
+    f.placement.terminals().kill(&session.pty_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.placement.projects().has_current_managed_pty_token(
+            &f.lifecycle,
+            f.placement.terminals(),
+            &pty_token,
+        ) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Existing connection with the exited PTY token refuses (never downgrades).
+    assert_agent_origin_unverified(
+        agent
+            .call(
+                read_page.address.clone(),
+                "read_page",
+                object(json!({"path": "bridge.md"})),
+            )
+            .await,
+    );
+    agent.close().await.unwrap();
+
+    // A fresh connection with the exited PTY token + unmanaged hints refuses.
+    let stale = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "pty-token-stale",
+        AgentHelloContext {
+            managed_token: Some(pty_token),
+            project_path: Some(f.project.to_string_lossy().into_owned()),
+            caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_agent_origin_unverified(stale.agent_catalogue().await);
+    stale.close().await.unwrap();
+
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+async fn contextual_managed_token_exclusive_reconnection_revokes_previous_token_permanently() {
+    use svode_agents::host::session_types::OpenIntent;
+    use svode_agents::prompt::PromptPart;
+    use svode_runtime::agent_sessions::AgentSessionsOperations;
+    use svode_runtime::agent_sessions::operations_host::{
+        AcceptedExclusiveManagedStart, prompt_canonical_managed_exclusive,
+        start_provisional_managed_exclusive,
+    };
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, _) = seed_current_fixture(&f).await;
+    let cwd_json = serde_json::to_string(&f.project.to_string_lossy()).unwrap();
+    svode_testkit::write_executable(
+        &provider,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    id=${{line#'{{"id":'}}; id=${{id%%,*}}
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"list":{{}}}}}},"agentInfo":{{"name":"exclusive-fixture","version":"1"}}}}}}\n' "$id";;
+        *'"method":"session/list"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessions":[{{"sessionId":"exclusive-reconnect-session","cwd":{cwd_json},"title":"Exclusive reconnect","updatedAt":"2026-12-10T00:00:00Z"}}]}}}}\n' "$id"
+            printf 'listed\n' >> "$0.listed";;
+        *'"method":"session/new"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"exclusive-reconnect-session"}}}}\n' "$id";;
+        *'"method":"session/load"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id";;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" >> "$0.prompt-tokens"
+            i=0
+            while [ -f "$0.hold-prompt" ] && [ "$i" -lt 750 ]; do
+                sleep 0.02; i=$((i+1))
+            done
+            [ ! -f "$0.hold-prompt" ] || exit 73
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id";;
+    esac
+done
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.project.join("bridge.md"),
+        "---\ntitle: Bridge\n---\nExclusive reconnect fixture\n",
+    )
+    .unwrap();
+    open_clean_current_fixture(&f).await;
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+
+    let client = ClientPlacement::new(
+        f.placement.clone(),
+        None,
+        f.lifecycle.clone(),
+        None,
+        CallerAuthority::Local,
+        f.host.identity().owner().device_id.to_string(),
+        f.host.identity().owner(),
+    );
+    let default = f.placement.setup().default_agent().unwrap().unwrap();
+    let hold_prompt = provider.with_extension("hold-prompt");
+    fs::write(&hold_prompt, "").unwrap();
+
+    // First exclusive connection -> issues token_1 for Work #1.
+    let work_1 = f
+        .lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: default.agent.to_string(),
+                session: None,
+                cwd: f.project.clone(),
+            },
+            Some(managed_agent_project(&f)),
+        )
+        .unwrap();
+    let claim_1 = f.listener.owner().claim_project(&f.project).unwrap();
+    let version_1 = f.placement.git_service().local_turn_work().unwrap();
+    let AcceptedExclusiveManagedStart::Started(turn_1) = version_1
+        .scope(start_provisional_managed_exclusive(
+            &client,
+            f.host.clone(),
+            &f.lifecycle,
+            f.listener.owner(),
+            work_1,
+            claim_1,
+            &[],
+            &[PromptPart::text("exclusive turn 1")],
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected exclusive turn 1");
+    };
+    let session = turn_1.canonical().session().clone();
+    let tokens_1 = wait_for_nonempty_lines(&provider.with_extension("prompt-tokens"), 1).await;
+    let token_1 = tokens_1[0].clone();
+
+    let agent_1 = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "exclusive-turn-1",
+        AgentHelloContext {
+            managed_token: Some(token_1.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue_1 = agent_1.agent_catalogue().await.unwrap();
+    let read_1 = catalogue_1
+        .iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    let res_1 = agent_1
+        .call(
+            read_1.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res_1["structuredContent"]["page"]["body"],
+        "Exclusive reconnect fixture\n"
+    );
+
+    // End turn 1 -> idle refusal on token_1.
+    fs::remove_file(&hold_prompt).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.accepted_exclusive_turns().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_agent_origin_unverified(
+        agent_1
+            .call(
+                read_1.address.clone(),
+                "read_page",
+                object(json!({"path": "bridge.md"})),
+            )
+            .await,
+    );
+
+    // Refresh catalog via a real catalog connection so exclusive reconnection
+    // resolves the canonical session from session/list (excluding live writer).
+    let _catalog = f
+        .placement
+        .agents()
+        .hold_catalog(
+            svode_runtime::agent_sessions::operations_host::AgentHost::agent_client(&client),
+        )
+        .unwrap();
+    assert!(
+        f.placement
+            .agents()
+            .raise_catalog_agent(&default.agent.to_string())
+            .await
+            .unwrap()
+    );
+    let _ = client
+        .agent_sessions_list(f.project.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    wait_for_nonempty_lines(&provider.with_extension("listed"), 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = client
+        .agent_sessions_list(f.project.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|row| row.source_session_id == session.session_id),
+        "expected listed canonical session, got {:?}",
+        listed.sessions
+    );
+
+    // Second exclusive reconnection on the same canonical session -> retires
+    // connection #1 permanently and spawns connection #2 with a new token_2.
+    fs::write(&hold_prompt, "").unwrap();
+    let work_2 = f
+        .lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: default.agent.to_string(),
+                session: Some(session.clone()),
+                cwd: f.project.clone(),
+            },
+            Some(managed_agent_project(&f)),
+        )
+        .unwrap();
+    let claim_2 = f.listener.owner().claim_project(&f.project).unwrap();
+    let version_2 = f.placement.git_service().local_turn_work().unwrap();
+    let AcceptedExclusiveManagedStart::Started(turn_2) = version_2
+        .scope(prompt_canonical_managed_exclusive(
+            &client,
+            &f.lifecycle,
+            f.listener.owner(),
+            work_2,
+            claim_2,
+            OpenIntent::Send,
+            &[],
+            &[PromptPart::text("exclusive turn 2")],
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected exclusive reconnection turn 2");
+    };
+    assert_ne!(turn_1.canonical().work_id(), turn_2.canonical().work_id());
+    assert_eq!(turn_2.canonical().session(), &session);
+
+    let tokens_2 = wait_for_nonempty_lines(&provider.with_extension("prompt-tokens"), 2).await;
+    let token_2 = tokens_2[1].clone();
+    assert_ne!(token_1, token_2);
+
+    // Previous connection's token_1 is permanently revoked while Work #2 is live:
+    // both on the already-open connection and on a fresh connection with paths.
+    assert_agent_origin_unverified(
+        agent_1
+            .call(
+                read_1.address.clone(),
+                "read_page",
+                object(json!({"path": "bridge.md"})),
+            )
+            .await,
+    );
+    agent_1.close().await.unwrap();
+
+    let stale_1 = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "exclusive-stale-token-1",
+        AgentHelloContext {
+            managed_token: Some(token_1),
+            project_path: Some(f.project.to_string_lossy().into_owned()),
+            caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_agent_origin_unverified(stale_1.agent_catalogue().await);
+    stale_1.close().await.unwrap();
+
+    // New connection's token_2 binds to the new connection's active Work #2.
+    let agent_2 = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "exclusive-turn-2",
+        AgentHelloContext {
+            managed_token: Some(token_2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let catalogue_2 = agent_2.agent_catalogue().await.unwrap();
+    let read_2 = catalogue_2
+        .iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    let res_2 = agent_2
+        .call(
+            read_2.address.clone(),
+            "read_page",
+            object(json!({"path": "bridge.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res_2["structuredContent"]["page"]["body"],
+        "Exclusive reconnect fixture\n"
+    );
+
+    // Finish turn 2 -> token_2 also refuses once idle.
+    fs::remove_file(&hold_prompt).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.accepted_exclusive_turns().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_agent_origin_unverified(
+        agent_2
+            .call(
+                read_2.address.clone(),
+                "read_page",
+                object(json!({"path": "bridge.md"})),
+            )
+            .await,
+    );
+    agent_2.close().await.unwrap();
+
+    agent_server.abort();
+    f.placement.agents().shutdown().await;
+}

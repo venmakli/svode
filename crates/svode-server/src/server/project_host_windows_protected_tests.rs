@@ -65,6 +65,7 @@ fn write_windows_acp_script(path: &Path) {
 $base = $PSCommandPath
 $holdPrompt = "$base.hold-prompt"
 $prompted = "$base.prompted"
+$tokenFile = "$base.token"
 $modeFile = "$base.terminal-mode"
 $child = $null
 $pendingRead = $null
@@ -88,6 +89,9 @@ while ($true) {
         if ($line -match '"id"\s*:\s*([^,}]+)') { $id = $Matches[1] } else { $id = '3' }
         if ($null -eq $child) {
             $child = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','ping -n 60 127.0.0.1 >nul' -WindowStyle Hidden -PassThru
+        }
+        if ($env:SVODE_MCP_MANAGED_AGENT_TOKEN) {
+            [System.IO.File]::WriteAllText($tokenFile, $env:SVODE_MCP_MANAGED_AGENT_TOKEN, [System.Text.UTF8Encoding]::new($false))
         }
         Add-Content -Path $prompted -Value $line -Encoding UTF8
         $pendingRead = [Console]::In.ReadLineAsync()
@@ -566,4 +570,321 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
             .is_empty()
     );
     placement.shutdown().await;
+}
+
+#[tokio::test]
+async fn actual_windows_protected_contextual_agent_external_active_and_routine_token() {
+    use svode_runtime::Capability;
+    use svode_runtime::channel::{AgentHelloContext, ChannelError};
+    use svode_runtime::local::{Placement, connect_agent_with_context};
+    use svode_runtime::project_runtime::{
+        LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+    };
+
+    let f = Box::pin(WindowsProtectedFixture::new()).await;
+    let outside = f._root.path().canonicalize().unwrap().join("outside");
+    scaffold::scaffold(&outside, "Outside Home", "", "", scaffold::Storage::Own).unwrap();
+    let outside = outside.canonicalize().unwrap();
+    fs::write(
+        outside.join("external.md"),
+        "---\ntitle: External\n---\nWindows outside Home\n",
+    )
+    .unwrap();
+    fs::write(
+        f.project.join("active.md"),
+        "---\ntitle: Active\n---\nWindows active window\n",
+    )
+    .unwrap();
+    let hold_prompt = f.script.with_extension("ps1.hold-prompt");
+    let token_file = f.script.with_extension("ps1.token");
+    fs::write(&hold_prompt, "").unwrap();
+
+    let WindowsProtectedFixture {
+        _root,
+        config,
+        data,
+        project,
+        project_id,
+        routine_id,
+        host,
+        listener,
+        ..
+    } = f;
+    let instance = host.identity().instance_id;
+    let address = host.local_project_address(project_id);
+    let target = RequestAddress::Space {
+        project: address.clone(),
+        space_id: None,
+    };
+    let serving = Box::pin(crate::server::serve(
+        listener,
+        host,
+        data,
+        foreground_spec(vec![project.clone()]),
+        false,
+        true,
+    ));
+
+    let smoke = async {
+        // 1. Tokenless external OS-local MCP on an unregistered explicit project outside Home.
+        let external = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-external-fixture",
+            AgentHelloContext {
+                project_path: Some(user_facing_path(&outside)),
+                caller_cwd: Some(user_facing_path(&project)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(external.hello().instance_id, instance);
+        let tools = external.agent_catalogue().await.unwrap();
+        let read_page = tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "read_page")
+            .unwrap();
+        let ext_res = external
+            .call(
+                read_page.address.clone(),
+                "read_page",
+                object(json!({"path": "external.md"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ext_res["structuredContent"]["page"]["body"],
+            "Windows outside Home\n"
+        );
+        assert!(registry::find_by_path(&config, &outside).is_err());
+        external.close().await.unwrap();
+
+        // 2. Publish active local window context over the Interface pipe; a tokenless
+        //    Agent call with non-project cwd resolves via active window fallback.
+        let io = local::connect(&config).await.unwrap();
+        let client = ChannelClient::connect(io, hello()).await.unwrap();
+        assert!(
+            client
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalMcpActiveContext)
+        );
+        client
+            .call(
+                RequestAddress::Host,
+                PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+                object(
+                    serde_json::to_value(LocalMcpActiveContextUpdate::Set {
+                        revision: 1,
+                        project: address.clone(),
+                        space_id: None,
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let active_agent = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-active-fixture",
+            AgentHelloContext {
+                caller_cwd: Some(user_facing_path(&config)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let active_tools = active_agent.agent_catalogue().await.unwrap();
+        let active_read = active_tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "read_page")
+            .unwrap();
+        let active_res = active_agent
+            .call(
+                active_read.address.clone(),
+                "read_page",
+                object(json!({"path": "active.md"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            active_res["structuredContent"]["page"]["body"],
+            "Windows active window\n"
+        );
+        active_agent.close().await.unwrap();
+
+        // 3. Invalid non-empty managed token refuses with AGENT_CALLER_ORIGIN_UNVERIFIED
+        //    and never downgrades to unmanaged even with an explicit project path.
+        let bogus = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-bogus-token",
+            AgentHelloContext {
+                managed_token: Some("bogus-token".into()),
+                project_path: Some(user_facing_path(&outside)),
+                caller_cwd: Some(user_facing_path(&project)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bogus.agent_catalogue().await,
+            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+                if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
+        ));
+        bogus.close().await.unwrap();
+
+        // 4. Actual Routine ACP run issues a runtime-bound token; survives Interface
+        //    client detach and is permanently revoked on settlement.
+        let key = client.operation_key();
+        let mut params = object(json!({
+            "spaceId": "root",
+            "ownerPath": ".",
+            "ownerKind": "registered_space",
+            "routineId": routine_id,
+        }));
+        let launched = client
+            .call_keyed(
+                target.clone(),
+                Operation::DispatchManual.name(),
+                params.clone(),
+                key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched["status"], "started");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let routine_token = loop {
+            if let Ok(token) = fs::read_to_string(&token_file) {
+                let token = token.trim().trim_start_matches('\u{feff}').to_owned();
+                if !token.is_empty() {
+                    break token;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Windows Routine did not publish managed token"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let managed = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-routine-token",
+            AgentHelloContext {
+                managed_token: Some(routine_token.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let managed_tools = managed.agent_catalogue().await.unwrap();
+        let managed_read = managed_tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "read_page")
+            .unwrap();
+        let res = managed
+            .call(
+                managed_read.address.clone(),
+                "read_page",
+                object(json!({"path": "active.md"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res["structuredContent"]["page"]["body"],
+            "Windows active window\n"
+        );
+
+        // Detach the Interface client; Routine token still works.
+        client.close().await.unwrap();
+        let after_detach = managed
+            .call(
+                managed_read.address.clone(),
+                "read_page",
+                object(json!({"path": "active.md"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_detach["structuredContent"]["page"]["body"],
+            "Windows active window\n"
+        );
+
+        // Release the Routine and wait for settlement + Work clearance.
+        fs::remove_file(&hold_prompt).unwrap();
+        let io = local::connect(&config).await.unwrap();
+        let second = ChannelClient::connect(io, hello()).await.unwrap();
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if status(&second).await.unwrap().work.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < settle_deadline,
+                "Windows Routine Work did not settle"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(matches!(
+            managed
+                .call(
+                    managed_read.address.clone(),
+                    "read_page",
+                    object(json!({"path": "active.md"})),
+                )
+                .await,
+            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+                if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
+        ));
+        managed.close().await.unwrap();
+
+        let stale = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "windows-routine-token-stale",
+            AgentHelloContext {
+                managed_token: Some(routine_token),
+                project_path: Some(user_facing_path(&outside)),
+                caller_cwd: Some(user_facing_path(&project)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stale.agent_catalogue().await,
+            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+                if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
+        ));
+        stale.close().await.unwrap();
+
+        params.insert("limit".into(), json!(10));
+        let history: RoutineHistoryPage = serde_json::from_value(
+            second
+                .call(target, Operation::ReadHistory.name(), params)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            history.entries[0].outcome,
+            Some(RoutineRunTerminalStatus::Done)
+        );
+        assert!(matches!(
+            request_stop(&second, None).await.unwrap(),
+            StopOutcome::Stopping
+        ));
+        drop(second);
+    };
+
+    let (served, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(serving, smoke)
+    })
+    .await
+    .unwrap();
+    served.unwrap();
 }
