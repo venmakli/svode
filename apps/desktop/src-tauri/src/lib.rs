@@ -116,7 +116,7 @@ pub fn run() {
                     routes
                         .linked
                         .release_window(webview.app_handle(), webview.window().label());
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     routes.detach_sign_in_window(webview.window().label());
                 }
                 webview
@@ -440,7 +440,7 @@ fn detach_desktop_client(app: &tauri::AppHandle) {
         vec![exit_sequence::WaitingStep::new(
             "client connections",
             move || {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 {
                     if let Some(view) = app_handle
                         .state::<app_windows::AppWindowState>()

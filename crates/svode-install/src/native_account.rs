@@ -1,16 +1,15 @@
 //! Read-only native account location shared by installation ingress and installed-source resolution.
 
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use crate::InstallError;
 
-/// Bounded lookup of the actual effective account's passwd home, independent
-/// of ambient HOME, product configuration and caller-supplied paths.
+/// Bounded lookup of the actual effective account's native profile/passwd home,
+/// independent of ambient HOME/USERPROFILE, product configuration and caller paths.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn effective_home() -> Result<PathBuf, InstallError> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
     let error = || {
         InstallError::new(
             "INSTALL_LEGACY_SOURCE_UNVERIFIED",
@@ -50,4 +49,9 @@ pub fn effective_home() -> Result<PathBuf, InstallError> {
         return Err(error());
     }
     Ok(home)
+}
+
+#[cfg(windows)]
+pub fn effective_home() -> Result<PathBuf, InstallError> {
+    crate::windows_native::effective_profile_dir()
 }

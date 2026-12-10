@@ -1096,7 +1096,7 @@ impl ProjectRuntime {
     /// claims and exact registered Project/Space inventory used by the
     /// protected startup driver. Inspect all predecessor stores before
     /// changing any schema; never infer an absent old file is fresh.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn prepare_controlled_legacy_sources(
         &self,
         lifecycle: &Lifecycle,

@@ -63,7 +63,7 @@ pub fn prepare_immutable_desktop_ownership(
 /// the old supported launch paths have been retired. Reuse the immutable
 /// installation owner, but do not queue a pending update, recover an old
 /// candidate or replace an active different generation.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn prepare_immutable_desktop_first_open(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
@@ -99,7 +99,7 @@ fn desktop_ownership(
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
         layout.guard_offline_first_open_selection()?;
         if let Some(active) = prepared_previous(layout)?
@@ -111,7 +111,7 @@ fn desktop_ownership(
             ));
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = first_open;
     if let Some(expected) = image {
         layout.guard_ordinary_pending()?;
@@ -151,23 +151,37 @@ fn desktop_ownership(
         let launcher = if immutable {
             active.binary(LAUNCHER_BINARY)
         } else {
-            desktop.binaries.join(LAUNCHER_BINARY)
+            #[cfg(unix)]
+            {
+                desktop.binaries.join(LAUNCHER_BINARY)
+            }
+            #[cfg(windows)]
+            {
+                desktop.binaries.join(layout::exe_name(LAUNCHER_BINARY))
+            }
         };
         layout.install_launchers(&launcher, Launchers::Missing)?;
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
-        // A clean installation root must not inherit a group-writable
-        // umask. Existing roots were already checked, never chmod here.
-        use std::os::unix::fs::DirBuilderExt;
         match std::fs::symlink_metadata(layout.root()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(layout.root())
-                    .map_err(|error| InstallError::io(layout.root(), error))?;
+                #[cfg(unix)]
+                {
+                    // A clean installation root must not inherit a group-writable
+                    // umask. Existing roots were already checked, never chmod here.
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(layout.root())
+                        .map_err(|error| InstallError::io(layout.root(), error))?;
+                }
+                #[cfg(windows)]
+                {
+                    crate::windows_native::create_private_dir_new(layout.root())?;
+                }
             }
             Ok(_) => {}
             Err(error) => return Err(InstallError::io(layout.root(), error)),
@@ -285,6 +299,7 @@ pub fn install_delivered(
 
 /// Install only if the account and coherent installation still match the
 /// report approved by the client before the transfer.
+#[cfg(unix)]
 pub fn install_delivered_with_consent(
     layout: &Layout,
     source: &Path,
@@ -355,6 +370,7 @@ fn install_archive(
     layout.check_not_project()?;
     let archive = StandaloneArchive::open(source, version)?;
     let _transaction = layout.installation_lock()?;
+    #[cfg(unix)]
     if let Some(expected) = consent {
         use crate::host_inspection::{
             can_deliver, consent_digest, inspect_host_with, inspect_installation,
@@ -367,11 +383,16 @@ fn install_archive(
             ));
         }
     }
+    #[cfg(not(unix))]
+    let _ = consent;
     layout.prepare_update()?;
     let desktop = active_desktop(layout);
     require_archive_owner(delivered, desktop.as_ref(), || layout.has_desktop_update())?;
     layout.require_newer(version, RuntimeKind::Standalone)?;
+    #[cfg(unix)]
     let launcher = archive.binaries.join(LAUNCHER_BINARY);
+    #[cfg(windows)]
+    let launcher = archive.binaries.join(layout::exe_name(LAUNCHER_BINARY));
     let record = archive.record();
     let create = || archive.create(layout, &record, None);
 
@@ -426,6 +447,9 @@ pub fn uninstall_standalone(
     layout: &Layout,
     before_removal: impl FnOnce(&Layout),
 ) -> Result<StandaloneRemoval, InstallError> {
+    #[cfg(windows)]
+    let mut transaction = layout.installation_lock()?;
+    #[cfg(not(windows))]
     let transaction = layout.installation_lock()?;
     layout.guard_ordinary_pending()?;
     let idle = layout.try_idle_installation()?;
@@ -450,7 +474,9 @@ pub fn uninstall_standalone(
         })?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         layout.with_ordinary_removal_cleanup(&transaction, idle, before_removal)?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        layout.with_ordinary_removal_cleanup(&mut transaction, idle, before_removal)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _locks = (&transaction, idle);
             before_removal(layout);

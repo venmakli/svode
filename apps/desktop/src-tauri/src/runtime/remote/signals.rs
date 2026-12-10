@@ -205,7 +205,7 @@ impl RemoteProject {
                     let routes = app.state::<RemoteRoutes>();
                     // A response from a window's retired route is never delivered.
                     let _ = routes.with_current(&label, &current, || {
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                         if routes.is_client_only()
                             && current.is_prepared_local()
                             // A fast channel replacement can preserve the connection

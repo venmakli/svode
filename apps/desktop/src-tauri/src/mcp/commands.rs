@@ -17,7 +17,7 @@ pub fn mcp_get_active_context(
 
 #[tauri::command]
 pub fn mcp_clear_active_context(state: State<'_, ActiveProjectState>, window: Window) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let routes = window.state::<crate::runtime::remote::RemoteRoutes>();
         if routes.is_client_only() {
@@ -41,7 +41,7 @@ pub fn mcp_set_active_context(
     active_space_id: Option<String>,
     active_space_path: Option<String>,
 ) -> Result<ActiveProjectContext, AppError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let routes = window.state::<crate::runtime::remote::RemoteRoutes>();
         if routes.is_client_only() {

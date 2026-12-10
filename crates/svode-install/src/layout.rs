@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use crate::LEGACY_SERVER_BINARY;
 use crate::error::InstallError;
 use crate::host_inspection::StoredRuntime;
-use crate::{LAUNCHERS, LEGACY_SERVER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord, SERVER_BINARY};
+use crate::{LAUNCHERS, PAYLOAD, RuntimeKind, RuntimeRecord, SERVER_BINARY};
 
 pub(crate) const CURRENT: &str = "current";
 pub(crate) const STANDALONE: &str = "standalone";
@@ -17,7 +20,19 @@ pub(crate) const RUNTIMES: &str = "runtimes";
 pub(crate) const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
 
+#[cfg(unix)]
 mod stable_leaf;
+#[cfg(windows)]
+pub(crate) mod windows_leaf;
+
+#[cfg(windows)]
+pub(crate) fn exe_name(name: &str) -> String {
+    if name.ends_with(".exe") {
+        name.to_owned()
+    } else {
+        format!("{name}.exe")
+    }
+}
 /// One runtime directory under `runtimes/`.
 #[derive(Debug, Clone)]
 pub struct Runtime {
@@ -28,7 +43,14 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn binary(&self, name: &str) -> PathBuf {
-        self.dir.join("bin").join(name)
+        #[cfg(unix)]
+        {
+            self.dir.join("bin").join(name)
+        }
+        #[cfg(windows)]
+        {
+            self.dir.join("bin").join(exe_name(name))
+        }
     }
 
     /// Whether `name` of this runtime can be started. A linked Desktop
@@ -39,7 +61,14 @@ impl Runtime {
 
     /// Select the installed server, including a legacy-only bundle.
     pub fn server_binary(&self) -> PathBuf {
-        select_server(&self.dir.join("bin"))
+        #[cfg(unix)]
+        {
+            select_server(&self.dir.join("bin"))
+        }
+        #[cfg(windows)]
+        {
+            self.binary(SERVER_BINARY)
+        }
     }
 
     pub fn runs_server(&self) -> bool {
@@ -47,9 +76,16 @@ impl Runtime {
     }
 
     pub(crate) fn has_canonical_server(&self) -> bool {
-        self.runs(SERVER_BINARY)
-            && fs::read_link(self.binary(LEGACY_SERVER_BINARY))
-                .is_ok_and(|target| target == Path::new(SERVER_BINARY))
+        #[cfg(unix)]
+        {
+            self.runs(SERVER_BINARY)
+                && fs::read_link(self.binary(LEGACY_SERVER_BINARY))
+                    .is_ok_and(|target| target == Path::new(SERVER_BINARY))
+        }
+        #[cfg(windows)]
+        {
+            is_owned_executable(&self.binary(SERVER_BINARY))
+        }
     }
 
     pub(crate) fn verify_image(&self) -> Result<(), InstallError> {
@@ -95,12 +131,28 @@ pub struct Layout {
 impl Layout {
     /// `~/.svode` of the user running the process.
     pub fn user() -> Result<Self, InstallError> {
+        #[cfg(unix)]
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
             .ok_or_else(|| {
                 InstallError::new("HOME_UNAVAILABLE", "HOME is not set to an absolute path")
             })?;
+        #[cfg(windows)]
+        let home = {
+            let raw = std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .ok_or_else(|| {
+                    InstallError::new(
+                        "HOME_UNAVAILABLE",
+                        "USERPROFILE is not set to an absolute path",
+                    )
+                })?;
+            raw.canonicalize()
+                .map(|canonical| crate::windows_native::strip_verbatim_disk(&canonical))
+                .unwrap_or(raw)
+        };
         Ok(Self::at(home.join(".svode")))
     }
 
@@ -114,22 +166,61 @@ impl Layout {
 
     /// Launcher `name` that client configs and skills refer to.
     pub fn launcher(&self, name: &str) -> PathBuf {
-        self.root.join("bin").join(name)
+        #[cfg(unix)]
+        {
+            self.root.join("bin").join(name)
+        }
+        #[cfg(windows)]
+        {
+            self.root.join("bin").join(exe_name(name))
+        }
     }
 
     /// Binary `name` of the active runtime, addressed through `current`.
     pub fn active_binary(&self, name: &str) -> PathBuf {
-        self.root.join(CURRENT).join("bin").join(name)
+        #[cfg(unix)]
+        {
+            self.root.join(CURRENT).join("bin").join(name)
+        }
+        #[cfg(windows)]
+        {
+            self.active()
+                .map(|runtime| runtime.binary(name))
+                .unwrap_or_else(|| self.root.join(CURRENT).join("bin").join(exe_name(name)))
+        }
     }
 
     /// The active installed server through the stable current link.
     pub fn active_server_binary(&self) -> PathBuf {
-        select_server(&self.root.join(CURRENT).join("bin"))
+        #[cfg(unix)]
+        {
+            select_server(&self.root.join(CURRENT).join("bin"))
+        }
+        #[cfg(windows)]
+        {
+            self.active()
+                .map(|runtime| runtime.server_binary())
+                .unwrap_or_else(|| {
+                    self.root
+                        .join(CURRENT)
+                        .join("bin")
+                        .join(exe_name(SERVER_BINARY))
+                })
+        }
     }
 
     /// Stable address of the plugin payload of the active runtime.
     pub fn payload(&self) -> PathBuf {
-        self.root.join(CURRENT).join(PAYLOAD)
+        #[cfg(unix)]
+        {
+            self.root.join(CURRENT).join(PAYLOAD)
+        }
+        #[cfg(windows)]
+        {
+            self.active()
+                .map(|runtime| runtime.dir.join(PAYLOAD))
+                .unwrap_or_else(|| self.root.join(CURRENT).join(PAYLOAD))
+        }
     }
 
     pub fn active(&self) -> Option<Runtime> {
@@ -141,9 +232,17 @@ impl Layout {
     }
 
     fn runtime_behind(&self, link: &str) -> Option<Runtime> {
-        let target = fs::read_link(self.root.join(link)).ok()?;
-        let dir = self.root.join(target);
-        self.read_runtime(dir)
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(self.root.join(link)).ok()?;
+            let dir = self.root.join(target);
+            self.read_runtime(dir)
+        }
+        #[cfg(windows)]
+        {
+            let id = windows_leaf::read_selector_id(&self.root, link).ok()??;
+            self.read_runtime(self.runtime_dir(&id))
+        }
     }
 
     pub(crate) fn read_runtime(&self, dir: PathBuf) -> Option<Runtime> {
@@ -196,6 +295,13 @@ impl Layout {
             ));
         }
         let runtimes = self.root.join(RUNTIMES);
+        #[cfg(windows)]
+        {
+            if let Some(parent) = self.root.parent() {
+                create_dir(parent)?;
+            }
+            crate::windows_native::create_private_dir(&self.root)?;
+        }
         let kind = match record.kind {
             RuntimeKind::Desktop => "desktop",
             RuntimeKind::Standalone => "standalone",
@@ -231,10 +337,10 @@ impl Layout {
         self.switch(STANDALONE, runtime)
     }
 
-    /// Points `link` at `runtime` with one rename(2) over the old link, so a
-    /// reader sees either the old or the new runtime.
+    /// Points `link` at `runtime` with one atomic switch over the old selector,
+    /// so a reader sees either the old or the new runtime.
     fn switch(&self, link: &str, runtime: &Runtime) -> Result<(), InstallError> {
-        let root = File::open(&self.root).map_err(|error| InstallError::io(&self.root, error))?;
+        let root = open_root_directory(&self.root)?;
         self.switch_at(&root, link, runtime)
     }
 
@@ -243,15 +349,16 @@ impl Layout {
     }
 
     fn remove_selector(&self, link: &str) -> Result<(), InstallError> {
-        let root = match File::open(&self.root) {
-            Ok(root) => root,
+        match fs::symlink_metadata(&self.root) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(InstallError::io(&self.root, error)),
-        };
+            Ok(_) => {}
+        }
+        let root = open_root_directory(&self.root)?;
         self.restore_selector_at(&root, link, None)
     }
 
-    /// Writes the launchers as copies of `source`, each replaced by rename
+    /// Writes the launchers as copies of `source`, each replaced atomically
     /// so a launcher that is starting keeps working.
     pub(crate) fn install_launchers(
         &self,
@@ -263,8 +370,15 @@ impl Layout {
     }
 
     pub(crate) fn open_launcher_root(&self) -> Result<File, InstallError> {
+        #[cfg(windows)]
+        {
+            if let Some(parent) = self.root.parent() {
+                create_dir(parent)?;
+            }
+            crate::windows_native::create_private_dir(&self.root)?;
+        }
         create_dir(&self.root.join("bin"))?;
-        File::open(&self.root).map_err(|error| InstallError::io(&self.root, error))
+        open_root_directory(&self.root)
     }
 
     /// Removes runtime directories that neither link points to, including
@@ -318,25 +432,44 @@ pub(crate) fn fill_runtime(
     payload: &Path,
     link_binaries: bool,
 ) -> Result<(), InstallError> {
+    #[cfg(windows)]
+    if link_binaries {
+        return Err(InstallError::new(
+            "INVALID_RUNTIME",
+            "Windows installations require immutable copied runtime generations",
+        ));
+    }
     for name in crate::RUNTIME_BINARIES {
-        let (source, target) = (binaries.join(name), dir.join("bin").join(name));
+        #[cfg(unix)]
+        let file_name = name;
+        #[cfg(windows)]
+        let file_name = exe_name(name);
+        let (source, target) = (binaries.join(&file_name), dir.join("bin").join(&file_name));
+        #[cfg(unix)]
         if link_binaries {
             symlink(&source, &target).map_err(|error| InstallError::io(&target, error))?;
-        } else {
-            fs::copy(&source, &target).map_err(|error| InstallError::io(&source, error))?;
+            continue;
         }
+        fs::copy(&source, &target).map_err(|error| InstallError::io(&source, error))?;
     }
-    // Existing supervisors, SSH clients and the old serving updater still
-    // execute this path. Publish it with the new directory, not by changing
-    // an older serving directory. Both names reach the same executable.
-    let alias = dir.join("bin").join(LEGACY_SERVER_BINARY);
-    symlink(SERVER_BINARY, &alias).map_err(|error| InstallError::io(&alias, error))?;
+    #[cfg(unix)]
+    {
+        // Existing supervisors, SSH clients and the old serving updater still
+        // execute this path. Publish it with the new directory, not by changing
+        // an older serving directory. Both names reach the same executable.
+        let alias = dir.join("bin").join(LEGACY_SERVER_BINARY);
+        symlink(SERVER_BINARY, &alias).map_err(|error| InstallError::io(&alias, error))?;
+    }
     copy_tree(payload, &dir.join(PAYLOAD))
 }
 
 /// A complete runtime source: every binary and the payload of the version.
 pub(crate) fn check_source(binaries: &Path, payload: &Path) -> Result<(), InstallError> {
-    check_bundle(binaries, payload, binaries.join(SERVER_BINARY))
+    #[cfg(unix)]
+    let server = binaries.join(SERVER_BINARY);
+    #[cfg(windows)]
+    let server = binaries.join(exe_name(SERVER_BINARY));
+    check_bundle(binaries, payload, server)
 }
 
 pub(crate) fn check_installed(runtime: &Runtime) -> Result<(), InstallError> {
@@ -353,7 +486,14 @@ fn check_bundle(binaries: &Path, payload: &Path, server: PathBuf) -> Result<(), 
         let path = if name == SERVER_BINARY {
             server.clone()
         } else {
-            binaries.join(name)
+            #[cfg(unix)]
+            {
+                binaries.join(name)
+            }
+            #[cfg(windows)]
+            {
+                binaries.join(exe_name(name))
+            }
         };
         if !is_executable(&path) {
             return Err(InstallError::new(
@@ -375,6 +515,7 @@ fn check_bundle(binaries: &Path, payload: &Path, server: PathBuf) -> Result<(), 
     Ok(())
 }
 
+#[cfg(unix)]
 fn select_server(binaries: &Path) -> PathBuf {
     let canonical = binaries.join(SERVER_BINARY);
     let legacy = binaries.join(LEGACY_SERVER_BINARY);
@@ -391,12 +532,27 @@ fn select_server(binaries: &Path) -> PathBuf {
 }
 
 pub(crate) fn is_owned_executable(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        crate::image::metadata(path).is_ok_and(|meta| meta.is_file())
+    }
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        is_owned_executable(path)
+    }
 }
 
 fn copy_tree(source: &Path, target: &Path) -> Result<(), InstallError> {
@@ -409,15 +565,65 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), InstallError> {
             .file_type()
             .map_err(|error| InstallError::io(&from, error))?;
         if kind.is_dir() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                let meta =
+                    fs::symlink_metadata(&from).map_err(|error| InstallError::io(&from, error))?;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(InstallError::new(
+                        "INVALID_RUNTIME",
+                        format!(
+                            "Reparse point not allowed in runtime payload: {}",
+                            from.display()
+                        ),
+                    ));
+                }
+            }
             copy_tree(&from, &to)?;
         } else if kind.is_symlink() {
-            let link = fs::read_link(&from).map_err(|error| InstallError::io(&from, error))?;
-            symlink(link, &to).map_err(|error| InstallError::io(&to, error))?;
+            #[cfg(unix)]
+            {
+                let link = fs::read_link(&from).map_err(|error| InstallError::io(&from, error))?;
+                symlink(link, &to).map_err(|error| InstallError::io(&to, error))?;
+            }
+            #[cfg(windows)]
+            {
+                return Err(InstallError::new(
+                    "INVALID_RUNTIME",
+                    format!(
+                        "Symlink not allowed in Windows runtime payload: {}",
+                        from.display()
+                    ),
+                ));
+            }
         } else {
             fs::copy(&from, &to).map_err(|error| InstallError::io(&from, error))?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn open_root_directory(path: &Path) -> Result<File, InstallError> {
+    #[cfg(unix)]
+    {
+        File::open(path).map_err(|error| InstallError::io(path, error))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        };
+        fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|error| InstallError::io(path, error))
+    }
 }
 
 pub(crate) fn decode_runtime_record(dir: PathBuf, bytes: &[u8]) -> Result<Runtime, InstallError> {

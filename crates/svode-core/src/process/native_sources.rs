@@ -23,9 +23,9 @@ pub enum NativeSourceProcessError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CurrentNativeSource {
     path: PathBuf,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     generation: native::Generation,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     identity: native::FileIdentity,
 }
 
@@ -46,11 +46,11 @@ impl std::fmt::Debug for CurrentNativeSource {
 /// argv, environment or a caller path. Re-observe around installed-source
 /// checks and compare the exact observations; they must agree.
 pub fn observe_current_native_source() -> Result<CurrentNativeSource, NativeSourceProcessError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         native::observe_current_source()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(NativeSourceProcessError::UnsupportedPlatform)
     }
@@ -77,11 +77,11 @@ pub fn observe_known_live_sources(
     current_source: &Path,
     supported_locations: &[PathBuf],
 ) -> Result<NoObservedLiveSource, NativeSourceProcessError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         native::observe(current_source, supported_locations, None)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (current_source, supported_locations);
         Err(NativeSourceProcessError::UnsupportedPlatform)
@@ -94,7 +94,7 @@ pub fn observe_known_live_sources(
 /// package-derived source and native parent observation. This repeats those
 /// facts around the same negative scan; no pathname or arbitrary PID
 /// exclusion is possible and no serving authority follows from success.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn observe_known_live_sources_with_target_parent(
     current_source: &Path,
     supported_locations: &[PathBuf],
@@ -107,16 +107,23 @@ pub fn observe_known_live_sources_with_target_parent(
 /// A sampled, same-account native process generation and relationship.
 /// Non-persistable; PID equality or an embedded process name is not evidence.
 /// The accepting host must derive PIDs from its own native handles.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeProcessObservation(native::ProcessObservation);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl NativeProcessObservation {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn pid(&self) -> libc::pid_t {
         self.0.generation.pid
     }
 
+    #[cfg(windows)]
+    pub fn pid(&self) -> u32 {
+        self.0.generation.pid
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn process_group(&self) -> libc::pid_t {
         self.0.group
     }
@@ -137,6 +144,7 @@ impl NativeProcessObservation {
     /// exact previously observed ancestor (or the same process). Unknown,
     /// reparented, dead, different-account and reused generations refuse.
     /// This is sampled evidence, not a process-scope drain or tool authority.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn has_current_ancestor(&self, ancestor: &Self) -> bool {
         native::recheck_ancestry(self, ancestor)
     }
@@ -147,17 +155,27 @@ pub fn observe_same_account_process(pid: libc::pid_t) -> Option<NativeProcessObs
     native::observe_same_account_process(pid)
 }
 
+#[cfg(windows)]
+pub fn observe_same_account_process(pid: u32) -> Option<NativeProcessObservation> {
+    native::observe_same_account_process(pid)
+}
+
+#[cfg(windows)]
+pub fn observe_current_parent_pid() -> Option<u32> {
+    native::current_parent_pid()
+}
+
 /// Exact canonical, regular native executable source selected by the
 /// trusted host before launch. Scripts/wrappers are not equivalent to the
 /// actual loaded executable; no source is inferred from process names.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeExecutableSource {
     path: PathBuf,
     identity: native::FileIdentity,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl NativeExecutableSource {
     pub fn observe(path: &Path) -> Option<Self> {
         native::observe_executable_source(path)
@@ -166,6 +184,7 @@ impl NativeExecutableSource {
     /// The image actually loaded by an already observed owned child.
     /// Unlike direct invocation evidence, this does not select a launch
     /// source or attest the invocation (a wrapper may be the root).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn observe_loaded(process: &NativeProcessObservation) -> Option<Self> {
         native::observe_loaded_executable(process)
     }
@@ -180,6 +199,7 @@ impl NativeExecutableSource {
     /// canonical absolute program as argv[0]). Never returns observed args
     /// or environment to a caller. Changed, missing and oversized data
     /// refuse; this is only sampled process evidence.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn matches_current_argv(
         &self,
         process: &NativeProcessObservation,
@@ -191,6 +211,7 @@ impl NativeExecutableSource {
     /// At the initial capture require the same exact argv/image and the
     /// actual physical working directory selected before the command write.
     /// Later cwd changes are not used to infer a different accepted source.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn matches_initial_invocation(
         &self,
         process: &NativeProcessObservation,
@@ -219,4 +240,7 @@ impl NativeWorkingDirectory {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "native_sources/unix.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "native_sources/windows.rs"]
 mod native;

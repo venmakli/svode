@@ -32,7 +32,7 @@ use windows_sys::Win32::{
         SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::{
-        Pipes::ImpersonateNamedPipeClient,
+        Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient},
         Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
     },
 };
@@ -400,6 +400,19 @@ impl InterfaceListener {
 /// electing a runtime, or falling back to the Agent role.
 pub async fn connect(config: &Path) -> Result<NamedPipeClient, LocalError> {
     connect_private(Endpoint::for_interface(config).await?).await
+}
+
+/// Kernel-verified server process on the other end of an already authenticated
+/// same-account private Interface named pipe.
+pub(super) fn observe_native_server_peer(
+    pipe: &NamedPipeClient,
+) -> Option<svode_core::process::native_sources::NativeProcessObservation> {
+    let mut pid = 0u32;
+    // SAFETY: live named-pipe client handle and writable u32 PID output.
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
+        return None;
+    }
+    svode_core::process::native_sources::observe_same_account_process(pid)
 }
 
 /// One elected local server. The same private Interface transport is used

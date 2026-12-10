@@ -51,22 +51,65 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// Resolve the fixed installed product for the independently verified
 /// native effective account. The supplied home is that account's native
-/// passwd path; a different invocation HOME or dev/QA identifier refuses. Linux retains
-/// the ordinary absolute XDG config-base semantics of the OS resolver.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// passwd/profile path; a different invocation HOME/USERPROFILE or dev/QA
+/// identifier refuses. Linux retains the ordinary absolute XDG config-base
+/// semantics of the OS resolver.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn installed_config_dir(native_home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     #[cfg(target_os = "macos")]
     let xdg: Option<std::ffi::OsString> = None;
-    let identifier = std::env::var_os(PRODUCT_IDENTIFIER_ENV);
-    let ambient_home = std::env::var_os("HOME");
-    installed_config_dir_for_account(
-        native_home,
-        xdg.as_deref(),
-        identifier.as_deref(),
-        ambient_home.as_deref(),
-    )
+    #[cfg(windows)]
+    {
+        if WINDOWS_FIXTURE_DIRECTORY.get().is_some() {
+            return None;
+        }
+        let identifier = std::env::var_os(PRODUCT_IDENTIFIER_ENV);
+        let ambient_home = std::env::var_os("USERPROFILE");
+        return installed_config_dir_windows(
+            native_home,
+            identifier.as_deref(),
+            ambient_home.as_deref(),
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let identifier = std::env::var_os(PRODUCT_IDENTIFIER_ENV);
+        let ambient_home = std::env::var_os("HOME");
+        installed_config_dir_for_account(
+            native_home,
+            xdg.as_deref(),
+            identifier.as_deref(),
+            ambient_home.as_deref(),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn installed_config_dir_windows(
+    native_home: &Path,
+    identifier: Option<&std::ffi::OsStr>,
+    ambient_home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if !native_home.is_absolute()
+        || native_home.parent().is_none()
+        || identifier
+            .is_some_and(|id| !id.is_empty() && id != std::ffi::OsStr::new(PRODUCT_IDENTIFIER))
+    {
+        return None;
+    }
+    if let Some(home) = ambient_home.filter(|home| !home.is_empty()) {
+        let ambient = Path::new(home).canonicalize().ok()?;
+        let native = native_home.canonicalize().ok()?;
+        if ambient != native {
+            return None;
+        }
+    }
+    // `dirs::config_dir()` queries `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`
+    // directly on Windows, independent of ambient APPDATA environment overrides.
+    let base = dirs::config_dir()?;
+    config_dir_in(&base, None)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

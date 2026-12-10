@@ -62,7 +62,7 @@ pub enum WindowBinding {
 #[derive(Default)]
 pub struct AppWindowState {
     inner: Mutex<AppWindowStateInner>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     project_window_open: tokio::sync::Mutex<()>,
 }
 
@@ -432,7 +432,7 @@ pub async fn open_project_window(app: AppHandle, project_id: String) -> Result<(
             .ok_or_else(|| AppError::General("The project window closed.".into()))
             .and_then(|window| focus_window(&window));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
         .is_client_only()
@@ -503,7 +503,7 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
             .intent_for_window(window.label())
             .unwrap_or(WindowOpenIntent::Home);
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
         .is_client_only()
@@ -610,7 +610,7 @@ fn remember_last_view(app: &AppHandle) {
     {
         return;
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
         .is_client_only()
@@ -738,7 +738,7 @@ fn build_app_menu(
 }
 
 enum RecentProjectsMode {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Prepared(Vec<RecentProject>),
     Load,
     Skip,
@@ -773,7 +773,7 @@ fn build_file_menu(
             Vec::new()
         }),
         RecentProjectsMode::Skip => Vec::new(),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         RecentProjectsMode::Prepared(projects) => projects,
     };
     if recent_projects.is_empty() {
@@ -826,7 +826,7 @@ fn is_file_submenu(item: &MenuItemKind<tauri::Wry>) -> bool {
         .is_some_and(|text| text == "File")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn refresh_prepared_recent_projects(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -857,7 +857,7 @@ pub(crate) fn refresh_prepared_recent_projects(app: &AppHandle) {
 }
 
 pub fn rebuild_app_menu(app: &AppHandle) -> Result<(), AppError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
         .is_client_only()
@@ -872,7 +872,7 @@ pub fn rebuild_app_menu(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|error| AppError::General(error.to_string()))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn remove_stale_prepared_active_window(app: &AppHandle, label: &str) {
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
@@ -895,7 +895,7 @@ pub fn window_binding(app: &AppHandle, window_label: &str, project_id: &str) -> 
         if let Some(released) = state.release_stale_window(owner) {
             stop_project_runtime(app, &released);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, owner);
         emit_project_windows_changed(app);
         return state.binding_for(window_label, project_id);
@@ -930,7 +930,7 @@ pub fn bind_window_project(
 
 /// The display focus is already tracked natively; use it only as evidence
 /// on prepared source loss when the active aggregate had reset to fallback.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn is_native_focused_window(app: &AppHandle, label: &str) -> bool {
     app.state::<AppWindowState>()
         .last_focused_window()
@@ -938,7 +938,7 @@ pub(crate) fn is_native_focused_window(app: &AppHandle, label: &str) -> bool {
         == Some(label)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn invalidate_prepared_active_context(app: &AppHandle, label: &str) {
     app.state::<crate::mcp::active::ActiveProjectState>()
         .invalidate_window(label, is_native_focused_window(app, label));
@@ -946,7 +946,7 @@ pub(crate) fn invalidate_prepared_active_context(app: &AppHandle, label: &str) {
 
 /// Retire client-local content consumers before publishing another source.
 pub(crate) fn release_window_content(app: &AppHandle, label: &str) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     app.state::<crate::runtime::remote::RemoteRoutes>()
         .detach_sign_in_window(label);
     app.state::<crate::runtime::remote::RemoteRoutes>()
@@ -1031,7 +1031,7 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
         }
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if routes.is_client_only()
                 && let Some(label) = consumer.as_deref()
             {
@@ -1072,7 +1072,7 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         _ if id.starts_with(MENU_OPEN_RECENT_PREFIX) => {
             let project_id = &id[MENU_OPEN_RECENT_PREFIX.len()..];
             if !project_id.is_empty() && project_id != "empty" {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if app
                     .state::<crate::runtime::remote::RemoteRoutes>()
                     .is_client_only()
@@ -1104,7 +1104,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
         WindowEvent::Focused(true) => {
             window_state.focus_window(&label);
             active_state.focus_window(label);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             crate::runtime::remote::local::schedule_active_context_publication(app);
             remember_last_view(app);
         }
@@ -1135,7 +1135,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             if routes.is_client_only() {
                 routes.detach_window(&label);
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             routes.detach_sign_in_window(&label);
             app.state::<crate::runtime::remote::RemoteRoutes>()
                 .linked
@@ -1155,7 +1155,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
                 emit_project_windows_changed(app);
             }
             active_state.remove_window(&label);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             crate::runtime::remote::local::schedule_active_context_publication(app);
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
@@ -1241,7 +1241,7 @@ fn open_home_window(app: &AppHandle) -> Result<WebviewWindow, AppError> {
     build_window(app, &label, "Svode")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn open_prepared_project_window(
     app: &AppHandle,
     project_id: &str,
@@ -1257,7 +1257,7 @@ async fn open_prepared_project_window(
         if let Some(released) = state.release_stale_window(&label) {
             stop_project_runtime(app, &released);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, &label);
     }
     let snapshot =
@@ -1299,7 +1299,7 @@ fn open_or_focus_project_window(
         if let Some(released) = state.release_stale_window(&label) {
             stop_project_runtime(app, &released);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, &label);
     }
 
@@ -1315,7 +1315,7 @@ pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
     // The first renderer's Git/identity gates need the local host before
     // `get_window_open_intent` can be reached. This is the actual Desktop
     // launch, not a passive Git read or a reconnect from a renderer.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(complete) = app
         .state::<crate::runtime::remote::RemoteRoutes>()
         .begin_local_home_startup()

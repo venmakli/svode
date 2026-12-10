@@ -683,7 +683,7 @@ pub(in crate::runtime) async fn saved_remote_route(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(in crate::runtime) async fn saved_local_route(
     app: &AppHandle,
     path: &str,
@@ -708,7 +708,7 @@ async fn placement(
         let key = crate::runtime::copy_address::project_key(&association.target);
         return Ok(Placement::Remote(saved_remote_route(app, &key).await?));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if context.legacy().is_none() {
         let record = context.local_record(&association.target)?;
         return Ok(Placement::Remote(
@@ -1284,7 +1284,7 @@ impl LinkedSessionRequest {
                         // A local registered copy may not have a store yet.
                         // Preserve its exact passive catalogue as inert metadata
                         // without opening it during a mounted/periodic read.
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                         if !passive
                             && !denied
                             && host.legacy().is_none()

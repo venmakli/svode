@@ -8,6 +8,7 @@ use crate::lifecycle::Guarantees;
 use crate::project_runtime::{ProjectRuntime, StartupRecoveryState};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use svode_core::{project::registry, runtime::device};
@@ -278,38 +279,74 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
     let parent = scope.parent().ok_or(RoutineDiscoveryError::Unverified)?;
     // A genuinely absent final product leaf, not an empty surviving one.
     require_absent(scope)?;
-    if !scope.is_absolute()
-        || !scope.components().all(|part| {
+    #[cfg(unix)]
+    let valid_components = scope.is_absolute()
+        && scope.components().all(|part| {
             matches!(
                 part,
                 std::path::Component::RootDir | std::path::Component::Normal(_)
             )
-        })
-    {
+        });
+    #[cfg(windows)]
+    let valid_components = scope.is_absolute()
+        && scope.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::Normal(_)
+            )
+        });
+    if !valid_components {
         return Err(RoutineDiscoveryError::Unverified.into());
     }
     let ancestor = parent
         .ancestors()
         .find(|p| fs::symlink_metadata(p).is_ok())
         .ok_or(RoutineDiscoveryError::Unverified)?;
-    let metadata = fs::symlink_metadata(ancestor)?;
-    // SAFETY: actual effective account.
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7022 != 0
-        || ancestor.canonicalize()? != ancestor
+    #[cfg(unix)]
     {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        let metadata = fs::symlink_metadata(ancestor)?;
+        // SAFETY: actual effective account.
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7022 != 0
+            || ancestor.canonicalize()? != ancestor
+        {
+            return Err(RoutineDiscoveryError::Unverified.into());
+        }
+        let held = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(ancestor)?;
+        let physical = held.metadata()?;
+        if physical.dev() != metadata.dev() || physical.ino() != metadata.ino() {
+            return Err(RoutineDiscoveryError::Unverified.into());
+        }
+        svode_install::require_plain_unix_descriptor_permissions(ancestor, &held)?;
     }
-    let held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(ancestor)?;
-    let physical = held.metadata()?;
-    if physical.dev() != metadata.dev() || physical.ino() != metadata.ino() {
-        return Err(RoutineDiscoveryError::Unverified.into());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        };
+        let canonical = ancestor.canonicalize()?;
+        if canonical != ancestor
+            && svode_core::system_path::user_facing_path(&canonical)
+                != svode_core::system_path::user_facing_path(ancestor)
+        {
+            return Err(RoutineDiscoveryError::Unverified.into());
+        }
+        let owner = crate::local::platform::discovery::current_owner_sid()?;
+        let held = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(ancestor)?;
+        crate::local::platform::discovery::verify_directory(&held, ancestor, &owner, false)?;
     }
-    svode_install::require_plain_unix_descriptor_permissions(ancestor, &held)?;
     require_absent(scope)
 }
 
@@ -317,7 +354,16 @@ fn ensure_native_parent(config: &Path) -> Result<()> {
     verify_native_absence(config)?;
     let parent = config.parent().ok_or(RoutineDiscoveryError::Unverified)?;
     device::create_config_dir(parent)?;
-    if parent.canonicalize()? != parent {
+    let canonical = parent.canonicalize()?;
+    #[cfg(unix)]
+    if canonical != parent {
+        return Err(RoutineDiscoveryError::Unverified.into());
+    }
+    #[cfg(windows)]
+    if canonical != parent
+        && svode_core::system_path::user_facing_path(&canonical)
+            != svode_core::system_path::user_facing_path(parent)
+    {
         return Err(RoutineDiscoveryError::Unverified.into());
     }
     Ok(())
@@ -353,6 +399,7 @@ struct HeldFile {
 impl HeldFile {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+    #[cfg(unix)]
     fn open(path: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
@@ -369,6 +416,25 @@ impl HeldFile {
             return Err(RoutineDiscoveryError::Unverified.into());
         }
         svode_install::require_plain_unix_descriptor_permissions(path, &file)?;
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    fn open(path: &Path) -> Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let owner = crate::local::platform::discovery::current_owner_sid()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        crate::local::platform::discovery::verify_profile_file(&file, path, &owner)?;
+        if file.metadata()?.len() > Self::MAX_BYTES {
+            return Err(RoutineDiscoveryError::Unverified.into());
+        }
         Ok(file)
     }
 
@@ -389,17 +455,20 @@ impl HeldFile {
 
     fn verify(&self) -> Result<()> {
         let mut current = Self::open(&self.path)?;
-        let original = self.file.metadata()?;
-        let actual = current.metadata()?;
         let mut bytes = Vec::new();
         (&mut current)
             .take(Self::MAX_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        if original.dev() != actual.dev()
-            || original.ino() != actual.ino()
-            || bytes != self.bytes
-            || bytes.len() as u64 > Self::MAX_BYTES
-        {
+        #[cfg(unix)]
+        let same_file = {
+            let original = self.file.metadata()?;
+            let actual = current.metadata()?;
+            original.dev() == actual.dev() && original.ino() == actual.ino()
+        };
+        #[cfg(windows)]
+        let same_file = crate::local::platform::discovery::identity(&self.file, &self.path)?
+            == crate::local::platform::discovery::identity(&current, &self.path)?;
+        if !same_file || bytes != self.bytes || bytes.len() as u64 > Self::MAX_BYTES {
             return Err(RoutineDiscoveryError::Unverified.into());
         }
         Ok(())
@@ -617,7 +686,13 @@ mod tests {
             .unwrap();
         pool.close().await;
         authority::mark_storage_ready(&project).unwrap();
+        #[cfg(unix)]
         let before = fs::metadata(&db).unwrap();
+        #[cfg(windows)]
+        let before = {
+            let file = File::open(&db).unwrap();
+            crate::local::platform::discovery::identity(&file, &db).unwrap()
+        };
         let startup = lock_startup(&config).await.unwrap();
         let check = || {
             directory
@@ -653,8 +728,17 @@ mod tests {
         assert!(
             svode_core::runtime::identity::RuntimeIdentity::read_local(host.config_dir()).is_ok()
         );
-        let after = fs::metadata(&db).unwrap();
-        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        #[cfg(unix)]
+        {
+            let after = fs::metadata(&db).unwrap();
+            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        }
+        #[cfg(windows)]
+        {
+            let file = File::open(&db).unwrap();
+            let after = crate::local::platform::discovery::identity(&file, &db).unwrap();
+            assert_eq!(before, after);
+        }
         drop(projects);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect_with(

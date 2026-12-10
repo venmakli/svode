@@ -4,7 +4,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_core::runtime::identity::RuntimeIdentity;
 use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
@@ -110,7 +110,10 @@ impl<T: CopyFacts> CopyFacts for Arc<T> {
 #[derive(Clone)]
 pub(crate) enum CopyContext {
     Legacy(Arc<RuntimeHost>),
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     Client {
         machine: MachineIdentity,
         caller: CallerIdentity,
@@ -168,7 +171,7 @@ impl CopyContext {
             None
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_record(
         &self,
         address: &ProjectAddress,
@@ -240,9 +243,9 @@ impl CopyContext {
     /// Passive copy operations can join the already admitted installation;
     /// the device identity is read-only even if the host is stopped.
     pub(crate) async fn read(app: &AppHandle) -> Result<Self, SshError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if routes.is_client_only() {
             let config = app.path().app_config_dir().map_err(SshError::catalog)?;
             let (machine, caller) =
@@ -502,7 +505,7 @@ impl Catalog {
 }
 
 impl MachineCatalog {
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     fn local_memberships(
         &self,
         machine: Uuid,
@@ -522,7 +525,7 @@ impl MachineCatalog {
             .collect())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     fn reconcile_local_memberships(
         &self,
         before: &[(Uuid, ProjectAddress, Uuid)],

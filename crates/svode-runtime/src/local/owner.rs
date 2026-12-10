@@ -25,9 +25,9 @@ pub use routine_discovery::{
     RoutineDiscoveryMarker,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod bootstrap;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use bootstrap::{
     FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
 };

@@ -7,7 +7,6 @@ mod launch;
 mod project_host;
 #[cfg(unix)]
 mod service;
-#[cfg(unix)]
 mod update;
 #[cfg(windows)]
 mod windows_service;
@@ -21,12 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Map;
-#[cfg(unix)]
-use serde_json::json;
+use serde_json::{Map, json};
 use svode_core::project::registry;
 use svode_core::runtime::device;
-#[cfg(unix)]
 use svode_install::Layout;
 use svode_runtime::channel::{
     ChannelClient, ChannelResources, ClientClass, ClientHello, RequestAddress,
@@ -145,7 +141,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn prepare_protected_startup(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     use svode_runtime::local::{
         FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
@@ -277,21 +273,86 @@ async fn run_installation(
     Ok(ExitCode::SUCCESS)
 }
 
-// No production launch, service or install selection is enabled on Windows
-// until the manager/installation gates. This explicit isolated fixture runs
-// the actual standalone placement, not a second mock runtime.
+// Production default remains unchanged (`PROTECTED_SERVE_PREPARED = false`).
+// Explicit isolated fixtures and guarded installed Desktop preparations share
+// the single common placement without promoting FixtureInstall into production.
 #[cfg(windows)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
-    let mut args = args.into_iter();
-    match args.next().as_deref().and_then(|command| command.to_str()) {
+    let mut args = args.into_iter().peekable();
+    let command = args.peek().and_then(|command| command.to_str());
+    match command {
         Some("--help" | "-h") => println!(
-            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --version"
+            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --installed-on-demand\n  svode-server prepare-protected-startup [--confirm-offline-retirement]\n  svode-server prepare-protected-generation --confirm-offline-retirement\n  svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
-        Some(command) if windows_service::is_command(command) => {
-            return windows_service::run(command, args);
+        Some("prepare-protected-startup" | "prepare-protected-generation") => {
+            svode_install::guard_effective_account_ingress()?;
+            update::refuse_preparation_restart()?;
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            return executor.block_on(prepare_protected_startup(args));
         }
-        Some(command @ ("--fixture-foreground" | "--fixture-on-demand")) => {
+        Some("--installed-on-demand") => {
+            let _ = args.next();
+            if args.next().is_some() {
+                return Err("Windows installed on-demand bootstrap is host-only".into());
+            }
+            svode_install::guard_effective_account_ingress()?;
+            let mut restart = update::Restart::from_environment()?;
+            let home = svode_install::effective_home()?;
+            let layout = Layout::user()?;
+            let config = device::installed_config_dir(&home)
+                .filter(|path| Some(path) == device::config_dir().as_ref())
+                .ok_or("No verified installed Svode configuration directory is available")?;
+            if layout.root() != home.join(".svode") {
+                return Err("Installed Svode layout does not match the effective account".into());
+            }
+            let current = std::env::current_exe()?.canonicalize()?;
+            let selected = svode_install::select_installed_server(&layout)?.canonicalize()?;
+            if current != selected {
+                return Err("Only the verified active immutable generation may start".into());
+            }
+            let data = device::data_dir().ok_or("No Svode data directory is available")?;
+            let spec = LaunchSpec {
+                paths: Vec::new(),
+                guarantees: Guarantees {
+                    mode: RuntimeMode::OnDemand,
+                    supervisor: Supervisor::Detached,
+                    last_logout: LoginSurvival::Unknown,
+                    boot_start: BootStart::NotStarted,
+                    condition: HostCondition::NoUserManager,
+                    action: OwnerAction::ConnectExplicitly,
+                },
+            };
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let result = executor.block_on(run_placement(
+                &config,
+                data,
+                spec,
+                true,
+                false,
+                &mut restart,
+            ));
+            if let (Err(error), Some(restart)) = (&result, restart) {
+                restart.rollback(error.as_ref())?;
+            }
+            result?;
+        }
+        Some(command) if windows_service::is_command(command) => {
+            let command = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .expect("peeked command");
+            return windows_service::run(&command, args);
+        }
+        Some("--fixture-foreground" | "--fixture-on-demand") => {
+            let command = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .expect("peeked command");
             let managed = command == "--fixture-on-demand";
             let identifier = std::env::var(device::PRODUCT_IDENTIFIER_ENV)?;
             if !windows_service::valid_identifier(&identifier) {
@@ -327,10 +388,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             } else {
                 foreground_spec(parse_projects(args)?)
             };
+            let mut no_restart = None;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(run_placement(&config, data, spec, managed, false))?;
+                .block_on(run_placement(
+                    &config,
+                    data,
+                    spec,
+                    managed,
+                    false,
+                    &mut no_restart,
+                ))?;
         }
         _ => return Err("Windows local startup is not enabled outside an explicit fixture".into()),
     }
@@ -343,12 +412,9 @@ async fn run_placement(
     spec: LaunchSpec,
     managed: bool,
     permanent: bool,
-    #[cfg(unix)] restart: &mut Option<update::Restart>,
+    restart: &mut Option<update::Restart>,
 ) -> Result<()> {
-    #[cfg(unix)]
     let replacing = restart.is_some();
-    #[cfg(windows)]
-    let replacing = false;
     let runtime = Arc::new(RuntimeHost::open(config)?);
     #[cfg(windows)]
     if permanent {
@@ -367,7 +433,11 @@ async fn run_placement(
             // permanent manager was enabled. Recheck after election, before
             // admitting work. Registration also rechecks this same lease.
             #[cfg(windows)]
-            if !permanent && !windows_service::on_demand_allowed(config)? {
+            if !permanent
+                && std::env::var(device::PRODUCT_IDENTIFIER_ENV)
+                    .is_ok_and(|id| windows_service::valid_identifier(&id))
+                && !windows_service::on_demand_allowed(config)?
+            {
                 return Err(
                     "Use the registered fixture service; no second placement may start".into(),
                 );
@@ -379,7 +449,6 @@ async fn run_placement(
                 spec,
                 managed,
                 PROTECTED_SERVE_PREPARED,
-                #[cfg(unix)]
                 restart,
             )
             .await?
@@ -546,7 +615,7 @@ async fn verify_projects(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -586,11 +655,19 @@ async fn serve(
     spec: LaunchSpec,
     managed: bool,
     protected_prepared: bool,
-    #[cfg(unix)] restart: &mut Option<update::Restart>,
+    restart: &mut Option<update::Restart>,
 ) -> Result<()> {
-    #[cfg(unix)]
-    let mut installed = update::Installed::register(restart.as_ref())?;
-    #[cfg(unix)]
+    let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
+    let mut installed = if cfg!(windows) && permanent {
+        None
+    } else {
+        match update::Installed::register(restart.as_ref())? {
+            update::Registered::External => None,
+            update::Registered::Installed(installed) => Some(installed),
+            #[cfg(windows)]
+            update::Registered::Replaced => return Ok(()),
+        }
+    };
     if let Some(handoff) = restart.as_mut() {
         if installed.is_none() {
             return Err("The replacement is not the active Svode bundle".into());
@@ -624,7 +701,6 @@ async fn serve(
         }
     };
     tokio::pin!(shutdown);
-    let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
     #[cfg(windows)]
     if permanent {
         windows_service::receipt(runtime.config_dir(), "construct common placement");
@@ -748,7 +824,6 @@ async fn serve(
             }
         }
     };
-    #[cfg(unix)]
     if let Some(handoff) = restart.as_ref() {
         handoff.finish()?;
         *restart = None;
@@ -773,12 +848,8 @@ async fn serve(
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    #[cfg(unix)]
     let mut replacement = None;
-    #[cfg(unix)]
-    let check_updates = installed.is_some();
-    #[cfg(windows)]
-    let check_updates = permanent;
+    let check_updates = installed.is_some() || (cfg!(windows) && permanent);
     #[cfg(windows)]
     let mut listener = listener;
 
@@ -794,13 +865,15 @@ async fn serve(
             },
             _ = update_check.tick(), if check_updates => {
                 #[cfg(windows)]
-                match windows_service::reserve(runtime.config_dir(), &lifecycle).await {
-                    Ok(true) => break Ok(()),
-                    Ok(false) => {},
-                    Err(error) => tracing::warn!(%error, "Could not prepare the fixture update"),
+                if permanent {
+                    match windows_service::reserve(runtime.config_dir(), &lifecycle).await {
+                        Ok(true) => break Ok(()),
+                        Ok(false) => {},
+                        Err(error) => tracing::warn!(%error, "Could not prepare the fixture update"),
+                    }
+                    continue;
                 }
                 #[cfg(unix)]
-                {
                 if permanent {
                     match service::Config::read(runtime.config_dir()) {
                         Ok(record) if !record.enabled() => {
@@ -824,7 +897,6 @@ async fn serve(
                         Ok(None) => {}
                         Err(error) => tracing::warn!(%error, "Could not prepare the installed update"),
                     }
-                }
                 }
             }
             _ = clients.join_next(), if !clients.is_empty() => {
@@ -928,13 +1000,10 @@ async fn serve(
                     }
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
                 } else {
-                    #[cfg(unix)]
                     let retired = match &mut installed {
                         Some(installed) => installed.idle_exit(&lifecycle),
                         None => Ok(lifecycle.stop_if_idle()),
                     };
-                    #[cfg(windows)]
-                    let retired: Result<bool> = Ok(lifecycle.stop_if_idle());
                     match retired {
                         Ok(true) => break Ok(()),
                         Err(error) => break Err(error),
@@ -952,7 +1021,6 @@ async fn serve(
         scheduler.await;
     }
     placement.shutdown().await;
-    #[cfg(unix)]
     if let (Some(installed), Some(id)) = (installed, replacement) {
         return installed.restart(&id);
     }

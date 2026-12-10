@@ -3,14 +3,15 @@
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::{process::Stdio, time::Duration};
 
 use svode_core::process::native_sources::{
     CurrentNativeSource, NativeExecutableSource, NativeProcessObservation,
     observe_current_native_source, observe_same_account_process,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::{io::AsyncReadExt, process::Command};
 
 #[cfg(target_os = "linux")]
@@ -19,8 +20,22 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "installed_source/macos.rs"]
 mod platform;
+#[cfg(windows)]
+#[path = "installed_source/windows.rs"]
+mod platform;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NATIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(unix)]
+const DESKTOP_EXECUTABLE: &str = "svode-desktop";
+#[cfg(windows)]
+const DESKTOP_EXECUTABLE: &str = "svode-desktop.exe";
+
+#[cfg(unix)]
+const SERVER_EXECUTABLE: &str = svode_install::SERVER_BINARY;
+#[cfg(windows)]
+const SERVER_EXECUTABLE: &str = "svode-server.exe";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InstalledSourceError {
@@ -33,6 +48,7 @@ pub enum InstalledSourceError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeRoot {
     root: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     owner_uid: u32,
 }
 
@@ -95,17 +111,30 @@ impl VerifiedDesktopSource {
 /// image bytes under its existing transaction before preparing a generation.
 pub(crate) async fn observe_current_installed_desktop()
 -> Result<VerifiedDesktopSource, InstalledSourceError> {
-    observe_current_installed_component("svode-desktop").await
+    observe_current_installed_component(DESKTOP_EXECUTABLE).await
 }
 
 async fn observe_current_installed_component(
     executable: &str,
 ) -> Result<VerifiedDesktopSource, InstalledSourceError> {
     let installation = NativeInstallation::current()?;
-    if installation.current.path().file_name() != Some(OsStr::new(executable)) {
+    #[cfg(unix)]
+    let name_matches = installation.current.path().file_name() == Some(OsStr::new(executable));
+    #[cfg(windows)]
+    let name_matches = installation
+        .current
+        .path()
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(executable));
+    if !name_matches {
         return Err(InstalledSourceError::UnverifiedSource);
     }
-    let binaries = installation.root.root.join(platform::BINARIES);
+    let binaries = if platform::BINARIES.is_empty() {
+        installation.root.root.clone()
+    } else {
+        installation.root.root.join(platform::BINARIES)
+    };
     let payload = installation.root.root.join(platform::RUNTIME_PAYLOAD);
     let image = image_digest(&binaries, &payload).await?;
     platform::verify_declared_package(&installation.root, svode_install::VERSION).await?;
@@ -149,15 +178,26 @@ impl InstalledFirstOpen {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
         let current = current_source()?;
-        if current.path() != svode_install::select_installed_server(&layout)? {
+        let selected = svode_install::select_installed_server(&layout)?;
+        #[cfg(unix)]
+        let current_matches = current.path() == selected;
+        #[cfg(windows)]
+        let current_matches =
+            std::fs::canonicalize(&selected).ok().as_deref() == Some(current.path());
+        if !current_matches {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
         let binaries = layout
             .active()
             .and_then(|runtime| runtime.record.binaries)
             .ok_or(InstalledSourceError::UnverifiedSource)?;
-        let origin = platform::resolve(&binaries.join("svode-desktop"))?;
-        if binaries != origin.root.join(platform::BINARIES) {
+        let origin = platform::resolve(&binaries.join(DESKTOP_EXECUTABLE))?;
+        let expected_binaries = if platform::BINARIES.is_empty() {
+            origin.root.clone()
+        } else {
+            origin.root.join(platform::BINARIES)
+        };
+        if binaries != expected_binaries {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
         let payload = origin.root.join(platform::RUNTIME_PAYLOAD);
@@ -170,12 +210,23 @@ impl InstalledFirstOpen {
         let target_parent = if fresh {
             // Only this actual direct caller can be the target client.
             // A stale loaded image at its old path is not an exemption.
-            let source = NativeExecutableSource::observe(&binaries.join("svode-desktop"))
+            let source = NativeExecutableSource::observe(&binaries.join(DESKTOP_EXECUTABLE))
                 .ok_or(InstalledSourceError::UnverifiedSource)?;
-            // SAFETY: actual native relationship, never a caller PID.
-            let (pid, ppid) = unsafe { (libc::getpid(), libc::getppid()) };
-            observe_same_account_process(pid)
-                .zip(observe_same_account_process(ppid))
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let observed = {
+                // SAFETY: actual native relationship, never a caller PID.
+                let (pid, ppid) = unsafe { (libc::getpid(), libc::getppid()) };
+                observe_same_account_process(pid).zip(observe_same_account_process(ppid))
+            };
+            #[cfg(windows)]
+            let observed = {
+                let pid = std::process::id();
+                let ppid = svode_core::process::native_sources::observe_current_parent_pid();
+                ppid.and_then(|ppid| {
+                    observe_same_account_process(pid).zip(observe_same_account_process(ppid))
+                })
+            };
+            observed
                 .filter(|(child, parent)| {
                     child.is_direct_child_of(parent) && source.matches_loaded(parent)
                 })
@@ -209,7 +260,7 @@ impl InstalledFirstOpen {
             || svode_core::runtime::device::installed_config_dir(&home).as_ref()
                 != Some(&self.config)
             || svode_core::runtime::device::config_dir().as_ref() != Some(&self.config)
-            || platform::resolve(&self.binaries.join("svode-desktop"))? != self.origin
+            || platform::resolve(&self.binaries.join(DESKTOP_EXECUTABLE))? != self.origin
         {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
@@ -255,11 +306,22 @@ fn require_no_known_live_source(
     use svode_core::process::native_sources::{
         observe_known_live_sources, observe_known_live_sources_with_target_parent,
     };
-    let names = svode_install::RUNTIME_BINARIES.into_iter().chain([
-        "svode-desktop",
-        "svode-speech",
-        svode_install::LEGACY_SERVER_BINARY,
-    ]);
+    #[cfg(unix)]
+    let names: Vec<String> = svode_install::RUNTIME_BINARIES
+        .into_iter()
+        .chain([
+            "svode-desktop",
+            "svode-speech",
+            svode_install::LEGACY_SERVER_BINARY,
+        ])
+        .map(str::to_owned)
+        .collect();
+    #[cfg(windows)]
+    let names: Vec<String> = svode_install::RUNTIME_BINARIES
+        .into_iter()
+        .chain(["svode-desktop", "svode-speech"])
+        .map(|name| format!("{name}.exe"))
+        .collect();
     let mut bins = vec![binaries.to_owned(), layout.root().join("bin")];
     #[cfg(target_os = "macos")]
     {
@@ -268,6 +330,10 @@ fn require_no_known_live_source(
     }
     #[cfg(target_os = "linux")]
     bins.push(PathBuf::from("/usr/bin"));
+    #[cfg(windows)]
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        bins.push(local_app_data.join("Svode"));
+    }
     // Known retained generations are in the bounded installation
     // scope, not user-supplied paths. Refuse any uncertain directory.
     let mut generations = 0;
@@ -279,15 +345,21 @@ fn require_no_known_live_source(
     for entry in entries.into_iter().flatten() {
         let entry = entry?;
         generations += 1;
-        if generations > 128
-            || !entry.file_type()?.is_dir()
-            || entry.path().canonicalize()? != entry.path()
-        {
+        let path = entry.path();
+        #[cfg(unix)]
+        let canonical_matches = path.canonicalize()? == path;
+        #[cfg(windows)]
+        let canonical_matches = {
+            let canonical = path.canonicalize()?;
+            canonical == path
+                || svode_core::system_path::user_facing_path(&canonical)
+                    == svode_core::system_path::user_facing_path(&path)
+        };
+        if generations > 128 || !entry.file_type()?.is_dir() || !canonical_matches {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
-        bins.push(entry.path().join("bin"));
+        bins.push(path.join("bin"));
     }
-    let names: Vec<_> = names.collect();
     let locations: Vec<_> = bins
         .iter()
         .flat_map(|bin| names.iter().map(move |name| bin.join(name)))
@@ -317,7 +389,7 @@ pub(crate) async fn prepare_controlled_generation(
     {
         return Err(InstalledSourceError::UnverifiedSource.into());
     }
-    let source = observe_current_installed_component(svode_install::SERVER_BINARY).await?;
+    let source = observe_current_installed_component(SERVER_EXECUTABLE).await?;
     require_no_known_live_source(
         &layout,
         &source.binaries,
@@ -357,6 +429,7 @@ fn current_source() -> Result<CurrentNativeSource, InstalledSourceError> {
     observe_current_native_source().map_err(|_| InstalledSourceError::UnverifiedSource)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_binary_location(
     binary_directory: &str,
     root: &Path,
@@ -383,6 +456,7 @@ fn check_binary_location(
 /// owner. Bound output and elapsed time; deny environment overrides such as
 /// package-manager root/config and loader settings. No raw process output,
 /// unrelated status records or source details in diagnostics.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn native_output(
     executable: &str,
     args: &[&OsStr],

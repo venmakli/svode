@@ -59,7 +59,7 @@ impl ConnectionFailure {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn stopped_local() -> Self {
         Self {
             error: RuntimeError::RuntimeUnavailable,

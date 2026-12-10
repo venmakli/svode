@@ -1301,7 +1301,7 @@ async fn run_attempt(
 }
 
 async fn owner_profile_proposal(app: &AppHandle) -> Option<ParticipantProfile> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if app.state::<RemoteRoutes>().is_client_only() {
         // The proposal is optional. Offline/failed read remains a blank form,
         // not a desktop GitState fallback or an implicit local server start.

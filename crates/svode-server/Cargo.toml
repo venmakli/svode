@@ -25,6 +25,9 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [dev-dependencies]
 svode-runtime = { path = "../svode-runtime", features = ["test-support"] }
 tempfile = "3"

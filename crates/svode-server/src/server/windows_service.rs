@@ -126,8 +126,9 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
                     guarantees: guarantees(),
                 };
                 receipt(&config, "serving entry before common composition");
+                let mut no_restart = None;
                 stage(
-                    run_placement(&config, data, spec, true, true).await,
+                    run_placement(&config, data, spec, true, true, &mut no_restart).await,
                     "common serving placement",
                 )?;
                 receipt(&config, "serving entry clean exit");

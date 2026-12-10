@@ -1,7 +1,7 @@
 //! A project window that uses this installation's separately served runtime.
 
 use std::collections::HashMap;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,9 +16,11 @@ use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::identity::RuntimeHost;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use svode_runtime::local::LocalOwner;
 use svode_runtime::local::control::LocalControl;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::local::{LocalError, LocalOwner, Placement};
+use svode_runtime::local::{LocalError, Placement};
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::signals::SignalScope;
 use svode_runtime::{Address, Capability, OperationRouting, RuntimeError};
@@ -48,7 +50,7 @@ mod git_projection;
 mod git_transfers;
 mod import;
 pub(crate) mod linked_sessions;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod local;
 pub(crate) mod native_intents;
 mod navigation_projection;
@@ -76,20 +78,20 @@ pub(crate) struct RemoteRoutes {
     // Prepared Client Only composition; the production Default remains the
     // transitional placement until the atomic 7.6 cutover.
     local_control: Option<Arc<LocalControl>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_home_startup: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     sign_in_views: Mutex<HashMap<uuid::Uuid, local::sign_in::SignInView>>,
     // A degraded selection is a window's exact source evidence, never an
     // operational project route. Only an explicit registered recheck can
     // replace it with a hydrated route.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_degraded: Mutex<HashMap<String, local::DegradedSelection>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_executable: Option<PathBuf>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_view_writes: tokio::sync::Mutex<()>,
     client_exiting: std::sync::atomic::AtomicBool,
 }
@@ -336,7 +338,7 @@ impl RemoteRoutes {
     /// changing the window's selected source. Only these existing operations
     /// can request a detached route; keep normal and degraded selections on
     /// their exact existing admission paths.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn saved_local_search_path(
         &self,
         window: &str,
@@ -389,7 +391,7 @@ impl RemoteRoutes {
             {
                 return Err(RuntimeError::AddressDenied);
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if bound.is_none()
                 && let Some(error) = self
                     .local_degraded
@@ -478,7 +480,7 @@ impl RemoteRoutes {
 
     pub(crate) fn bind(&self, label: &str, remote: Arc<RemoteProject>) {
         let mut windows = self.windows.lock().unwrap();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.local_degraded.lock().unwrap().remove(label);
         if let Some(previous) = windows.insert(label.into(), remote) {
             previous.close();
@@ -486,10 +488,10 @@ impl RemoteRoutes {
     }
 
     pub(crate) fn has_local_window(&self, project: &Path) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return self.windows.lock().unwrap().values().any(|route| route.is_prepared_local()
             && (route.root == project || matches!(&route.placement, ProjectPlacement::Local { canonical, .. } if canonical == project)));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = project;
             false
@@ -501,7 +503,7 @@ impl RemoteRoutes {
         if let Some(route) = self.windows.lock().unwrap().remove(label) {
             route.close();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.local_degraded.lock().unwrap().remove(label);
     }
 
@@ -514,7 +516,7 @@ impl RemoteRoutes {
         for route in windows.into_values().chain(self.linked.remotes()) {
             route.close();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             self.local_degraded.lock().unwrap().clear();
             self.sign_in_views.lock().unwrap().clear();
@@ -524,14 +526,14 @@ impl RemoteRoutes {
     pub(crate) fn release_project(&self, project_id: &str) -> bool {
         let mut windows = self.windows.lock().unwrap();
         let before = windows.len();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let degraded_removed = {
             let mut degraded = self.local_degraded.lock().unwrap();
             let before = degraded.len();
             degraded.retain(|_, source| source.address.project_id != project_id);
             degraded.len() != before
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let degraded_removed = false;
         windows.retain(|_, remote| {
             let bound_key = if remote.is_external() {
@@ -663,7 +665,7 @@ struct Connected {
 static NEXT_COPY_SESSION: AtomicU64 = AtomicU64::new(1);
 
 enum ProjectPlacement {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Local {
         canonical: PathBuf,
         control: Arc<LocalControl>,
@@ -729,7 +731,7 @@ impl RemoteProject {
         )
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn local(
         root: PathBuf,
         canonical: PathBuf,
@@ -784,7 +786,7 @@ impl RemoteProject {
     /// Client-only local routes use the same connection recovery contract as
     /// external copies, without adopting their opaque path/copySession vocabulary.
     pub(in crate::runtime) fn is_prepared_local(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return matches!(
             &self.placement,
             ProjectPlacement::Local {
@@ -792,7 +794,7 @@ impl RemoteProject {
                 ..
             }
         );
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         false
     }
 
@@ -807,7 +809,7 @@ impl RemoteProject {
     pub(crate) fn copy_session(&self) -> Option<u64> {
         match &self.placement {
             ProjectPlacement::External { session, .. } => Some(*session),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             ProjectPlacement::Local { .. } => None,
         }
     }
@@ -1405,7 +1407,7 @@ impl RemoteProject {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, RuntimeError> {
         let ProjectPlacement::Local { canonical, .. } = &self.placement else {
             return Err(RuntimeError::AddressDenied);
@@ -1420,7 +1422,7 @@ impl RemoteProject {
         Ok(path)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     fn relative<'a>(&self, _path: &'a Path) -> Result<&'a Path, RuntimeError> {
         Err(RuntimeError::AddressDenied)
     }
@@ -1719,9 +1721,8 @@ fn external_channel_open_error(error: ChannelError) -> RuntimeError {
 mod tests;
 
 // The placement predicate follows the prepared controller on every platform;
-// it is never inferred from the OS or availability of an executable. Creating
-// the Windows production controller still requires its own verified installed
-// source/launch and routing gates.
+// it is never inferred from the OS or availability of an executable.
+// Production default remains embedded until the atomic 7.6 cutover.
 #[cfg(test)]
 mod prepared_placement_tests {
     use super::*;
@@ -1733,12 +1734,18 @@ mod prepared_placement_tests {
         assert!(embedded.allows_embedded_content("home"));
 
         let temp = tempfile::tempdir().unwrap();
-        let routes = RemoteRoutes {
-            local_control: Some(Arc::new(LocalControl::new(temp.path(), "fixture"))),
-            ..RemoteRoutes::default()
-        };
+        let routes = RemoteRoutes::client_only(temp.path().to_path_buf());
         assert!(routes.is_client_only());
         assert!(!routes.allows_embedded_content("home"));
+        assert!(!temp.path().join(".rt").exists());
+
+        let installed = RemoteRoutes::client_only_installed(temp.path().to_path_buf());
+        assert!(installed.is_client_only());
+        assert!(!installed.allows_embedded_content("home"));
+        assert!(matches!(
+            installed.local_start_intent(),
+            Ok(local::LocalHostIntent::ExplicitInstalledStart)
+        ));
         assert!(!temp.path().join(".rt").exists());
     }
 }

@@ -4,14 +4,14 @@ use super::*;
 use svode_runtime::git::config_repair::ConfigRepairAction;
 use tauri::WebviewWindow;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) struct RepairOpening {
     token: uuid::Uuid,
     epoch: u64,
     host: Arc<local::LocalHostRoute>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl RemoteRoutes {
     pub(super) async fn begin_config_repair(
         &self,
@@ -191,7 +191,7 @@ pub(crate) async fn begin_degraded_config_repair(
     project_path: String,
     project_id: String,
 ) -> Result<uuid::Uuid, RuntimeError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let epoch = window
             .state::<svode_runtime::content_source::ContentSourceState>()
@@ -201,7 +201,7 @@ pub(crate) async fn begin_degraded_config_repair(
             .begin_config_repair(window.label(), &project_id, &project_path, epoch)
             .await;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (window, project_path, project_id);
         Err(RuntimeError::CapabilityUnavailable)
@@ -214,7 +214,7 @@ pub(crate) async fn degraded_config_repair_call(
     token: uuid::Uuid,
     action: ConfigRepairAction,
 ) -> Result<Value, RuntimeError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let epoch = window
             .state::<svode_runtime::content_source::ContentSourceState>()
@@ -224,7 +224,7 @@ pub(crate) async fn degraded_config_repair_call(
             .call_config_repair(window.label(), token, epoch, action)
             .await;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (window, token, action);
         Err(RuntimeError::CapabilityUnavailable)
@@ -233,10 +233,10 @@ pub(crate) async fn degraded_config_repair_call(
 
 #[tauri::command]
 pub(crate) fn end_degraded_config_repair(window: WebviewWindow, token: uuid::Uuid) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     window
         .state::<RemoteRoutes>()
         .close_config_repair(window.label(), token);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = (window, token);
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use svode_agents::host::AgentSetupHost;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_runtime::RuntimeError;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::stream::Stream;
 use svode_runtime::terminal::{TerminalManager, TerminalResourcePath, local_sign_in};
 use tauri::{AppHandle, Manager, Window, ipc::Channel};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::runtime::remote::RemoteRoutes;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn renderer_error(error: RuntimeError) -> Value {
     // Keep the previous native operation error vocabulary for Providers.
     match error {
@@ -46,7 +46,7 @@ pub async fn agent_setup_sign_in(
 ) -> Result<Value, Value> {
     let routes = app.state::<RemoteRoutes>();
     if let Some(source) = source {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if routes.is_client_only() {
             return routes
                 .start_linked_local_sign_in(&app, window.label(), agent, source)
@@ -63,7 +63,7 @@ pub async fn agent_setup_sign_in(
     {
         return Err(json!(AppError::RuntimeCapabilityUnavailable));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if routes.is_client_only() {
         return routes
             .start_local_sign_in(window.label(), agent)
@@ -92,7 +92,7 @@ pub async fn agent_setup_sign_in_attach(
     after: u64,
     channel: Channel<tauri::ipc::InvokeResponseBody>,
 ) -> Result<Uuid, RuntimeError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     return app
         .state::<RemoteRoutes>()
         .attach_local_sign_in(
@@ -107,7 +107,7 @@ pub async fn agent_setup_sign_in_attach(
             }),
         )
         .await;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (app, window, host_instance_id, pty_id, after, channel);
         Err(RuntimeError::CapabilityUnavailable)
@@ -116,10 +116,10 @@ pub async fn agent_setup_sign_in_attach(
 
 #[tauri::command]
 pub fn agent_setup_sign_in_detach(app: AppHandle, window: Window, subscription: Uuid) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     app.state::<RemoteRoutes>()
         .detach_local_sign_in(window.label(), subscription);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = (app, window, subscription);
 }
 
@@ -177,12 +177,12 @@ pub async fn agent_setup_sign_in_control(
             json!({"ptyId": pty_id, "grant": grant, "resources": resources}),
         ),
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     return app
         .state::<RemoteRoutes>()
         .call_local_sign_in(host_instance_id, operation, params)
         .await;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (app, host_instance_id, operation, params);
         Err(RuntimeError::CapabilityUnavailable)

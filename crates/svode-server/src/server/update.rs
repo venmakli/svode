@@ -1,23 +1,50 @@
 //! The running host owns installation retirement and preserves its supervisor
-//! and serving arguments across the replacement exec.
+//! and serving arguments across the replacement exec/handoff.
 
+#[cfg(unix)]
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::ExitCode;
+use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 use serde_json::{Value, json};
 use svode_install::{Layout, RuntimeLease, ServingBundle};
-use svode_runtime::lifecycle::{Lifecycle, LifecycleStatus};
+use svode_runtime::lifecycle::Lifecycle;
+#[cfg(unix)]
+use svode_runtime::lifecycle::LifecycleStatus;
 
-use super::{Result, join, print_json, status};
+use super::Result;
+#[cfg(unix)]
+use super::{join, print_json, status};
 
+#[cfg(unix)]
 mod handoff;
 
+#[cfg(unix)]
 use handoff::{RESTART_ENV, RestartDescriptor, inheritable};
+#[cfg(windows)]
+const RESTART_ENV: &str = "SVODE_INSTALL_RESTART";
+
+pub(super) enum Registered {
+    External,
+    Installed(Installed),
+    #[cfg(windows)]
+    Replaced,
+}
 
 pub(super) struct Installed {
     layout: Layout,
@@ -25,17 +52,23 @@ pub(super) struct Installed {
 }
 
 impl Installed {
-    pub(super) fn register(restart: Option<&Restart>) -> Result<Option<Self>> {
+    pub(super) fn register(restart: Option<&Restart>) -> Result<Registered> {
         let layout = Layout::user()?;
         let executable = std::env::current_exe()?;
         let executable = executable.canonicalize().unwrap_or(executable);
         match layout.serving_bundle(&executable, restart.map(|handoff| handoff.id.as_str()))? {
-            ServingBundle::External => Ok(None),
-            ServingBundle::Installed(lease) => Ok(Some(Self {
+            ServingBundle::External => Ok(Registered::External),
+            ServingBundle::Installed(lease) => Ok(Registered::Installed(Self {
                 layout,
                 lease: Some(lease),
             })),
+            #[cfg(unix)]
             ServingBundle::Replaced(binary) => Err(restart_command(&binary).exec().into()),
+            #[cfg(windows)]
+            ServingBundle::Replaced(binary) => {
+                spawn_detached(&mut restart_command(&binary))?;
+                Ok(Registered::Replaced)
+            }
         }
     }
 
@@ -57,6 +90,7 @@ impl Installed {
         })?)
     }
 
+    #[cfg(unix)]
     pub(super) fn restart(self, id: &str) -> Result<()> {
         let lease = self
             .lease
@@ -77,6 +111,76 @@ impl Installed {
         };
         Restart::restore(&self.layout, id, &*error)
     }
+
+    #[cfg(windows)]
+    pub(super) fn restart(self, id: &str) -> Result<()> {
+        let lease = self
+            .lease
+            .ok_or("The retiring runtime has released its installation")?;
+        let (transaction, handoff_lease, executable) = match self.layout.publish_restart(id, lease)
+        {
+            Ok(published) => published,
+            Err(error) => return Restart::restore(&self.layout, id, &error),
+        };
+        let mut command = restart_command(&executable);
+        command.env(RESTART_ENV, id);
+        let mut child = match spawn_detached(&mut command) {
+            Ok(child) => child,
+            Err(error) => {
+                drop((transaction, handoff_lease));
+                return Restart::restore(&self.layout, id, &*error);
+            }
+        };
+        // Release the exclusive installation transaction so the child can
+        // enroll and finish_restart, while keeping our shared RuntimeLease held
+        // so no competing writer mistakes startup for an abandoned restart.
+        drop(transaction);
+        let deadline = std::time::Instant::now() + super::START_TIMEOUT;
+        loop {
+            if let Ok(status) = self.layout.install_status()
+                && status
+                    .pending
+                    .as_ref()
+                    .is_none_or(|pending| pending.id != id || !pending.restarting)
+            {
+                let failed = status
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id && pending.error.is_some());
+                drop(handoff_lease);
+                return if failed {
+                    Err("The replacement runtime failed during startup".into())
+                } else {
+                    Ok(())
+                };
+            }
+            if let Some(exit) = child.try_wait()? {
+                drop(handoff_lease);
+                let still_restarting = self
+                    .layout
+                    .install_status()
+                    .ok()
+                    .and_then(|status| status.pending)
+                    .is_some_and(|pending| pending.id == id && pending.restarting);
+                if still_restarting {
+                    let error = std::io::Error::other(format!(
+                        "Replacement runtime exited during startup: {exit}"
+                    ));
+                    return Restart::restore(&self.layout, id, &error);
+                }
+                return if exit.success() {
+                    Ok(())
+                } else {
+                    Err(format!("Replacement runtime exited with status {exit}").into())
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                drop(handoff_lease);
+                return Err("The replacement runtime did not finish startup in time".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
 }
 
 pub(super) struct Restart {
@@ -84,10 +188,11 @@ pub(super) struct Restart {
     id: String,
     // Retains the installation across exec until the new server takes its
     // regular lease. Installers cannot confuse startup with abandonment.
+    #[cfg(unix)]
     inherited: Option<File>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) fn refuse_preparation_restart() -> Result<()> {
     if std::env::var_os(RESTART_ENV).is_some() {
         return Err(
@@ -98,6 +203,7 @@ pub(super) fn refuse_preparation_restart() -> Result<()> {
 }
 
 impl Restart {
+    #[cfg(unix)]
     pub(super) fn from_environment() -> Result<Option<Self>> {
         let Some(descriptor) = RestartDescriptor::read()? else {
             return Ok(None);
@@ -119,7 +225,25 @@ impl Restart {
         }))
     }
 
+    #[cfg(windows)]
+    pub(super) fn from_environment() -> Result<Option<Self>> {
+        let Some(value) = std::env::var_os(RESTART_ENV) else {
+            return Ok(None);
+        };
+        // SAFETY: called at process entry before the executor spawns worker threads.
+        unsafe { std::env::remove_var(RESTART_ENV) };
+        let id = value
+            .into_string()
+            .map_err(|_| "Invalid installation restart handoff")?;
+        if id.is_empty() {
+            return Err("Invalid installation restart handoff".into());
+        }
+        let layout = Layout::user()?;
+        Ok(Some(Self { layout, id }))
+    }
+
     pub(super) fn enrolled(&mut self) {
+        #[cfg(unix)]
         drop(self.inherited.take());
     }
 
@@ -148,16 +272,30 @@ impl Restart {
         Ok(())
     }
 
-    pub(super) fn rollback(mut self, reason: &dyn std::error::Error) -> Result<()> {
-        drop(self.inherited.take());
-        Self::restore(&self.layout, &self.id, reason)
+    pub(super) fn rollback(self, reason: &dyn std::error::Error) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let mut this = self;
+            drop(this.inherited.take());
+            Self::restore(&this.layout, &this.id, reason)
+        }
+        #[cfg(windows)]
+        {
+            Self::restore(&self.layout, &self.id, reason)
+        }
     }
 
     fn restore(layout: &Layout, id: &str, reason: &dyn std::error::Error) -> Result<()> {
         let previous = layout.cancel_restart(id, &reason.to_string())?;
         tracing::warn!(%reason, "installation restart failed; restored the former installation");
         if let Some(previous) = previous {
+            #[cfg(unix)]
             return Err(restart_command(&previous).exec().into());
+            #[cfg(windows)]
+            {
+                spawn_detached(&mut restart_command(&previous))?;
+                return Err("The replacement runtime failed to start".into());
+            }
         }
         Err("The replacement runtime failed to start".into())
     }
@@ -171,6 +309,18 @@ fn restart_command(executable: &Path) -> Command {
     command
 }
 
+#[cfg(windows)]
+fn spawn_detached(command: &mut Command) -> Result<std::process::Child> {
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+    Ok(command
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+#[cfg(unix)]
 pub(super) fn supervisor_executable(executable: PathBuf) -> PathBuf {
     let Ok(layout) = Layout::user() else {
         return executable;
@@ -186,6 +336,7 @@ pub(super) fn supervisor_executable(executable: PathBuf) -> PathBuf {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn inspect(lifecycle: Option<&LifecycleStatus>) -> Result<Value> {
     let installation = Layout::user()?.install_status()?;
     let mut value = if let Some(lifecycle) = lifecycle {
@@ -204,6 +355,7 @@ pub(super) fn inspect(lifecycle: Option<&LifecycleStatus>) -> Result<Value> {
     Ok(value)
 }
 
+#[cfg(unix)]
 pub(super) async fn apply(config: &Path, confirmation: Option<&str>) -> Result<ExitCode> {
     let layout = Layout::user()?;
     let lifecycle = match join(config).await? {

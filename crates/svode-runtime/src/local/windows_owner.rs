@@ -351,6 +351,18 @@ pub(in crate::local) mod discovery {
         verify(file, path, owner, false)
     }
 
+    pub(in crate::local) fn verify_profile_file(
+        file: &File,
+        path: &Path,
+        owner: &str,
+    ) -> Result<(), LocalError> {
+        verify_with_policy(file, path, owner, false, false)
+    }
+
+    pub(in crate::local) fn current_owner_sid() -> Result<String, LocalError> {
+        owner_sid().map_err(LocalError::from)
+    }
+
     pub(in crate::local) fn open_private_entry(
         path: &Path,
         owner: &str,

@@ -17,10 +17,10 @@ impl RemoteRoutes {
         epoch: u64,
         effect: impl FnOnce(&Path) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = epoch;
         let route = self.window(label);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if route.is_none()
             && self.is_client_only()
             && let NativeSource::Artifact {
@@ -45,7 +45,7 @@ impl RemoteRoutes {
             .await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) async fn native_project<T>(
         &self,
         label: &str,
@@ -124,7 +124,7 @@ impl RemoteRoutes {
                 .await
                 .map_err(channel_error)?,
         )?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if !matches!(&route.placement, ProjectPlacement::Local { canonical, .. } if canonical == &proof.path)
         {
             return Err(RuntimeError::AddressDenied);
@@ -313,7 +313,7 @@ pub(crate) async fn source_effect<T>(
         .await
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn project_effect<T>(
     window: &WebviewWindow,
     project: &str,
@@ -330,7 +330,7 @@ pub(crate) async fn project_effect<T>(
         .await
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) async fn project_effect<T>(
     _window: &WebviewWindow,
     _project: &str,

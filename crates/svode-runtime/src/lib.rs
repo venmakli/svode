@@ -20,7 +20,7 @@ pub mod framing;
 pub mod git;
 pub mod identity;
 pub mod index;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod installed_source;
 pub mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

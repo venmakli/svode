@@ -88,7 +88,7 @@ impl WindowConnectionRequest {
                 .filter(|route| copy_session.is_none() || copy_session == route.copy_session());
             match self {
                 Self::RetryLocalHome => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if routes.is_client_only() && copy_session.is_none() {
                         super::remote::local::windows::ensure_home(app)
                             .await
@@ -102,7 +102,7 @@ impl WindowConnectionRequest {
                     }
                 }
                 Self::RecheckProjectConfiguration { id, explicit } => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if routes.is_client_only() && copy_session.is_none() {
                         return super::remote::local::windows::recheck(app, window, id, explicit)
                             .await;
@@ -117,13 +117,13 @@ impl WindowConnectionRequest {
                     let route = route
                         .filter(|route| route.connection_status(&project_path).is_some())
                         .ok_or(RuntimeError::AddressDenied)?;
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if route.is_prepared_local() {
                         super::remote::local::windows::retry_project(app, window, &route).await?;
                     } else {
                         route.retry_connection().await?;
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                     route.retry_connection().await?;
                     if !routes.current(window, &route) {
                         return Err(RuntimeError::AddressDenied);

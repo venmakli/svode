@@ -9,9 +9,11 @@ use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use svode_runtime::local::OwnerIdentity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::local::{OwnerIdentity, Placement};
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use svode_runtime::local::Placement;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 type OwnerIdentity = ();
 use svode_runtime::stream::Stream;
 use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
@@ -191,7 +193,7 @@ impl RemoteProject {
         self.restore_admitted_channel(channel).await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) async fn restore_selected_local_channel(
         &self,
         channel: ChannelClient,
@@ -257,7 +259,7 @@ impl RemoteProject {
 
     /// A short-lived local metadata route skips operational hydration and
     /// project interests: its registered source may have no operational store.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) async fn install_metadata_channel(
         &self,
         client: ChannelClient,
@@ -405,20 +407,28 @@ impl RemoteProject {
         &self,
         expected: Option<OwnerIdentity>,
     ) -> Result<(ChannelClient, Option<OwnerIdentity>), ConnectionFailure> {
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = expected;
         let (client, owner) = match &self.placement {
             ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             ProjectPlacement::Local {
                 control,
                 compatibility_owner,
                 ..
             } => {
-                let owner = if compatibility_owner.is_some() {
-                    Some(self.owner().await?)
-                } else {
-                    None
+                let owner = {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if compatibility_owner.is_some() {
+                        Some(self.owner().await?)
+                    } else {
+                        None
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    {
+                        let _ = compatibility_owner;
+                        None
+                    }
                 };
                 if expected.is_some() && expected != owner {
                     return Err(RuntimeError::RuntimeRestarted.into());

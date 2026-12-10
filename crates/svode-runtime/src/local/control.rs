@@ -44,10 +44,10 @@ pub enum ControlError {
     Channel(#[from] ChannelError),
     #[error(transparent)]
     Identity(#[from] IdentityError),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     InstalledSource(#[from] crate::installed_source::InstalledSourceError),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     Installation(#[from] svode_install::InstallError),
     #[error("The runtime has an owner but no verified ready channel")]
@@ -121,7 +121,7 @@ pub async fn request_stop(
 pub struct LocalControl {
     config: PathBuf,
     build: String,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     installed: bool,
 }
 
@@ -130,12 +130,12 @@ impl LocalControl {
         Self {
             config: config.into(),
             build: build.into(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             installed: false,
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn installed(config: impl Into<PathBuf>, build: impl Into<String>) -> Self {
         Self {
             installed: true,
@@ -143,7 +143,7 @@ impl LocalControl {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn requires_installed_source(&self) -> bool {
         self.installed
     }
@@ -182,7 +182,7 @@ impl LocalControl {
     /// Read-only admission: never launch, recover an installation or claim
     /// a server/project lease. None means no endpoint and no held server lease.
     pub async fn join_only(&self) -> Result<Option<ChannelClient>, ControlError> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let installed_layout = self
             .installed
             .then(|| self.installed_layout())
@@ -194,15 +194,19 @@ impl LocalControl {
                 Ok(None)
             };
         };
-        // For an installed Desktop, bind this exact socket's native peer
+        // For an installed Desktop, bind this exact channel's native peer
         // to the current immutable installed generation. The fixture and
         // legacy clients retain their existing local identity handshake.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let installed = if let Some(layout) = installed_layout {
             use svode_core::process::native_sources::NativeExecutableSource;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             // SAFETY: geteuid has no pointer arguments; the stream already
             // passed the same-account private endpoint check.
             let peer = super::unix::observe_native_peer(&io, unsafe { libc::geteuid() })
+                .ok_or(ControlError::UnknownOwner)?;
+            #[cfg(windows)]
+            let peer = super::windows::observe_native_server_peer(&io)
                 .ok_or(ControlError::UnknownOwner)?;
             Some(
                 tokio::task::spawn_blocking(move || {
@@ -221,7 +225,7 @@ impl LocalControl {
 
         let client = timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
         self.verify(&client).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some((layout, executable, source, peer)) = installed {
             tokio::task::spawn_blocking(move || {
                 if svode_install::select_installed_server(&layout)? != executable
@@ -257,7 +261,7 @@ impl LocalControl {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn installed_layout(&self) -> Result<svode_install::Layout, ControlError> {
         let home = svode_install::effective_home()?;
         let layout = svode_install::Layout::user()?;
@@ -274,7 +278,7 @@ impl LocalControl {
     /// Explicit installed Desktop startup for the prepared client route.
     /// Native source selection is independent of the fixture executable
     /// route and does not establish the one-time legacy transition.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn start_or_join_installed(&self) -> Result<ChannelClient, ControlError> {
         let layout = self.installed_layout()?;
         let source = crate::installed_source::observe_current_installed_desktop().await?;
@@ -345,7 +349,7 @@ impl LocalControl {
     /// Explicit, host-only startup using a known pinned isolated same-revision
     /// bundle. Installed clients cannot supply an arbitrary executable.
     pub async fn start_or_join(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.installed {
             return Err(ControlError::InvalidBootstrap);
         }
@@ -359,14 +363,16 @@ impl LocalControl {
         if !executable.is_absolute() || device::config_dir().as_ref() != Some(&self.config) {
             return Err(ControlError::InvalidBootstrap);
         }
-        // The Windows launcher is still dormant for real installations until
-        // the installed-bundle and legacy-writer transition gates are proved.
+        // Non-installed Windows launches remain strictly restricted to isolated
+        // svode-fixture-* directories; installed Desktop uses the verified
+        // immutable generation prepared by `start_or_join_installed`.
         #[cfg(windows)]
-        if !self
-            .config
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("svode-fixture-"))
+        if !self.installed
+            && !self
+                .config
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("svode-fixture-"))
         {
             return Err(ControlError::InvalidBootstrap);
         }
@@ -444,11 +450,16 @@ impl LocalControl {
         // first probe. Serialize bootstraps and recheck under the same lock
         // used by the server's startup and project admission.
         let _startup = super::lock_startup(&self.config).await?;
+        let launch_arg = if self.installed {
+            "--installed-on-demand"
+        } else {
+            "--fixture-on-demand"
+        };
         let mut candidate = match self.join_only().await {
             Ok(Some(client)) => return running(client).await,
             Ok(None) => Some(
                 Command::new(executable)
-                    .arg("--fixture-on-demand")
+                    .arg(launch_arg)
                     .creation_flags(DETACHED_PROCESS)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

@@ -718,34 +718,57 @@ impl LocalOwner {
 impl LocalOwner {
     /// Read-only precondition for the installed prepared client route.
     /// Full continuity verification remains the elected startup owner's job.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn require_existing_discovery_anchor(
         config: &Path,
     ) -> Result<(), RoutineDiscoveryError> {
-        use std::os::unix::ffi::OsStrExt;
-        let path = config.join(std::ffi::OsStr::from_bytes(
-            continuity::ANCHOR_NAME.to_bytes(),
-        ));
-        let metadata = std::fs::symlink_metadata(&path)?;
-        // SAFETY: effective OS account; no pointer arguments.
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o7077 != 0
-            || metadata.nlink() != 1
+        #[cfg(unix)]
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            use std::os::unix::ffi::OsStrExt;
+            let path = config.join(std::ffi::OsStr::from_bytes(
+                continuity::ANCHOR_NAME.to_bytes(),
+            ));
+            let metadata = std::fs::symlink_metadata(&path)?;
+            // SAFETY: effective OS account; no pointer arguments.
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o7077 != 0
+                || metadata.nlink() != 1
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, READ_CONTROL,
+            };
+            let name = continuity::ANCHOR_NAME
+                .to_str()
+                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+            let path = config.join(name);
+            let owner = crate::local::platform::discovery::current_owner_sid()?;
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?;
+            crate::local::platform::discovery::verify_private_file(&file, &path, &owner)?;
+            Ok(())
+        }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn require_initial_anchor_absent(
         config: &Path,
     ) -> Result<(), RoutineDiscoveryError> {
-        use std::os::unix::ffi::OsStrExt;
-        let path = config.join(std::ffi::OsStr::from_bytes(
-            continuity::ANCHOR_NAME.to_bytes(),
-        ));
+        let name = continuity::ANCHOR_NAME
+            .to_str()
+            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+        let path = config.join(name);
         match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -755,7 +778,7 @@ impl LocalOwner {
 
     /// Only the explicit first-open operation calls this with the actual
     /// startup transaction and complete held native project claims.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn initialize_first_owned_discovery(
         &self,
         host: &RuntimeHost,
@@ -775,7 +798,13 @@ impl LocalOwner {
             "p".to_owned(),
             super::instance_file(self.identity().instance_id),
         ]);
+        #[cfg(unix)]
         expected.extend(project_keys);
+        #[cfg(windows)]
+        for key in project_keys {
+            expected.insert(format!("{key}.owner"));
+            expected.insert(key);
+        }
         let actual = std::fs::read_dir(namespace.dir.directory())?
             .map(|entry| {
                 entry?

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::{Arc, Weak};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::remote::RemoteProject;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::identity::ProjectAddress;
 
 use svode_runtime::mcp::context::ActiveProjectContext;
@@ -35,17 +35,17 @@ impl Default for ActiveProjectStateInner {
 
 struct WindowContext {
     context: ActiveProjectContext,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     prepared: Option<PreparedContext>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct PreparedContext {
     project: ProjectAddress,
     route: Weak<RemoteProject>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct PreparedWindowContext {
     pub label: String,
     pub project: ProjectAddress,
@@ -105,7 +105,7 @@ impl ActiveProjectState {
                 window_label.into(),
                 WindowContext {
                     context,
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     prepared: None,
                 },
             );
@@ -152,7 +152,7 @@ impl ActiveProjectState {
             })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn set_prepared_window(
         &self,
         label: &str,
@@ -177,7 +177,7 @@ impl ActiveProjectState {
 
     /// A focused window which is changing source, degraded or external
     /// must not silently fall back to a different local window.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn invalidate_window(&self, label: &str, native_focused: bool) {
         let mut inner = self.inner.lock().expect("active project mutex poisoned");
         // An earlier local clear may have intentionally left the aggregate
@@ -190,7 +190,7 @@ impl ActiveProjectState {
         inner.remove_entry(label);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn refresh_prepared_route(&self, label: &str, route: &Arc<RemoteProject>) -> bool {
         let mut inner = self.inner.lock().expect("active project mutex poisoned");
         if inner.selected().is_some_and(|(selected, entry)| {
@@ -207,7 +207,7 @@ impl ActiveProjectState {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn prepared_selection(&self) -> (u64, Option<PreparedWindowContext>) {
         let inner = self.inner.lock().expect("active project mutex poisoned");
         let current = inner.selected().and_then(|(label, entry)| {
@@ -223,7 +223,7 @@ impl ActiveProjectState {
         (inner.revision, current)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn prepared_revision(&self) -> u64 {
         self.inner
             .lock()

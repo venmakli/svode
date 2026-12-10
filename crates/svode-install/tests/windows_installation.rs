@@ -1,0 +1,201 @@
+//! Windows-only integration tests for the single `svode-install` owner:
+//! private `LockFileEx` file locks, no-delete share boundary, immutable
+//! Desktop generation staging/selection, serving lease, pending updates,
+//! rollback, and safe ordinary removal.
+#![cfg(windows)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use svode_install::{
+    DesktopRuntime, Layout, OwnedAppConfigDirectory, Ownership, PAYLOAD, RUNTIME_BINARIES,
+    RuntimeKind, SERVER_BINARY, ServingBundle, StandaloneInstall, StandaloneRemoval,
+    install_standalone, prepare_immutable_desktop_first_open, prepare_immutable_desktop_ownership,
+    select_installed_server, uninstall_standalone,
+};
+use tempfile::TempDir;
+
+fn write_bundle(dir: &Path, marker: &str) -> (PathBuf, PathBuf) {
+    let binaries = dir.join("source-bin");
+    let payload = dir.join(PAYLOAD);
+    fs::create_dir_all(&binaries).unwrap();
+    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+    // Copy the current test binary as a real runnable PE image so `--version`
+    // validation or binary inspection works when exercised natively on Windows,
+    // and append the marker to payload so content digests differ per version.
+    let self_exe = std::env::current_exe().unwrap();
+    for name in RUNTIME_BINARIES {
+        fs::copy(&self_exe, binaries.join(format!("{name}.exe"))).unwrap();
+    }
+    fs::write(
+        payload.join(".claude-plugin/plugin.json"),
+        serde_json::json!({
+            "name": "svode",
+            "version": svode_install::VERSION,
+            "marker": marker,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (binaries, payload)
+}
+
+#[test]
+fn windows_private_file_lock_blocks_competing_removal_and_protects_live_lease() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap().join(".svode");
+    let layout = Layout::at(&root);
+
+    let (bin1, payload1) = write_bundle(&temp.path().join("v1"), "v1");
+    let desktop1 = DesktopRuntime {
+        binaries: &bin1,
+        payload: &payload1,
+        version: svode_install::VERSION,
+    };
+    let digest1 = desktop1.immutable_image_sha256().unwrap();
+    let ownership = prepare_immutable_desktop_first_open(&layout, &desktop1, &digest1).unwrap();
+    assert!(matches!(ownership, Ownership::Taken { previous: None }));
+
+    let selected1 = select_installed_server(&layout).unwrap();
+    assert!(selected1.starts_with(root.join("runtimes")));
+
+    // Acquire a serving RuntimeLease (shared LockFileEx on private runtime.lock).
+    let lease = match layout.serving_bundle(&selected1, None).unwrap() {
+        ServingBundle::Installed(lease) => lease,
+        _ => panic!("expected Installed serving bundle"),
+    };
+
+    // Sibling private lock namespace cannot be deleted while live lease holds
+    // runtime.lock without FILE_SHARE_DELETE.
+    let lock_dir = temp.path().canonicalize().unwrap().join(".svode-locks");
+    assert!(lock_dir.is_dir());
+    assert!(fs::remove_file(lock_dir.join("runtime.lock")).is_err());
+    assert!(fs::remove_dir_all(&lock_dir).is_err());
+
+    // Replacing the source with new bytes under a held lease stages a pending
+    // generation without switching current or mutating the active generation.
+    let (bin2, payload2) = write_bundle(&temp.path().join("v2"), "v2");
+    let desktop2 = DesktopRuntime {
+        binaries: &bin2,
+        payload: &payload2,
+        version: svode_install::VERSION,
+    };
+    let digest2 = desktop2.immutable_image_sha256().unwrap();
+    assert_ne!(digest1, digest2);
+    let pending = prepare_immutable_desktop_ownership(&layout, &desktop2, &digest2).unwrap();
+    assert!(matches!(pending, Ownership::Pending { .. }));
+    assert_eq!(select_installed_server(&layout).unwrap(), selected1);
+
+    let status = layout.install_status().unwrap();
+    assert_eq!(
+        status.active.as_ref().map(|r| r.kind),
+        Some(RuntimeKind::Desktop)
+    );
+    let candidate_id = status.pending.as_ref().expect("pending update").id.clone();
+
+    // Reserve, publish, and finish restart through the same owner.
+    let reserved = layout.reserve_restart(|_| true, || false).unwrap();
+    assert_eq!(reserved.as_deref(), Some(candidate_id.as_str()));
+    let (transaction, handoff_lease, next_exe) =
+        layout.publish_restart(&candidate_id, lease).unwrap();
+    drop(transaction);
+    let next_exe = next_exe.canonicalize().unwrap();
+    assert_ne!(next_exe, selected1);
+    let next_lease = match layout
+        .serving_bundle(&next_exe, Some(&candidate_id))
+        .unwrap()
+    {
+        ServingBundle::Installed(lease) => lease,
+        _ => panic!("expected Installed serving bundle for replacement"),
+    };
+    drop(handoff_lease);
+    layout.finish_restart(&candidate_id).unwrap();
+    assert!(layout.install_status().unwrap().pending.is_none());
+    assert_eq!(select_installed_server(&layout).unwrap(), next_exe);
+    drop(next_lease);
+
+    // First-open lease succeeds only when idle and matching exact selected image.
+    let first_lease = layout
+        .acquire_first_open_lease(&next_exe, &bin2, &digest2)
+        .unwrap();
+    layout
+        .verify_first_open_lease(&first_lease, &next_exe, &bin2, &digest2)
+        .unwrap();
+    drop(first_lease);
+}
+
+#[test]
+fn windows_ordinary_removal_refuses_busy_and_cleans_root_when_idle() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap().join(".svode");
+    let layout = Layout::at(&root);
+
+    let source = temp.path().join("standalone");
+    let bin = source.join("bin");
+    let payload = source.join(PAYLOAD);
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+    let self_exe = std::env::current_exe().unwrap();
+    for name in RUNTIME_BINARIES {
+        fs::copy(&self_exe, bin.join(format!("{name}.exe"))).unwrap();
+    }
+    fs::write(
+        payload.join(".claude-plugin/plugin.json"),
+        serde_json::json!({"name": "svode", "version": svode_install::VERSION}).to_string(),
+    )
+    .unwrap();
+
+    let installed = install_standalone(&layout, &source, svode_install::VERSION).unwrap();
+    assert!(matches!(
+        installed,
+        StandaloneInstall::Active { previous: None }
+    ));
+    let server = select_installed_server(&layout).unwrap();
+    assert_eq!(
+        server.file_name().and_then(|n| n.to_str()),
+        Some(&format!("{SERVER_BINARY}.exe")[..])
+    );
+
+    // Busy runtime refuses ordinary removal.
+    let lease = match layout.serving_bundle(&server, None).unwrap() {
+        ServingBundle::Installed(lease) => lease,
+        _ => panic!("expected Installed lease"),
+    };
+    let busy = uninstall_standalone(&layout, |_| panic!("callback must not run when busy"));
+    assert_eq!(busy.unwrap_err().code, "INSTALL_RUNTIME_BUSY");
+    drop(lease);
+
+    // Idle runtime removes ~/.svode cleanly while holding exclusive locks in
+    // the sibling private lock namespace.
+    let mut called = false;
+    let removed = uninstall_standalone(&layout, |_| {
+        called = true;
+    })
+    .unwrap();
+    assert!(called);
+    assert_eq!(removed, StandaloneRemoval::Active);
+    assert!(!root.exists());
+}
+
+#[test]
+fn windows_owned_app_config_is_exclusive_and_rejects_legacy_markers() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let config = base.join("app.svode.desktop");
+    let created = OwnedAppConfigDirectory::create_new(&config).unwrap();
+    assert_eq!(created.verify().unwrap(), 0o700);
+    assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
+
+    let opened = OwnedAppConfigDirectory::open(&config).unwrap();
+    assert_eq!(opened.verify().unwrap(), 0o700);
+    opened.normalize_controlled_legacy().unwrap();
+
+    // Refusal-only legacy marker check on Windows layout.
+    let layout = Layout::at(base.join(".svode"));
+    fs::create_dir_all(layout.root()).unwrap();
+    fs::write(layout.root().join(".legacy-transition.json"), b"{}").unwrap();
+    assert_eq!(
+        layout.guard_ordinary_pending().unwrap_err().code,
+        "INSTALL_LEGACY_COMPLETION_UNVERIFIED"
+    );
+}

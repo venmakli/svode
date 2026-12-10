@@ -562,7 +562,7 @@ pub(crate) async fn runtime_request(
             };
             // The prepared client-only Home reads the server catalogue. The
             // production constructor is unchanged until the atomic cutover.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if operation == "list_projects" && app.state::<remote::RemoteRoutes>().is_client_only()
             {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
@@ -638,7 +638,7 @@ pub(crate) async fn runtime_request(
                 })?;
                 return Ok(Response::new(InvokeResponseBody::Json(json)));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if app.state::<remote::RemoteRoutes>().is_client_only() {
                 if matches!(operation.as_str(), "open_project" | "activate_home_project") {
                     if copy_session.is_some() {
@@ -671,7 +671,7 @@ pub(crate) async fn runtime_request(
             // admitted Home connection across clone and typed root-clone
             // credential requests. No project-window route or embedded
             // fallback can substitute that connection.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(result) = app
                 .state::<remote::RemoteRoutes>()
                 .try_local_home_provisioning(&operation, &params, stream.as_ref(), copy_session)
@@ -679,7 +679,7 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(result) = app
                 .state::<remote::RemoteRoutes>()
                 .try_prepared_host_variables(
@@ -693,7 +693,7 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(result) = app
                 .state::<remote::RemoteRoutes>()
                 .try_prepared_host_git(
@@ -707,7 +707,7 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(result) = app
                 .state::<remote::RemoteRoutes>()
                 .try_prepared_host_device_agents(
@@ -767,11 +767,11 @@ pub(crate) async fn runtime_request(
                 }
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             let saved_search = app
                 .state::<remote::RemoteRoutes>()
                 .saved_local_search_path(window_label, &operation, &params, copy_session)?;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(path) = saved_search.as_deref().or_else(|| {
                 if app.state::<remote::RemoteRoutes>().is_client_only()
                     && (operation == "agent_sessions_list_saved"

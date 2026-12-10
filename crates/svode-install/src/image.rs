@@ -13,7 +13,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::layout;
 use crate::{InstallError, PAYLOAD, RUNTIME_BINARIES};
 
@@ -48,7 +48,7 @@ pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallE
 
 /// Build only inside the existing generation staging directory. Neither a
 /// partial copy nor a source changed since observation can be published.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn fill(
     target: &Path,
     binaries: &Path,

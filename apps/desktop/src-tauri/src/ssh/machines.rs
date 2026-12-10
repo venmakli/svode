@@ -616,7 +616,7 @@ pub(crate) async fn ssh_machine_status(
 }
 
 async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if app.state::<RemoteRoutes>().is_client_only() {
         return Ok(prepared_local_status(&app.state::<RemoteRoutes>()).await);
     }
@@ -636,7 +636,7 @@ async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
 
 /// Observations use the same authenticated local-control join-only path as
 /// the other prepared routes. They neither retain Home nor launch a server.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineReport {
     let mut report = MachineReport::blank(ConnectionPhase::RuntimeStopped);
     report.local_client = true;
@@ -671,7 +671,7 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
     report
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn local_join_failure(error: svode_runtime::RuntimeError) -> SshError {
     use svode_runtime::RuntimeError;
     match error {
@@ -748,7 +748,7 @@ fn runtime_stopped() -> SshError {
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn stop_observed_instance(
     channel: &ChannelClient,
     instance_id: Uuid,
@@ -760,7 +760,7 @@ async fn stop_observed_instance(
     stop_runtime(channel, Some(confirmation)).await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) async fn prepared_local_stop(
     routes: &RemoteRoutes,
     instance_id: Uuid,
@@ -783,7 +783,7 @@ pub(crate) async fn local_machine_stop(
     instance_id: Uuid,
     confirmation: String,
 ) -> Result<StopOutcome, SshError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if app.state::<RemoteRoutes>().is_client_only() {
         return prepared_local_stop(&app.state::<RemoteRoutes>(), instance_id, confirmation).await;
     }

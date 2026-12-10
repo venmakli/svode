@@ -35,23 +35,25 @@ mod error;
 pub mod host_inspection;
 #[cfg(any(unix, windows))]
 mod image;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod layout;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod native_account;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use native_account::effective_home;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod ownership;
 pub mod portable_inspection;
 #[cfg(unix)]
 pub mod shell_path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod update;
 #[cfg(any(windows, test))]
 pub mod windows_fixture;
 #[cfg(windows)]
 pub mod windows_installed;
+#[cfg(windows)]
+mod windows_native;
 
 #[cfg(unix)]
 pub(crate) use descriptor::ObservedIdentity;
@@ -59,21 +61,26 @@ pub(crate) use descriptor::ObservedIdentity;
 pub use descriptor::{OwnedAppConfigDirectory, observe_owned_app_config};
 pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use layout::{Layout, Runtime};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use ownership::prepare_immutable_desktop_first_open;
 #[cfg(unix)]
+pub use ownership::install_delivered_with_consent;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use ownership::prepare_immutable_desktop_first_open;
+#[cfg(any(unix, windows))]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
-    install_delivered, install_delivered_with_consent, install_standalone,
-    prepare_immutable_desktop_ownership, resolve_launch, select_installed_server,
-    take_desktop_ownership, uninstall_standalone,
+    install_delivered, install_standalone, prepare_immutable_desktop_ownership, resolve_launch,
+    select_installed_server, take_desktop_ownership, uninstall_standalone,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(windows)]
+pub use update::InstallationTransaction;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use update::guard_effective_account_ingress;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
+#[cfg(windows)]
+pub use windows_native::OwnedAppConfigDirectory;
 
 /// The existing native descriptor permission check, also usable by an
 /// installation-local runtime owner. The path is for error context only;
@@ -108,6 +115,8 @@ pub const SELECT_SERVER_SH: &str = include_str!("select-server.sh");
 /// Whether the runtime distributed with this installer has the stdio bridge.
 #[cfg(unix)]
 const BUNDLE_HAS_SSH_BRIDGE: bool = true;
+#[cfg(windows)]
+const BUNDLE_HAS_SSH_BRIDGE: bool = false;
 /// Plugin payload inside a runtime and inside an unpacked archive.
 pub const PAYLOAD: &str = "plugins/svode";
 /// Version of this installation code, the product version.

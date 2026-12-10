@@ -1,9 +1,16 @@
 //! Durable installation updates shared by the launcher and the serving host.
 
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, Metadata, TryLockError};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs::{Metadata, TryLockError};
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,20 +19,28 @@ use std::time::{Duration, Instant};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use crate::descriptor::PhysicalDirectory;
+#[cfg(unix)]
+use crate::host_inspection::MAX_PENDING_JOURNAL_BYTES;
 use crate::host_inspection::{
-    HostInstallation, InspectionSource, MAX_PENDING_JOURNAL_BYTES, Pending, Phase, RuntimeEvidence,
-    inspect_installation, reserve_update, update_in_progress,
+    HostInstallation, InspectionSource, Pending, Phase, RuntimeEvidence, inspect_installation,
+    reserve_update, update_in_progress,
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::{InstallError, LAUNCHER_BINARY, PendingUpdate, RuntimeKind, RuntimeRecord};
 
 pub(crate) const PENDING: &str = "pending-install.json";
+#[cfg(unix)]
 mod installation_guard;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ordinary_removal;
+#[cfg(windows)]
+mod windows_update;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use installation_guard::guard_effective_account_ingress;
+#[cfg(windows)]
+pub use windows_update::guard_effective_account_ingress;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallStatus {
@@ -35,15 +50,33 @@ pub struct InstallStatus {
 }
 
 /// Prevents a launcher from switching the serving installation under a process.
+#[cfg(unix)]
 pub struct RuntimeLease(File);
+/// Prevents a launcher from switching the serving installation under a process.
+#[cfg(windows)]
+pub struct RuntimeLease(windows_update::IdleLock);
+
+/// Exclusive installation transaction guard returned during Windows restart handoff.
+#[cfg(windows)]
+pub struct InstallationTransaction {
+    _lock: windows_update::InstallationLock,
+}
 
 impl RuntimeLease {
     fn release(self, root: &Path) -> Result<(), InstallError> {
-        // Closing our descriptor alone can leave the shared lock held by
-        // a child that inherited it between fork and exec.
-        self.0
-            .unlock()
-            .map_err(|error| InstallError::io(root, error))
+        #[cfg(unix)]
+        {
+            // Closing our descriptor alone can leave the shared lock held by
+            // a child that inherited it between fork and exec.
+            self.0
+                .unlock()
+                .map_err(|error| InstallError::io(root, error))
+        }
+        #[cfg(windows)]
+        {
+            let _ = root;
+            self.0.release()
+        }
     }
 }
 
@@ -57,6 +90,7 @@ impl Layout {
     /// Serialize ownership and pointer changes even while the installation is
     /// absent or being removed. Locking the containing directory leaves no
     /// separate lock file after uninstall.
+    #[cfg(unix)]
     pub(crate) fn installation_lock(&self) -> Result<File, InstallError> {
         let directory = self.root().parent().unwrap_or(self.root());
         let file = open(directory)?;
@@ -65,6 +99,7 @@ impl Layout {
         Ok(file)
     }
 
+    #[cfg(unix)]
     fn try_installation_lock(&self) -> Result<Option<File>, InstallError> {
         let directory = self.root().parent().unwrap_or(self.root());
         let file = open(directory)?;
@@ -75,6 +110,7 @@ impl Layout {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn try_idle_installation(&self) -> Result<Option<File>, InstallError> {
         let file = match File::open(self.root()) {
             Ok(file) => file,
@@ -91,7 +127,7 @@ impl Layout {
     /// Called under the existing installation transaction. No pending or
     /// standalone fallback may participate in a controlled first-generation
     /// preparation; the actual native old-source proof remains separate.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn guard_offline_first_open_selection(&self) -> Result<(), InstallError> {
         let refusal = || {
             InstallError::new(
@@ -120,7 +156,7 @@ impl Layout {
     /// First protected admission is not the ordinary idle-update path:
     /// no restart recovery, replacement, legacy link-only or pending
     /// generation may authorize creation of the discovery anchor.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn acquire_first_open_lease(
         &self,
         executable: &Path,
@@ -136,7 +172,7 @@ impl Layout {
         Ok(lease)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn verify_first_open_lease(
         &self,
         lease: &RuntimeLease,
@@ -169,7 +205,10 @@ impl Layout {
             return Err(refusal());
         }
         layout::check_installed(&active)?;
+        #[cfg(unix)]
         crate::descriptor::require_same_open(self.root(), &lease.0)?;
+        #[cfg(windows)]
+        self.verify_first_open_root(&lease.0)?;
         Ok(())
     }
 
@@ -188,7 +227,7 @@ impl Layout {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn verify_first_open_generations(&self) -> Result<(), InstallError> {
         let refusal = || {
             InstallError::new(
@@ -196,11 +235,21 @@ impl Layout {
                 "Prior or partial runtime generation remains in the installation",
             )
         };
+        let same_canonical = |candidate: &Path| {
+            #[cfg(unix)]
+            {
+                candidate.canonicalize().ok().as_deref() == Some(candidate)
+            }
+            #[cfg(windows)]
+            {
+                crate::windows_native::same_canonical_path(candidate)
+            }
+        };
         let path = self.root().join(layout::RUNTIMES);
         let active = self.active();
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound && active.is_none() => return Ok(()),
-            Ok(info) if info.is_dir() && path.canonicalize().ok().as_ref() == Some(&path) => {}
+            Ok(info) if info.is_dir() && same_canonical(&path) => {}
             _ => return Err(refusal()),
         }
         let mut entries = fs::read_dir(&path).map_err(|_| refusal())?;
@@ -211,7 +260,7 @@ impl Layout {
                 if entries.next().is_some()
                     || entry.path() != active.dir
                     || !entry.file_type().map_err(|_| refusal())?.is_dir()
-                    || entry.path().canonicalize().ok() != Some(entry.path())
+                    || !same_canonical(&entry.path())
                 {
                     return Err(refusal());
                 }
@@ -252,10 +301,19 @@ impl Layout {
             }
             return Ok(ServingBundle::External);
         }
-        let file = open(self.root())?;
-        file.lock_shared()
-            .map_err(|error| InstallError::io(self.root(), error))?;
-        Ok(ServingBundle::Installed(RuntimeLease(file)))
+        #[cfg(unix)]
+        {
+            let file = open(self.root())?;
+            file.lock_shared()
+                .map_err(|error| InstallError::io(self.root(), error))?;
+            Ok(ServingBundle::Installed(RuntimeLease(file)))
+        }
+        #[cfg(windows)]
+        {
+            Ok(ServingBundle::Installed(
+                self.acquire_shared_runtime_lease()?,
+            ))
+        }
     }
 
     pub fn install_status(&self) -> Result<InstallStatus, InstallError> {
@@ -281,6 +339,7 @@ impl Layout {
         })
     }
 
+    #[cfg(unix)]
     fn try_shared_installation_lock(&self) -> Result<File, InstallError> {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = self.root().parent().unwrap_or(self.root());
@@ -482,6 +541,7 @@ impl Layout {
 
     /// The runtime closed admission and released its projects. The installed
     /// binary stays usable until the final atomic switch of the current link.
+    #[cfg(unix)]
     pub fn publish_restart(
         &self,
         id: &str,
@@ -505,7 +565,46 @@ impl Layout {
         Ok((transaction, lease, executable))
     }
 
+    /// The runtime closed admission and released its projects. Publish the
+    /// staged generation and retain a shared serving lease during child boot.
+    #[cfg(windows)]
+    pub fn publish_restart(
+        &self,
+        id: &str,
+        lease: RuntimeLease,
+    ) -> Result<(InstallationTransaction, RuntimeLease, PathBuf), InstallError> {
+        let transaction = self.installation_lock()?;
+        let mut pending = self.named_update(id, Phase::Retiring)?;
+        self.require_previous(&pending)?;
+        lease.release(self.root())?;
+        let mut idle = self.require_restart_idle_installation()?;
+        let executable = self.pending_runtime(id)?.server_binary();
+        pending.phase = Phase::Booting;
+        self.write_pending(&pending)?;
+        if let Err(error) = self.publish(&pending) {
+            self.record_failure(pending, &error)?;
+            return Err(error);
+        }
+        idle.downgrade_to_shared()?;
+        Ok((
+            InstallationTransaction { _lock: transaction },
+            RuntimeLease(idle),
+            executable,
+        ))
+    }
+
+    #[cfg(unix)]
     fn require_restart_idle_installation(&self) -> Result<File, InstallError> {
+        self.try_idle_installation()?.ok_or_else(|| {
+            InstallError::new(
+                "INSTALL_RUNTIME_BUSY",
+                "Another runtime is serving the installation",
+            )
+        })
+    }
+
+    #[cfg(windows)]
+    fn require_restart_idle_installation(&self) -> Result<windows_update::IdleLock, InstallError> {
         self.try_idle_installation()?.ok_or_else(|| {
             InstallError::new(
                 "INSTALL_RUNTIME_BUSY",
@@ -622,16 +721,16 @@ impl Layout {
         let root = if source.is_some() {
             self.open_launcher_root()?
         } else {
-            match File::open(self.root()) {
+            match layout::open_root_directory(self.root()) {
                 Ok(root) => root,
-                Err(error)
-                    if error.kind() == ErrorKind::NotFound
+                Err(_)
+                    if !self.root().exists()
                         && pending.previous.is_none()
                         && pending.standalone.is_none() =>
                 {
                     return Ok(());
                 }
-                Err(error) => return Err(InstallError::io(self.root(), error)),
+                Err(error) => return Err(error),
             }
         };
         self.restore_previous_at(&root, pending, source.as_ref())
@@ -682,12 +781,12 @@ impl Layout {
     }
 
     fn restore_standalone(&self, pending: &Pending) -> Result<(), InstallError> {
-        let root = match File::open(self.root()) {
+        let root = match layout::open_root_directory(self.root()) {
             Ok(root) => root,
-            Err(error) if error.kind() == ErrorKind::NotFound && pending.standalone.is_none() => {
+            Err(_) if !self.root().exists() && pending.standalone.is_none() => {
                 return Ok(());
             }
-            Err(error) => return Err(InstallError::io(self.root(), error)),
+            Err(error) => return Err(error),
         };
         self.restore_standalone_at(&root, pending)
     }
@@ -753,6 +852,7 @@ impl Layout {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn read_pending_journal(&self) -> Result<Option<Pending>, InstallError> {
         let Some(directory) = self.open_journal_directory()? else {
             return Ok(None);
@@ -760,6 +860,7 @@ impl Layout {
         self.read_pending_journal_at(&directory)
     }
 
+    #[cfg(unix)]
     fn open_journal_directory(&self) -> Result<Option<File>, InstallError> {
         use std::os::unix::fs::OpenOptionsExt;
         match fs::OpenOptions::new()
@@ -773,11 +874,13 @@ impl Layout {
         }
     }
 
+    #[cfg(unix)]
     fn read_pending_journal_at(&self, directory: &File) -> Result<Option<Pending>, InstallError> {
         self.classify_installation_journal(directory)
     }
 
     // Bounded read of the ordinary journal through the held directory.
+    #[cfg(unix)]
     fn read_journal_at(&self, directory: &File) -> Result<Option<Pending>, InstallError> {
         let path = self.root().join(PENDING);
         let name = CString::new(PENDING).expect("constant");
@@ -827,6 +930,7 @@ impl Layout {
         Ok(Some(pending))
     }
 
+    #[cfg(unix)]
     fn write_pending(&self, pending: &Pending) -> Result<(), InstallError> {
         let directory = open(self.root())?;
         self.read_pending_journal_at(&directory)?;
@@ -834,6 +938,7 @@ impl Layout {
     }
 
     // One durable ordinary journal writer, called under the installation lock.
+    #[cfg(unix)]
     fn write_pending_journal_at(
         &self,
         directory: &File,
@@ -900,6 +1005,7 @@ impl Layout {
         result.map(|_| ())
     }
 
+    #[cfg(unix)]
     pub(crate) fn remove_pending(&self) -> Result<(), InstallError> {
         let Some(directory) = self.open_journal_directory()? else {
             return Ok(());
@@ -910,6 +1016,7 @@ impl Layout {
 
     // The same descriptor unlink and durability barrier for ordinary and
     // exact prepared owner. The latter must require an actual removal.
+    #[cfg(unix)]
     fn remove_pending_at(&self, directory: &File) -> Result<bool, InstallError> {
         let path = self.root().join(PENDING);
         let name = CString::new(PENDING).expect("constant");
@@ -1022,17 +1129,26 @@ impl InspectionSource for Layout {
     }
 
     fn link(&self, name: &str) -> Result<String, InstallError> {
-        let path = self.root().join(name);
-        let target = fs::read_link(&path).map_err(|error| InstallError::io(&path, error))?;
-        let dir = self.root().join(target);
-        let id = dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|id| self.runtime_dir(id) == dir)
-            .ok_or_else(|| {
-                InstallError::new("INVALID_RUNTIME", "Unrecognized installation link")
-            })?;
-        Ok(id.to_owned())
+        #[cfg(unix)]
+        {
+            let path = self.root().join(name);
+            let target = fs::read_link(&path).map_err(|error| InstallError::io(&path, error))?;
+            let dir = self.root().join(target);
+            let id = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|id| self.runtime_dir(id) == dir)
+                .ok_or_else(|| {
+                    InstallError::new("INVALID_RUNTIME", "Unrecognized installation link")
+                })?;
+            Ok(id.to_owned())
+        }
+        #[cfg(windows)]
+        {
+            let path = self.root().join(name);
+            layout::windows_leaf::read_selector_id(self.root(), name)?
+                .ok_or_else(|| InstallError::io(&path, std::io::Error::from(ErrorKind::NotFound)))
+        }
     }
 
     fn pending(&self) -> Result<Option<Pending>, InstallError> {
@@ -1051,6 +1167,7 @@ impl InspectionSource for Layout {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn open_at(
     directory: &File,
     name: &CStr,
@@ -1075,6 +1192,7 @@ pub(crate) fn open_at(
     }
 }
 
+#[cfg(unix)]
 fn same_journal_metadata(before: &Metadata, after: &Metadata) -> bool {
     after.is_file()
         && (
@@ -1102,6 +1220,7 @@ fn same_journal_metadata(before: &Metadata, after: &Metadata) -> bool {
         )
 }
 
+#[cfg(unix)]
 fn physical_directory(metadata: &Metadata) -> PhysicalDirectory {
     PhysicalDirectory {
         device: metadata.dev(),
@@ -1111,14 +1230,14 @@ fn physical_directory(metadata: &Metadata) -> PhysicalDirectory {
     }
 }
 
-fn invalid_pending() -> InstallError {
+pub(super) fn invalid_pending() -> InstallError {
     InstallError::new(
         "INSTALL_UPDATE_INVALID",
         "The pending installation is not a recognized regular journal",
     )
 }
 
-fn update_changed() -> InstallError {
+pub(super) fn update_changed() -> InstallError {
     InstallError::new(
         "INSTALL_UPDATE_CHANGED",
         "The pending installation changed. Read its current state and retry.",
@@ -1248,6 +1367,7 @@ fn runtime_id(runtime: &Runtime) -> Result<&str, InstallError> {
         .ok_or_else(update_changed)
 }
 
+#[cfg(unix)]
 fn open(path: &Path) -> Result<File, InstallError> {
     File::open(path).map_err(|error| InstallError::io(path, error))
 }

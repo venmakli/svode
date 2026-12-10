@@ -28,7 +28,7 @@ impl Metadata {
     pub(super) fn is_dir(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
     }
-    pub(super) fn is_file(&self) -> bool {
+    pub(crate) fn is_file(&self) -> bool {
         !self.is_dir()
     }
 }

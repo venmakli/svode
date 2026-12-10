@@ -795,7 +795,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn unbound_client_only_content_never_admits_embedded_capture_or_revalidation() {
         let fixture = tempfile::tempdir().unwrap();

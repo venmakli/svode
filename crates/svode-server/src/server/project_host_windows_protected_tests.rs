@@ -327,6 +327,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
         space_id: None,
     };
 
+    let mut no_restart = None;
     let serving = Box::pin(crate::server::serve(
         listener,
         host,
@@ -334,6 +335,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
         foreground_spec(vec![project.clone()]),
         false,
         true,
+        &mut no_restart,
     ));
 
     let smoke = async {
@@ -616,6 +618,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         project: address.clone(),
         space_id: None,
     };
+    let mut no_restart = None;
     let serving = Box::pin(crate::server::serve(
         listener,
         host,
@@ -623,6 +626,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         foreground_spec(vec![project.clone()]),
         false,
         true,
+        &mut no_restart,
     ));
 
     let smoke = async {

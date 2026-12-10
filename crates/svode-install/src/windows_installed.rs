@@ -261,15 +261,50 @@ pub struct DesktopPackageObservation {
 }
 
 impl DesktopPackageObservation {
-    /// Read the actual current executable's registered package. Caller-owned
-    /// paths, PATH search, development bundles and fixture registry labels
-    /// cannot select another source.
+    /// Read the actual current Desktop executable's registered package.
+    /// Caller-owned paths, PATH search, development bundles and fixture
+    /// registry labels cannot select another source.
     pub fn current() -> Result<Self, InstallError> {
+        Self::current_component(DESKTOP)
+    }
+
+    /// Read the actual current executable's registered package for a specific
+    /// shipped component (e.g. `svode-desktop.exe` or `svode-server.exe`).
+    pub fn current_component(component_exe: &str) -> Result<Self, InstallError> {
         let before = Registration::read()?;
         let executable = current_executable()?;
-        if executable != ordinary_path(&before.root.join(DESKTOP), false)? {
+        if executable != ordinary_path(&before.root.join(component_exe), false)? {
             return Err(unverified());
         }
+        let observed = Self::observe_registered(before, executable)?;
+        if current_executable()? != observed.executable {
+            return Err(package_unverified());
+        }
+        Ok(observed)
+    }
+
+    /// Verify that the currently registered NSIS package still resides at
+    /// `expected_root` with intact ACLs, companions, payload and exact image
+    /// digest. Used by an already staged immutable server generation to recheck
+    /// its registered origin without running from the mutable install directory.
+    pub fn verify_registered_root(expected_root: &Path) -> Result<Self, InstallError> {
+        let expected_root = ordinary_path(expected_root, true)?;
+        let before = Registration::read()?;
+        if before.root != expected_root {
+            return Err(unverified());
+        }
+        let desktop = ordinary_path(&before.root.join(DESKTOP), false)?;
+        Self::observe_registered(before, desktop)
+    }
+
+    fn observe_registered(before: Registration, executable: PathBuf) -> Result<Self, InstallError> {
+        let owner = crate::windows_native::owner_sid()?;
+        let (root_handle, _) = crate::windows_native::open_dir_handle(&before.root, &owner, false)
+            .map_err(|_| unverified())?;
+        let exec_handle = image::open_file(&executable)?;
+        crate::windows_native::verify_handle(&exec_handle, &executable, &owner, false, false)
+            .map_err(|_| unverified())?;
+        drop(exec_handle);
         let executable_identity = image::metadata(&executable)?;
         let payload = ordinary_path(&before.root.join(PAYLOAD), true)?;
         let members = payload_members(&payload)?;
@@ -277,7 +312,14 @@ impl DesktopPackageObservation {
         let speech_identity = image::metadata(&speech)?;
         let image_sha256 = image::digest(&before.root, &payload)?;
         if Registration::read()? != before
-            || current_executable()? != executable
+            || crate::windows_native::require_same_open(
+                &before.root,
+                &root_handle,
+                &owner,
+                true,
+                false,
+            )
+            .is_err()
             || image::metadata(&executable)? != executable_identity
             || image::metadata(&speech)? != speech_identity
             || payload_members(&payload)? != members
@@ -295,6 +337,10 @@ impl DesktopPackageObservation {
 
     pub fn root(&self) -> &Path {
         &self.registration.root
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 
     pub fn image_sha256(&self) -> &str {
