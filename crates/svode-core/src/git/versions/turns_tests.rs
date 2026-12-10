@@ -767,7 +767,10 @@ async fn refused_turn_commit_retries_the_original_snapshot_without_rerunning_the
         .unwrap();
     write(root, "a.md", "Already accepted work");
     let hook = root.join(".git/hooks/pre-commit");
+    #[cfg(unix)]
     svode_testkit::write_executable(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(windows)]
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     assert!(matches!(
         fixture.end("authority-hook").await,
         TurnEnd::Ended {

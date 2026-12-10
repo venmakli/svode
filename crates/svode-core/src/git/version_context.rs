@@ -1872,7 +1872,10 @@ mod tests {
         registered_edit(&runtime, &old, root, "a.md", "A").await;
         drop(old);
         let hook = root.join(".git/hooks/pre-commit");
+        #[cfg(unix)]
         svode_testkit::write_executable(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(windows)]
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         assert_eq!(
             close(&runtime, root)
                 .await
