@@ -382,6 +382,94 @@ async fn windows_discovery_storage_holds_exact_directories_and_refuses_foreign_a
     assert!(f.owner.checked_discovery_namespace(&f.host, &tx).is_err());
 }
 
+// NTFS directory junctions do not require the symbolic-link privilege.
+// Only a fresh owned fixture name/target is passed to mklink; cleanup calls
+// RemoveDirectory on the junction itself, never recursive target removal.
+struct Junction(PathBuf);
+impl Junction {
+    fn create(path: &Path, target: &Path) -> Self {
+        use std::os::windows::{fs::MetadataExt, process::CommandExt};
+
+        fn ordinary_path(path: &Path) -> &str {
+            let path = path.to_str().unwrap();
+            path.strip_prefix(r"\\?\").unwrap_or(path)
+        }
+
+        assert!(!path.exists());
+        assert!(target.is_dir());
+        let junction = Self(path.to_path_buf());
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .args(["/D", "/V:OFF", "/C"])
+                .raw_arg(r#"mklink /J "%SVODE_TEST_JUNCTION%" "%SVODE_TEST_TARGET%""#)
+                .env("SVODE_TEST_JUNCTION", ordinary_path(path))
+                .env("SVODE_TEST_TARGET", ordinary_path(target))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_ne!(
+            fs::symlink_metadata(path).unwrap().file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        );
+        junction
+    }
+}
+
+impl Drop for Junction {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir(&self.0) {
+            assert!(error.kind() == io::ErrorKind::NotFound || std::thread::panicking());
+        }
+    }
+}
+
+#[tokio::test]
+async fn windows_discovery_storage_refuses_native_ntfs_directory_junctions() {
+    let f = Fixture::new().await;
+    f.persist();
+    {
+        let alias = f.config.parent().unwrap().join("root-junction");
+        let _junction = Junction::create(&alias, &f.config);
+        let tx = f.transaction();
+        let ns = f.namespace(&tx);
+        let principal = &ns.held.principal;
+        assert!(
+            DiscoveryDirectory::open(&alias, ns.installation, principal.clone(), false).is_err()
+        );
+        assert!(
+            DiscoveryDirectory::open(&alias.join(".rt"), ns.identity, principal.clone(), true)
+                .is_err()
+        );
+        assert!(ns.verify_continuity().is_ok());
+    }
+
+    let target = f.config.parent().unwrap().join("junction-target");
+    fs::create_dir(&target).unwrap();
+    let sentinel = target.join("untouched");
+    fs::write(&sentinel, b"fixture target").unwrap();
+    // Both reserved file paths must refuse even a junction whose target is
+    // safe, locally owned and otherwise unrelated to the inventory.
+    for path in [f.path(), f.anchor_path()] {
+        // Park outside the reserved prefix so refusal is due to the actual
+        // junction at the canonical name.
+        let original = path.with_file_name("parked-original");
+        let bytes = fs::read(&path).unwrap();
+        fs::rename(&path, &original).unwrap();
+        {
+            let _junction = Junction::create(&path, &target);
+            f.refuses();
+            assert_eq!(fs::read(&sentinel).unwrap(), b"fixture target");
+        }
+        assert!(!path.exists());
+        fs::rename(&original, &path).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let tx = f.transaction();
+    assert!(f.namespace(&tx).verify_continuity().is_ok());
+}
+
 // Some ordinary Windows machines do not allow creating symlinks. The
 // reparse test is separate and ignored unless the native fixture account
 // capability has been established; no setting change/elevation fallback.
