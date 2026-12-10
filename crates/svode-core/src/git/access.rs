@@ -3086,6 +3086,11 @@ mod tests {
     }
 
     async fn add_origin(cli: &GitCli, repository: &Path, remote: &Path) {
+        // Git for Windows interprets a verbatim \?\ drive path as a
+        // remote host. Use the ordinary local path, with Git's separators.
+        #[cfg(windows)]
+        let remote = crate::system_path::user_facing_path(remote).replace('\\', "/");
+        #[cfg(not(windows))]
         let remote = remote.to_string_lossy();
         git_ok(cli, repository, &["remote", "add", "origin", &remote]).await;
     }

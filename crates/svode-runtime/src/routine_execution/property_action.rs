@@ -540,7 +540,7 @@ pub async fn admit_prepared_local_property_action(
     coordination: AutomaticCoordination,
     expires_at: chrono::DateTime<Utc>,
 ) -> Result<PreparedPropertyAdmissionResult, PropertyActionError> {
-    match admit_prepared_property_action(
+    match Box::pin(admit_prepared_property_action(
         host,
         owner,
         lease,
@@ -558,7 +558,7 @@ pub async fn admit_prepared_local_property_action(
         },
         None,
         &|| observe_local_boot_session(host),
-    )
+    ))
     .await?
     {
         PreparedPropertyResult::Admitted(execution) => {
@@ -600,7 +600,7 @@ pub async fn admit_prepared_remote_property_action<'a>(
     snapshot: &RepositoryAccessSnapshot,
     coordination: AutomaticCoordination,
 ) -> Result<PreparedRemotePropertyAdmissionResult<'a>, PropertyActionError> {
-    match admit_prepared_property_action(
+    match Box::pin(admit_prepared_property_action(
         host,
         owner,
         lease,
@@ -618,7 +618,7 @@ pub async fn admit_prepared_remote_property_action<'a>(
         },
         None,
         &|| observe_local_boot_session(host),
-    )
+    ))
     .await?
     {
         PreparedPropertyResult::Admitted(execution) => {
@@ -939,18 +939,19 @@ async fn admit_prepared_property_action<'a>(
         let repository = repository
             .as_deref()
             .ok_or(PropertyActionError::Unavailable)?;
-        let (result, cleared) = owner
-            .admit_marked_remote_routine(
-                host,
-                lease,
-                runtime,
-                &marker,
-                &request,
-                repository,
-                &protection,
-                is_current,
-            )
-            .await?;
+        // Keep the large remote claim/resolve continuation out of the
+        // parent property future on the native Windows thread stack.
+        let (result, cleared) = Box::pin(owner.admit_marked_remote_routine(
+            host,
+            lease,
+            runtime,
+            &marker,
+            &request,
+            repository,
+            &protection,
+            is_current,
+        ))
+        .await?;
         let admitted = match result {
             MarkedRemoteResolution::PropertyAdmitted(action) if !cleared => Ok(action),
             MarkedRemoteResolution::ClearancePending(record) => Err(
@@ -3550,7 +3551,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test]
     async fn remote_property_native_competing_real_clones_exact_loss_never_replays() {
-        let remote = RemotePropertyFixture::new().await;
+        let remote = Box::pin(RemotePropertyFixture::new()).await;
         let a = &remote.first;
         let b = &remote.second;
         let sa = a.seed(fields(), CollectionEvent::ItemCreated).await;
@@ -3560,8 +3561,8 @@ mod tests {
         let wa = a.work(&la);
         let wb = b.work(&lb);
         let (ra, rb) = tokio::join!(
-            remote.admit(true, &la, &wa, &sa, "run"),
-            remote.admit(false, &lb, &wb, &sb, "run")
+            Box::pin(remote.admit(true, &la, &wa, &sa, "run")),
+            Box::pin(remote.admit(false, &lb, &wb, &sb, "run"))
         );
         let (winner, win_lifecycle, loser, lose_lifecycle, lose_seed, lose_first, action) =
             match (ra.unwrap(), rb.unwrap()) {
@@ -3591,8 +3592,7 @@ mod tests {
         assert!(!lose_lifecycle.has_pending_work());
         let old = fs::read(loser.project.join("tasks/Item.md")).unwrap();
         assert_eq!(
-            winner
-                .execute_prepared(action, |paths| std::future::ready(Ok(paths)))
+            Box::pin(winner.execute_prepared(action, |paths| std::future::ready(Ok(paths))))
                 .await
                 .unwrap(),
             RoutineRunTerminalStatus::Done
@@ -3602,8 +3602,7 @@ mod tests {
         assert_eq!(refs.lines().count(), 1);
         let retry = loser.work(lose_lifecycle);
         assert!(matches!(
-            remote
-                .admit(lose_first, lose_lifecycle, &retry, lose_seed, "retry")
+            Box::pin(remote.admit(lose_first, lose_lifecycle, &retry, lose_seed, "retry"))
                 .await
                 .unwrap(),
             PreparedRemotePropertyAdmissionResult::Refused {
