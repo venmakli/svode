@@ -363,18 +363,16 @@ impl RoutineExecutionOperations for ClientPlacement {
         let descriptor =
             routine_descriptor(&project_path, &space_path, space_id, owner_path, owner_kind)?;
 
-        match self
-            .placement
-            .prepare_current_manual_dispatch(
-                context.caller(),
-                operation,
-                project,
-                &descriptor,
-                &routine_id,
-                expected_fingerprint.as_deref(),
-            )
-            .await
-            .map_err(manual_result_error)?
+        match Box::pin(self.placement.prepare_current_manual_dispatch(
+            context.caller(),
+            operation,
+            project,
+            &descriptor,
+            &routine_id,
+            expected_fingerprint.as_deref(),
+        ))
+        .await
+        .map_err(manual_result_error)?
         {
             PreparedCurrentManualDispatch::Existing(record) => {
                 durable_result(&record).ok_or(RuntimeError::OperationOutcomeUnknown)
@@ -447,9 +445,7 @@ impl RoutineExecutionOperations for ClientPlacement {
             }
             PreparedCurrentManualDispatch::ScopePrepared(handoff) => {
                 let run = handoff.record().clone();
-                let started = self
-                    .placement
-                    .start_current_routine_task(handoff)
+                let started = Box::pin(self.placement.start_current_routine_task(handoff))
                     .await
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 match started {

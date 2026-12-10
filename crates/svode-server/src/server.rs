@@ -64,7 +64,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // Prepared common serving path. The isolated cutover build selects this
 // before startup; production activation and removal of the former path
 // remain the single atomic cutover. Never choose by missing anchor.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 const PROTECTED_SERVE_PREPARED: bool = false;
 
 #[derive(Deserialize, Serialize)]
@@ -379,7 +378,6 @@ async fn run_placement(
                 data,
                 spec,
                 managed,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 PROTECTED_SERVE_PREPARED,
                 #[cfg(unix)]
                 restart,
@@ -587,7 +585,7 @@ async fn serve(
     data: PathBuf,
     spec: LaunchSpec,
     managed: bool,
-    #[cfg(any(target_os = "macos", target_os = "linux"))] protected_prepared: bool,
+    protected_prepared: bool,
     #[cfg(unix)] restart: &mut Option<update::Restart>,
 ) -> Result<()> {
     #[cfg(unix)]
@@ -631,7 +629,6 @@ async fn serve(
     if permanent {
         windows_service::receipt(runtime.config_dir(), "construct common placement");
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (placement, lifecycle) = if protected_prepared {
         let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
             &listener,
@@ -639,7 +636,7 @@ async fn serve(
             &data,
             spec.guarantees,
         )?;
-        let report = placement.recover_prepared_startup().await?;
+        let report = Box::pin(placement.recover_prepared_startup()).await?;
         if report.prior.is_none() {
             return Err("Protected startup inventory could not be verified".into());
         }
@@ -651,10 +648,6 @@ async fn serve(
             lifecycle,
         )
     };
-    #[cfg(windows)]
-    let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
-    #[cfg(windows)]
-    let placement = ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
         #[cfg(windows)]
@@ -773,15 +766,9 @@ async fn serve(
     // polled here; no second scheduler/runtime or independent detached
     // admission task is needed.
     let (stop_scheduler, stopped) = tokio::sync::oneshot::channel();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let scheduler = placement.run_prepared_scheduler(&access, async {
+    let mut scheduler = Box::pin(placement.run_prepared_scheduler(&access, async {
         let _ = stopped.await;
-    });
-    #[cfg(windows)]
-    let scheduler = async {
-        let _ = stopped.await;
-    };
-    tokio::pin!(scheduler);
+    }));
     let mut scheduler_done = false;
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));

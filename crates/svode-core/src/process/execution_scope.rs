@@ -413,6 +413,66 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn live_group_member_across_kill_window_retains_unconfirmed_witness() {
+        let plan = ExecutionScopePlan::new();
+        let prepared = plan
+            .command(OsStr::new("/bin/sleep"), &["30".into()])
+            .prepare()
+            .await
+            .unwrap();
+        let witness = prepared.witness().clone();
+        let mut tree = prepared.activate().await.unwrap();
+        let group = tree.child().id().unwrap();
+        let pgid = libc::pid_t::try_from(group).unwrap();
+
+        // Place another process controlled by the same process group and
+        // keep it unreaped across kill()'s 2s group_absent observation
+        // window so kill(-pgid, 0) observes a non-empty group.
+        let mut member = Command::new("/bin/sleep");
+        member.arg("30");
+        // SAFETY: `setpgid` is async-signal-safe and touches no parent memory.
+        unsafe {
+            member.pre_exec(move || {
+                if libc::setpgid(0, pgid) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut member = member.spawn().unwrap();
+        // Wait until the helper has actually joined `pgid` before killing.
+        let join_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let member_pid = libc::pid_t::try_from(member.id().unwrap()).unwrap();
+        while unsafe { libc::getpgid(member_pid) } != pgid {
+            assert!(
+                tokio::time::Instant::now() < join_deadline,
+                "helper did not join controlled process group"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(!super::super::unix::group_absent(group).unwrap());
+
+        // kill() reaps the root and kills the group, but because `member`
+        // remains unreaped in `pgid`, kill(-pgid, 0) does not return ESRCH
+        // (macOS reports EPERM for a group with an unreaped zombie), so the
+        // witness must stay unconfirmed fail-closed.
+        tree.kill().await;
+        assert!(
+            witness.confirmed_cessation().is_none(),
+            "non-empty controlled process group must keep witness unconfirmed"
+        );
+        assert!(!matches!(super::super::unix::group_absent(group), Ok(true)));
+
+        // Reaping the remaining member clears the process group.
+        let _ = member.wait().await.unwrap();
+        assert!(super::super::unix::group_absent(group).unwrap());
+        // A failed/unconfirmed witness stays unconfirmed permanently.
+        assert!(witness.confirmed_cessation().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn aborted_preparation_never_executes_program() {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("started");

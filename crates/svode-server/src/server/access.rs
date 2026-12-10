@@ -125,7 +125,7 @@ impl ProjectAccess {
     /// Unlike explicit user selection, this never registers/records opening
     /// a folder and does not acquire a watcher. The ordinary project owner
     /// consumes the same startup-held physical claim.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn open_automation_project(
         &self,
         candidate: &svode_runtime::project_open::KnownProject,
@@ -383,7 +383,7 @@ impl ProjectAccess {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn register_existing_protected_source(
         &self,
         path: &Path,
@@ -432,9 +432,9 @@ impl ProjectAccess {
         let path = path.canonicalize()?;
         let config = self.placement.identity().config_dir();
         let (_preparing, _lease) = self.prepare_path(&path)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         self.register_existing_protected_source(&path).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let topology = self
             .placement
             .projects()
@@ -458,7 +458,7 @@ impl ProjectAccess {
             || {},
         )
         .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology {
             topology.finish().await?;
         }
@@ -499,7 +499,7 @@ impl ProjectAccess {
         let path = request.path.clone();
         let _gate = self.provisioning.lock().await;
         let (_preparing, _lease) = self.prepare_path(&path)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = self
             .placement
             .projects()
@@ -508,7 +508,7 @@ impl ProjectAccess {
         // Re-observe an admitted managed producer after waiting on the
         // actual provisioning/scan locks and before any creation effect.
         check_origin.await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology.as_mut() {
             topology.reserve_new_root()?;
         }
@@ -536,7 +536,7 @@ impl ProjectAccess {
         )
         .await?;
         drop(claim);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology {
             topology.finish().await?;
         }
@@ -552,13 +552,13 @@ impl ProjectAccess {
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
         let _gate = self.provisioning.lock().await;
         let (preparing, lease) = self.prepare_path(path)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = self
             .placement
             .projects()
             .begin_protected_topology(&admission_path(path))
             .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology.as_mut() {
             topology.reserve_new_root()?;
         }
@@ -574,10 +574,7 @@ impl ProjectAccess {
             } else {
                 svode_runtime::project_provisioning::CloneRegistration::AfterRepairs
             },
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             topology.as_ref().and_then(|change| change.reserved_root()),
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            None,
             || {
                 let claim = self.owner.claim_project(path)?;
                 let preparation = if authority.is_local() {
@@ -594,13 +591,10 @@ impl ProjectAccess {
             || {},
         )
         .await?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(mut topology) = topology {
             topology.accept_cloned_children(cloned_children)?;
             topology.finish().await?;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = cloned_children;
         drop(lease);
         drop(preparing);
         drop(_gate);
@@ -656,12 +650,12 @@ impl ProjectAccess {
             if let Some(id) = expected {
                 check_registration(config, &path, Some(id))?;
             } else {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 self.register_existing_protected_source(&path).await?;
                 registered(config, &path)?;
             }
             if prepare {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 let topology = self
                     .placement
                     .projects()
@@ -677,7 +671,7 @@ impl ProjectAccess {
                     &path,
                 )
                 .await?;
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let Some(topology) = topology {
                     topology.finish().await?;
                 }
@@ -771,7 +765,7 @@ impl ProjectAccess {
         if delete_files && project.exists() {
             self.placement.authorize_repository(&project).await?;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         // Preflight complete cut before touching selection/service or index
         // resources. Closing the project's current service consumes its
         // lifecycle gate, so reacquire exact topology after the close.
@@ -797,7 +791,7 @@ impl ProjectAccess {
                 .close_project(&self.placement, &project, false)
                 .await;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let topology = match self
             .placement
             .projects()
@@ -806,6 +800,7 @@ impl ProjectAccess {
         {
             Ok(topology) => topology,
             Err(error) => {
+                #[cfg(unix)]
                 if let Some(previous) = previous
                     && let Err(restore) = service::restore_selection(&_startup, previous)
                 {
@@ -851,7 +846,7 @@ impl ProjectAccess {
             // writers while the failed filesystem operation may be partial.
             return Err(error);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology {
             topology.finish().await?;
         }

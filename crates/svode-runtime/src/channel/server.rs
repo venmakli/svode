@@ -512,11 +512,11 @@ impl Server<'_> {
                     let routine_manual = group.routine_outcome.is_some()
                         && operation == crate::routine_execution::Operation::DispatchManual.name();
                     if routine_manual {
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                         if !self.caller.is_current_local_interface(self.runtime) {
                             return Err(RuntimeError::ProjectionDenied);
                         }
-                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                         return Err(RuntimeError::ProjectionDenied);
                     }
                     // A session attachment attempt is the durable Send key,
@@ -679,11 +679,11 @@ impl Server<'_> {
                 // yet served after recovery. The same protected lookup
                 // must verify physical claim, scope, key and caller.
                 if routine_read.is_some() {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     if !self.caller.is_current_local_interface(self.runtime) {
                         return Err(RuntimeError::ProjectionDenied);
                     }
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                     return Err(RuntimeError::ProjectionDenied);
                 }
                 let resolved = address

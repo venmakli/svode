@@ -73,6 +73,7 @@ async fn seed_current_fixture(f: &RecoveryClaimFixture) -> (RoutineDefinition, P
     let program = f.config.join("routine-fixture-agent");
     svode_testkit::write_executable(&program, r#"#!/bin/sh
 printf 'entered\n' >> "$0.started"
+printf '%s\n' "$$" > "$0.pid"
 while IFS= read -r line; do
     id=${line#'{"id":'}; id=${id%%,*}
     case "$line" in
@@ -8257,4 +8258,142 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
     .await
     .unwrap();
     served.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confirmed_empty() {
+    use svode_core::routines::{
+        model::RoutineRunTerminalStatus,
+        operational::{RoutineRunChangeResult, read_run_by_id},
+    };
+    use svode_runtime::project_runtime::{CurrentRoutineFence, PreparedCurrentManualDispatch};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    fs::write(provider.with_extension("hold-prompt"), "").unwrap();
+
+    let operation = manual_operation(&f);
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("actual original scope");
+    };
+    let record = handoff.record().clone();
+    let CurrentRoutineTaskStart::Accepted { completion, .. } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("actual original prompt");
+    };
+
+    // Wait for the scoped provider root to enter session/prompt and publish its pgid.
+    let pid_file = provider.with_extension("pid");
+    let prompted_file = provider.with_extension("prompted");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pgid: libc::pid_t = loop {
+        if prompted_file.exists()
+            && let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scoped fixture provider did not publish pid/prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Place a controlled helper process in the exact scoped process group and
+    // keep it unreaped across follow_terminal()'s close_connection + cessation
+    // check so kill(-pgid, 0) does not return ESRCH (macOS reports EPERM for a
+    // group with an unreaped zombie), keeping the fence fail-closed.
+    let mut member = tokio::process::Command::new("/bin/sleep");
+    member.arg("30");
+    // SAFETY: `setpgid` is async-signal-safe and touches no parent memory.
+    unsafe {
+        member.pre_exec(move || {
+            if libc::setpgid(0, pgid) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut member = member.spawn().unwrap();
+    let member_pid = libc::pid_t::try_from(member.id().unwrap()).unwrap();
+    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::getpgid(member_pid) } != pgid {
+        assert!(
+            tokio::time::Instant::now() < join_deadline,
+            "helper did not join controlled process group"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Release the ACP turn so normal EndTurn settles and close_connection runs.
+    fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Normal outcome is preserved, but close_connection alone did not release
+    // the fence because the controlled process group remained non-empty.
+    assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
+    assert!(matches!(
+        outcome.cessation,
+        Some(Ok(RoutineRunChangeResult::InvalidTransition))
+    ));
+
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let stored = read_run_by_id(&pool, &record.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
+    assert!(stored.has_unreleased_execution_scope());
+    assert!(f.lifecycle.has_pending_work());
+    assert_eq!(
+        f.listener
+            .owner()
+            .routine_discovery_inventory(&f.host)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(_))
+    ));
+    assert!(!f.lifecycle.stop_if_idle());
+    assert_eq!(f.lifecycle.status().work.len(), 1);
+    assert!(
+        f.lifecycle
+            .begin_project_retirement(f.host.local_project_address("unopened".into()), &f.project)
+            .is_err()
+    );
+
+    // Reap the helper child cleanly and confirm the group is now gone.
+    let _ = member.wait().await.unwrap();
+    assert_ne!(unsafe { libc::kill(-pgid, 0) }, 0);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }

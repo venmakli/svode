@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use svode_core::routines::model::{RoutineAction, RoutineOwnerDescriptor};
+#[cfg(unix)]
+use svode_runtime::lifecycle::RuntimeMode;
 use svode_runtime::{
     identity::ProjectAddress,
-    lifecycle::RuntimeMode,
     project_open::KnownProject,
     project_runtime::{
         CurrentAutomaticRoutineRequest, PreparedCurrentAutomaticAcpDispatch,
@@ -17,7 +18,9 @@ use svode_runtime::{
 };
 
 use super::{CurrentRoutineTaskStart, ProjectPlacement, Signal};
-use crate::server::{access::ProjectAccess, service};
+use crate::server::access::ProjectAccess;
+#[cfg(unix)]
+use crate::server::service;
 
 impl ProjectPlacement {
     /// One loop of the existing server placement, not a per-window task or
@@ -72,7 +75,7 @@ impl ProjectPlacement {
 
     fn automatic_candidates(&self) -> Vec<KnownProject> {
         let lifecycle = &self.0.lifecycle;
-        let mut candidates = match lifecycle.local_automation_context(self.identity()) {
+        let candidates = match lifecycle.local_automation_context(self.identity()) {
             Ok(context) => context
                 .candidates
                 .into_iter()
@@ -86,22 +89,27 @@ impl ProjectPlacement {
                 HashMap::new()
             }
         };
-        if lifecycle.status().guarantees.mode == RuntimeMode::Permanent
-            && let Ok(config) = service::Config::read(self.identity().config_dir())
-            && config.enabled()
-            && let Ok(registry) = self.identity().projects()
-        {
-            for entry in registry.spaces {
-                if config.projects.contains(&entry.id) {
-                    candidates
-                        .entry(entry.id.clone())
-                        .or_insert_with(|| KnownProject {
-                            address: self.identity().local_project_address(entry.id),
-                            path: entry.path,
-                        });
+        #[cfg(unix)]
+        let candidates = {
+            let mut candidates = candidates;
+            if lifecycle.status().guarantees.mode == RuntimeMode::Permanent
+                && let Ok(config) = service::Config::read(self.identity().config_dir())
+                && config.enabled()
+                && let Ok(registry) = self.identity().projects()
+            {
+                for entry in registry.spaces {
+                    if config.projects.contains(&entry.id) {
+                        candidates
+                            .entry(entry.id.clone())
+                            .or_insert_with(|| KnownProject {
+                                address: self.identity().local_project_address(entry.id),
+                                path: entry.path,
+                            });
+                    }
                 }
             }
-        }
+            candidates
+        };
         let mut candidates = candidates.into_values().collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.address.project_id.cmp(&b.address.project_id));
         candidates
@@ -183,16 +191,19 @@ impl ProjectPlacement {
                 };
                 match action {
                     RoutineAction::RunAgent { .. } => {
-                        self.dispatch_scheduler_acp(address, &owner, request).await;
+                        Box::pin(self.dispatch_scheduler_acp(address, &owner, request)).await;
                     }
                     RoutineAction::UpdateProperties { .. } => {
-                        match self
-                            .prepare_current_automatic_property_dispatch(address, &owner, request)
-                            .await
+                        match Box::pin(
+                            self.prepare_current_automatic_property_dispatch(
+                                address, &owner, request,
+                            ),
+                        )
+                        .await
                         {
                             Ok(PreparedCurrentAutomaticPropertyDispatch::Admitted(handoff)) => {
                                 if let Err(error) =
-                                    self.execute_current_property_dispatch(handoff).await
+                                    Box::pin(self.execute_current_property_dispatch(handoff)).await
                                 {
                                     tracing::warn!(%error, "routine property task settlement unconfirmed");
                                 }
@@ -206,13 +217,13 @@ impl ProjectPlacement {
                 }
             }
             for routine_id in plan.schedules {
-                self.dispatch_scheduler_acp(
+                Box::pin(self.dispatch_scheduler_acp(
                     address,
                     &owner,
                     CurrentAutomaticRoutineRequest::Scheduled {
                         routine_id: &routine_id,
                     },
-                )
+                ))
                 .await;
             }
         }

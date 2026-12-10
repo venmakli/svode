@@ -91,9 +91,9 @@ pub struct Connection {
 struct LocalInterfaceAcceptance {
     host: std::sync::Weak<identity::RuntimeHost>,
     stream: std::sync::Weak<()>,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     generation: Option<u64>,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     publisher_bound: std::sync::atomic::AtomicBool,
 }
 
@@ -127,7 +127,7 @@ impl Connection {
     /// Only the accepting native listener can bind the local Interface
     /// caller to its actual stream and host. Ordinary in-process callers
     /// and OwnerHello registrations carry no such acceptance.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn accepted_local_interface(
         host: &std::sync::Arc<identity::RuntimeHost>,
         stream: &std::sync::Arc<()>,
@@ -136,7 +136,9 @@ impl Connection {
         connection.local_interface = Some(std::sync::Arc::new(LocalInterfaceAcceptance {
             host: std::sync::Arc::downgrade(host),
             stream: std::sync::Arc::downgrade(stream),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             generation: host.next_local_interface_generation(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             publisher_bound: std::sync::atomic::AtomicBool::new(false),
         }));
         connection

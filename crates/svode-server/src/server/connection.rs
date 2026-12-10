@@ -40,7 +40,7 @@ use super::{
     project_host::ProjectPlacement,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod routine_execution;
 
 static NEXT_TERMINAL_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -159,7 +159,7 @@ impl ClientPlacement {
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if authority.is_local() && host.placement.projects().routines().is_protected() {
             capabilities.push(
                 svode_runtime::routine_execution::Operation::bind_channel(host.clone())

@@ -1610,7 +1610,7 @@ async fn a_slow_signal_sink_coalesces_overflow_to_one_refresh() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn invocation_context_retains_only_the_original_weak_interface_acceptance() {
     let f = Fixture::new();
@@ -1627,13 +1627,16 @@ fn invocation_context_retains_only_the_original_weak_interface_acceptance() {
     assert!(context.caller().is_current_local_interface(&f.runtime));
     // Taking a publisher through one snapshot consumes the very same
     // accepting stamp, not a second Arc-local permission.
-    assert!(accepted.take_local_active_publisher(&f.runtime).is_some());
-    assert!(
-        context
-            .caller()
-            .take_local_active_publisher(&f.runtime)
-            .is_none()
-    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert!(accepted.take_local_active_publisher(&f.runtime).is_some());
+        assert!(
+            context
+                .caller()
+                .take_local_active_publisher(&f.runtime)
+                .is_none()
+        );
+    }
     drop(stream);
     assert!(!context.caller().is_current_local_interface(&f.runtime));
     assert!(!accepted.is_current_local_interface(&f.runtime));

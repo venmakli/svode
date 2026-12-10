@@ -29,7 +29,7 @@ use tokio::runtime::Handle;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod tool_host;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_runtime::{
     project_runtime::{
         CurrentRoutinePromptRefusal, CurrentRoutinePromptResult, CurrentRoutineTaskOutcome,
@@ -40,7 +40,7 @@ use svode_runtime::{
 
 /// Internal result of actual accepted prompt transfer to the existing host
 /// executor. The observation remains weak and is never a public credential.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "prepared task; not a published server route")
@@ -78,7 +78,7 @@ struct Installation {
     lifecycle: svode_runtime::lifecycle::Lifecycle,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[path = "project_host_scheduler.rs"]
 mod scheduler;
 
@@ -99,7 +99,7 @@ impl ProjectPlacement {
 
     /// Prepare the existing server placement with the elected listener's
     /// owner and one matched startup-protected runtime/lifecycle.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn prepared_startup_recovery(
         listener: &svode_runtime::local::LocalListener,
         identity: Arc<RuntimeHost>,
@@ -121,7 +121,7 @@ impl ProjectPlacement {
     /// Explicit prepared startup only. Reuse this installation's elected
     /// project owner and existing Git/access state; ordinary serve remains
     /// unchanged, and an unavailable Git cannot prove a remote claim lost.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn recover_prepared_startup(
         &self,
     ) -> Result<
@@ -197,18 +197,27 @@ impl ProjectPlacement {
             .await
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn service_automation_approved(
         &self,
         address: &svode_runtime::identity::ProjectAddress,
     ) -> bool {
-        super::service::Config::read(self.identity().config_dir())
-            .is_ok_and(|config| config.enabled() && config.projects.contains(&address.project_id))
+        #[cfg(unix)]
+        {
+            super::service::Config::read(self.identity().config_dir()).is_ok_and(|config| {
+                config.enabled() && config.projects.contains(&address.project_id)
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = address;
+            false
+        }
     }
 
     /// Actual automatic ACP dispatch at this elected accepting placement.
     /// This prepared path is not a scheduler tick or published route.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_current_automatic_acp_dispatch<'a>(
         &'a self,
         address: &svode_runtime::identity::ProjectAddress,
@@ -218,25 +227,23 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::PreparedCurrentAutomaticAcpDispatch<'a>,
         svode_runtime::project_runtime::CurrentAutomaticDispatchError,
     > {
-        self.0
-            .projects
-            .prepare_current_automatic_acp_dispatch(
-                &self.0.lifecycle,
-                self.git_service(),
-                self.actor_access(),
-                self.setup(),
-                self.agents(),
-                address,
-                descriptor,
-                request,
-                &|| self.service_automation_approved(address),
-            )
-            .await
+        Box::pin(self.0.projects.prepare_current_automatic_acp_dispatch(
+            &self.0.lifecycle,
+            self.git_service(),
+            self.actor_access(),
+            self.setup(),
+            self.agents(),
+            address,
+            descriptor,
+            request,
+            &|| self.service_automation_approved(address),
+        ))
+        .await
     }
 
     /// Actual automatic property handoff at this elected placement,
     /// before the existing one-use Page action permit or any mutation.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_current_automatic_property_dispatch<'a>(
         &'a self,
         address: &svode_runtime::identity::ProjectAddress,
@@ -246,23 +253,22 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::PreparedCurrentAutomaticPropertyDispatch<'a>,
         svode_runtime::project_runtime::CurrentAutomaticDispatchError,
     > {
-        self.projects()
-            .prepare_current_automatic_property_dispatch(
-                &self.0.lifecycle,
-                self.git_runtime(),
-                self.actor_access(),
-                self.setup(),
-                address,
-                descriptor,
-                request,
-                &|| self.service_automation_approved(address),
-            )
-            .await
+        Box::pin(self.projects().prepare_current_automatic_property_dispatch(
+            &self.0.lifecycle,
+            self.git_runtime(),
+            self.actor_access(),
+            self.setup(),
+            address,
+            descriptor,
+            request,
+            &|| self.service_automation_approved(address),
+        ))
+        .await
     }
 
     /// Consume the actual original current property action through this
     /// placement's existing nonce, index, Git and discovery owners.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn execute_current_property_dispatch(
         &self,
         handoff: Box<
@@ -287,7 +293,7 @@ impl ProjectPlacement {
     /// Prepared manual dispatch with this elected placement's actual
     /// accepting caller, current source owner and agent runtime. The
     /// returned scope is not a completed prompt or public dispatch result.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_current_manual_dispatch<'a>(
         &'a self,
         caller: &svode_runtime::Connection,
@@ -300,22 +306,20 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::PreparedCurrentManualDispatch<'a>,
         svode_runtime::project_runtime::CurrentManualDispatchError,
     > {
-        self.0
-            .projects
-            .prepare_current_manual_dispatch(
-                &self.0.lifecycle,
-                self.git_service(),
-                self.actor_access(),
-                self.setup(),
-                self.agents(),
-                caller,
-                operation,
-                address,
-                descriptor,
-                routine_id,
-                expected_fingerprint,
-            )
-            .await
+        Box::pin(self.0.projects.prepare_current_manual_dispatch(
+            &self.0.lifecycle,
+            self.git_service(),
+            self.actor_access(),
+            self.setup(),
+            self.agents(),
+            caller,
+            operation,
+            address,
+            descriptor,
+            routine_id,
+            expected_fingerprint,
+        ))
+        .await
     }
 
     /// Prepared read-only history lookup on the actual local Interface.
@@ -351,7 +355,7 @@ impl ProjectPlacement {
     /// Consume the original prepared scope of this exact placement. At
     /// actual acceptance, transfer the lifetime-free handoff to its own
     /// executor in the same continuation, without another await or Work.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn start_current_routine_task<'a>(
         &self,
         handoff: Box<PreparedCurrentRoutineExecution<'a>>,
@@ -1160,3 +1164,6 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "project_host_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "project_host_windows_protected_tests.rs"]
+mod windows_protected_tests;

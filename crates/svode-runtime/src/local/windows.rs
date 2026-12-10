@@ -311,6 +311,7 @@ impl PrivateListener {
                 pipe,
                 first: Some(first),
                 _owner: None,
+                _local_interface_acceptance: None,
             });
         }
     }
@@ -343,6 +344,8 @@ pub struct LocalChannel {
     // The elected server remains alive until its accepted channels drain.
     // Dormant transport-only Agent/Interface fixtures do not elect an owner.
     _owner: Option<LocalOwner>,
+    // The accepted Connection only observes this exact stream lifetime.
+    _local_interface_acceptance: Option<Arc<()>>,
 }
 
 impl AsyncRead for LocalChannel {
@@ -419,8 +422,11 @@ impl LocalListener {
     }
 
     pub async fn accept(&mut self) -> Result<(LocalChannel, Connection), LocalError> {
-        let (mut channel, caller) = self.interface.accept().await?;
+        let (mut channel, _) = self.interface.accept().await?;
+        let acceptance = Arc::new(());
+        let caller = Connection::accepted_local_interface(&self.interface.host, &acceptance);
         channel._owner = Some(self.owner.clone());
+        channel._local_interface_acceptance = Some(acceptance);
         Ok((channel, caller))
     }
 }
