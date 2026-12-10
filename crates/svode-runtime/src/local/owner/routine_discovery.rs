@@ -4,68 +4,85 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
-use std::time::SystemTime;
+#[cfg(unix)]
+use std::{os::unix::fs::MetadataExt, path::Path};
 
 use serde::{Deserialize, Serialize};
-use svode_core::git::{
-    GitError,
-    access::{
-        ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessReason,
-        RepositoryAccessState, RoutineClaimAttempt,
-    },
-    cli::GitCli,
-    path::{RootMode, normalize_repo_relative},
-};
-use svode_core::routines::{
-    RoutineStoreError,
-    automatic_admission::{
-        AutomaticAdmission, MarkedAdmittedPropertyAction, MarkedRemoteAction,
-        MarkedRemoteObservation, MarkedRemoteSubmission, MarkedRemoteSubmitted,
-        PermittedPropertyAction, PrepareRemoteResult,
-    },
-    boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
-    model::{
-        RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
-        RoutineOwnerKind, RoutineRunRecord,
-    },
-    operational::{
-        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult,
-        clearance_pending::{
-            MarkedAdmissionClearance, OtherRoutineClearanceEvidence, OtherRoutineMarker,
-            RoutineClearanceBlocker, RoutineClearanceSource,
-        },
-        validate_admission,
-    },
-    store_state::{
-        DatabaseIncarnation, MarkedRemotePrepareStoreResult, MarkedRemoteResolveStoreResult,
-        MarkedRoutineAdmission, MarkedRoutineAdmitResult, VerifiedDiscoveryStore,
-    },
-};
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
+use svode_core::{
+    git::{
+        GitError,
+        path::{RootMode, normalize_repo_relative},
+    },
+    routines::{
+        RoutineStoreError,
+        boot_witness::{PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
+        model::{
+            RoutineActionType, RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind,
+        },
+        store_state::DatabaseIncarnation,
+    },
+};
+#[cfg(unix)]
+use svode_core::{
+    git::{
+        access::{
+            ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessReason,
+            RepositoryAccessState, RoutineClaimAttempt,
+        },
+        cli::GitCli,
+    },
+    routines::{
+        automatic_admission::{
+            AutomaticAdmission, MarkedAdmittedPropertyAction, MarkedRemoteAction,
+            MarkedRemoteObservation, MarkedRemoteSubmission, MarkedRemoteSubmitted,
+            PermittedPropertyAction, PrepareRemoteResult,
+        },
+        boot_witness::LocalBootObservation,
+        model::{RoutineExecutionAgent, RoutineRunRecord},
+        operational::{
+            DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult,
+            clearance_pending::{
+                MarkedAdmissionClearance, OtherRoutineClearanceEvidence, OtherRoutineMarker,
+                RoutineClearanceBlocker, RoutineClearanceSource,
+            },
+            validate_admission,
+        },
+        store_state::{
+            MarkedRemotePrepareStoreResult, MarkedRemoteResolveStoreResult, MarkedRoutineAdmission,
+            MarkedRoutineAdmitResult, VerifiedDiscoveryStore,
+        },
+    },
+};
 use uuid::Uuid;
 
-use super::{
-    Folder, LocalOwner, LockedFile, ProjectLease, StateDir, instance_alive_locked,
-    lock_ownership_transaction, try_exclusive,
-};
+use super::{Folder, LocalOwner, LockedFile, StateDir, lock_ownership_transaction};
+#[cfg(unix)]
+use super::{ProjectLease, instance_alive_locked, try_exclusive};
 use crate::{
-    identity::RuntimeHost,
+    identity::RuntimeHost, local::LocalError,
+    routine_execution::boot_witness::RoutineBootRecoveryError,
+};
+#[cfg(unix)]
+use crate::{
     lifecycle::{Lifecycle, ObservedRoutineProtections, RoutineWorkProtection},
-    local::LocalError,
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{
-        RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
+        observe_local_boot_session, resolve_registered_routine_source,
     },
 };
 
+#[path = "routine_discovery_native.rs"]
+mod native;
+use native::{
+    DirectoryIdentity, DiscoveryDirectory, EntryAccess, MarkerFile, Principal, Snapshot,
+    same_snapshot, snapshot, state_principal,
+};
 #[path = "routine_discovery_continuity.rs"]
 mod continuity;
-use continuity::{AnchorObservation, InstallationDirectory, MAX_MARKERS};
+use continuity::{AnchorObservation, MAX_MARKERS};
 
 const RESERVED_PREFIX: &str = "routine-discovery-";
 const PREFIX: &str = "routine-discovery-v1-";
@@ -91,6 +108,7 @@ pub enum RoutineDiscoveryError {
 /// recovery/admission credential. `None` means even the currently visible
 /// reserved marker records could not all be read; `Some(empty)` without
 /// continuity is not proof that no original marker existed.
+#[cfg(unix)]
 pub struct RoutineDiscoveryDiagnostics {
     pub continuity_verified: bool,
     pub observed_intent_ids: Option<Vec<Uuid>>,
@@ -98,8 +116,10 @@ pub struct RoutineDiscoveryDiagnostics {
 
 /// Host-generated identity of one intended admission; exact retries use the
 /// same intent, and no request or persisted record can construct one.
+#[cfg(unix)]
 pub struct RoutineDiscoveryIntent(Uuid);
 
+#[cfg(unix)]
 impl RoutineDiscoveryIntent {
     pub fn generate() -> Self {
         Self(Uuid::new_v4())
@@ -116,17 +136,20 @@ impl RoutineDiscoveryIntent {
 pub struct RoutineDiscoveryMarker(MarkerRecord);
 
 /// Non-persistable observation of the exact installation anchor and set.
+#[cfg(unix)]
 pub(crate) struct RoutineDiscoveryCut(AnchorObservation);
 
 /// Borrowed only while the same owner transaction retains the verified
 /// complete cut. The startup admission recheck can reuse it, rather than
 /// trying to acquire the native transaction already held by this reader.
+#[cfg(unix)]
 pub(crate) struct HeldRoutineDiscovery<'a> {
     owner: &'a LocalOwner,
     inventory: &'a continuity::VerifiedInventory,
     _transaction: &'a LockedFile,
 }
 
+#[cfg(unix)]
 impl HeldRoutineDiscovery<'_> {
     pub(crate) fn matches_anchor(
         &self,
@@ -145,10 +168,12 @@ impl HeldRoutineDiscovery<'_> {
 // A single borrow lifetime for the existing transaction recheck. Rust
 // cannot generalize the separate reference/object lifetimes of a bare
 // &dyn Fn in a Send lending async closure; no effect or ownership lives here.
+#[cfg(unix)]
 struct MarkedStoreRecheck<'a>(&'a (dyn Fn() -> Result<(), RoutineStoreError> + Sync + 'a));
 
 /// Only a current startup inventory's original anchor and local boot
 /// observation can open the historical counterpart of the marked store.
+#[cfg(unix)]
 struct PriorRecoveryBoot<'a> {
     anchor: &'a RoutineDiscoveryCut,
     observation: LocalBootObservation,
@@ -158,6 +183,7 @@ struct PriorRecoveryBoot<'a> {
     on_inventory_unknown: Option<&'a (dyn Fn() + Sync)>,
 }
 
+#[cfg(unix)]
 impl RoutineDiscoveryCut {
     pub(crate) fn same_incarnation(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
         self.0.same_incarnation(&other.0)
@@ -168,33 +194,43 @@ impl RoutineDiscoveryMarker {
     pub fn intent_id(&self) -> Uuid {
         self.0.binding.intent_id
     }
+    #[cfg(unix)]
     pub fn project_id(&self) -> &str {
         &self.0.binding.project_id
     }
+    #[cfg(unix)]
     pub fn routine_id(&self) -> &str {
         &self.0.binding.routine_id
     }
+    #[cfg(unix)]
     pub fn routine_run_id(&self) -> &str {
         &self.0.binding.routine_run_id
     }
+    #[cfg(unix)]
     pub fn owner(&self) -> &RoutineOwnerDescriptor {
         &self.0.binding.owner
     }
+    #[cfg(unix)]
     pub fn runtime(&self) -> RoutineExecutionOwner {
         self.0.binding.runtime
     }
+    #[cfg(unix)]
     pub fn action(&self) -> RoutineActionType {
         self.0.binding.action
     }
+    #[cfg(unix)]
     pub fn execution_scope_id(&self) -> Option<Uuid> {
         self.0.binding.execution_scope_id
     }
+    #[cfg(unix)]
     pub fn property_owner_boot_witness(&self) -> Option<&PropertyOwnerBootWitness> {
         self.0.binding.property_owner_boot_witness.as_deref()
     }
+    #[cfg(unix)]
     pub fn physical_binding(&self) -> &RoutinePhysicalBootBinding {
         &self.0.binding.physical
     }
+    #[cfg(unix)]
     pub fn database_incarnation(&self) -> DatabaseIncarnation {
         self.0.binding.database
     }
@@ -278,38 +314,6 @@ impl MarkerBinding {
     }
 }
 
-/// The marker itself is bound to its original private file incarnation. A
-/// copied/recreated pathname cannot retain a previously written marker.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MarkerFile {
-    device: u64,
-    inode: u64,
-    created: SystemTime,
-}
-
-impl MarkerFile {
-    fn inspect(metadata: &Metadata, uid: u32) -> Result<Self, RoutineDiscoveryError> {
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.mode() & 0o7777 != 0o600
-            || metadata.nlink() != 1
-            || metadata.ino() == 0
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        let created = metadata.created()?;
-        if created.duration_since(SystemTime::UNIX_EPOCH).is_err() {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            created,
-        })
-    }
-}
-
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MarkerRecord {
@@ -330,39 +334,11 @@ fn marker_name(intent: Uuid) -> CString {
     CString::new(format!("{PREFIX}{intent}")).expect("canonical UUID has no NUL")
 }
 
-fn same_snapshot(left: &Metadata, right: &Metadata) -> bool {
-    (
-        left.dev(),
-        left.ino(),
-        left.mode(),
-        left.uid(),
-        left.nlink(),
-        left.size(),
-    ) == (
-        right.dev(),
-        right.ino(),
-        right.mode(),
-        right.uid(),
-        right.nlink(),
-        right.size(),
-    ) && (
-        left.mtime(),
-        left.mtime_nsec(),
-        left.ctime(),
-        left.ctime_nsec(),
-    ) == (
-        right.mtime(),
-        right.mtime_nsec(),
-        right.ctime(),
-        right.ctime_nsec(),
-    )
-}
-
 struct Namespace {
     dir: StateDir,
-    held: File,
+    held: DiscoveryDirectory,
     installation: Folder,
-    installation_root: InstallationDirectory,
+    installation_root: DiscoveryDirectory,
     identity: Folder,
     machine: Uuid,
     account: CallerIdentity,
@@ -373,18 +349,12 @@ impl Namespace {
         binding.valid(self.installation, self.identity, self.machine, self.account)
     }
 
-    fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-        open_at(
-            &self.held,
-            name,
-            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0o600,
-        )
+    fn open_entry(&self, name: &CStr, access: EntryAccess) -> Result<File, RoutineDiscoveryError> {
+        self.held.open_entry(name, access)
     }
 
     fn require_private_permissions(&self, file: &File) -> Result<(), RoutineDiscoveryError> {
-        svode_install::require_plain_unix_descriptor_permissions(self.dir.directory(), file)
-            .map_err(|_| RoutineDiscoveryError::Unverified)
+        self.held.require_private_file(file)
     }
 
     fn read(
@@ -395,14 +365,14 @@ impl Namespace {
         let mut file = self.open_entry(
             name,
             if writable {
-                libc::O_RDWR
+                EntryAccess::Edit
             } else {
-                libc::O_RDONLY
+                EntryAccess::Observe
             },
         )?;
-        let before = file.metadata()?;
+        let before = snapshot(&file)?;
         self.require_private_permissions(&file)?;
-        let identity = MarkerFile::inspect(&before, self.dir.uid)?;
+        let identity = MarkerFile::inspect(&before, &self.held.principal)?;
         if before.len() == 0 || before.len() > MAX_MARKER_BYTES as u64 {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -421,13 +391,13 @@ impl Namespace {
             || !self.valid_binding(&record.binding)
             || marker_name(record.binding.intent_id).as_c_str() != name
             || encode(&record)? != bytes
-            || !same_snapshot(&before, &file.metadata()?)
+            || !same_snapshot(&before, &snapshot(&file)?)
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let current = self.open_entry(name, libc::O_RDONLY)?;
+        let current = self.open_entry(name, EntryAccess::Observe)?;
         self.require_private_permissions(&current)?;
-        if !same_snapshot(&before, &current.metadata()?) {
+        if !same_snapshot(&before, &snapshot(&current)?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok((record, file))
@@ -459,7 +429,7 @@ impl Namespace {
                 return Err(RoutineDiscoveryError::Unverified);
             }
             file.sync_all()?;
-            self.held.sync_all()?;
+            self.held.sync()?;
             let (readback, _) = self.read(&name, false)?;
             if readback != record {
                 return Err(RoutineDiscoveryError::Unverified);
@@ -468,16 +438,16 @@ impl Namespace {
         } else {
             // Exclusive creation only. Unexpected existing data must not
             // be silently adopted into the previously verified set.
-            let mut file = self.open_entry(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+            let mut file = self.open_entry(&name, EntryAccess::Create)?;
             self.require_private_permissions(&file)?;
             let record = MarkerRecord {
                 version: 1,
-                file: MarkerFile::inspect(&file.metadata()?, self.dir.uid)?,
+                file: MarkerFile::inspect(&snapshot(&file)?, &self.held.principal)?,
                 binding,
             };
             file.write_all(&encode(&record)?)?;
             file.sync_all()?;
-            self.held.sync_all()?;
+            self.held.sync()?;
             let (readback, _) = self.read(&name, false)?;
             if readback != record {
                 return Err(RoutineDiscoveryError::Unverified);
@@ -495,25 +465,20 @@ impl Namespace {
         name: &CStr,
         expected: &MarkerRecord,
         observed: &File,
-        snapshot: &Metadata,
+        before: &Snapshot,
     ) -> Result<(), RoutineDiscoveryError> {
         let (current, current_file) = self.read(name, false)?;
         self.require_private_permissions(observed)?;
         if &current != expected
-            || !same_snapshot(snapshot, &observed.metadata()?)
-            || !same_snapshot(snapshot, &current_file.metadata()?)
+            || !same_snapshot(before, &snapshot(observed)?)
+            || !same_snapshot(before, &snapshot(&current_file)?)
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        // SAFETY: this exclusively observed canonical NUL-terminated name
-        // belongs to the verified private directory descriptor; the owner
-        // transaction serializes all supported marker namespace changes.
-        if unsafe { libc::unlinkat(self.held.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        self.held.sync_all()?;
-        if observed.metadata()?.nlink() != 0
-            || !matches!(self.open_entry(name, libc::O_RDONLY), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        self.held.unlink_exact(name, observed, before)?;
+        self.held.sync()?;
+        if snapshot(observed)?.nlink() != 0
+            || !matches!(self.open_entry(name, EntryAccess::Observe), Err(RoutineDiscoveryError::Io(error)) if error.kind() == io::ErrorKind::NotFound)
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -521,123 +486,53 @@ impl Namespace {
     }
 
     fn collect_markers(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
-        let before = self.held.metadata()?;
-        let names = names_in(&self.held)?;
+        let before = self.held.snapshot()?;
+        let names = self.held.names()?;
         let mut markers = Vec::with_capacity(names.len());
         for name in names {
             markers.push(RoutineDiscoveryMarker(self.read(&name, false)?.0));
         }
-        if !same_snapshot(&before, &self.held.metadata()?) {
+        if !same_snapshot(&before, &self.held.snapshot()?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(markers)
     }
 }
 
-fn open_at(
-    directory: &File,
-    name: &CStr,
-    flags: libc::c_int,
-    mode: libc::mode_t,
-) -> io::Result<File> {
-    // SAFETY: the descriptor is live, the CStr is NUL terminated, and we
-    // own any descriptor returned by the native openat call.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC,
-            mode as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+// Both native enumerators report every name before this single reserved-name policy.
+fn collect_reserved_name(
+    name: &[u8],
+    result: &mut BTreeSet<CString>,
+) -> Result<(), RoutineDiscoveryError> {
+    if !name
+        .get(..RESERVED_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX.as_bytes()))
+    {
+        return Ok(());
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let id = std::str::from_utf8(name)
+        .ok()
+        .and_then(|name| name.strip_prefix(PREFIX))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or(RoutineDiscoveryError::Unverified)?;
+    if marker_name(id).as_bytes() != name
+        || result.len() >= MAX_MARKERS
+        || !result.insert(marker_name(id))
+    {
+        return Err(RoutineDiscoveryError::Unverified);
+    }
+    Ok(())
 }
 
-struct DirectoryStream(*mut libc::DIR);
-impl Drop for DirectoryStream {
-    fn drop(&mut self) {
-        // SAFETY: this stream owns the descriptor passed to fdopendir.
-        unsafe { libc::closedir(self.0) };
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn errno_address() -> *mut libc::c_int {
-    // SAFETY: native thread-local errno.
-    unsafe { libc::__error() }
-}
-#[cfg(target_os = "linux")]
-fn errno_address() -> *mut libc::c_int {
-    // SAFETY: native thread-local errno.
-    unsafe { libc::__errno_location() }
-}
-
-fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError> {
-    let names = open_at(
-        directory,
-        c".",
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    )?;
-    // SAFETY: fdopendir takes descriptor ownership only on success.
-    let stream = unsafe { libc::fdopendir(names.as_raw_fd()) };
-    if stream.is_null() {
-        return Err(io::Error::last_os_error().into());
-    }
-    std::mem::forget(names);
-    let stream = DirectoryStream(stream);
-    let mut result = BTreeSet::new();
-    loop {
-        let errno = errno_address();
-        // SAFETY: readdir reports errors via errno. The returned entry is
-        // valid until the next call on this exclusively owned stream.
-        let entry = unsafe {
-            *errno = 0;
-            libc::readdir(stream.0)
-        };
-        if entry.is_null() {
-            if unsafe { *errno } != 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        // A case-aliased reserved name is not an unrelated file. On a
-        // case-insensitive installation it can collide with the exact
-        // canonical marker path; refuse its spelling on every platform.
-        if !name
-            .to_bytes()
-            .get(..RESERVED_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX.as_bytes()))
-        {
-            continue;
-        }
-        let id = name
-            .to_str()
-            .ok()
-            .and_then(|name| name.strip_prefix(PREFIX))
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .filter(|id| !id.is_nil())
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        if marker_name(id).as_c_str() != name
-            || result.len() >= MAX_MARKERS
-            || !result.insert(name.to_owned())
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-    }
-    Ok(result)
-}
-
+#[cfg(unix)]
 enum MarkedRemotePrepareResult {
     ClearancePending(Box<RoutineRunRecord>),
     Submit(Box<MarkedRemoteSubmission>),
     Refused(PrepareRemoteResult),
 }
 
+#[cfg(unix)]
 pub(crate) enum MarkedRemoteResolution {
     ClearancePending(Box<RoutineRunRecord>),
     Admitted(Box<MarkedRemoteAction>),
@@ -647,6 +542,7 @@ pub(crate) enum MarkedRemoteResolution {
     Unresolved(RepositoryAccessReason),
 }
 
+#[cfg(unix)]
 pub(crate) enum MarkedPropertySettlement<'a> {
     BeforeAction {
         action: Box<MarkedAdmittedPropertyAction>,
@@ -658,6 +554,7 @@ pub(crate) enum MarkedPropertySettlement<'a> {
     },
 }
 
+#[cfg(unix)]
 impl MarkerBinding {
     fn clearance_source(&self) -> RoutineClearanceSource<'_> {
         RoutineClearanceSource {
@@ -693,6 +590,7 @@ impl MarkerBinding {
     }
 }
 
+#[cfg(unix)]
 fn relevant_clearance_markers<'a>(
     source: &RoutineClearanceSource<'_>,
     markers: &'a [RoutineDiscoveryMarker],
@@ -712,6 +610,7 @@ fn relevant_clearance_markers<'a>(
         .collect()
 }
 
+#[cfg(unix)]
 fn retained_clearance_unknown(
     source: &RoutineClearanceSource<'_>,
     database: DatabaseIncarnation,
@@ -755,21 +654,14 @@ impl LocalOwner {
         if machine.id != host.identity().machine.id || account != host.identity().owner() {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let held = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.directory())?;
-        let metadata = held.metadata()?;
-        if Folder::from_metadata(&metadata) != Some(identity)
-            || metadata.uid() != dir.uid
-            || metadata.mode() & 0o7077 != 0
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        svode_install::require_plain_unix_descriptor_permissions(dir.directory(), &held)
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
-        let installation_root =
-            InstallationDirectory::open(host.config_dir(), installation, dir.uid)?;
+        let principal = state_principal(&dir);
+        let installation_root = DiscoveryDirectory::open(
+            host.config_dir(),
+            installation,
+            state_principal(&dir),
+            false,
+        )?;
+        let held = DiscoveryDirectory::open(dir.directory(), identity, principal, true)?;
         Ok(Namespace {
             dir,
             held,
@@ -801,14 +693,7 @@ impl LocalOwner {
         ) {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let metadata = namespace.held.metadata()?;
-        if Folder::from_metadata(&metadata) != Some(namespace.identity)
-            || metadata.uid() != namespace.dir.uid
-            || metadata.mode() & 0o7077 != 0
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        namespace.require_private_permissions(&namespace.held)?;
+        namespace.held.verify()?;
         namespace.installation_root.verify()?;
         Ok(())
     }
@@ -823,7 +708,10 @@ impl LocalOwner {
         self.recheck_discovery_namespace(host, transaction, namespace)?;
         namespace.recheck_continuity(anchor)
     }
+}
 
+#[cfg(unix)]
+impl LocalOwner {
     /// Read-only precondition for the installed prepared client route.
     /// Full continuity verification remains the elected startup owner's job.
     pub(crate) fn require_existing_discovery_anchor(
@@ -2718,6 +2606,10 @@ impl LocalOwner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "routine_discovery_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "routine_discovery_windows_tests.rs"]
+mod windows_tests;

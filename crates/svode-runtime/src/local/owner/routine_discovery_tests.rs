@@ -1193,7 +1193,7 @@ async fn discovery_continuity_native_create_repeat_clear_and_reopen_exact_anchor
     let f = Fixture::new().await;
     let anchor = integrity_anchor(&f.config);
     let empty = fs::read(&anchor).unwrap();
-    let initial = MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap();
+    let initial = MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), &f.owner.uid()).unwrap();
     let intent = RoutineDiscoveryIntent::generate();
     let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
     let populated = fs::read(&anchor).unwrap();
@@ -1220,7 +1220,7 @@ async fn discovery_continuity_native_create_repeat_clear_and_reopen_exact_anchor
     );
     assert_eq!(fs::read(&anchor).unwrap(), both);
     assert!(
-        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap() == initial
+        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), &f.owner.uid()).unwrap() == initial
     );
     release_marker_acp(&f, &marker, &scope).await;
     f.clear(&marker).await.unwrap();
@@ -1228,7 +1228,7 @@ async fn discovery_continuity_native_create_repeat_clear_and_reopen_exact_anchor
     assert_eq!(f.inventory().unwrap().len(), 1);
     assert_ne!(fs::read(&anchor).unwrap(), both);
     assert!(
-        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap() == initial
+        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), &f.owner.uid()).unwrap() == initial
     );
     f.runtime.close_project(&NoEffects, &f.project, false).await;
     let Fixture {

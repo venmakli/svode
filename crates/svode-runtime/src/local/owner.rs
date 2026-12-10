@@ -13,7 +13,7 @@ use crate::identity::RuntimeHost;
 use super::platform::{Folder, StateDir};
 use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(windows, test)))]
 mod routine_discovery;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use routine_discovery::{

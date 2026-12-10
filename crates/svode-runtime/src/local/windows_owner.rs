@@ -74,6 +74,16 @@ fn metadata(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, LocalError> {
 /// Validate the ACL on the opened object, not on a path before opening it.
 /// Unexpected directories, links or shared ACLs must never count as evidence.
 fn verify(file: &File, path: &Path, owner: &str, directory: bool) -> Result<(), LocalError> {
+    verify_with_policy(file, path, owner, directory, true)
+}
+
+fn verify_with_policy(
+    file: &File,
+    path: &Path,
+    owner: &str,
+    directory: bool,
+    private: bool,
+) -> Result<(), LocalError> {
     let info = metadata(file)?;
     let unsafe_path = || LocalError::UnsafePath(path.to_owned());
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
@@ -113,23 +123,31 @@ fn verify(file: &File, path: &Path, owner: &str, directory: bool) -> Result<(), 
     // SAFETY: the descriptor is live and output pointers are initialized.
     checked(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) })?;
     // SAFETY: acl is non-null and provided by GetSecurityInfo.
-    if control & SE_DACL_PROTECTED == 0 || unsafe { (*acl).AceCount } != 1 {
+    let count = unsafe { (*acl).AceCount };
+    if private && (control & SE_DACL_PROTECTED == 0 || count != 1) {
         return Err(unsafe_path());
     }
-    let mut ace = null_mut();
-    // SAFETY: the ACL has one entry; GetAce returns a pointer into the allocation.
-    checked(unsafe { GetAce(acl, 0, &mut ace) })?;
-    // SAFETY: inspect the common ACE header before interpreting the SID.
-    let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-    if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
-        || (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>()
-    {
+    if count == 0 {
         return Err(unsafe_path());
     }
-    // SAFETY: a Windows ACCESS_ALLOWED_ACE includes its valid SID inline.
-    let trustee = unsafe { addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart) };
-    if sid_string(trustee.cast_mut().cast())? != owner {
-        return Err(unsafe_path());
+    for index in 0..count {
+        let mut ace = null_mut();
+        // SAFETY: index is inside this allocated ACL.
+        checked(unsafe { GetAce(acl, u32::from(index), &mut ace) })?;
+        // SAFETY: inspect the common ACE header before interpreting the SID.
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>()
+        {
+            return Err(unsafe_path());
+        }
+        // SAFETY: a Windows ACCESS_ALLOWED_ACE includes its valid SID inline.
+        let trustee = unsafe { addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart) };
+        let trustee = sid_string(trustee.cast_mut().cast())?;
+        if trustee != owner && (private || !matches!(trustee.as_str(), "S-1-5-18" | "S-1-5-32-544"))
+        {
+            return Err(unsafe_path());
+        }
     }
     Ok(())
 }
@@ -161,6 +179,11 @@ impl StateDir {
     pub(in crate::local) fn existing(config: &Path) -> Result<Self, LocalError> {
         let path = config.canonicalize()?.join(".rt");
         Self::from_existing_path(path, owner_sid()?)
+    }
+
+    #[cfg(test)]
+    pub(in crate::local) fn discovery_principal(&self) -> &str {
+        &self.owner
     }
 
     pub(in crate::local) fn directory(&self) -> &Path {
@@ -285,7 +308,7 @@ impl Folder {
         Self::from_handle(&file, project)
     }
 
-    fn from_handle(file: &File, project: &Path) -> Result<Self, LocalError> {
+    pub(in crate::local) fn from_handle(file: &File, project: &Path) -> Result<Self, LocalError> {
         if metadata(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(LocalError::UnknownOwner(project.to_owned()));
         }
@@ -295,6 +318,72 @@ impl Folder {
 
     pub(in crate::local) fn lock_name(self) -> String {
         format!("p-{:x}-{:x}", self.volume, self.file_id)
+    }
+}
+
+// Only the isolated prepared discovery owner consumes these primitives
+// until the Windows protected-startup and first-open gates are implemented.
+#[cfg(test)]
+pub(in crate::local) mod discovery {
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, DELETE};
+
+    pub(in crate::local) fn attributes(
+        file: &File,
+    ) -> Result<BY_HANDLE_FILE_INFORMATION, LocalError> {
+        metadata(file)
+    }
+
+    pub(in crate::local) fn identity(file: &File, path: &Path) -> Result<(u64, u128), LocalError> {
+        file_identity(file, path)
+    }
+
+    pub(in crate::local) fn verify_directory(
+        file: &File,
+        path: &Path,
+        owner: &str,
+        private: bool,
+    ) -> Result<(), LocalError> {
+        verify_with_policy(file, path, owner, true, private)
+    }
+
+    pub(in crate::local) fn verify_private_file(
+        file: &File,
+        path: &Path,
+        owner: &str,
+    ) -> Result<(), LocalError> {
+        verify(file, path, owner, false)
+    }
+
+    pub(in crate::local) fn open_private_entry(
+        path: &Path,
+        owner: &str,
+        create: bool,
+        delete: bool,
+    ) -> Result<File, LocalError> {
+        let descriptor = security_descriptor(owner, false)?;
+        let attrs = security_attributes(&descriptor);
+        // SAFETY: same explicit owner-only security descriptor as LocalOwner.
+        // Existing entries are never truncated/adopted; all observation
+        // handles allow exact later disposition via a separate DELETE handle.
+        let handle = unsafe {
+            CreateFileW(
+                wide_path(path).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | if delete { DELETE } else { 0 },
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &attrs,
+                if create { CREATE_NEW } else { OPEN_EXISTING },
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: this owns the successfully opened native handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        verify(&file, path, owner, false)?;
+        Ok(file)
     }
 }
 

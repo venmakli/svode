@@ -1342,8 +1342,9 @@ impl DatabaseIncarnation {
 /// local or supported. Prepared execution still requires the accepting
 /// host's verified physical project lease and filesystem applicability.
 #[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DatabaseIncarnation {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatabaseIncarnation {
     volume: u64,
     file_id: [u8; 16],
     created: u64,
@@ -1351,6 +1352,12 @@ struct DatabaseIncarnation {
 
 #[cfg(windows)]
 impl DatabaseIncarnation {
+    /// Durable discovery requires the exact full native file identity and
+    /// creation time. This validates the evidence shape, not store authority.
+    pub fn is_complete_for_discovery(&self) -> bool {
+        self.volume != 0 && self.file_id != [0; 16] && self.created != 0
+    }
+
     fn from_file(file: &std::fs::File) -> Result<Self, RoutineStoreError> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{

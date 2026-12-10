@@ -4,122 +4,36 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use svode_core::runtime::identity::CallerIdentity;
 
 pub(super) const ANCHOR_NAME: &CStr = c"routine-discovery-integrity-v1";
 pub(super) const MAX_MARKERS: usize = 4096;
 const MAX_ANCHOR_BYTES: usize = 2 * 1024 * 1024;
 
-/// Stable physical directory incarnation, not mutable timestamps or a
-/// logical path. Unsupported creation evidence is an explicit refusal.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DirectoryIdentity {
-    folder: String,
-    created: SystemTime,
-}
-
-impl DirectoryIdentity {
-    fn observe(
-        file: &File,
-        expected: Folder,
-        uid: u32,
-        private: bool,
-        path: &Path,
-    ) -> Result<Self, RoutineDiscoveryError> {
-        let metadata = file.metadata()?;
-        if Folder::from_metadata(&metadata) != Some(expected)
-            || metadata.uid() != uid
-            || metadata.ino() == 0
-            || metadata.mode() & (if private { 0o7077 } else { 0o7022 }) != 0
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        svode_install::require_plain_unix_descriptor_permissions(path, file)
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
-        let created = metadata.created()?;
-        if created.duration_since(SystemTime::UNIX_EPOCH).is_err() {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        Ok(Self {
-            folder: expected.lock_name(),
-            created,
-        })
-    }
-}
-
-/// The anchor is reached through the independently held installation
-/// directory, outside the replaceable ownership directory itself.
-pub(super) struct InstallationDirectory {
-    path: PathBuf,
-    held: File,
-    folder: Folder,
-    identity: DirectoryIdentity,
-    uid: u32,
-}
-
-impl InstallationDirectory {
-    fn open_directory(path: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-    }
-
-    pub(super) fn open(
-        path: &Path,
-        folder: Folder,
-        uid: u32,
-    ) -> Result<Self, RoutineDiscoveryError> {
-        let held = Self::open_directory(path)?;
-        let identity = DirectoryIdentity::observe(&held, folder, uid, false, path)?;
-        let result = Self {
-            path: path.to_path_buf(),
-            held,
-            folder,
-            identity,
-            uid,
-        };
-        result.verify()?;
-        Ok(result)
-    }
-
-    pub(super) fn verify(&self) -> Result<(), RoutineDiscoveryError> {
-        let current = Self::open_directory(&self.path)?;
-        if DirectoryIdentity::observe(&self.held, self.folder, self.uid, false, &self.path)?
-            != self.identity
-            || DirectoryIdentity::observe(&current, self.folder, self.uid, false, &self.path)?
-                != self.identity
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        Ok(())
-    }
-
-    fn open_anchor(&self, flags: libc::c_int) -> io::Result<File> {
-        open_at(
-            &self.held,
-            ANCHOR_NAME,
-            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0o600,
-        )
-    }
-
-    fn require_private_file(&self, file: &File) -> Result<(), RoutineDiscoveryError> {
-        svode_install::require_plain_unix_descriptor_permissions(&self.path, file)
-            .map_err(|_| RoutineDiscoveryError::Unverified)
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AnchorBinding {
     installation: DirectoryIdentity,
     ownership: DirectoryIdentity,
-    uid: u32,
+    #[cfg(unix)]
+    uid: Principal,
+    #[cfg(windows)]
+    owner_sid: Principal,
     machine: Uuid,
     account: CallerIdentity,
+}
+
+impl AnchorBinding {
+    fn principal(&self) -> &Principal {
+        #[cfg(unix)]
+        {
+            &self.uid
+        }
+        #[cfg(windows)]
+        {
+            &self.owner_sid
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +79,7 @@ impl AnchorRecord {
 pub(super) struct AnchorObservation {
     record: AnchorRecord,
     file: File,
-    snapshot: Metadata,
+    snapshot: Snapshot,
 }
 
 impl AnchorObservation {
@@ -174,8 +88,10 @@ impl AnchorObservation {
         // marker writes, but replacement or loss is not a continuation.
         if self.record.file != other.record.file
             || self.record.binding != other.record.binding
-            || MarkerFile::inspect(&self.file.metadata()?, self.record.binding.uid)?
-                != self.record.file
+            || DiscoveryDirectory::require_observed_file(
+                &self.file,
+                self.record.binding.principal(),
+            )? != self.record.file
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -184,7 +100,7 @@ impl AnchorObservation {
 
     pub(super) fn same_as(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
         if self.record != other.record
-            || !same_snapshot(&self.snapshot, &self.file.metadata()?)
+            || !same_snapshot(&self.snapshot, &snapshot(&self.file)?)
             || !same_snapshot(&self.snapshot, &other.snapshot)
         {
             return Err(RoutineDiscoveryError::Unverified);
@@ -201,16 +117,14 @@ pub(super) struct VerifiedInventory {
 impl Namespace {
     fn anchor_binding(&self) -> Result<AnchorBinding, RoutineDiscoveryError> {
         self.installation_root.verify()?;
+        self.held.verify()?;
         Ok(AnchorBinding {
             installation: self.installation_root.identity.clone(),
-            ownership: DirectoryIdentity::observe(
-                &self.held,
-                self.identity,
-                self.dir.uid,
-                true,
-                self.dir.directory(),
-            )?,
-            uid: self.dir.uid,
+            ownership: self.held.identity.clone(),
+            #[cfg(unix)]
+            uid: self.held.principal,
+            #[cfg(windows)]
+            owner_sid: self.held.principal.clone(),
             machine: self.machine,
             account: self.account,
         })
@@ -218,15 +132,18 @@ impl Namespace {
 
     fn read_anchor(&self, writable: bool) -> Result<AnchorObservation, RoutineDiscoveryError> {
         let binding = self.anchor_binding()?;
-        let mut file = self.installation_root.open_anchor(if writable {
-            libc::O_RDWR
-        } else {
-            libc::O_RDONLY
-        })?;
-        let snapshot = file.metadata()?;
+        let mut file = self.installation_root.open_entry(
+            ANCHOR_NAME,
+            if writable {
+                EntryAccess::Edit
+            } else {
+                EntryAccess::Observe
+            },
+        )?;
+        let before = snapshot(&file)?;
         self.installation_root.require_private_file(&file)?;
-        let identity = MarkerFile::inspect(&snapshot, self.dir.uid)?;
-        if snapshot.len() == 0 || snapshot.len() > MAX_ANCHOR_BYTES as u64 {
+        let identity = MarkerFile::inspect(&before, &self.held.principal)?;
+        if before.len() == 0 || before.len() > MAX_ANCHOR_BYTES as u64 {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let mut bytes = Vec::new();
@@ -239,19 +156,21 @@ impl Namespace {
             || record.file != identity
             || record.binding != binding
             || record.encode()? != bytes
-            || !same_snapshot(&snapshot, &file.metadata()?)
+            || !same_snapshot(&before, &snapshot(&file)?)
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        let current = self.installation_root.open_anchor(libc::O_RDONLY)?;
+        let current = self
+            .installation_root
+            .open_entry(ANCHOR_NAME, EntryAccess::Observe)?;
         self.installation_root.require_private_file(&current)?;
-        if !same_snapshot(&snapshot, &current.metadata()?) || self.anchor_binding()? != binding {
+        if !same_snapshot(&before, &snapshot(&current)?) || self.anchor_binding()? != binding {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(AnchorObservation {
             record,
             file,
-            snapshot,
+            snapshot: before,
         })
     }
 
@@ -279,7 +198,7 @@ impl Namespace {
         // whose fsync response was lost. No content is changed, and we
         // never sync/adopt a mismatched or incomplete set into the anchor.
         anchor.file.sync_all()?;
-        self.installation_root.held.sync_all()?;
+        self.installation_root.sync()?;
         let markers = self.collect_markers()?;
         if Self::evidence(&markers)? != anchor.record.entries {
             return Err(RoutineDiscoveryError::Unverified);
@@ -313,7 +232,7 @@ impl Namespace {
         next.entries = entries;
         let bytes = next.encode()?;
         self.installation_root.require_private_file(&current.file)?;
-        if !same_snapshot(&current.snapshot, &current.file.metadata()?) {
+        if !same_snapshot(&current.snapshot, &snapshot(&current.file)?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         // Preserve the original file incarnation. An interruption leaves
@@ -324,9 +243,9 @@ impl Namespace {
         current.file.set_len(0)?;
         current.file.write_all(&bytes)?;
         current.file.sync_all()?;
-        self.installation_root.held.sync_all()?;
+        self.installation_root.sync()?;
         let after = self.verify_continuity()?.anchor;
-        if after.record != next || !same_snapshot(&after.snapshot, &current.file.metadata()?) {
+        if after.record != next || !same_snapshot(&after.snapshot, &snapshot(&current.file)?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(after)
@@ -367,7 +286,7 @@ impl Namespace {
         name: &CStr,
         expected: &MarkerRecord,
         observed: &File,
-        snapshot: &Metadata,
+        snapshot: &Snapshot,
     ) -> Result<AnchorObservation, RoutineDiscoveryError> {
         self.recheck_continuity(expected_anchor)?;
         let mut entries = expected_anchor.record.entries.clone();
@@ -390,19 +309,19 @@ impl Namespace {
         let binding = self.anchor_binding()?;
         let mut file = self
             .installation_root
-            .open_anchor(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+            .open_entry(ANCHOR_NAME, EntryAccess::Create)?;
         self.installation_root.require_private_file(&file)?;
         let record = AnchorRecord {
             version: 1,
-            file: MarkerFile::inspect(&file.metadata()?, self.dir.uid)?,
+            file: MarkerFile::inspect(&snapshot(&file)?, &self.held.principal)?,
             binding,
             entries: BTreeMap::new(),
         };
         file.write_all(&record.encode()?)?;
         file.sync_all()?;
-        self.installation_root.held.sync_all()?;
+        self.installation_root.sync()?;
         let after = self.verify_continuity()?.anchor;
-        if after.record != record || !same_snapshot(&after.snapshot, &file.metadata()?) {
+        if after.record != record || !same_snapshot(&after.snapshot, &snapshot(&file)?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(after)
