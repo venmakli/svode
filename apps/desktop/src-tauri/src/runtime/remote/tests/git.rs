@@ -163,6 +163,18 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert_ne!(first.address,second.address);
         assert_eq!(first.connect(None).await.unwrap().hello().instance_id,second.connect(None).await.unwrap().hello().instance_id);
         let first_channel=first.connect(None).await.unwrap();
+        // A broken Home stream must restore both the global write route
+        // and its signal subscription without reopening this project.
+        let lost = routes.retained_local_home().await.unwrap();
+        lost.disconnect_for_test();
+        for _ in 0..2 {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap(),
+                Some(json!({"name":"git-identity:global-changed","payload":null})));
+        }
+        let rejoined = routes.retained_local_home().await.unwrap();
+        assert!(!Arc::ptr_eq(&lost, &rejoined));
+        assert_eq!(lost.native_instance(), rejoined.native_instance());
+        assert!(Arc::ptr_eq(&first_channel, &first.connect(None).await.unwrap()));
         // Even if a project-level channel receives a host-wide invalidation,
         // that channel is not the prepared Desktop's own-Git signal relay.
         assert!(first.translate(&first_channel,svode_runtime::channel::SignalNotification::Changed{

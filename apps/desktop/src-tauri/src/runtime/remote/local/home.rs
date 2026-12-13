@@ -1,7 +1,8 @@
 //! Prepared app-level Home connection. Its lifetime is independent of
 //! project windows and never starts the scheduler in the client.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Map, json};
 use svode_runtime::channel::{RequestAddress, SignalNotification};
@@ -15,7 +16,9 @@ use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
 use crate::mcp::active::{ActiveProjectState, PreparedWindowContext};
-use crate::runtime::remote::{RemoteRoutes, channel_error, decode};
+use crate::runtime::remote::{
+    ReconnectGate, RemoteRoutes, RemoteRoutesState, channel_error, decode,
+};
 use tauri::{AppHandle, Manager};
 
 /// One retained channel and one signal reader, owned for the Desktop
@@ -24,7 +27,7 @@ use tauri::{AppHandle, Manager};
 pub(in crate::runtime::remote) struct LocalHomeConnection {
     host: Arc<LocalHostRoute>,
     relay: tokio::task::JoinHandle<()>,
-    deliverable: Arc<Mutex<bool>>,
+    delivery: Arc<HomeDelivery>,
     // A delivery cursor on this exact native publisher, not another
     // selection owner. Its lock serializes only active context writes.
     active_revision: Arc<tokio::sync::Mutex<Option<u64>>>,
@@ -32,9 +35,68 @@ pub(in crate::runtime::remote) struct LocalHomeConnection {
 
 impl Drop for LocalHomeConnection {
     fn drop(&mut self) {
-        *self.deliverable.lock().unwrap() = false;
+        *self.delivery.enabled.lock().unwrap() = false;
         self.host.channel.disconnect();
         self.relay.abort();
+    }
+}
+
+struct HomeDelivery {
+    enabled: Mutex<bool>,
+    deliver: Box<dyn Fn(Signal) + Send + Sync>,
+}
+
+impl HomeDelivery {
+    fn publish(&self, signal: Signal) {
+        let enabled = self.enabled.lock().unwrap();
+        if *enabled {
+            (self.deliver)(signal);
+        }
+    }
+
+    fn invalidate(&self) {
+        self.publish(Signal::Project(ProjectSignal::RegistryChanged(())));
+        self.publish(Signal::variables(VariablesChange::Unspecified(())));
+        self.publish(Signal::Git(GitSignal::GlobalIdentityChanged(())));
+        self.publish(Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
+        self.publish(Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
+        self.publish(Signal::mcp_status_changed());
+    }
+
+    async fn relay(&self, host: &LocalHostRoute) {
+        self.invalidate();
+        while let Ok(notification) = host.next_host_signal().await {
+            if !host.channel.is_closed() {
+                self.forward(notification);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn forward(&self, notification: SignalNotification) {
+        match notification {
+            SignalNotification::Changed {
+                address: RequestAddress::Host,
+                name,
+                evidence,
+            } if evidence.is_null() => self.publish(match name.as_str() {
+                "projects:changed" => Signal::Project(ProjectSignal::RegistryChanged(())),
+                "app-settings:variables-changed" => {
+                    Signal::variables(VariablesChange::Unspecified(()))
+                }
+                "git-identity:global-changed" => Signal::Git(GitSignal::GlobalIdentityChanged(())),
+                "agents:custom-changed" => {
+                    Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(()))
+                }
+                "agents:enabled-changed" => {
+                    Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(()))
+                }
+                "mcp:status-changed" => Signal::mcp_status_changed(),
+                _ => return,
+            }),
+            SignalNotification::Refresh => self.invalidate(),
+            _ => {}
+        }
     }
 }
 
@@ -94,13 +156,87 @@ impl RemoteRoutes {
             .map(|home| home.host.clone())
     }
 
-    /// Only an admitted Desktop lifecycle (startup/explicit Retry, or
-    /// join-only recovery of that client) calls this. Ordinary catalogue
-    /// refreshes never enrol new automation or launch a server.
-    ///
-    /// The later setup consumer supplies the existing RuntimeSignals
-    /// publisher, not a window-specific callback.
-    #[allow(dead_code, reason = "prepared target, activated in 7.3c/7.6")]
+    async fn admit_local_home(
+        &self,
+        intent: LocalHostIntent<'_>,
+        previous: Option<&LocalHostRoute>,
+    ) -> Result<Arc<LocalHostRoute>, RuntimeError> {
+        let host = self.local_host(intent).await?;
+        let hello = host.channel.hello();
+        // LocalControl verified this operational instance. Keep the original
+        // installation and caller even if the device's identity file changed.
+        if let Some(previous) = previous {
+            let old = previous.channel.hello();
+            if hello.machine.id != old.machine.id || hello.caller != old.caller {
+                return Err(RuntimeError::AddressDenied);
+            }
+        }
+        // Subscribe before the first invalidation/read, including after a
+        // restart, using only the new instance's advertised capabilities.
+        host.set_catalogue_interest(true).await?;
+        for capability in [
+            Capability::Variables,
+            Capability::Git,
+            Capability::DeviceAgents,
+            Capability::Mcp,
+        ] {
+            if hello.capabilities.contains(&capability) {
+                host.channel
+                    .set_signal_interest(RequestAddress::Host, capability, true)
+                    .await
+                    .map_err(channel_error)?;
+            }
+        }
+        if self.client_exiting.load(Ordering::SeqCst) {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        host.set_local_automation_hold(true).await?;
+        Ok(Arc::new(host))
+    }
+
+    /// The one admitted Desktop relay owns recovery. A passive catalogue
+    /// read never installs a hold and cannot start this loop.
+    async fn recover_local_home(
+        owner: &Weak<RemoteRoutesState>,
+        previous: &Arc<LocalHostRoute>,
+    ) -> Option<Arc<LocalHostRoute>> {
+        let mut retries = ReconnectGate::default();
+        loop {
+            let routes = Self(owner.upgrade()?);
+            if routes.client_exiting.load(Ordering::SeqCst) {
+                return None;
+            }
+            // Never block detach or explicit Retry on a stalled handshake.
+            let joined = routes
+                .admit_local_home(LocalHostIntent::JoinOnly, Some(previous))
+                .await;
+            let mut slot = routes.local_home.lock().await;
+            let home = slot.as_mut()?;
+            if !Arc::ptr_eq(&home.host, previous) || routes.client_exiting.load(Ordering::SeqCst) {
+                return None;
+            }
+            match joined {
+                Ok(host) => {
+                    home.host = host.clone();
+                    // The new accepted stream has its own server high water.
+                    home.active_revision = Arc::default();
+                    return Some(host);
+                }
+                Err(error) => {
+                    retries.failed(error.into());
+                    let Some(deadline) = retries.next_attempt() else {
+                        // Permanent rejection needs an explicit new admission.
+                        drop(slot.take());
+                        return None;
+                    };
+                    drop(slot);
+                    drop(routes);
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn retain_local_home(
         &self,
         intent: LocalHostIntent<'_>,
@@ -108,10 +244,7 @@ impl RemoteRoutes {
         deliver: impl Fn(Signal) + Send + Sync + 'static,
     ) -> Result<(), RuntimeError> {
         let mut home = self.local_home.lock().await;
-        if self
-            .client_exiting
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeUnavailable);
         }
         if home
@@ -121,137 +254,64 @@ impl RemoteRoutes {
             return Ok(());
         }
         drop(home.take());
-        let host = Arc::new(self.local_host(intent).await?);
-        host.set_local_automation_hold(true).await?;
-        // Subscribe before the first invalidation/read. A registry change
-        // during the read cannot be lost between channel and snapshot.
-        host.set_catalogue_interest(true).await?;
-        // Variables are installation-wide, not delivered by a specific
-        // project window. Older hosts without this capability can still
-        // provide the catalogue; a Variables action will report unavailable.
-        if host
-            .channel
-            .hello()
-            .capabilities
-            .contains(&Capability::Variables)
-        {
-            host.channel
-                .set_signal_interest(RequestAddress::Host, Capability::Variables, true)
-                .await
-                .map_err(channel_error)?;
+        let host = self.admit_local_home(intent, None).await?;
+        if self.client_exiting.load(Ordering::SeqCst) {
+            return Err(RuntimeError::RuntimeUnavailable);
         }
-
-        // The global Git config also belongs to the installation, even
-        // when Home is open instead of a project window.
-        if host.channel.hello().capabilities.contains(&Capability::Git) {
-            host.channel
-                .set_signal_interest(RequestAddress::Host, Capability::Git, true)
-                .await
-                .map_err(channel_error)?;
-        }
-
-        for capability in [Capability::DeviceAgents, Capability::Mcp] {
-            if host.channel.hello().capabilities.contains(&capability) {
-                host.channel
-                    .set_signal_interest(RequestAddress::Host, capability, true)
-                    .await
-                    .map_err(channel_error)?;
-            }
-        }
-
-        let deliverable = Arc::new(Mutex::new(true));
+        let delivery = Arc::new(HomeDelivery {
+            enabled: Mutex::new(true),
+            deliver: Box::new(deliver),
+        });
         let relay = tokio::spawn({
-            let host = host.clone();
-            let deliverable = deliverable.clone();
+            let owner = Arc::downgrade(&self.0);
+            let active = active.clone();
+            let mut host = host.clone();
+            let delivery = delivery.clone();
             async move {
-                let publish = |signal| {
-                    let active = deliverable.lock().unwrap();
-                    if *active {
-                        deliver(signal);
-                    }
-                };
-                let catalogue = || publish(Signal::Project(ProjectSignal::RegistryChanged(())));
-                let variables = || publish(Signal::variables(VariablesChange::Unspecified(())));
-                let git_identity = || publish(Signal::Git(GitSignal::GlobalIdentityChanged(())));
-                let custom = || publish(Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
-                let enabled =
-                    || publish(Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
-                let mcp = || publish(Signal::mcp_status_changed());
-                let invalidate = || {
-                    catalogue();
-                    variables();
-                    git_identity();
-                    custom();
-                    enabled();
-                    mcp();
-                };
-                invalidate();
-                loop {
-                    match host.next_host_signal().await {
-                        Ok(SignalNotification::Changed {
-                            address: RequestAddress::Host,
-                            name,
-                            evidence,
-                        }) if name == "projects:changed" && evidence.is_null() => catalogue(),
-                        Ok(SignalNotification::Changed {
-                            address: RequestAddress::Host,
-                            name,
-                            evidence,
-                        }) if name == "app-settings:variables-changed" && evidence.is_null() => {
-                            variables()
+                delivery.relay(&host).await;
+                while let Some(joined) = Self::recover_local_home(&owner, &host).await {
+                    host = joined;
+                    // A project may still be hydrating. Its context must
+                    // neither block host signals nor outlive this stream.
+                    tokio::join!(delivery.relay(&host), async {
+                        let Some(routes) = owner.upgrade().map(Self) else {
+                            return;
+                        };
+                        tokio::select! {
+                            _ = host.channel.closed() => {}
+                            result = routes.publish_prepared_mcp_context(&active) => {
+                                if let Err(error) = result {
+                                    tracing::debug!(?error, "local active context publication refused");
+                                }
+                            }
                         }
-                        Ok(SignalNotification::Changed {
-                            address: RequestAddress::Host,
-                            name,
-                            evidence,
-                        }) if name == "git-identity:global-changed" && evidence.is_null() => {
-                            git_identity()
-                        }
-                        Ok(SignalNotification::Changed {
-                            address: RequestAddress::Host,
-                            name,
-                            evidence,
-                        }) if evidence.is_null() => match name.as_str() {
-                            "agents:custom-changed" => custom(),
-                            "agents:enabled-changed" => enabled(),
-                            "mcp:status-changed" => mcp(),
-                            _ => (),
-                        },
-                        Ok(SignalNotification::Refresh) => invalidate(),
-                        Ok(_) => {}
-                        // The server has dropped this hold. Invalidate the
-                        // snapshot, but do not relaunch or re-enrol through
-                        // the passive catalogue reader. Recovery uses the
-                        // same explicit lifecycle seam and JoinOnly.
-                        Err(_) => {
-                            invalidate();
-                            break;
-                        }
-                    }
+                    });
                 }
             }
         });
-        if self
-            .client_exiting
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            host.channel.disconnect();
-            relay.abort();
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
         *home = Some(LocalHomeConnection {
             host,
             relay,
-            deliverable,
+            delivery,
             active_revision: Arc::default(),
         });
         drop(home);
-        // A replacement accepted stream has its own server high water.
-        // Send the latest native aggregate, never a cached prior target.
         if let Err(error) = self.publish_prepared_mcp_context(active).await {
             tracing::debug!(?error, "local active context publication refused");
         }
         Ok(())
+    }
+
+    /// A confirmed Stop retires this client's recovery for that instance.
+    /// A late response cannot disconnect a newer, explicitly opened host.
+    pub(crate) async fn detach_stopped_home(&self, instance: uuid::Uuid) {
+        let mut slot = self.local_home.lock().await;
+        if let Some(home) = slot.as_ref()
+            && home.host.native_instance() == instance
+        {
+            home.delivery.invalidate();
+            drop(slot.take());
+        }
     }
 
     /// Re-observe the selected route without joining or starting anything.
@@ -323,9 +383,7 @@ impl RemoteRoutes {
         };
         let mut attempted = cursor.lock().await;
         loop {
-            if self
-                .client_exiting
-                .load(std::sync::atomic::Ordering::SeqCst)
+            if self.client_exiting.load(Ordering::SeqCst)
                 || !self
                     .retained_local_home()
                     .await

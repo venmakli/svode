@@ -771,7 +771,11 @@ pub(crate) async fn prepared_local_stop(
         .await
         .map_err(local_join_failure)?
         .ok_or_else(runtime_stopped)?;
-    stop_observed_instance(&channel, instance_id, confirmation).await
+    let outcome = stop_observed_instance(&channel, instance_id, confirmation).await?;
+    if matches!(outcome, StopOutcome::Stopping) {
+        routes.detach_stopped_home(instance_id).await;
+    }
+    Ok(outcome)
 }
 
 // Stopping an embedded Desktop is not a separate runtime action. The local

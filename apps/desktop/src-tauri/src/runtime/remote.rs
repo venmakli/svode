@@ -63,7 +63,20 @@ mod terminal;
 use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 
 #[derive(Default)]
-pub(crate) struct RemoteRoutes {
+pub(crate) struct RemoteRoutes(Arc<RemoteRoutesState>);
+
+// The Home relay can weakly reference the same route registry for recovery
+// without keeping the Desktop's connections alive after their owner drops.
+impl std::ops::Deref for RemoteRoutes {
+    type Target = RemoteRoutesState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteRoutesState {
     pub(crate) linked: linked_sessions::LinkedSessions,
     pub(crate) session_content: session_content::SessionContentRoutes,
     windows: Mutex<HashMap<String, Arc<RemoteProject>>>,

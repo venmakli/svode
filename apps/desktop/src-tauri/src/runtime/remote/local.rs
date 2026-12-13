@@ -23,7 +23,9 @@ use svode_runtime::project_open::LocalSelectionOutcome;
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::{Address, Capability, Kind, RuntimeError, Scope};
 
-use super::{RemoteProject, RemoteRoutes, channel_error, external_channel_open_error};
+use super::{
+    RemoteProject, RemoteRoutes, RemoteRoutesState, channel_error, external_channel_open_error,
+};
 
 #[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) enum LocalHostIntent<'a> {
@@ -157,30 +159,29 @@ pub(super) enum LocalOpening {
 #[allow(dead_code)]
 impl RemoteRoutes {
     pub(crate) fn client_only(config: PathBuf) -> Self {
-        Self {
-            local_control: Some(Arc::new(LocalControl::new(
-                config,
-                env!("CARGO_PKG_VERSION"),
-            ))),
-            ..Self::default()
-        }
+        Self::client_only_control(LocalControl::new(config, env!("CARGO_PKG_VERSION")), None)
     }
 
     pub(crate) fn client_only_installed(config: PathBuf) -> Self {
-        Self {
-            local_control: Some(Arc::new(LocalControl::installed(
-                config,
-                env!("CARGO_PKG_VERSION"),
-            ))),
-            ..Self::default()
-        }
+        Self::client_only_control(
+            LocalControl::installed(config, env!("CARGO_PKG_VERSION")),
+            None,
+        )
     }
 
     pub(crate) fn client_only_with_executable(config: PathBuf, executable: PathBuf) -> Self {
-        Self {
-            local_executable: Some(executable),
-            ..Self::client_only(config)
-        }
+        Self::client_only_control(
+            LocalControl::new(config, env!("CARGO_PKG_VERSION")),
+            Some(executable),
+        )
+    }
+
+    fn client_only_control(control: LocalControl, local_executable: Option<PathBuf>) -> Self {
+        Self(Arc::new(RemoteRoutesState {
+            local_control: Some(Arc::new(control)),
+            local_executable,
+            ..Default::default()
+        }))
     }
 
     pub(crate) fn local_start_intent(&self) -> Result<LocalHostIntent<'_>, RuntimeError> {
@@ -662,6 +663,11 @@ impl LocalHostRoute {
 
     pub(super) fn native_source_current(&self) -> bool {
         !self.channel.is_closed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn disconnect_for_test(&self) {
+        self.channel.disconnect();
     }
 
     /// Explicit own-installation host actions are independent of the active

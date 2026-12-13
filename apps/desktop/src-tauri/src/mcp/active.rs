@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::remote::RemoteProject;
@@ -10,9 +10,9 @@ use svode_runtime::identity::ProjectAddress;
 
 use svode_runtime::mcp::context::ActiveProjectContext;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ActiveProjectState {
-    inner: Mutex<ActiveProjectStateInner>,
+    inner: Arc<Mutex<ActiveProjectStateInner>>,
 }
 
 struct ActiveProjectStateInner {
