@@ -395,8 +395,7 @@ fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_b
         // writer's independent classifier under its installation lock.
         let stale =
             svode_install::install_delivered_with_consent(&layout, &archive, "1.1.0", &digest)
-                .err()
-                .expect("legacy evidence must invalidate prior consent");
+                .expect_err("legacy evidence must invalidate prior consent");
         assert_eq!(stale.code, "INSTALL_CONSENT_STALE");
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
         assert!(!layout.root().join("pending-install.json").exists());
@@ -2337,6 +2336,7 @@ fn ordinary_gc_and_uninstall_only_remove_installer_owned_generations() {
         ".staging-desktop-1.0.0-1234567890abcdef124/notes",
         ".staging-standalone-1.0.0-1234567890abcdef125/bin/keep.txt",
         ".staging-desktop-1.0.0-1234567890abcdef126/plugins/svode/keep.txt",
+        ".staging-desktop-1.0.0-1234567890abcdef127/bin/svode",
     ]
     .map(|name| {
         let file = root.join(name);

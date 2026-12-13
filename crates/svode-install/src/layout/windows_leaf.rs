@@ -14,6 +14,25 @@ use crate::windows_native::{read_verified_file, write_private_atomic};
 
 pub(crate) const MAX_SELECTOR_BYTES: usize = 512;
 
+/// A mapped executable can still be hashed and its parent renamed. If we
+/// delete its siblings first, the incomplete image no longer matches its
+/// digest and cannot be safely collected on the next pass. Test for write
+/// and delete access without changing any bytes or marking it for deletion.
+pub(super) fn can_retire_binary(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_DATA,
+    };
+
+    crate::image::metadata(path).is_ok_and(|meta| meta.is_file())
+        && fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_WRITE_DATA)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .is_ok()
+}
+
 /// Read a local Windows selector file (`current` or `standalone`) containing
 /// `runtimes/<id>`. Refuses reparse points, hard links, oversized files or
 /// anything outside `runtimes/<valid-runtime-id>`.

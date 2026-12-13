@@ -226,6 +226,84 @@ fn windows_failed_or_interrupted_restart_restores_exact_image_and_offline_standb
 }
 
 #[test]
+fn windows_gc_retries_a_mapped_image_without_losing_its_content_proof() {
+    const CHILD: &str = "SVODE_TEST_MAPPED_COMPANION";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    let layout = Layout::at(temp.path().canonicalize().unwrap().join(".svode"));
+    let prepare = |marker| {
+        let (binaries, payload) = write_bundle(&temp.path().join("source"), marker);
+        let desktop = DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: svode_install::VERSION,
+        };
+        let image = desktop.immutable_image_sha256().unwrap();
+        prepare_immutable_desktop_ownership(&layout, &desktop, &image).unwrap();
+        layout.active().unwrap()
+    };
+
+    let old = prepare("first");
+    // Like a retiring server, an executable mapped into a running process
+    // can still be read and hashed but cannot be removed.
+    let mut mapped = Command::new(old.binary("svode"))
+        .args([
+            "--exact",
+            "windows_gc_retries_a_mapped_image_without_losing_its_content_proof",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let next = prepare("second");
+    assert_ne!(old.dir, next.dir);
+    assert!(mapped.try_wait().unwrap().is_none());
+    assert!(mapped.wait().unwrap().success());
+    for binary in RUNTIME_BINARIES {
+        assert!(
+            old.binary(binary).is_file(),
+            "{binary} was deleted too early"
+        );
+    }
+    let unknown = layout
+        .root()
+        .join("runtimes/.staging-desktop-1.0.0-1234567890abcdef123/bin/svode.exe");
+    fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+    fs::write(&unknown, "unverified").unwrap();
+    // A junction can be created without Windows developer mode. In
+    // particular an empty target must not make its parent look disposable.
+    let junction = temp
+        .path()
+        .join(".svode/runtimes/.staging-desktop-1.0.0-1234567890abcdef124");
+    fs::create_dir(&junction).unwrap();
+    fs::create_dir(temp.path().join("empty-target")).unwrap();
+    let link = Command::new("cmd.exe")
+        .current_dir(&junction)
+        .args(["/d", "/c", "mklink", "/J", "bin", r"..\..\..\empty-target"])
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let target = fs::read_link(junction.join("bin")).unwrap();
+    assert_eq!(
+        target.canonicalize().unwrap(),
+        temp.path().join("empty-target").canonicalize().unwrap()
+    );
+    let current = prepare("third");
+    assert!(!old.dir.exists() && !next.dir.exists());
+    assert_eq!(
+        select_installed_server(&layout).unwrap(),
+        current.server_binary().canonicalize().unwrap()
+    );
+    assert_eq!(fs::read_to_string(unknown).unwrap(), "unverified");
+    assert_eq!(fs::read_link(junction.join("bin")).unwrap(), target);
+}
+
+#[test]
 fn windows_ordinary_removal_refuses_busy_and_cleans_root_when_idle() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().canonicalize().unwrap().join(".svode");

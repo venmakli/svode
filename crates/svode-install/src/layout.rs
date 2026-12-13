@@ -464,9 +464,9 @@ impl Layout {
             {
                 continue;
             }
-            // Windows can keep a running executable mapped while its
-            // successor finishes booting. A partial removal must still
-            // look like a known incomplete stage, not a corrupt generation.
+            // After checking the image is idle, take it out of the named
+            // generations before deleting it. A crash during deletion must
+            // not leave a corrupt generation blocking ordinary ingress.
             #[cfg(windows)]
             let path = if !entry.file_name().to_string_lossy().starts_with(STAGING) {
                 let stage =
@@ -509,13 +509,16 @@ impl Layout {
     }
 }
 
-// An earlier interrupted stage may have only a subset of the binaries.
-// Without its matching record, never infer ownership of arbitrary payload
-// files. Unexpected siblings at any fixed layout boundary are retained.
+// Without a matching record, only an empty stage or empty bin is known.
+// Even a file with the exact name of a companion can have unrelated bytes.
 fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<bool> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let kind = entry.file_type()?;
+        #[cfg(windows)]
+        if crate::image::metadata(&entry.path()).is_err() {
+            return Ok(false);
+        }
         match entry.file_name().to_str() {
             Some(RECORD) if recorded && kind.is_file() => {}
             Some("bin") if kind.is_dir() => {
@@ -530,7 +533,11 @@ fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<boo
                     let known = crate::RUNTIME_BINARIES
                         .iter()
                         .any(|file| name == exe_name(file).as_str());
-                    if !known || !(kind.is_file() || kind.is_symlink()) {
+                    if !recorded || !known || !(kind.is_file() || kind.is_symlink()) {
+                        return Ok(false);
+                    }
+                    #[cfg(windows)]
+                    if !windows_leaf::can_retire_binary(&binary.path()) {
                         return Ok(false);
                     }
                 }
@@ -794,4 +801,27 @@ pub(crate) fn unique() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     format!("{nanos:x}{:x}", std::process::id())
+}
+
+#[test]
+fn failed_fill_removes_its_own_partial_stage_before_any_later_collection() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = Layout::at(temp.path().canonicalize().unwrap().join(".svode"));
+    let record = RuntimeRecord {
+        kind: RuntimeKind::Standalone,
+        version: crate::VERSION.to_owned(),
+        binaries: None,
+        ssh_bridge: false,
+    };
+    let error = layout
+        .create_runtime(&record, None, |stage| {
+            write(&stage.join("bin/partial"), b"unfinished")?;
+            Err(InstallError::new("INVALID_RUNTIME", "failed copy"))
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "INVALID_RUNTIME");
+    assert_eq!(
+        fs::read_dir(layout.root().join(RUNTIMES)).unwrap().count(),
+        0
+    );
 }
