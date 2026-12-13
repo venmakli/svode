@@ -62,6 +62,11 @@ impl Layout {
         PrivateFileLock::acquire(self.root(), INSTALL_LOCK_FILE, LockMode::ExclusiveTry, true)
     }
 
+    pub(super) fn short_topology_lock(&self) -> Result<InstallationLock, InstallError> {
+        PrivateFileLock::acquire(self.root(), INSTALL_LOCK_FILE, LockMode::SharedTry, true)?
+            .ok_or_else(update_in_progress)
+    }
+
     pub(crate) fn try_shared_installation_lock(
         &self,
     ) -> Result<Option<InstallationLock>, InstallError> {

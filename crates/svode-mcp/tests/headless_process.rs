@@ -1327,6 +1327,72 @@ fn a_space_created_in_a_session_is_the_shared_result_and_the_session_writes_into
 /// A session with a Project creates another Project and keeps working with
 /// its own; the result is the shared result of the capability but for the
 /// session it names, and existing or nested Projects are refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_topology_binds_automatic_and_preserves_explicit_mcp_sessions() {
+    use svode_core::{project::registry, routines::storage::database_path};
+    use svode_runtime::{
+        identity::RuntimeHost,
+        local::{LocalOwner, server_lease_held},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let xdg = home.join(".config");
+    let config = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg.clone()
+    }
+    .join("app.svode.desktop.test");
+    let host = RuntimeHost::open(&config).unwrap();
+    registry::initialize_new_registry(&config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    owner
+        .initialize_fresh_routine_discovery_for_test(&host)
+        .unwrap();
+    drop(owner);
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("CFFIXED_USER_HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+    ];
+    let alpha = home.join("alpha");
+    let bravo = home.join("bravo");
+    assert!(!server_lease_held(&config).await.unwrap());
+    let mut automatic = Live::start_with(&home, &[], &env);
+    let created = automatic.ok("create_project", json!({"path": alpha}));
+    assert_eq!(
+        created["session"]["addressesCreatedProject"], true,
+        "{created}"
+    );
+    assert_eq!(
+        automatic.ok("get_project_info", json!({}))["projectPath"],
+        alpha.to_str().unwrap()
+    );
+    automatic.ok("create_space", json!({"name":"One","folder":"one"}));
+    assert!(database_path(&alpha.join("one")).is_file());
+    automatic.finish();
+    let mut explicit = Live::start_with(&home, &["--project", alpha.to_str().unwrap()], &env);
+    let created = explicit.ok("create_project", json!({"path": bravo}));
+    assert_eq!(
+        created["session"]["addressesCreatedProject"], false,
+        "{created}"
+    );
+    assert_eq!(created["session"]["project"], alpha.to_str().unwrap());
+    let child = explicit.ok("create_space", json!({"name":"Two","folder":"two"}));
+    assert_eq!(child["repositories"][0]["commit"]["by"], "manual");
+    assert!(database_path(&alpha.join("two")).is_file());
+    assert!(!bravo.join("two").exists());
+    let missing = database_path(&bravo);
+    fs::rename(&missing, home.join("saved")).unwrap();
+    let result = explicit.call("create_space", json!({"name":"No","folder":"no"}));
+    assert_eq!(business_code(&result), "RUNTIME_UNAVAILABLE", "{result}");
+    assert!(!missing.exists());
+    assert!(!alpha.join("no").exists());
+    explicit.finish();
+    assert!(!server_lease_held(&config).await.unwrap());
+}
+
 #[test]
 fn a_session_with_a_project_creates_another_and_keeps_its_own() {
     let fixture = fixture();

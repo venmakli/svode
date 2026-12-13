@@ -10,6 +10,7 @@ use svode_runtime::error::AppError;
 use svode_runtime::identity::{ProjectAddress, ProjectAddressError};
 use svode_runtime::local::{LocalOwner, ProjectLease, try_lock_startup};
 use svode_runtime::project_open::{LocalSelectionOutcome, ProjectSelection};
+use svode_runtime::project_provisioning::admission_path;
 use tokio::sync::Mutex;
 
 use super::project_host::ProjectPlacement;
@@ -66,26 +67,6 @@ struct RemovingPath(Arc<std::sync::Mutex<PathWork>>);
 impl Drop for RemovingPath {
     fn drop(&mut self) {
         self.0.lock().unwrap().removing = None;
-    }
-}
-
-/// Preserve the physical admission key across creation/removal of a
-/// destination, including a new tree below an existing directory alias.
-fn admission_path(path: &Path) -> PathBuf {
-    let mut current = path;
-    let mut missing = Vec::new();
-    loop {
-        if let Ok(mut physical) = current.canonicalize() {
-            for name in missing.into_iter().rev() {
-                physical.push(name);
-            }
-            return physical;
-        }
-        let Some((parent, name)) = current.parent().zip(current.file_name()) else {
-            return path.to_path_buf();
-        };
-        missing.push(name);
-        current = parent;
     }
 }
 
@@ -588,75 +569,24 @@ impl ProjectAccess {
     // vocabularies. Keep the domain error exact for the shared ToolHost.
     pub(super) async fn create_project_result<E>(
         &self,
-        mut request: svode_core::project::root::ProjectCreate,
+        request: svode_core::project::root::ProjectCreate,
         check_origin: impl std::future::Future<Output = std::result::Result<(), E>> + Send,
     ) -> std::result::Result<svode_core::project::root::ProjectCreated, E>
     where
         E: From<AppError> + From<svode_core::project::ProjectError>,
     {
-        let path = request.path.clone();
         let _gate = self.provisioning.lock().await;
-        let existing = svode_core::project::root::check_create_target(&path)?;
-        let (_preparing, _lease) = self.prepare_path(&path)?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        let mut topology = self
-            .placement
-            .projects()
-            .begin_protected_topology(&admission_path(&path))
-            .await?;
-        // Re-observe an admitted managed producer after waiting on the
-        // actual provisioning/scan locks and before any creation effect.
-        check_origin.await?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if let Some(topology) = topology.as_mut() {
-            if let Some(identity) = existing {
-                topology.reserve_existing_creation(&path, identity)?;
-            } else {
-                topology.reserve_new_root()?;
-            }
-        }
-        // Existing folders can be initialized, as in Desktop. Respect any
-        // other runtime's existing claim before touching their files.
-        let (path, claim) = if path.is_dir() {
-            let claim = self.owner.claim_project(&path).map_err(AppError::from)?;
-            let path = match registry::find_by_path(self.placement.identity().config_dir(), &path) {
-                Ok(entry) => PathBuf::from(entry.path),
-                Err(registry::RegistryError::NotRegistered) => path,
-                Err(error) => return Err(AppError::from(error).into()),
-            };
-            claim.validate(&path).map_err(AppError::from)?;
-            let held = self.placement.projects().preparation_claim(&path, claim)?;
-            (path, Some(held))
-        } else {
-            (path, None)
-        };
-        request.path = path.clone();
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        let recheck = || {
-            topology
-                .as_ref()
-                .is_some_and(|change| change.creation_current(&path))
-        };
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        let guard = topology
-            .as_ref()
-            .map(|_| &recheck as &(dyn Fn() -> bool + Sync));
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        let guard = None;
-        let project = svode_core::project::root::create_checked(
+        svode_runtime::project_provisioning::create_project_result(
+            self.placement.projects(),
+            &self.owner,
+            self.placement.identity().config_dir(),
             self.placement.git_runtime(),
             self.placement.git_service().as_ref(),
-            Some(self.placement.identity().config_dir()),
             request,
-            guard,
+            |path| self.prepare_path(path),
+            check_origin,
         )
-        .await?;
-        drop(claim);
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if let Some(topology) = topology {
-            topology.finish_creation(&project).await?;
-        }
-        Ok(project)
+        .await
     }
 
     pub(super) async fn clone_project(

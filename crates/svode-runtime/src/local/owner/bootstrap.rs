@@ -447,7 +447,7 @@ fn verify_optional_lock(path: &Path) -> Result<()> {
 
 /// Hold and compare the original existing native file (including bytes),
 /// not a reconstructed registry or copied machine identity.
-struct HeldFile {
+pub(super) struct HeldFile {
     path: PathBuf,
     file: File,
     bytes: Vec<u8>,
@@ -495,7 +495,7 @@ impl HeldFile {
         Ok(file)
     }
 
-    fn read(path: &Path) -> Result<Self> {
+    pub(super) fn read(path: &Path) -> Result<Self> {
         let mut file = Self::open(path)?;
         let mut bytes = Vec::new();
         (&mut file)
@@ -510,7 +510,7 @@ impl HeldFile {
         Ok(held)
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         let mut current = Self::open(&self.path)?;
         let mut bytes = Vec::new();
         (&mut current)

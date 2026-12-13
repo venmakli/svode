@@ -83,6 +83,43 @@ impl GlobalFixture {
     }
 }
 
+#[tokio::test]
+async fn idle_topology_never_recovers_old_work_or_reuses_a_replaced_store() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project.clone();
+    let intent = RoutineDiscoveryIntent::generate();
+    admit_marker_acp(&fixture, &intent, "pending", true).await;
+    let marker = fixture.path(&intent);
+    let bytes = fs::read(&marker).unwrap();
+    let run = read_run_by_id(&fixture.root_pool().await, "pending")
+        .await
+        .unwrap();
+    let startup = GlobalFixture::restart(fixture).await;
+    assert!(startup.runtime.prove_clean_startup().await.is_err());
+    assert_eq!(fs::read(marker).unwrap(), bytes);
+    let pool = startup.inspect(&project).await;
+    assert_eq!(read_run_by_id(&pool, "pending").await.unwrap(), run);
+    pool.close().await;
+    startup.assert_no_ordinary_open().await;
+
+    let fixture = Fixture::new().await;
+    let project = fixture.project.clone();
+    let startup = GlobalFixture::restart(fixture).await;
+    startup.runtime.prove_clean_startup().await.unwrap();
+    let db = database_path(&project);
+    let original = db.with_extension("original");
+    fs::rename(&db, &original).unwrap();
+    fs::copy(&original, &db).unwrap();
+    assert!(
+        startup
+            .runtime
+            .begin_protected_topology(&project)
+            .await
+            .is_err()
+    );
+    startup.assert_no_ordinary_open().await;
+}
+
 fn state(report: &StartupRecoveryReport, id: &str) -> StartupRecoveryState {
     report
         .projects

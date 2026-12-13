@@ -102,15 +102,61 @@ where
         .git()
         .ok_or_else(|| AppError::General("Git service unavailable".into()))?;
     let parent = request.project.clone();
+    let created = create_space_checked(
+        host.project_runtime(),
+        runtime,
+        git,
+        request,
+        versioning,
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        ephemeral,
+        check_origin,
+    )
+    .await?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let topology = host
-        .project_runtime()
+    if ephemeral.is_some() {
+        return Ok(created);
+    }
+    reconcile_spaces(host, &parent).await;
+    if versioning == space_create::CreationVersioning::ProjectPolicy {
+        git.commit_space_creations(autocommit, &parent).await;
+    }
+    Ok(created)
+}
+
+/// The short owner has no watchers or autocommit service.
+pub(crate) async fn create_space_checked<E>(
+    projects: &crate::project_runtime::ProjectRuntime,
+    runtime: &GitRuntime,
+    git: &dyn svode_core::git::host::GitHost,
+    request: space_create::SpaceCreate,
+    versioning: space_create::CreationVersioning,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] ephemeral: Option<
+        &crate::project_runtime::PreparedLocalMcpClaim,
+    >,
+    check_origin: impl std::future::Future<Output = Result<(), E>> + Send,
+) -> Result<space_create::SpaceCreated, E>
+where
+    E: From<AppError> + From<svode_core::project::ProjectError>,
+{
+    let parent = request.project.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let topology = projects
         .begin_protected_topology_for(&parent, ephemeral)
         .await?;
     // The managed caller may have expired while short readers drained.
     // The same topology owner then refuses before the core creator writes.
     check_origin.await?;
-    let created = space_create::create_with_versioning(runtime, git, request, versioning).await?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let recheck = || {
+        topology
+            .as_ref()
+            .is_none_or(|change| change.space_creation_current(ephemeral))
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let recheck = || true;
+    let created =
+        space_create::create_with_versioning(runtime, git, request, versioning, &recheck).await?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(mut change) = topology {
         if let Some(claim) = ephemeral {
@@ -123,10 +169,6 @@ where
             created.created_directory.clone(),
         );
         change.finish().await?;
-    }
-    reconcile_spaces(host, &parent).await;
-    if versioning == space_create::CreationVersioning::ProjectPolicy {
-        git.commit_space_creations(autocommit, &parent).await;
     }
     Ok(created)
 }

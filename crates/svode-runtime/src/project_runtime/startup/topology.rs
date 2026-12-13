@@ -282,6 +282,11 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
+    pub(crate) fn space_creation_current(&self, claim: Option<&PreparedLocalMcpClaim>) -> bool {
+        self.check_before().is_ok()
+            && claim.is_none_or(|claim| self.runtime.recheck_local_mcp_claim(claim).is_ok())
+    }
+
     fn check_before(&self) -> Result<(), RoutineDiscoveryError> {
         if !self.gate.topology_current() || self.gate.registrations()? != self.registrations {
             return Err(unverified());

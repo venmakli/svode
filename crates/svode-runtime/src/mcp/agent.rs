@@ -8,6 +8,7 @@ use crate::{
     RuntimeError,
     channel::{AgentHelloContext, ChannelClient, ChannelError, Rejection, ShortTopologyContext},
     framing::FrameError,
+    local::ShortTopology,
     local::{AgentConnectError, Placement, connect_agent_with_context},
 };
 use serde_json::{Map, Value};
@@ -197,6 +198,114 @@ pub enum TopologyResult {
     Owner(ToolCallResult),
 }
 
+/// An idle owner serves a single call, with neither a listener nor a
+/// recovery worker. Session delivery and Git authorization remain local.
+async fn short_create(
+    host: &impl ToolHost,
+    target: Option<&FrozenToolTarget>,
+    name: &str,
+    args: Value,
+    runtime: Arc<crate::identity::RuntimeHost>,
+    owner: crate::local::LocalOwner,
+) -> Result<ToolCallResult, ToolError> {
+    use crate::lifecycle::{
+        BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
+        Work,
+    };
+    use crate::project_runtime::ProjectRuntime;
+    let unavailable =
+        |error: &dyn std::fmt::Display| ToolError::new("RUNTIME_UNAVAILABLE", error.to_string());
+    svode_tools::dispatch::check_tool(host, name)?;
+    let git = host
+        .git_host()
+        .ok_or_else(|| unavailable(&"Git host unavailable"))?;
+    let (projects, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+        runtime.clone(),
+        owner.clone(),
+        Guarantees {
+            mode: RuntimeMode::OnDemand,
+            supervisor: Supervisor::Foreground,
+            last_logout: LoginSurvival::Unknown,
+            boot_start: BootStart::NotStarted,
+            condition: HostCondition::ForegroundProcess,
+            action: OwnerAction::ConnectExplicitly,
+        },
+    )
+    .map_err(|e| unavailable(&e))?;
+    let result = async {
+        projects
+            .prove_clean_startup()
+            .await
+            .map_err(|e| unavailable(&e))?;
+        let claim = match target {
+            Some(target) => Some(Arc::new(
+                projects
+                    .prepare_local_mcp_claim(&target.observed_context()?)
+                    .await
+                    .map_err(|e| unavailable(&e))?,
+            )),
+            None => None,
+        };
+        let recheck = || async {
+            target.map(FrozenToolTarget::current).transpose()?;
+            if let Some(claim) = &claim {
+                projects
+                    .recheck_local_mcp_claim(claim)
+                    .map_err(|e| unavailable(&e))?;
+            }
+            Ok::<_, ToolError>(())
+        };
+        let git_runtime = host.read_runtime().git;
+        svode_tools::dispatch::creation_call(
+            host,
+            target.map(FrozenToolTarget::current).transpose()?,
+            name,
+            args,
+            |request| async {
+                let _work = lifecycle
+                    .admit(Work::Operation {
+                        operation: name.to_owned(),
+                        address: crate::channel::RequestAddress::Host,
+                    })
+                    .map_err(|_| unavailable(&"Project creation was not admitted"))?;
+                crate::project_provisioning::create_project_result(
+                    &projects,
+                    &owner,
+                    runtime.config_dir(),
+                    git_runtime,
+                    git,
+                    request,
+                    |_| Ok(()),
+                    recheck(),
+                )
+                .await
+            },
+            |request| async {
+                let claim = claim
+                    .as_ref()
+                    .ok_or_else(|| unavailable(&"Missing project claim"))?;
+                let _work = lifecycle
+                    .admit_local_mcp_space_creation(&projects, claim.clone())
+                    .map_err(|e| unavailable(&e))?;
+                crate::spaces::create_space_checked(
+                    &projects,
+                    git_runtime,
+                    git,
+                    request,
+                    svode_core::project::space::CreationVersioning::Manual,
+                    claim.is_ephemeral().then_some(claim.as_ref()),
+                    recheck(),
+                )
+                .await
+            },
+        )
+        .await
+    }
+    .await;
+    projects.routines().close_all().await;
+    result
+}
+
 pub async fn call_short_topology(
     host: &impl ToolHost,
     target: Option<&FrozenToolTarget>,
@@ -220,14 +329,22 @@ pub async fn call_short_topology(
         ));
     };
     let unavailable = |message: String| ToolError::new("RUNTIME_UNAVAILABLE", message);
-    let needs_owner = crate::local::topology_requires_owner(&config)
+    match crate::local::short_topology(&config)
         .await
-        .map_err(|error| unavailable(error.to_string()))?;
-    if !needs_owner {
-        let target = target.map(FrozenToolTarget::current).transpose()?;
-        return Ok(TopologyResult::Direct(
-            call_tool(host, target, name, args).await,
-        ));
+        .map_err(|error| unavailable(error.to_string()))?
+    {
+        ShortTopology::Legacy(_publication) => {
+            let target = target.map(FrozenToolTarget::current).transpose()?;
+            return Ok(TopologyResult::Direct(
+                call_tool(host, target, name, args).await,
+            ));
+        }
+        ShortTopology::Idle(runtime, owner, _publication) => {
+            return short_create(host, target, name, args, runtime, owner)
+                .await
+                .map(TopologyResult::Direct);
+        }
+        ShortTopology::Active => {}
     }
     let (client, tool) = tokio::time::timeout(SHORT_CONNECT_TIMEOUT, async {
         let short_topology = ShortTopologyContext {

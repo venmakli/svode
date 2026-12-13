@@ -67,7 +67,7 @@ pub use owner::{
     RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
     RoutineDiscoveryMarker,
 };
-pub(crate) use owner::{has_protected_state, topology_requires_owner};
+pub(crate) use owner::{ShortTopology, has_protected_state, short_topology};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use owner::{

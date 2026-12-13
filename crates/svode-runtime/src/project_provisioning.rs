@@ -48,6 +48,99 @@ operations! {
     }
 }
 
+/// Preserve the physical admission key across creation/removal of a
+/// destination, including a new tree below an existing directory alias.
+pub fn admission_path(path: &Path) -> PathBuf {
+    let mut current = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(mut physical) = current.canonicalize() {
+            for name in missing.into_iter().rev() {
+                physical.push(name);
+            }
+            return physical;
+        }
+        let Some((parent, name)) = current.parent().zip(current.file_name()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        current = parent;
+    }
+}
+
+/// One protected creator for the elected server and a single short call.
+/// Keep the server's admission guard alive across the entire transaction.
+pub async fn create_project_result<E, P: Send>(
+    projects: &crate::project_runtime::ProjectRuntime,
+    owner: &crate::local::LocalOwner,
+    config_dir: &Path,
+    runtime: &GitRuntime,
+    git: &dyn svode_core::git::host::GitHost,
+    mut request: project_create::ProjectCreate,
+    prepare_path: impl FnOnce(&Path) -> Result<P, AppError> + Send,
+    check_origin: impl std::future::Future<Output = Result<(), E>> + Send,
+) -> Result<project_create::ProjectCreated, E>
+where
+    E: From<AppError> + From<svode_core::project::ProjectError>,
+{
+    use svode_core::project::registry;
+    let path = request.path.clone();
+    let existing = svode_core::project::root::check_create_target(&path)?;
+    let _preparation = prepare_path(&path)?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let mut topology = projects
+        .begin_protected_topology(&admission_path(&path))
+        .await?;
+    // Re-observe an admitted managed producer after waiting on the
+    // actual provisioning/scan locks and before any creation effect.
+    check_origin.await?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(topology) = topology.as_mut() {
+        if let Some(identity) = existing {
+            topology.reserve_existing_creation(&path, identity)?;
+        } else {
+            topology.reserve_new_root()?;
+        }
+    }
+    // Existing folders can be initialized, as in Desktop. Respect any
+    // other runtime's existing claim before touching their files.
+    let (path, claim) = if path.is_dir() {
+        let claim = owner.claim_project(&path).map_err(AppError::from)?;
+        let path = match registry::find_by_path(config_dir, &path) {
+            Ok(entry) => PathBuf::from(entry.path),
+            Err(registry::RegistryError::NotRegistered) => path,
+            Err(error) => return Err(AppError::from(error).into()),
+        };
+        claim.validate(&path).map_err(AppError::from)?;
+        let held = projects.preparation_claim(&path, claim)?;
+        (path, Some(held))
+    } else {
+        (path, None)
+    };
+    request.path = path.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let recheck = || {
+        topology
+            .as_ref()
+            .is_some_and(|change| change.creation_current(&path))
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let guard = topology
+        .as_ref()
+        .map(|_| &recheck as &(dyn Fn() -> bool + Sync));
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let guard = None;
+    let project =
+        svode_core::project::root::create_checked(runtime, git, Some(config_dir), request, guard)
+            .await?;
+    drop(claim);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(topology) = topology {
+        topology.finish_creation(&project).await?;
+    }
+    Ok(project)
+}
+
 pub async fn create(
     runtime: &GitRuntime,
     git: &GitService,

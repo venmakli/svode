@@ -32,6 +32,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
+svode-runtime = { path = "../svode-runtime", features = ["test-support"] }
 svode-install = { path = "../svode-install" }
 svode-testkit = { path = "../svode-testkit" }
 tempfile = "3"

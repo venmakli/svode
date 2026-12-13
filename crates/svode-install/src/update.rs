@@ -56,14 +56,31 @@ pub struct RuntimeLease(File);
 #[cfg(windows)]
 pub struct RuntimeLease(windows_update::IdleLock);
 
-/// The existing exclusive installation transaction, held across fresh
-/// namespace publication or a Windows restart handoff.
+/// The installation transaction, held across fresh
+/// publication, a restart handoff, or shared by short topology writers.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct InstallationTransaction {
     #[cfg(unix)]
     _lock: File,
     #[cfg(windows)]
     _lock: windows_update::InstallationLock,
+}
+
+/// Exclude first publication through the whole short operation, including
+/// the legacy decision made before the first runtime directory exists.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub fn hold_short_topology() -> Result<InstallationTransaction, InstallError> {
+    let home = crate::effective_home()?;
+    let layout = Layout::at(home.join(".svode"));
+    #[cfg(unix)]
+    let lock = layout.try_shared_installation_lock()?;
+    #[cfg(windows)]
+    let lock = layout.short_topology_lock()?;
+    guard_effective_account_ingress()?;
+    if crate::effective_home()? != home || layout.read_pending()?.is_some() {
+        return Err(update_in_progress());
+    }
+    Ok(InstallationTransaction { _lock: lock })
 }
 
 impl RuntimeLease {

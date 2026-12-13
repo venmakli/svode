@@ -107,7 +107,14 @@ pub async fn create(
     host: &dyn GitHost,
     request: SpaceCreate,
 ) -> Result<SpaceCreated, ProjectError> {
-    create_with_versioning(runtime, host, request, CreationVersioning::ProjectPolicy).await
+    create_with_versioning(
+        runtime,
+        host,
+        request,
+        CreationVersioning::ProjectPolicy,
+        &|| true,
+    )
+    .await
 }
 
 pub async fn create_with_versioning(
@@ -115,6 +122,7 @@ pub async fn create_with_versioning(
     host: &dyn GitHost,
     request: SpaceCreate,
     versioning: CreationVersioning,
+    admitted: &(dyn Fn() -> bool + Sync),
 ) -> Result<SpaceCreated, ProjectError> {
     let name = request.name.trim().to_string();
     if name.is_empty() {
@@ -150,17 +158,25 @@ pub async fn create_with_versioning(
     } else {
         project.canonicalize()?
     };
+    let check = || {
+        admitted()
+            .then_some(())
+            .ok_or_else(|| ProjectError::PathNotAccessible(system_path::user_facing_path(&project)))
+    };
     let targets = [space_dir.clone()];
     write_guard::scope(
         BTreeSet::from([guarded]),
         &targets,
         async {
+            // The physical source may have changed while waiting for Git.
+            check()?;
             // Preparing the Project repository (local repair) is not part of
             // the creation and is not rolled back, but its changes are
             // reported.
             let prepared = project_repository
                 && local_repair::require_scope_repair(runtime, host, &project, &project).await?
                     == local_repair::RepairOutcome::Changed;
+            check()?;
             // Another writer may have taken the folder meanwhile.
             ensure_free(&space_config::read(&project)?, &space_dir, &folder)?;
             let mut journal = Journal::new(&project, &space_dir);
@@ -172,6 +188,7 @@ pub async fn create_with_versioning(
                 &name,
                 &folder,
                 project_repository,
+                &check,
             )
             .await;
             match written {
@@ -195,6 +212,10 @@ pub async fn create_with_versioning(
                     }
                     Ok(created)
                 }
+                Err(error) if check().is_err() => Err(ProjectError::RollbackIncomplete {
+                    cause: Box::new(error),
+                    remaining: vec![system_path::user_facing_path(&space_dir)],
+                }),
                 Err(error) => Err(journal.rollback(cli.as_ref(), error).await),
             }
         },
@@ -228,6 +249,7 @@ async fn write(
     name: &str,
     folder: &str,
     project_repository: bool,
+    check: &(dyn Fn() -> Result<(), ProjectError> + Sync),
 ) -> Result<SpaceCreated, ProjectError> {
     let project = &request.project;
     let space_dir = project.join(folder);
@@ -250,6 +272,7 @@ async fn write(
         None => None,
     };
 
+    check()?;
     let config = scaffold::scaffold(
         &space_dir,
         name,
@@ -279,6 +302,7 @@ async fn write(
         }
     }
 
+    check()?;
     if project_repository {
         match request.git_type {
             SpaceGitType::Inline => {
@@ -300,6 +324,7 @@ async fn write(
         changed.extend(journal.changed_kept_files());
     }
 
+    check()?;
     let id = scaffold::new_space_id();
     space_config::mutate(project, |config| {
         config.spaces.get_or_insert_with(Vec::new).push(SpaceRef {

@@ -200,7 +200,9 @@ impl StartupGate {
         registration: &Registration,
         anchor: &RoutineDiscoveryCut,
         project: &mut StartupRecoveryProject,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        observe_boot: Option<
+            &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        >,
         remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<(), RoutineDiscoveryError> {
         let markers = self.fresh_prior_markers(registrations, anchor)?;
@@ -254,6 +256,11 @@ impl StartupGate {
         };
 
         for marker in markers {
+            // A short-lived owner has no recovery authority. Never enter
+            // settlement, even for an exactly matched prior action.
+            let Some(observe_boot) = observe_boot else {
+                return Err(RoutineDiscoveryError::Unverified);
+            };
             if marker.project_id() != registration.id
                 || marker.runtime().instance_id == self.host.identity().instance_id
                 || marker.runtime().machine_id != self.host.identity().machine.id
@@ -462,14 +469,28 @@ impl ProjectRuntime {
                 .map_err(RoutineBootRecoveryError::from)
                 .map_err(RoutineDiscoveryError::from)
         };
-        self.recover_complete_startup_inner(cli.map(|cli| (access, cli)), &observe)
+        self.recover_complete_startup_inner(cli.map(|cli| (access, cli)), Some(&observe))
             .await
+    }
+
+    /// Reuse the complete driver without supplying a recovery capability.
+    /// This also requires a verified empty marker set for an empty registry.
+    pub(crate) async fn prove_clean_startup(&self) -> Result<(), RoutineDiscoveryError> {
+        let report = self.recover_complete_startup_inner(None, None).await?;
+        if report.state != StartupRecoveryState::Clean
+            || report.prior.as_ref().is_none_or(|prior| !prior.is_empty())
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
     }
 
     async fn recover_complete_startup_inner(
         &self,
         remote: Option<(&RepositoryAccessState, &GitCli)>,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        observe_boot: Option<
+            &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        >,
     ) -> Result<StartupRecoveryReport, RoutineDiscoveryError> {
         let gate = self
             .startup
@@ -617,7 +638,7 @@ impl ProjectRuntime {
         remote: Option<(&RepositoryAccessState, &GitCli)>,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
     ) -> Result<StartupRecoveryReport, RoutineDiscoveryError> {
-        self.recover_complete_startup_inner(remote, observe_boot)
+        self.recover_complete_startup_inner(remote, Some(observe_boot))
             .await
     }
 }

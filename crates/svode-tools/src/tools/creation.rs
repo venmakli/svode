@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use svode_core::project::root::{ProjectCreate, ProjectRepository, Registration};
-use svode_core::project::space::{AppliedStorage, CreationCommit, RepositoryOutcome, SpaceCreate};
+use svode_core::project::root::{ProjectCreate, ProjectCreated, ProjectRepository, Registration};
+use svode_core::project::space::{
+    AppliedStorage, CreationCommit, RepositoryOutcome, SpaceCreate, SpaceCreated,
+};
 use svode_core::storage::config::SpaceGitType;
 
 use crate::error::ToolError;
@@ -39,22 +41,24 @@ fn inline() -> SpaceGitType {
 
 /// Creates a child Space of the target Project: always of the root, never
 /// of the default Space of the request.
-pub(crate) async fn create_space(
+pub(crate) async fn create_space<
+    F: std::future::Future<Output = Result<SpaceCreated, ToolError>> + Send,
+>(
     host: &impl ToolHost,
     target: &RequestTarget,
     args: CreateSpaceArgs,
+    create: impl FnOnce(SpaceCreate) -> F,
 ) -> Result<ToolCallResult, ToolError> {
     let project = PathBuf::from(&target.project_path);
-    let created = host
-        .create_space(SpaceCreate {
-            project: project.clone(),
-            name: args.name,
-            folder: args.folder,
-            git_type: args.git_type,
-            icon: args.icon,
-            description: args.description,
-        })
-        .await?;
+    let created = create(SpaceCreate {
+        project: project.clone(),
+        name: args.name,
+        folder: args.folder,
+        git_type: args.git_type,
+        icon: args.icon,
+        description: args.description,
+    })
+    .await?;
     host.space_created(&project, &created).await;
 
     let git_type = git_type_name(created.git_type);
@@ -111,28 +115,30 @@ fn other_session_hint(project: &str) -> String {
 /// one without `.svode/config.json`, Git repositories included. The path is
 /// absolute; a request needs no target, and the host reports which Project
 /// its next requests address.
-pub(crate) async fn create_project(
+pub(crate) async fn create_project<
+    F: std::future::Future<Output = Result<ProjectCreated, ToolError>> + Send,
+>(
     host: &impl ToolHost,
     target: Option<&RequestTarget>,
     args: CreateProjectArgs,
+    create: impl FnOnce(ProjectCreate) -> F,
 ) -> Result<ToolCallResult, ToolError> {
     let path = absolute_project_path(&args.path)?;
-    let created = host
-        .create_project(ProjectCreate {
-            path,
-            name: args.name,
-            icon: args.icon,
-            description: args.description,
-        })
-        .await
-        .map_err(|error| match error {
-            // Access is verified for a Space of a Project; the folder is not
-            // one yet.
-            denied if denied.code == "REPOSITORY_ACCESS_DENIED" => {
-                denied.with_evidence("hint", PROJECT_ACCESS_HINT.into())
-            }
-            error => error,
-        })?;
+    let created = create(ProjectCreate {
+        path,
+        name: args.name,
+        icon: args.icon,
+        description: args.description,
+    })
+    .await
+    .map_err(|error| match error {
+        // Access is verified for a Space of a Project; the folder is not
+        // one yet.
+        denied if denied.code == "REPOSITORY_ACCESS_DENIED" => {
+            denied.with_evidence("hint", PROJECT_ACCESS_HINT.into())
+        }
+        error => error,
+    })?;
     let next = host.project_created(target, &created).await;
 
     let path = created.path.to_string_lossy().to_string();

@@ -73,6 +73,13 @@ impl RuntimeHost {
         Ok(Self::with_identity(config_dir, identity))
     }
 
+    pub(crate) fn open_existing(config_dir: &Path) -> Result<Self, IdentityError> {
+        Ok(Self::with_identity(
+            config_dir,
+            RuntimeIdentity::load_existing(config_dir)?,
+        ))
+    }
+
     fn with_identity(config_dir: &Path, identity: RuntimeIdentity) -> Self {
         let session_attachments =
             crate::session_attachments::SessionAttachments::new(config_dir, &identity);

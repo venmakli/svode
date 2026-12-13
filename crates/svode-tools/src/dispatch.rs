@@ -304,14 +304,16 @@ async fn call(
             let target = require(target)?;
             selected(|| structure::reorder_content(host, target, args)).await
         }
-        "create_space" => {
-            let args = decode(args)?;
-            let target = require(target)?;
-            selected(|| creation::create_space(host, target, args)).await
-        }
-        "create_project" => {
-            let args = decode(args)?;
-            selected(|| creation::create_project(host, target, args)).await
+        "create_space" | "create_project" => {
+            creation_call(
+                host,
+                target,
+                name,
+                args,
+                |request| host.create_project(request),
+                |request| host.create_space(request),
+            )
+            .await
         }
         "reorder_spaces" => {
             let args = decode(args)?;
@@ -360,6 +362,34 @@ async fn call(
             "UNKNOWN_TOOL",
             format!("unknown Svode MCP tool: {name}"),
         )),
+    }
+}
+
+/// The short elected owner supplies only the two protected creators.
+/// Argument validation, business results and session binding stay shared.
+pub async fn creation_call<P, S>(
+    host: &impl ToolHost,
+    target: Option<&RequestTarget>,
+    name: &str,
+    args: Value,
+    project: impl FnOnce(svode_core::project::root::ProjectCreate) -> P,
+    space: impl FnOnce(svode_core::project::space::SpaceCreate) -> S,
+) -> Result<ToolCallResult, ToolError>
+where
+    P: Future<Output = Result<svode_core::project::root::ProjectCreated, ToolError>> + Send,
+    S: Future<Output = Result<svode_core::project::space::SpaceCreated, ToolError>> + Send,
+{
+    match name {
+        "create_space" => {
+            let args = decode(args)?;
+            let target = require(target)?;
+            selected(|| creation::create_space(host, target, args, space)).await
+        }
+        "create_project" => {
+            let args = decode(args)?;
+            selected(|| creation::create_project(host, target, args, project)).await
+        }
+        _ => Err(ToolError::new("UNKNOWN_TOOL", "Expected a topology tool")),
     }
 }
 

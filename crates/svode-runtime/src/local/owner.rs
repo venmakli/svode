@@ -93,6 +93,7 @@ struct Instance {
     // Release ownership before the platform state directory handle.
     _liveness: LockedFile,
     _election: Option<LockedFile>,
+    short_binding: Option<bootstrap::HeldFile>,
     dir: StateDir,
     identity: OwnerIdentity,
     physical_folders: Option<(Folder, Folder)>,
@@ -145,14 +146,15 @@ impl LocalOwner {
     /// project namespace with the separately elected runtime.
     pub fn embedded(host: &RuntimeHost) -> Result<Self, LocalError> {
         let dir = StateDir::open(host.config_dir())?;
-        Self::new(host, dir, Placement::Desktop, None)
+        Self::new(host, dir, Placement::Desktop, None, None)
     }
 
-    pub(super) fn new(
+    fn new(
         host: &RuntimeHost,
         dir: StateDir,
         placement: Placement,
         election: Option<File>,
+        short_binding: Option<bootstrap::HeldFile>,
     ) -> Result<Self, LocalError> {
         let election = election.map(LockedFile::new);
         // Publish and inspect instance evidence under the same transaction.
@@ -182,11 +184,12 @@ impl LocalOwner {
             projects: Mutex::default(),
             _liveness: LockedFile::new(liveness),
             _election: election,
+            short_binding,
         })))
     }
 
-    #[cfg(test)]
-    pub(crate) fn elect_for_test(host: &RuntimeHost) -> Result<Self, LocalError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn elect_for_test(host: &RuntimeHost) -> Result<Self, LocalError> {
         let dir = StateDir::open(host.config_dir())?;
         try_elect(host, &dir)?.ok_or(LocalError::OwnershipBusy)
     }
@@ -243,6 +246,9 @@ impl LocalOwner {
             return Err(unknown());
         }
         let election = self.0._election.as_ref().ok_or_else(unknown)?;
+        if let Some(binding) = &self.0.short_binding {
+            binding.verify().map_err(|_| unknown())?;
+        }
         if !dir.matches_lock("d", election)?
             || !dir.matches_lock(
                 &instance_file(self.identity().instance_id),
@@ -485,29 +491,54 @@ pub(crate) fn has_protected_state(config: &Path) -> bool {
         )
 }
 
-/// Only an installation with no elected-owner evidence can use legacy
-/// direct topology. Existing but unheld owner evidence is ambiguous even
-/// when its discovery anchor has disappeared.
-pub(crate) async fn topology_requires_owner(config: &Path) -> Result<bool, LocalError> {
+pub(crate) enum ShortTopology {
+    Active,
+    Legacy(svode_install::InstallationTransaction),
+    Idle(
+        Arc<RuntimeHost>,
+        LocalOwner,
+        svode_install::InstallationTransaction,
+    ),
+}
+
+/// Never create an election file here. The legacy absence check must
+/// remain true under the install transaction through the direct write.
+pub(crate) async fn short_topology(config: &Path) -> Result<ShortTopology, LocalError> {
     let config = config.to_owned();
     tokio::task::spawn_blocking(move || {
-        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
-            Ok(election) => {
-                if !try_exclusive(&election)? {
-                    return Ok(true);
-                }
-                LockedFile::new(election).release()?;
-                Err(LocalError::UnknownOwner(config))
-            }
+        let unknown = || LocalError::UnknownOwner(config.clone());
+        let publication = || svode_install::hold_short_topology().map_err(|_| unknown());
+        let dir = match StateDir::existing(&config) {
+            Ok(dir) => dir,
             Err(LocalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if has_protected_state(&config) {
-                    Err(LocalError::UnknownOwner(config))
-                } else {
-                    Ok(false)
+                let held = publication()?;
+                if has_protected_state(&config)
+                    || !matches!(std::fs::symlink_metadata(config.join(".rt")),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(unknown());
                 }
+                return Ok(ShortTopology::Legacy(held));
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        let Some(election) = try_election(&dir, false)? else {
+            return Ok(ShortTopology::Active);
+        };
+        let held = publication()?;
+        let binding = bootstrap::HeldFile::read(&config.join("runtime-identity.json"))
+            .map_err(|_| unknown())?;
+        LocalOwner::require_existing_discovery_anchor(&config).map_err(|_| unknown())?;
+        let host = Arc::new(RuntimeHost::open_existing(&config).map_err(|_| unknown())?);
+        let owner = LocalOwner::new(
+            &host,
+            dir,
+            Placement::Standalone,
+            Some(election),
+            Some(binding),
+        )?;
+        owner.verify_catalogue_owner(&host)?;
+        Ok(ShortTopology::Idle(host, owner, held))
     })
     .await?
 }
@@ -559,11 +590,22 @@ pub(super) fn try_elect(
     host: &RuntimeHost,
     dir: &StateDir,
 ) -> Result<Option<LocalOwner>, LocalError> {
-    let election = dir.lock_file("d", true)?;
-    if !try_exclusive(&election)? {
+    let Some(election) = try_election(dir, true)? else {
         return Ok(None);
-    }
-    LocalOwner::new(host, dir.clone(), Placement::Standalone, Some(election)).map(Some)
+    };
+    LocalOwner::new(
+        host,
+        dir.clone(),
+        Placement::Standalone,
+        Some(election),
+        None,
+    )
+    .map(Some)
+}
+
+fn try_election(dir: &StateDir, create: bool) -> Result<Option<File>, LocalError> {
+    let election = dir.lock_file("d", create)?;
+    Ok(try_exclusive(&election)?.then_some(election))
 }
 
 #[cfg(test)]
@@ -836,8 +878,14 @@ mod tests {
         let election = directory.lock_file("d", true).unwrap();
         assert!(try_exclusive(&election).unwrap());
         let observer_election = directory.lock_file("d", false).unwrap();
-        let owner =
-            LocalOwner::new(&host, directory, Placement::Standalone, Some(election)).unwrap();
+        let owner = LocalOwner::new(
+            &host,
+            directory,
+            Placement::Standalone,
+            Some(election),
+            None,
+        )
+        .unwrap();
         let instance = owner.identity().instance_id;
         let observer_host = RuntimeHost::open(&config).unwrap();
         let observer = LocalOwner::embedded(&observer_host).unwrap();

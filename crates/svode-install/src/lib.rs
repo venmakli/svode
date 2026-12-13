@@ -76,7 +76,7 @@ pub use ownership::{
 #[cfg(any(unix, windows))]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use update::{InstallationTransaction, guard_effective_account_ingress};
+pub use update::{InstallationTransaction, guard_effective_account_ingress, hold_short_topology};
 #[cfg(windows)]
 pub use windows_native::OwnedAppConfigDirectory;
 

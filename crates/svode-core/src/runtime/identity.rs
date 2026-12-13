@@ -160,6 +160,19 @@ impl RuntimeIdentity {
         })
     }
 
+    /// A short elected operation cannot initialize even a missing identity.
+    pub fn load_existing(config_dir: &Path) -> Result<Self, IdentityError> {
+        let (machine, owner) = Self::read_local(config_dir)?;
+        if machine.id.is_nil() || owner.participant_id.is_nil() || owner.device_id.is_nil() {
+            return Err(IdentityError::Changed);
+        }
+        Ok(Self {
+            machine,
+            owner,
+            instance_id: Uuid::new_v4(),
+        })
+    }
+
     /// Observe the existing machine identity without initializing or changing
     /// an installation. A copied identity file is not evidence of this machine.
     pub fn read_machine(config_dir: &Path) -> Result<MachineIdentity, IdentityError> {
