@@ -26,7 +26,7 @@ pub struct RuntimeRecord {
 }
 
 /// The public inspection record remains unchanged. Older readers ignore the
-/// extra content identity; legacy link-only and standalone records lack it.
+/// extra content identity. Legacy link-only and older standalone records lack it.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct StoredRuntime {
     #[serde(flatten)]

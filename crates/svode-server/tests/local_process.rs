@@ -3777,20 +3777,26 @@ fn make_project(root: &Path, name: &str, child: Option<&str>) -> Option<String> 
     })
 }
 
+// Both immutable images include the actual debug server executable. Allow
+// repeated hashing of hundreds of MiB without changing production deadlines.
+const INSTALLED_FIXTURE_BUDGET: Duration = Duration::from_secs(300);
+const INSTALLED_CONNECT_BUDGET: Duration = Duration::from_secs(45);
+const INSTALLED_UPDATE_BUDGET: Duration = Duration::from_secs(120);
+
 #[tokio::test(flavor = "multi_thread")]
 async fn installed_process_keeps_accepted_work_and_restarts_with_the_staged_bundle() {
-    timeout(Duration::from_secs(40), exercise_installation_update(false))
-        .await
-        .expect("installation update finishes within its process budget");
+    // This fixture also exercises a rollback and a confirmed replacement.
+    timeout(
+        INSTALLED_FIXTURE_BUDGET + INSTALLED_UPDATE_BUDGET,
+        exercise_installation_update(false),
+    )
+    .await
+    .expect("installation update finishes within its process budget");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn immutable_desktop_generation_keeps_live_work_across_bundle_replacement() {
-    // The immutable image includes the actual debug server executable,
-    // which may be hundreds of MiB and is rehashed under the existing
-    // selection/restart guards; allow that fixture cost without changing
-    // production handshake, idle or work deadlines.
-    timeout(Duration::from_secs(300), exercise_installation_update(true))
+    timeout(INSTALLED_FIXTURE_BUDGET, exercise_installation_update(true))
         .await
         .expect("Desktop generation update finishes within its process budget");
 }
@@ -3888,7 +3894,13 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     ));
     let first_instance = first.hello().instance_id;
     drop(first);
-    wait_for_installation(&layout, &previous.record.version, true).await;
+    wait_for_installation(
+        &layout,
+        &previous.record.version,
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
     let first = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(first.hello().instance_id, first_instance);
     assert_eq!(first.hello().machine.id, host.identity().machine.id);
@@ -3921,7 +3933,13 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     // and execs the candidate by its old name after accepted work finishes.
     drop(first);
     fs::write(&release, []).unwrap();
-    wait_for_installation(&layout, &pending.candidate.version, false).await;
+    wait_for_installation(
+        &layout,
+        &pending.candidate.version,
+        false,
+        Duration::from_secs(10),
+    )
+    .await;
     let second = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(second.hello().instance_id, old_instance);
     assert_eq!(second.hello().machine.id, host.identity().machine.id);
@@ -3997,13 +4015,12 @@ async fn check_installed_bridge(command: Command, direct: &ChannelClient) {
 
 async fn exercise_installation_update(desktop: bool) {
     let started = std::time::Instant::now();
+    let kind = if desktop { "Desktop" } else { "standalone" };
     let phase = |name| {
-        if desktop {
-            eprintln!(
-                "immutable Desktop fixture: {name} after {:?}",
-                started.elapsed()
-            );
-        }
+        eprintln!(
+            "immutable {kind} fixture: {name} after {:?}",
+            started.elapsed()
+        );
     };
     // Use a short private HOME because of the Unix socket address limit.
     let fixture = tempfile::Builder::new()
@@ -4093,17 +4110,13 @@ async fn exercise_installation_update(desktop: bool) {
     // fixture ACP's 20-second watchdog. Keep that accepted fixture turn
     // open for the measured staging budget; the provider still waits for
     // the explicit release marker and uses normal ACP end_turn.
-    let agent = if desktop {
-        acp::install_with_turn_budget(
-            &installation.data,
-            installation.config(),
-            home,
-            &release,
-            120,
-        )
-    } else {
-        acp::install(&installation.data, installation.config(), home, &release)
-    };
+    let agent = acp::install_with_turn_budget(
+        &installation.data,
+        installation.config(),
+        home,
+        &release,
+        120,
+    );
     let host = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "update-project", &host);
     assert!(!install(&archive("first", true), "1.0.0"));
@@ -4128,11 +4141,9 @@ async fn exercise_installation_update(desktop: bool) {
         .spawn()
         .unwrap();
     let pid = process.id().unwrap();
-    let first = if desktop {
-        connect_inner_with_budget(&installation, &mut process, false, Duration::from_secs(45)).await
-    } else {
-        connect(&installation, &mut process).await
-    };
+    let first =
+        connect_inner_with_budget(&installation, &mut process, false, INSTALLED_CONNECT_BUDGET)
+            .await;
     phase("first instance accepted");
     let old_instance = first.hello().instance_id;
     let turn = first.call_keyed(
@@ -4209,7 +4220,7 @@ async fn exercise_installation_update(desktop: bool) {
         wait_for_desktop_generation(&layout, &mut process).await;
         phase("new generation selected after settlement");
         let second =
-            connect_inner_with_budget(&installation, &mut process, true, Duration::from_secs(45))
+            connect_inner_with_budget(&installation, &mut process, true, INSTALLED_CONNECT_BUDGET)
                 .await;
         assert_ne!(second.hello().instance_id, old_instance);
         assert_eq!(second.hello().machine.id, host.identity().machine.id);
@@ -4248,8 +4259,11 @@ async fn exercise_installation_update(desktop: bool) {
 
     drop(first);
     fs::write(&release, []).unwrap();
-    wait_for_installation(&layout, "1.1.0", false).await;
-    let second = connect_after_replacement(&installation, &mut process).await;
+    wait_for_installation(&layout, "1.1.0", false, INSTALLED_UPDATE_BUDGET).await;
+    phase("new generation selected after settlement");
+    let second =
+        connect_inner_with_budget(&installation, &mut process, true, INSTALLED_CONNECT_BUDGET)
+            .await;
     assert_ne!(second.hello().instance_id, old_instance);
     assert_eq!(process.id(), Some(pid));
     assert_eq!(second.hello().machine.id, host.identity().machine.id);
@@ -4258,8 +4272,11 @@ async fn exercise_installation_update(desktop: bool) {
 
     let invalid = archive("invalid", false);
     assert!(install(&invalid, "1.2.0"));
-    wait_for_installation(&layout, "1.1.0", true).await;
-    let recovered = connect_after_replacement(&installation, &mut process).await;
+    wait_for_installation(&layout, "1.1.0", true, INSTALLED_UPDATE_BUDGET).await;
+    phase("invalid candidate refused");
+    let recovered =
+        connect_inner_with_budget(&installation, &mut process, true, INSTALLED_CONNECT_BUDGET)
+            .await;
     assert_ne!(recovered.hello().instance_id, current);
     assert_eq!(process.id(), Some(pid));
 
@@ -4279,6 +4296,7 @@ async fn exercise_installation_update(desktop: bool) {
     assert_eq!(turn["outcome"], "started");
     wait_for_file(&release.with_extension("entered")).await;
     assert!(install(&update, "1.3.0"));
+    phase("next image staged with live work");
     let stale = command()
         .args(["update", "--confirm", first_confirmation])
         .output()
@@ -4300,14 +4318,19 @@ async fn exercise_installation_update(desktop: bool) {
     );
     let confirmation = report["updateConfirmation"].as_str().unwrap();
     assert_ne!(first_confirmation, confirmation);
+    phase("stale confirmation refused");
     let confirmed = command()
         .args(["update", "--confirm", confirmation])
         .output()
         .await
         .unwrap();
     assert!(confirmed.status.success(), "{confirmed:?}");
-    wait_for_installation(&layout, "1.3.0", false).await;
-    let updated = connect_after_replacement(&installation, &mut process).await;
+    phase("current confirmation accepted");
+    wait_for_installation(&layout, "1.3.0", false, INSTALLED_UPDATE_BUDGET).await;
+    phase("confirmed generation selected");
+    let updated =
+        connect_inner_with_budget(&installation, &mut process, true, INSTALLED_CONNECT_BUDGET)
+            .await;
     assert_ne!(updated.hello().instance_id, recovered.hello().instance_id);
     assert_eq!(process.id(), Some(pid));
     assert!(!release.exists());
@@ -4330,8 +4353,8 @@ async fn stop_test_installation(updated: ChannelClient, process: &mut Child) {
     assert!(process.wait().await.unwrap().success());
 }
 
-async fn wait_for_installation(layout: &Layout, version: &str, failed: bool) {
-    timeout(Duration::from_secs(10), async {
+async fn wait_for_installation(layout: &Layout, version: &str, failed: bool, budget: Duration) {
+    timeout(budget, async {
         loop {
             // Observe the outcome without racing the replacement's
             // prehost shared observation for the exclusive parent lock.
@@ -4368,7 +4391,7 @@ async fn wait_for_desktop_generation(layout: &Layout, process: &mut Child) {
     // installation/lifecycle guards or accept a merely pending update.
     let began = std::time::Instant::now();
     let mut last = None;
-    timeout(Duration::from_secs(120), async {
+    timeout(INSTALLED_UPDATE_BUDGET, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),

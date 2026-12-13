@@ -244,6 +244,7 @@ async fn enable(
     expected: Option<&str>,
 ) -> Result<ExitCode> {
     verify_mode_target(config, expected)?;
+    super::prepare_server_start(config, expected.is_none()).await?;
     let runtime = RuntimeHost::open(config)?;
     let lock = lock_startup(config).await?;
     verify_mode_target(config, expected)?;
@@ -349,6 +350,7 @@ async fn disable(
         print_json(&json!({ "outcome": "disabled" }))?;
         return Ok(ExitCode::SUCCESS);
     }
+    super::prepare_server_start(config, false).await?;
     let lock = lock_startup(config).await?;
     verify_mode_target(config, expected)?;
     let mut record = Config::read(config)?;

@@ -1448,16 +1448,16 @@ fn a_consented_stream_prepares_the_candidate_without_retiring_live_installation(
       HostInstallation::Installed { active, pending: None } if active.version == svode_install::VERSION));
 }
 
-/// Model the directory shape published by the previous installer. A bridge
-/// already existed under its previous name; the runtime record is unchanged.
-fn legacy_only(runtime: &svode_install::Runtime) {
+/// Model both the previous name and its actual pre-image runtime record.
+fn legacy_only(dir: &Path) {
     use svode_install::LEGACY_SERVER_BINARY;
-    fs::remove_file(runtime.binary(LEGACY_SERVER_BINARY)).unwrap();
-    fs::rename(
-        runtime.binary(SERVER_BINARY),
-        runtime.binary(LEGACY_SERVER_BINARY),
-    )
-    .unwrap();
+    let manifest = dir.join("runtime.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("imageSha256");
+    fs::write(manifest, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let bin = dir.join("bin");
+    fs::remove_file(bin.join(LEGACY_SERVER_BINARY)).unwrap();
+    fs::rename(bin.join(SERVER_BINARY), bin.join(LEGACY_SERVER_BINARY)).unwrap();
 }
 
 fn assert_server_alias(runtime: &svode_install::Runtime) {
@@ -1479,7 +1479,7 @@ fn migration_keeps_live_legacy_bundle_untouched_and_rolls_back_to_its_name() {
     install_standalone(&layout, &machine.archive("legacy"), svode_install::VERSION).unwrap();
     let old = layout.active().unwrap();
     assert_server_alias(&old);
-    legacy_only(&old);
+    legacy_only(&old.dir);
     let old_manifest = fs::read(old.dir.join("runtime.json")).unwrap();
     let executable = old.binary(LEGACY_SERVER_BINARY);
     assert_eq!(
@@ -1561,7 +1561,7 @@ fn same_version_desktop_takeover_migrates_legacy_links_to_a_new_directory() {
     let (binaries, payload) = machine.desktop("desktop");
     take_desktop(&machine, &binaries, &payload);
     let old = layout.active().unwrap();
-    legacy_only(&old);
+    legacy_only(&old.dir);
     // A previous Desktop linked the legacy filename in its app bundle.
     let legacy_source = binaries.join(LEGACY_SERVER_BINARY);
     fs::rename(binaries.join(SERVER_BINARY), &legacy_source).unwrap();
@@ -1602,7 +1602,7 @@ fn a_legacy_pending_candidate_can_be_published_by_the_new_installer() {
     let machine = Machine::new();
     let layout = machine.layout();
     install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
-    legacy_only(&layout.active().unwrap());
+    legacy_only(&layout.active().unwrap().dir);
     let ServingBundle::Installed(lease) = layout
         .serving_bundle(&layout.active_server_binary().canonicalize().unwrap(), None)
         .unwrap()
@@ -1612,12 +1612,7 @@ fn a_legacy_pending_candidate_can_be_published_by_the_new_installer() {
     install_standalone(&layout, &machine.archive("B"), "1.1.0").unwrap();
     let pending = layout.install_status().unwrap().pending.unwrap();
     let candidate = layout.root().join("runtimes").join(&pending.id).join("bin");
-    fs::remove_file(candidate.join(LEGACY_SERVER_BINARY)).unwrap();
-    fs::rename(
-        candidate.join(SERVER_BINARY),
-        candidate.join(LEGACY_SERVER_BINARY),
-    )
-    .unwrap();
+    legacy_only(candidate.parent().unwrap());
     assert_eq!(machine.inspect_host(), machine.inspect_portable());
     let id = reserve_idle_restart(&layout);
     let (transaction, handoff, executable) = layout.publish_restart(&id, lease).unwrap();
@@ -1638,7 +1633,7 @@ fn broken_canonical_server_is_not_hidden_by_a_working_legacy_file() {
     let layout = machine.layout();
     install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
     let active = layout.active().unwrap();
-    legacy_only(&active);
+    legacy_only(&active.dir);
     let canonical = active.binary(SERVER_BINARY);
     symlink("missing-server", &canonical).unwrap();
     assert_eq!(active.server_binary(), canonical);
@@ -2713,6 +2708,171 @@ fn ordinary_removal_actual_installer_disconnects_with_guarded_real_cli() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn first_open_standalone_binds_the_published_image_and_requires_exclusive_ownership() {
+    let machine = Machine::new();
+    let archive = machine.archive("new");
+    let install = machine
+        .command(Path::new("/bin/sh"))
+        .args(["-c", "umask 0002; exec \"$@\"", "first-open"])
+        .arg(archive.join("bin/svode-launcher"))
+        .arg("install")
+        .run();
+    assert!(install.status.success(), "{}", stderr(&install));
+    let layout = Layout::at(machine.home.canonicalize().unwrap().join(".svode"));
+    assert_eq!(fs::metadata(layout.root()).unwrap().mode() & 0o777, 0o700);
+    let runtime = layout.active().unwrap();
+    let server = runtime.binary(SERVER_BINARY);
+    let manifest = runtime.dir.join("runtime.json");
+    let record: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_server_alias(&runtime);
+    assert_eq!(runtime.dir, layout.standalone().unwrap().dir);
+    assert_eq!(machine.inspect_host(), machine.inspect_portable());
+    fs::remove_dir_all(archive).unwrap();
+    let (lease, image) = layout.acquire_standalone_first_open_lease(&server).unwrap();
+    assert_eq!(record["imageSha256"], image);
+    assert_eq!(image.len(), 64);
+    assert_eq!(
+        layout
+            .verify_standalone_first_open_lease(&lease, &server)
+            .unwrap(),
+        image
+    );
+    assert!(layout.acquire_standalone_first_open_lease(&server).is_err());
+    assert!(
+        layout
+            .verify_first_open_lease(&lease, &server, &runtime.dir, &image)
+            .is_err()
+    );
+
+    // A serving contender may already own the installation transaction
+    // while waiting for the runtime lease. Bootstrap must not wait back.
+    let contender = fs::File::open(&machine.home).unwrap();
+    contender.try_lock().unwrap();
+    let Err(error) = layout.try_first_open_transaction(&lease) else {
+        panic!("first open must refuse a contended transaction");
+    };
+    assert_eq!(error.code, "INSTALL_UPDATE_IN_PROGRESS");
+    contender.unlock().unwrap();
+    let publication = layout.try_first_open_transaction(&lease).unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    assert_eq!(
+        layout
+            .verify_standalone_first_open_lease(&lease, &server)
+            .unwrap(),
+        image
+    );
+    assert!(!layout.root().join("pending-install.json").exists());
+    drop(publication);
+
+    // Outside publication an ordinary update can still be staged. If
+    // that happens during preflight, refuse before the first mkdir.
+    assert!(matches!(
+        install_standalone(&layout, &machine.archive("update"), svode_install::VERSION).unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    assert!(layout.try_first_open_transaction(&lease).is_err());
+    assert!(
+        layout
+            .verify_standalone_first_open_lease(&lease, &server)
+            .is_err()
+    );
+    drop(lease);
+    assert!(layout.acquire_standalone_first_open_lease(&server).is_err());
+    assert!(layout.install_status().unwrap().pending.is_some());
+    assert_eq!(layout.active().unwrap().dir, runtime.dir);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn first_open_standalone_refuses_an_ambiguous_generation_or_changed_source() {
+    use svode_install::LEGACY_SERVER_BINARY;
+    let machine = Machine::new();
+    let layout = Layout::at(machine.home.canonicalize().unwrap().join(".svode"));
+    let archive = machine.archive("standalone");
+    install_delivered(&layout, &archive, svode_install::VERSION).unwrap();
+    let runtime = layout.active().unwrap();
+    let server = runtime.binary(SERVER_BINARY);
+    let manifest = runtime.dir.join("runtime.json");
+    let original = fs::read(&manifest).unwrap();
+    let (lease, image) = layout.acquire_standalone_first_open_lease(&server).unwrap();
+    let verify = || layout.verify_standalone_first_open_lease(&lease, &server);
+    assert!(
+        layout
+            .verify_standalone_first_open_lease(&lease, &archive.join("bin").join(SERVER_BINARY))
+            .is_err()
+    );
+    for (field, value) in [
+        ("kind", "desktop".into()),
+        ("binaries", "/usr/bin".into()),
+        ("version", "0.0.0".into()),
+        ("sshBridge", false.into()),
+        ("imageSha256", "0".repeat(64).into()),
+    ] {
+        let mut record: Value = serde_json::from_slice(&original).unwrap();
+        record[field] = value;
+        fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(verify().is_err(), "{field}");
+    }
+    // The old record is still a valid ordinary installation, but never
+    // evidence of the immutable image required to initialize discovery.
+    fs::write(&manifest, serde_json::to_vec(&runtime.record).unwrap()).unwrap();
+    assert!(verify().is_err());
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        server
+    );
+    fs::write(&manifest, &original).unwrap();
+    let partial = layout.root().join("runtimes/.staging-old");
+    fs::create_dir(&partial).unwrap();
+    assert!(verify().is_err());
+    fs::remove_dir(&partial).unwrap();
+    let foreign = layout.root().join("unknown");
+    fs::write(&foreign, b"keep").unwrap();
+    assert!(verify().is_err());
+    assert_eq!(fs::read(&foreign).unwrap(), b"keep");
+    fs::remove_file(foreign).unwrap();
+    let launcher = layout.launcher("svode");
+    let launcher_bytes = fs::read(&launcher).unwrap();
+    let original_mode = fs::metadata(&launcher).unwrap().permissions();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o655)).unwrap();
+    assert!(verify().is_err());
+    assert_eq!(fs::read(&launcher).unwrap(), launcher_bytes);
+    fs::set_permissions(&launcher, original_mode).unwrap();
+    assert_eq!(verify().unwrap(), image);
+    svode_testkit::write_executable(&launcher, b"wrong launcher").unwrap();
+    assert!(verify().is_err());
+    svode_testkit::write_executable(&launcher, launcher_bytes).unwrap();
+    for selector in ["current", "standalone"] {
+        let path = layout.root().join(selector);
+        let target = fs::read_link(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(verify().is_err());
+        symlink("runtimes/standalone-other", &path).unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(&path).unwrap();
+        symlink(target, path).unwrap();
+    }
+    let alias = runtime.binary(LEGACY_SERVER_BINARY);
+    fs::remove_file(&alias).unwrap();
+    symlink("svode", &alias).unwrap();
+    assert!(verify().is_err());
+    fs::remove_file(&alias).unwrap();
+    symlink(SERVER_BINARY, alias).unwrap();
+    let payload = runtime.dir.join("plugins/svode/skills/svode/SKILL.md");
+    let original = fs::read(&payload).unwrap();
+    fs::write(&payload, "changed").unwrap();
+    assert!(verify().is_err());
+    fs::write(payload, original).unwrap();
+    assert_eq!(verify().unwrap(), image);
+    svode_testkit::write_executable(runtime.binary("svode-mcp"), b"changed").unwrap();
+    assert!(verify().is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generation() {
     let machine = Machine::new();
     let layout = Layout::at(machine.home.canonicalize().unwrap().join(".svode"));
@@ -2733,9 +2893,11 @@ fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generati
     let lease = layout
         .acquire_first_open_lease(&executable, &bin, &image)
         .unwrap();
+    let publication = layout.try_first_open_transaction(&lease).unwrap();
     layout
         .verify_first_open_lease(&lease, &executable, &bin, &image)
         .unwrap();
+    drop(publication);
     assert!(
         layout
             .acquire_first_open_lease(&executable, &bin, &image)

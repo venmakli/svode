@@ -56,9 +56,13 @@ pub struct RuntimeLease(File);
 #[cfg(windows)]
 pub struct RuntimeLease(windows_update::IdleLock);
 
-/// Exclusive installation transaction guard returned during Windows restart handoff.
-#[cfg(windows)]
+/// The existing exclusive installation transaction, held across fresh
+/// namespace publication or a Windows restart handoff.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct InstallationTransaction {
+    #[cfg(unix)]
+    _lock: File,
+    #[cfg(windows)]
     _lock: windows_update::InstallationLock,
 }
 
@@ -164,12 +168,121 @@ impl Layout {
         image: &str,
     ) -> Result<RuntimeLease, InstallError> {
         let _transaction = self.installation_lock()?;
-        let lease = RuntimeLease(
-            self.try_idle_installation()?
-                .ok_or_else(update_in_progress)?,
-        );
+        let lease = self.first_open_lease()?;
         self.verify_first_open_lease(&lease, executable, binaries, image)?;
         Ok(lease)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn first_open_lease(&self) -> Result<RuntimeLease, InstallError> {
+        self.try_idle_installation()?
+            .map(RuntimeLease)
+            .ok_or_else(update_in_progress)
+    }
+
+    /// The idle lease alone still permits an installer to stage a pending
+    /// update. Exclude that writer from exclusive creation through readback.
+    /// Never wait here: serving_bundle takes the transaction before it
+    /// waits for a shared runtime lease. Recheck the selected source with
+    /// this transaction held before creating the first native directory.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub fn try_first_open_transaction(
+        &self,
+        lease: &RuntimeLease,
+    ) -> Result<InstallationTransaction, InstallError> {
+        let transaction = self
+            .try_installation_lock()?
+            .ok_or_else(update_in_progress)?;
+        self.verify_first_open_root(&lease.0)?;
+        if self.read_pending()?.is_some() {
+            return Err(update_in_progress());
+        }
+        Ok(InstallationTransaction { _lock: transaction })
+    }
+
+    /// Only the first opening of a fresh standalone installation can use
+    /// its own copied image instead of an installed Desktop package.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn acquire_standalone_first_open_lease(
+        &self,
+        executable: &Path,
+    ) -> Result<(RuntimeLease, String), InstallError> {
+        let _transaction = self.installation_lock()?;
+        let lease = self.first_open_lease()?;
+        let image = self.verify_standalone_first_open_lease(&lease, executable)?;
+        Ok((lease, image))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn verify_standalone_first_open_lease(
+        &self,
+        lease: &RuntimeLease,
+        executable: &Path,
+    ) -> Result<String, InstallError> {
+        use crate::directory_scan::visit_directory_names;
+        let refusal = || {
+            InstallError::new(
+                "INSTALL_FIRST_OPEN_UNVERIFIED",
+                "The selected standalone installation is unverified for first opening",
+            )
+        };
+        self.verify_first_open_root(&lease.0)?;
+        let root_before = installation_guard::owned_directory(self.root(), &lease.0)?;
+        // A newly published root contains exactly the two selectors,
+        // generations and stable launchers. Never clean up unknown leaves
+        // as a side effect of deciding whether this is a fresh install.
+        visit_directory_names(&lease.0, 4, |_| Ok(())).map_err(|_| refusal())?;
+        let bin =
+            installation_guard::open_optional_directory(&lease.0, c"bin")?.ok_or_else(refusal)?;
+        let bin_path = self.root().join("bin");
+        let bin_before = installation_guard::owned_directory(&bin_path, &bin)?;
+        visit_directory_names(&bin, crate::LAUNCHERS.len(), |_| Ok(())).map_err(|_| refusal())?;
+        // The ordinary inspection owner checks both relative selectors,
+        // rejects a project root, and verifies the owner and bridge files.
+        let HostInstallation::Installed {
+            active,
+            pending: None,
+        } = inspect_installation(self)?
+        else {
+            return Err(refusal());
+        };
+        self.verify_first_open_generations()?;
+        let runtime = self.active().ok_or_else(refusal)?;
+        if active.kind != RuntimeKind::Standalone
+            || active.version != crate::VERSION
+            || !active.ssh_bridge
+            || runtime.record != active
+            || runtime.binary(crate::SERVER_BINARY) != executable
+            || fs::canonicalize(runtime.binary(crate::LEGACY_SERVER_BINARY))
+                .ok()
+                .as_deref()
+                != Some(executable)
+            || !layout::is_owned_executable(executable)
+            || !runtime.is_published_standalone()
+        {
+            return Err(refusal());
+        }
+        // A pre-image standalone remains readable for ordinary upgrades.
+        // Never learn a first-open fingerprint from its current bytes.
+        layout::check_installed(&runtime)?;
+        let launcher = crate::image::launcher_digest(&runtime.binary(LAUNCHER_BINARY))?;
+        for name in crate::LAUNCHERS {
+            if crate::image::launcher_digest(&self.launcher(name))? != launcher {
+                return Err(refusal());
+            }
+        }
+        let image = runtime.image_sha256.ok_or_else(refusal)?;
+        // The idle lease prevents a switch, but a concurrent update can
+        // still add a pending generation while we read the image.
+        self.verify_first_open_generations()?;
+        if self.read_pending()?.is_some()
+            || installation_guard::owned_directory(&bin_path, &bin)? != bin_before
+            || installation_guard::owned_directory(self.root(), &lease.0)? != root_before
+        {
+            return Err(refusal());
+        }
+        self.verify_first_open_root(&lease.0)?;
+        Ok(image)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

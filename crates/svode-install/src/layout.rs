@@ -133,6 +133,16 @@ impl Runtime {
             .join(".claude-plugin/plugin.json")
             .is_file()
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn is_published_standalone(&self) -> bool {
+        self.dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&format!("standalone-{}-", crate::VERSION)))
+            .is_some_and(generation_suffix)
+            && known_generation_contents(&self.dir, true).unwrap_or(false)
+    }
 }
 
 /// Which launchers an installation step writes.
@@ -433,10 +443,7 @@ impl Layout {
         let Some((version, unique)) = rest.rsplit_once('-') else {
             return false;
         };
-        if semver::Version::parse(version).is_err()
-            || !(17..=24).contains(&unique.len())
-            || !unique.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if semver::Version::parse(version).is_err() || !generation_suffix(unique) {
             return false;
         }
         let recorded = match self.read_runtime(path.to_owned()) {
@@ -523,6 +530,10 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+fn generation_suffix(value: &str) -> bool {
+    (17..=24).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 // Without a matching record, only an empty stage or empty bin is known.

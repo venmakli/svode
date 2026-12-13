@@ -7,6 +7,7 @@ use std::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{process::Stdio, time::Duration};
 
+use crate::local::FirstOpenMode;
 use svode_core::process::native_sources::{
     CurrentNativeSource, NativeExecutableSource, NativeProcessObservation,
     NativeSourceProcessError, NoObservedLiveSource, observe_current_native_source,
@@ -44,6 +45,9 @@ pub enum InstalledSourceError {
     UnverifiedSource,
     #[error("The exact native Desktop package record or integrity is unverified.")]
     UnverifiedPackage,
+    #[cfg(unix)]
+    #[error("The exact installed standalone server source could not be verified.")]
+    UnverifiedStandalone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,12 +165,20 @@ pub(crate) struct InstalledFirstOpen {
     layout: svode_install::Layout,
     lease: svode_install::RuntimeLease,
     current: CurrentNativeSource,
-    origin: NativeRoot,
+    origin: FirstOpenOrigin,
     binaries: PathBuf,
-    payload: PathBuf,
     image: String,
     config: PathBuf,
     scan: FirstOpenScan,
+}
+
+enum FirstOpenOrigin {
+    Desktop {
+        root: NativeRoot,
+        payload: PathBuf,
+    },
+    #[cfg(unix)]
+    Standalone,
 }
 
 /// Bound to the held installation lease for this invocation only. The
@@ -191,7 +203,7 @@ impl FirstOpenScan {
 }
 
 impl InstalledFirstOpen {
-    pub(crate) async fn acquire(fresh: bool) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) async fn acquire(mode: FirstOpenMode) -> Result<Self, Box<dyn std::error::Error>> {
         use svode_core::runtime::device;
         svode_install::guard_effective_account_ingress()?;
         let home = svode_install::effective_home()?;
@@ -203,6 +215,28 @@ impl InstalledFirstOpen {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
         let current = current_source()?;
+        #[cfg(unix)]
+        if matches!(mode, FirstOpenMode::FreshStandalone) {
+            let (lease, image) = layout.acquire_standalone_first_open_lease(current.path())?;
+            let binaries = current
+                .path()
+                .parent()
+                .ok_or(InstalledSourceError::UnverifiedStandalone)?
+                .to_owned();
+            return Self {
+                layout,
+                lease,
+                current,
+                origin: FirstOpenOrigin::Standalone,
+                binaries,
+                image,
+                config,
+                // This server is the bootstrap caller. There is no
+                // installed Desktop parent to exempt from the scan.
+                scan: FirstOpenScan::Fresh(None),
+            }
+            .check_initial_source();
+        }
         let selected = svode_install::select_installed_server(&layout)?;
         #[cfg(unix)]
         let current_matches = current.path() == selected;
@@ -232,7 +266,7 @@ impl InstalledFirstOpen {
             return Err(InstalledSourceError::UnverifiedPackage.into());
         }
         let lease = layout.acquire_first_open_lease(current.path(), &binaries, &image)?;
-        let scan = if fresh {
+        let scan = if matches!(mode, FirstOpenMode::Fresh) {
             // Only this actual direct caller can be the target client.
             // A stale loaded image at its old path is not an exemption.
             let source = NativeExecutableSource::observe(&binaries.join(DESKTOP_EXECUTABLE))
@@ -260,29 +294,43 @@ impl InstalledFirstOpen {
         } else {
             FirstOpenScan::Strict
         };
-        let proof = Self {
+        Self {
             layout,
             lease,
             current,
-            origin,
+            origin: FirstOpenOrigin::Desktop {
+                root: origin,
+                payload,
+            },
             binaries,
-            payload,
             image,
             config,
             scan,
-        };
+        }
+        .check_initial_source()
+    }
+
+    fn check_initial_source(self) -> Result<Self, Box<dyn std::error::Error>> {
         // On Linux the fresh caller first verifies absence of both native
         // scopes, then scans under this same lease before creating anything.
         #[cfg(target_os = "linux")]
-        if fresh {
-            return Ok(proof);
+        if matches!(self.scan, FirstOpenScan::Fresh(_)) {
+            return Ok(self);
         }
-        proof.require_no_known_live_source()?;
-        Ok(proof)
+        self.require_no_known_live_source()?;
+        Ok(self)
     }
 
     pub(crate) fn config(&self) -> &Path {
         &self.config
+    }
+
+    pub(crate) fn begin_fresh_publication(
+        &self,
+    ) -> Result<svode_install::InstallationTransaction, Box<dyn std::error::Error>> {
+        let transaction = self.layout.try_first_open_transaction(&self.lease)?;
+        self.recheck()?;
+        Ok(transaction)
     }
 
     pub(crate) fn recheck(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -292,26 +340,48 @@ impl InstalledFirstOpen {
             || svode_core::runtime::device::installed_config_dir(&home).as_ref()
                 != Some(&self.config)
             || svode_core::runtime::device::config_dir().as_ref() != Some(&self.config)
-            || platform::resolve(&self.binaries.join(DESKTOP_EXECUTABLE))? != self.origin
         {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
-        self.layout.verify_first_open_lease(
-            &self.lease,
-            self.current.path(),
-            &self.binaries,
-            &self.image,
-        )?;
+        match &self.origin {
+            FirstOpenOrigin::Desktop { root, .. } => {
+                if platform::resolve(&self.binaries.join(DESKTOP_EXECUTABLE))? != *root {
+                    return Err(InstalledSourceError::UnverifiedSource.into());
+                }
+                self.layout.verify_first_open_lease(
+                    &self.lease,
+                    self.current.path(),
+                    &self.binaries,
+                    &self.image,
+                )?;
+            }
+            #[cfg(unix)]
+            FirstOpenOrigin::Standalone => {
+                if self
+                    .layout
+                    .verify_standalone_first_open_lease(&self.lease, self.current.path())?
+                    != self.image
+                {
+                    return Err(InstalledSourceError::UnverifiedStandalone.into());
+                }
+            }
+        }
         Ok(())
     }
 
     pub(crate) async fn recheck_native_package(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.recheck()?;
-        platform::verify_declared_package(&self.origin, svode_install::VERSION).await?;
-        if image_digest(&self.binaries, &self.payload).await? != self.image {
-            return Err(InstalledSourceError::UnverifiedPackage.into());
+        match &self.origin {
+            FirstOpenOrigin::Desktop { root, payload } => {
+                platform::verify_declared_package(root, svode_install::VERSION).await?;
+                if image_digest(&self.binaries, payload).await? != self.image {
+                    return Err(InstalledSourceError::UnverifiedPackage.into());
+                }
+                self.recheck()
+            }
+            #[cfg(unix)]
+            FirstOpenOrigin::Standalone => Ok(()),
         }
-        self.recheck()
     }
 
     /// A negative sample of known installed paths supplements the user's

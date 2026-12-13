@@ -33,9 +33,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::in_directory(Path::new("/tmp"))
+    }
+
+    fn in_directory(parent: &Path) -> Self {
         let home = tempfile::Builder::new()
             .prefix("svp-")
-            .tempdir_in("/tmp")
+            .tempdir_in(parent)
             .unwrap();
         fs::set_permissions(home.path(), Permissions::from_mode(0o700)).unwrap();
         // The actual production lookup still uses the real effective user.
@@ -346,4 +350,55 @@ async fn direct_prehost_ordinary_passive_and_parse_only_preserve_output() {
     assert_eq!(fixture.snapshot(), before);
     assert!(!fixture.config.exists());
     assert!(!fixture.layout.root().exists());
+}
+
+#[tokio::test]
+async fn passive_probes_never_initialize_an_installed_standalone_or_wait_for_first_publication() {
+    // macOS /tmp can assign the wheel group to new directories. Use the
+    // account's temp directory for this passive, socket-free fixture.
+    let fixture = Fixture::in_directory(&std::env::temp_dir());
+    let home = fixture.home.path().canonicalize().unwrap();
+    let layout = Layout::at(home.join(".svode"));
+    let source = home.join("source");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    for binary in svode_install::RUNTIME_BINARIES {
+        // Only the installer's publication check may run a stub.
+        svode_testkit::write_executable(
+            source.join("bin").join(binary),
+            b"#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = --version ]\n",
+        )
+        .unwrap();
+    }
+    let plugin = source.join(svode_install::PAYLOAD).join(".claude-plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("plugin.json"), "{}").unwrap();
+    svode_install::install_standalone(&layout, &source, svode_install::VERSION).unwrap();
+    let server = layout.active().unwrap().server_binary();
+    let (lease, _) = layout.acquire_standalone_first_open_lease(&server).unwrap();
+    let before = fixture.snapshot();
+    let probes = [
+        &["status"][..],
+        &["stop"],
+        &["service", "status"],
+        &["stdio-bridge", "--join-only"],
+    ];
+    for args in probes {
+        let output = run(fixture.command().args(args)).await;
+        if args[0] == "stdio-bridge" {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("not running"));
+        } else {
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        }
+        assert_eq!(fixture.snapshot(), before);
+    }
+    // The real server must classify contention before opening the host
+    // or waiting for the installer, even for an otherwise passive probe.
+    let _publication = layout.try_first_open_transaction(&lease).unwrap();
+    for args in probes {
+        assert_refusal(&run(fixture.command().args(args)).await, CONTENDED, args);
+        assert_eq!(fixture.snapshot(), before);
+    }
+    assert!(!fixture.config.exists());
 }

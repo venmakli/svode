@@ -1,4 +1,4 @@
-//! Content identity of a copied Desktop runtime generation, independent of
+//! Content identity of a copied runtime generation, independent of
 //! the mutable bundle path. Source and copy must describe the same image.
 
 use std::fs;
@@ -87,6 +87,26 @@ fn hash_tree(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), Instal
 }
 
 fn hash_file(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), InstallError> {
+    let (meta, content) = hash_contents(path)?;
+    field(digest, b"file");
+    field(digest, name.as_os_str().as_encoded_bytes());
+    field(digest, &image_mode(&meta).to_le_bytes());
+    field(digest, &content);
+    Ok(())
+}
+
+// Publication writes a stable launcher with its own name and mode. Compare
+// its bytes to the selected launcher using the same bounded file read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn launcher_digest(path: &Path) -> Result<[u8; 32], InstallError> {
+    let (meta, digest) = hash_contents(path)?;
+    if !crate::descriptor::observable_mode(&meta) || image_mode(&meta) & 0o100 == 0 {
+        return Err(changed(path));
+    }
+    Ok(digest)
+}
+
+fn hash_contents(path: &Path) -> Result<(Metadata, [u8; 32]), InstallError> {
     let before = metadata(path)?;
     if !before.is_file() {
         return Err(not_regular(path));
@@ -106,11 +126,7 @@ fn hash_file(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), Instal
     }
     require_same(path, &before, &observed_file(path, &file)?)?;
     require_same(path, &before, &metadata(path)?)?;
-    field(digest, b"file");
-    field(digest, name.as_os_str().as_encoded_bytes());
-    field(digest, &image_mode(&before).to_le_bytes());
-    field(digest, &content.finalize());
-    Ok(())
+    Ok((before, content.finalize().into()))
 }
 
 fn field(digest: &mut Sha256, value: &[u8]) {

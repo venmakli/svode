@@ -178,26 +178,7 @@ fn desktop_ownership(
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
-        match std::fs::symlink_metadata(layout.root()) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                {
-                    // A clean installation root must not inherit a group-writable
-                    // umask. Existing roots were already checked, never chmod here.
-                    use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(layout.root())
-                        .map_err(|error| InstallError::io(layout.root(), error))?;
-                }
-                #[cfg(windows)]
-                {
-                    crate::windows_native::create_private_dir_new(layout.root())?;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => return Err(InstallError::io(layout.root(), error)),
-        }
+        ensure_installation_root(layout)?;
         layout.guard_offline_first_open_selection()?;
     }
     let runtime = create_desktop_runtime(layout, desktop, &record, image)?;
@@ -210,6 +191,29 @@ fn desktop_ownership(
             active: previous.ok_or_else(missing_active)?.record,
         })
     }
+}
+
+// Neither installer may inherit a group-writable umask on a clean
+// installation root. Never change permissions of a surviving directory.
+fn ensure_installation_root(layout: &Layout) -> Result<(), InstallError> {
+    let root = layout.root();
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(root)
+                    .map_err(|error| InstallError::io(root, error))?;
+            }
+            #[cfg(windows)]
+            crate::windows_native::create_private_dir_new(root)?;
+        }
+        Ok(_) => {}
+        Err(error) => return Err(InstallError::io(root, error)),
+    }
+    Ok(())
 }
 
 // Record of the ordinary Desktop generation.
@@ -348,13 +352,25 @@ impl<'a> StandaloneArchive<'a> {
         }
     }
 
-    pub(crate) fn create(
-        &self,
-        layout: &Layout,
-        record: &RuntimeRecord,
-        image: Option<&str>,
-    ) -> Result<Runtime, InstallError> {
-        create_source_runtime(layout, &self.binaries, &self.payload, record, image)
+    fn create(&self, layout: &Layout) -> Result<Runtime, InstallError> {
+        // The user selected this archive locally, or delivery already
+        // verified its independent digest. This fingerprint binds the
+        // installed bytes to that selection, not the publisher's identity.
+        #[cfg(unix)]
+        let image = {
+            let image = crate::image::digest(&self.binaries, &self.payload)?;
+            ensure_installation_root(layout)?;
+            Some(image)
+        };
+        #[cfg(windows)]
+        let image: Option<String> = None;
+        create_source_runtime(
+            layout,
+            &self.binaries,
+            &self.payload,
+            &self.record(),
+            image.as_deref(),
+        )
     }
 }
 
@@ -405,8 +421,6 @@ fn install_archive(
     let launcher = archive.binaries.join(LAUNCHER_BINARY);
     #[cfg(windows)]
     let launcher = archive.binaries.join(layout::exe_name(LAUNCHER_BINARY));
-    let record = archive.record();
-    let create = || archive.create(layout, &record, None);
 
     if let Some(desktop) = desktop {
         layout.guard_standby_change()?;
@@ -415,13 +429,13 @@ fn install_archive(
         if layout.standalone().is_none() {
             return Ok(StandaloneInstall::DesktopRuntime { desktop });
         }
-        layout.set_standalone(&create()?)?;
+        layout.set_standalone(&archive.create(layout)?)?;
         layout.collect_garbage()?;
         return Ok(StandaloneInstall::UpdatedInactive { desktop });
     }
 
     let previous = layout.active().map(|runtime| runtime.record);
-    let runtime = create()?;
+    let runtime = archive.create(layout)?;
     if layout.stage_update(&runtime)? {
         Ok(StandaloneInstall::Active { previous })
     } else {

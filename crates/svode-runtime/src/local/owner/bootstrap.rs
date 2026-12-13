@@ -19,6 +19,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy)]
 pub enum FirstOpenMode {
     Fresh,
+    #[cfg(unix)]
+    FreshStandalone,
     /// The maintainer has completed the separately documented, offline
     /// retirement/cessation or reboot and backup/readback checks. This
     /// is an explicit invocation, not an automatic startup alternative.
@@ -28,6 +30,36 @@ pub enum FirstOpenMode {
 impl FirstOpenMode {
     fn legacy(self) -> bool {
         matches!(self, Self::ControlledLegacyAfterOfflineVerification)
+    }
+}
+
+#[cfg(unix)]
+impl LocalOwner {
+    /// Run before RuntimeHost or the startup lock can create any files.
+    /// Only an explicit start may bootstrap an absent native scope. The
+    /// supervisor and restart handoffs must find the original scope.
+    pub async fn prepare_server_start(config: &Path, fresh: Option<Guarantees>) -> Result<()> {
+        match fs::symlink_metadata(config) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let guarantees = fresh.ok_or(RoutineDiscoveryError::Unverified)?;
+                if device::config_dir().as_deref() != Some(config) {
+                    return Err(RoutineDiscoveryError::Unverified.into());
+                }
+                prepare_installed_first_open(FirstOpenMode::FreshStandalone, guarantees).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // Never reconstruct an interrupted profile. The elected server
+        // performs the full anchored inventory and recovery afterwards.
+        let directory = OwnedAppConfigDirectory::open(config)?;
+        StateDir::existing(config)?;
+        Self::require_existing_discovery_anchor(config)?;
+        let identity = HeldFile::read(&config.join("runtime-identity.json"))?;
+        verify_existing_identity(config)?;
+        identity.verify()?;
+        directory.verify()?;
+        Ok(())
     }
 }
 
@@ -74,7 +106,7 @@ pub async fn prepare_installed_first_open(
     mode: FirstOpenMode,
     guarantees: Guarantees,
 ) -> Result<()> {
-    let installed = InstalledFirstOpen::acquire(!mode.legacy()).await?;
+    let installed = InstalledFirstOpen::acquire(mode).await?;
     let config = installed.config();
     let data = device::data_dir().ok_or(RoutineDiscoveryError::Unverified)?;
     let data_scope = if data == config {
@@ -90,8 +122,11 @@ pub async fn prepare_installed_first_open(
             Ok(_) => return Err(RoutineDiscoveryError::Unverified.into()),
         }
     };
-    let directory = if mode.legacy() {
-        OwnedAppConfigDirectory::open(config)?
+    // Keep an ordinary installer from publishing Pending after mkdir
+    // but before anchor creation. The runtime lease pins only selection.
+    // Declared before startup so the transaction also covers its release.
+    let _publication = if mode.legacy() {
+        None
     } else {
         #[cfg(target_os = "linux")]
         {
@@ -100,9 +135,21 @@ pub async fn prepare_installed_first_open(
             verify_native_absence(config)?;
             installed.require_no_known_live_source()?;
         }
+        let publication = installed.begin_fresh_publication()?;
+        if device::data_dir().as_ref() != Some(&data) {
+            return Err(RoutineDiscoveryError::Unverified.into());
+        }
+        if data != config {
+            verify_native_absence(&data)?;
+        }
+        Some(publication)
+    };
+    let directory = if mode.legacy() {
+        OwnedAppConfigDirectory::open(config)?
+    } else {
         // Native parent directories may have been absent on a clean
-        // installation. Create only that known parent before exclusively
-        // creating the final product leaf; an existing leaf is refusal.
+        // installation. Verify absence again under the transaction before
+        // creating even that known parent. Never adopt an existing leaf.
         ensure_native_parent(config)?;
         OwnedAppConfigDirectory::create_new(config)?
     };
@@ -503,9 +550,19 @@ mod tests {
         }
     }
 
+    fn private_parent() -> tempfile::TempDir {
+        let parent = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        parent
+    }
+
     #[tokio::test]
     async fn first_open_native_scope_produces_only_the_normal_anchor_and_clean_registry() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         let config = temp
             .path()
             .canonicalize()
@@ -545,6 +602,12 @@ mod tests {
         let identity = host.identity().machine.id;
         drop((projects, lifecycle, host, startup));
         assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
+        #[cfg(unix)]
+        for fresh in [None, Some(guarantees())] {
+            LocalOwner::prepare_server_start(&config, fresh)
+                .await
+                .unwrap();
+        }
 
         // A later owner uses the normal continuity and startup driver,
         // with no transition flag or fixture-only anchor helper.
@@ -564,9 +627,63 @@ mod tests {
         assert_eq!(report.state, StartupRecoveryState::Clean);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_open_standalone_never_creates_a_profile_for_a_handoff_or_repairs_a_partial_one()
+    {
+        let temp = private_parent();
+        let config = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("app.svode.desktop");
+        assert!(
+            LocalOwner::prepare_server_start(&config, None)
+                .await
+                .is_err()
+        );
+        // Even explicit startup cannot initialize an arbitrary profile.
+        assert!(
+            LocalOwner::prepare_server_start(&config, Some(guarantees()))
+                .await
+                .is_err()
+        );
+        assert!(!config.exists());
+
+        let directory = OwnedAppConfigDirectory::create_new(&config).unwrap();
+        for fresh in [None, Some(guarantees())] {
+            assert!(
+                LocalOwner::prepare_server_start(&config, fresh)
+                    .await
+                    .is_err()
+            );
+            assert!(fs::read_dir(&config).unwrap().next().is_none());
+        }
+        let startup = lock_startup(&config).await.unwrap();
+        let host = RuntimeHost::open_preserving_binding(&config).unwrap();
+        let machine = host.identity().machine.id;
+        drop((host, startup));
+        for fresh in [None, Some(guarantees())] {
+            assert!(
+                LocalOwner::prepare_server_start(&config, fresh)
+                    .await
+                    .is_err()
+            );
+            LocalOwner::require_initial_anchor_absent(&config).unwrap();
+            assert!(!registry::file(&config).exists());
+            assert_eq!(
+                svode_core::runtime::identity::RuntimeIdentity::read_machine(&config)
+                    .unwrap()
+                    .id,
+                machine
+            );
+        }
+        directory.verify().unwrap();
+    }
+
     #[tokio::test]
     async fn first_open_refuses_partial_native_evidence_without_anchor_creation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         let config = temp
             .path()
             .canonicalize()

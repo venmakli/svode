@@ -415,6 +415,8 @@ async fn run_placement(
     restart: &mut Option<update::Restart>,
 ) -> Result<()> {
     let replacing = restart.is_some();
+    #[cfg(unix)]
+    prepare_server_start(config, !managed && !permanent && !replacing).await?;
     let runtime = Arc::new(RuntimeHost::open(config)?);
     #[cfg(windows)]
     if permanent {
@@ -508,7 +510,17 @@ async fn join(config: &Path) -> Result<Option<ChannelClient>> {
 }
 
 #[cfg(unix)]
+async fn prepare_server_start(config: &Path, explicit: bool) -> Result<()> {
+    if PROTECTED_SERVE_PREPARED {
+        let fresh = explicit.then(|| foreground_spec(Vec::new()).guarantees);
+        svode_runtime::local::LocalOwner::prepare_server_start(config, fresh).await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, bool)> {
+    prepare_server_start(config, true).await?;
     let runtime = RuntimeHost::open(config)?;
     let launch_lock = lock_startup(config).await?;
     if let Some(client) = join(config).await? {

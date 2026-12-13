@@ -73,12 +73,10 @@ pub use ownership::{
     install_delivered, install_standalone, prepare_immutable_desktop_ownership, resolve_launch,
     select_installed_server, take_desktop_ownership, uninstall_standalone,
 };
-#[cfg(windows)]
-pub use update::InstallationTransaction;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use update::guard_effective_account_ingress;
 #[cfg(any(unix, windows))]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use update::{InstallationTransaction, guard_effective_account_ingress};
 #[cfg(windows)]
 pub use windows_native::OwnedAppConfigDirectory;
 
