@@ -127,10 +127,7 @@ export function useRootProjectNavigation({
       const intent = await getWindowOpenIntent();
       const remote = isRemoteProjectKey(id);
       if (remote && (id !== activeRootId || !activeRemoteAvailable)) {
-        if (otherWindow) {
-          await openRootWindow(id);
-          return true;
-        }
+        if (otherWindow) return openRootWindow(id);
         // Recovery of this very copy must keep its open content and draft.
         if (id !== activeRootId && beforeRootOpen && !(await beforeRootOpen()))
           return false;
@@ -151,8 +148,7 @@ export function useRootProjectNavigation({
         await openProjectInCurrentWindow(id);
         return true;
       }
-      await openRootWindow(id);
-      return true;
+      return openRootWindow(id);
     },
     [
       activeRootId,

@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import * as spaceNotifications from "../effects/space-notifications";
 import { openScopeHomeSelection } from "../effects/space-selection";
+import { projectOpenFailureMessage } from "../api/space-store-actions";
 import { useSpaceStore } from "../model";
 import type {
   ProjectWindowRequest,
@@ -55,8 +56,18 @@ export function useSpaceActions() {
   );
 
   const openRootWindow = useCallback(
-    async (id: string): Promise<void> => {
-      await openRootWindowAction(id);
+    async (id: string): Promise<boolean> => {
+      try {
+        await openRootWindowAction(id);
+        return true;
+      } catch (error) {
+        console.error("Failed to open project window:", error);
+        const failureMessage = projectOpenFailureMessage(error);
+        spaceNotifications.reportRootEntry(
+          failureMessage ? { failureMessage } : "failed",
+        );
+        return false;
+      }
     },
     [openRootWindowAction],
   );

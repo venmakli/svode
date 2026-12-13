@@ -33,6 +33,7 @@ export {
   type SpacePublicState,
   type SpaceTreeSyncState,
 } from "./model/public-space";
+export { refreshRootCatalogueOnFailure } from "./model/space-store";
 export { useSpaceActions } from "./hooks/use-space-actions";
 export { useSpaceNames, type SpaceNameResolver } from "./hooks/use-space-names";
 export {

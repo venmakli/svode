@@ -7,7 +7,10 @@ import {
   type GitAuthChallenge,
   type GitCredentialTarget,
 } from "@/features/git";
-import { registerRootSpace } from "@/features/space";
+import {
+  refreshRootCatalogueOnFailure,
+  registerRootSpace,
+} from "@/features/space";
 import { cloneRootProject } from "../api/root-project-actions";
 import { getRootProjectErrorDescription } from "../lib/root-project-errors";
 import { projectNameFromCloneUrl } from "@/features/project-provisioning";
@@ -52,17 +55,21 @@ export function useCloneRootProject({
       });
 
       try {
-        const project = await cloneRootProject(url, targetPath, (progress) => {
-          setCloningProject((prev) =>
-            prev?.path === targetPath
-              ? {
-                  ...prev,
-                  phase: progress.phase,
-                  percent: progress.percent,
-                }
-              : prev,
-          );
-        });
+        const project = await refreshRootCatalogueOnFailure(
+          () =>
+            cloneRootProject(url, targetPath, (progress) => {
+              setCloningProject((prev) =>
+                prev?.path === targetPath
+                  ? {
+                      ...prev,
+                      phase: progress.phase,
+                      percent: progress.percent,
+                    }
+                  : prev,
+              );
+            }),
+          (error) => !isGitAuthRequiredError(error),
+        );
 
         setCloningProject((prev) => (prev?.path === targetPath ? null : prev));
         registerRootSpace(project);

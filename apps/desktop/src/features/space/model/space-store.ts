@@ -14,6 +14,7 @@ import {
 import {
   LocalHomeConnectionError,
   RuntimeCopySupersededError,
+  RuntimeCreationNeedsCheck,
   RuntimeOutcomeUnknownError,
 } from "@/platform/runtime/client";
 import { getNativeErrorMessage } from "@/platform/native/errors";
@@ -66,7 +67,7 @@ export interface SpaceState extends SpaceTreeState {
   loadRootSpaces: () => Promise<SpaceInfo[]>;
   retryRootSpaces: () => Promise<void>;
   /** Reads the project list again after it changed on disk. */
-  refreshRootSpaces: () => Promise<void>;
+  refreshRootSpaces: (ownsCatalogue?: () => boolean) => Promise<void>;
   /** Opens the project's Space in this window; its active project only records the opening. */
   openRoot: (
     id: string,
@@ -187,6 +188,11 @@ function syncMcpContext(
 
 let loadingSpaces = 0;
 let rootBindingEpoch = 0;
+let rootCatalogueRequest = 0;
+let rootCataloguePublished = 0;
+let rootCatalogueLoad: number | undefined;
+let rootCatalogueRetry = 0;
+let rootCatalogueRetryPending = false;
 // The active opening changes even when returning to an identical root id.
 let rootOpeningEpoch = 0;
 export function getRootOpeningEpoch(): number {
@@ -226,6 +232,62 @@ function retainActiveCopy(
   return upsertSpaceSnapshot(projects, copy);
 }
 
+function rootCatalogueOwner() {
+  const binding = rootBindingEpoch;
+  const opening = rootOpeningEpoch;
+  return () => binding === rootBindingEpoch && opening === rootOpeningEpoch;
+}
+
+// An older reply can publish while a newer read is pending, but never
+// displace a published snapshot or cross an explicit retry boundary.
+function beginRootCatalogueRead(ownsCatalogue = () => true) {
+  const binding = rootBindingEpoch;
+  const request = ++rootCatalogueRequest;
+  return () => {
+    if (
+      binding !== rootBindingEpoch ||
+      request < rootCataloguePublished ||
+      !ownsCatalogue()
+    )
+      return false;
+    rootCataloguePublished = request;
+    return true;
+  };
+}
+
+/** Refresh the held local Home catalogue after a refusal without re-admitting
+ * any project or retrying the original operation. */
+export async function refreshRootCatalogueOnFailure<T>(
+  action: () => Promise<T>,
+  shouldRefresh: (error: unknown) => boolean = () => true,
+): Promise<T> {
+  const ownsCatalogue = rootCatalogueOwner();
+  const retry = rootCatalogueRetry;
+  try {
+    return await action();
+  } catch (error) {
+    if (
+      ownsCatalogue() &&
+      retry === rootCatalogueRetry &&
+      !(error instanceof RuntimeCopySupersededError) &&
+      !(error instanceof RuntimeCreationNeedsCheck) &&
+      !(error instanceof RuntimeOutcomeUnknownError) &&
+      shouldRefresh(error)
+    ) {
+      void useSpaceStore.getState().refreshRootSpaces(ownsCatalogue);
+    }
+    throw error;
+  }
+}
+
+export function registerRootSpace(space: SpaceInfo): void {
+  rootBindingEpoch += 1;
+  useSpaceStore.setState((state) => ({
+    rootSpaces: upsertSpaceSnapshot(state.rootSpaces, space),
+    rootsLoaded: true,
+  }));
+}
+
 const NO_LFS: LfsStatus = { state: "n/a", missing: null, unsent: null };
 
 export const useSpaceStore = create<SpaceState>((set, get) => ({
@@ -247,11 +309,13 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   ...createSpaceTreeState<SpaceState>(set, get),
 
   loadRootSpaces: async () => {
-    const epoch = rootBindingEpoch;
+    const publish = beginRootCatalogueRead();
+    const load = rootCatalogueRequest;
+    rootCatalogueLoad = load;
     set({ isLoadingRoots: true });
     try {
       const projects = await spaceActions.listRootSpaces();
-      if (epoch !== rootBindingEpoch) return get().rootSpaces;
+      if (!publish()) return get().rootSpaces;
       set({
         rootSpaces: retainActiveCopy(projects, get()),
         rootsLoaded: true,
@@ -260,36 +324,46 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       return projects;
     } catch (err) {
       console.error("Failed to load projects:", err);
+      if (!publish()) return get().rootSpaces;
       if (err instanceof LocalHomeConnectionError) {
-        if (epoch === rootBindingEpoch)
-          set({ rootsLoaded: true, rootListError: err.message });
+        set({ rootsLoaded: true, rootListError: err.message });
         return get().rootSpaces;
       }
-      if (epoch === rootBindingEpoch)
-        set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
+      set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
       return [];
     } finally {
-      set({ isLoadingRoots: false });
+      if (load === rootCatalogueLoad) {
+        rootCatalogueLoad = undefined;
+        set({ isLoadingRoots: rootCatalogueRetryPending });
+      }
     }
   },
 
   retryRootSpaces: async () => {
+    if (rootCatalogueRetryPending) return;
+    const ownsCatalogue = rootCatalogueOwner();
+    rootCatalogueRetry++;
+    rootCataloguePublished = ++rootCatalogueRequest;
+    rootCatalogueRetryPending = true;
     set({ isLoadingRoots: true });
     try {
       await spaceActions.retryRootCatalogue();
-      await get().loadRootSpaces();
+      if (ownsCatalogue()) await get().loadRootSpaces();
     } catch (err) {
-      set({ rootListError: getNativeErrorMessage(err), isLoadingRoots: false });
+      if (ownsCatalogue()) set({ rootListError: getNativeErrorMessage(err) });
+    } finally {
+      rootCatalogueRetryPending = false;
+      set({ isLoadingRoots: rootCatalogueLoad !== undefined });
     }
   },
 
-  // Another process or window changed the list: the shown list stays when
-  // it cannot be read.
-  refreshRootSpaces: async () => {
-    const epoch = rootBindingEpoch;
+  // Another process or window changed the list, or an operation refused an
+  // outdated row. Keep the shown list when it cannot be read.
+  refreshRootSpaces: async (ownsCatalogue) => {
+    const publish = beginRootCatalogueRead(ownsCatalogue);
     try {
       const projects = await spaceActions.listRootSpaces();
-      if (epoch === rootBindingEpoch)
+      if (publish())
         set({
           rootSpaces: retainActiveCopy(projects, get()),
           rootsLoaded: true,
@@ -297,53 +371,55 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         });
     } catch (err) {
       console.warn("Failed to read the project list again:", err);
-      if (epoch === rootBindingEpoch && err instanceof LocalHomeConnectionError)
-        set({ rootListError: err.message });
+      if (err instanceof LocalHomeConnectionError && publish())
+        set({ rootsLoaded: true, rootListError: err.message });
     }
   },
 
-  openRoot: (id, beforeEnter) =>
-    switchRoot(id, () => spaceActions.openRootProject(id), {
-      records: true,
-      beforeEnter,
-    }),
+  openRoot: (id, beforeEnter) => {
+    const open = () => spaceActions.openRootProject(id);
+    return switchRoot(
+      id,
+      isRemoteCopyKey(id) ? open : () => refreshRootCatalogueOnFailure(open),
+      { records: true, beforeEnter },
+    );
+  },
 
   activateHomeRoot: (id, request) => {
     const project = get().rootSpaces.find((item) => item.id === id);
     if (project?.projectRestriction && project.status !== "ready")
       return Promise.resolve("failed");
-    return get().activeRootId === id
-      ? Promise.resolve("opened")
-      : switchRoot(
-          id,
-          () => spaceActions.activateHomeRootProject(id, request),
-          {
-            records: false,
-          },
-        );
+    if (get().activeRootId === id) return Promise.resolve("opened");
+    const activate = () => spaceActions.activateHomeRootProject(id, request);
+    // Home also performs a passive Focus on first entry. Its list is already
+    // owned by the catalogue reader, and a failure must never drive a loop.
+    return switchRoot(
+      id,
+      request.kind === "focus" || isRemoteCopyKey(id)
+        ? activate
+        : () => refreshRootCatalogueOnFailure(activate),
+      { records: false },
+    );
   },
 
-  openRootWindow: async (id: string) => {
-    await spaceActions.openRootProjectWindow(id);
+  openRootWindow: (id: string) => {
+    const open = () => spaceActions.openRootProjectWindow(id);
+    return isRemoteCopyKey(id) ? open() : refreshRootCatalogueOnFailure(open);
   },
 
   createRoot: async (name, icon, description, path) => {
-    const ws = await spaceActions.createRootSpace({
-      name,
-      icon,
-      description,
-      path,
-    });
-    set((s) => ({ rootSpaces: [...s.rootSpaces, ws], rootsLoaded: true }));
+    const ws = await refreshRootCatalogueOnFailure(() =>
+      spaceActions.createRootSpace({ name, icon, description, path }),
+    );
+    registerRootSpace(ws);
     return ws;
   },
 
   openRootFolder: async (path: string) => {
-    const ws = await spaceActions.openRootFolderSpace(path);
-    set((state) => ({
-      rootSpaces: upsertSpaceSnapshot(state.rootSpaces, ws),
-      rootsLoaded: true,
-    }));
+    const ws = await refreshRootCatalogueOnFailure(() =>
+      spaceActions.openRootFolderSpace(path),
+    );
+    registerRootSpace(ws);
     return ws;
   },
 
@@ -365,6 +441,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   },
 
   forgetRoot: (id) => {
+    rootBindingEpoch += 1;
     const { activeRootId } = get();
     if (activeRootId === id) setActiveHostOwnedProject(undefined);
     set((s) => ({

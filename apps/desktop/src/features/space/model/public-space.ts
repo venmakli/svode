@@ -1,7 +1,10 @@
 import { useShallow } from "zustand/shallow";
 import { useSpaceStore, type SpaceState } from "./space-store";
-export { getRootOpeningEpoch, hasPendingRootEntry } from "./space-store";
-import type { SpaceInfo } from "./types";
+export {
+  getRootOpeningEpoch,
+  hasPendingRootEntry,
+  registerRootSpace,
+} from "./space-store";
 
 export type SpacePublicState = Pick<
   SpaceState,
@@ -129,18 +132,6 @@ export function useSpaceTreeSync<T>(
 
 export function getSpaceTreeSyncSnapshot(): SpaceTreeSyncState {
   return selectTreeSyncState(useSpaceStore.getState());
-}
-
-export function registerRootSpace(space: SpaceInfo): void {
-  useSpaceStore.setState((state) => {
-    const exists = state.rootSpaces.some((item) => item.id === space.id);
-    return {
-      rootSpaces: exists
-        ? state.rootSpaces.map((item) => (item.id === space.id ? space : item))
-        : [...state.rootSpaces, space],
-      rootsLoaded: true,
-    };
-  });
 }
 
 export function selectActiveSpaceId(state: SpacePublicState): string | null {
