@@ -296,6 +296,50 @@ async fn a_project_created_outside_a_project_is_registered_and_later_commands_ad
 }
 
 #[test]
+fn first_registration_stays_private_under_a_group_writable_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !has_git() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let create = |name: &str| {
+        // Only the child process changes its umask.
+        let output = Command::new("/bin/sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "project-create-umask"])
+            .arg(BIN)
+            .args(["project", "create", name, "--json"])
+            .current_dir(&fixture.work)
+            .env("SVODE_PRODUCT_IDENTIFIER", TEST_IDENTIFIER)
+            .env_remove(common::process::ROUTINE_CALLER_TOKEN)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(fixture.env())
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), reply)
+    };
+
+    let dir = fixture.device();
+    let mode = || fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert!(!dir.exists());
+    let (exit, first) = create("first");
+    assert_eq!(exit, 0, "{first}");
+    assert_eq!(mode(), 0o700);
+    let (exit, second) = create("second");
+    assert_eq!(exit, 0, "{second}");
+    assert_eq!(fixture.registered().len(), 2);
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let before = snapshot(&fixture.base);
+    let (exit, denied) = create("third");
+    assert_eq!(exit, 1, "{denied}");
+    assert_eq!(code(&denied), "RUNTIME_UNAVAILABLE");
+    assert_eq!(mode(), 0o775);
+    assert_eq!(snapshot(&fixture.base), before);
+}
+
+#[test]
 fn an_existing_or_nested_project_is_refused_before_any_write() {
     let fixture = Fixture::new();
     let (exit, value) = fixture.json(&fixture.work, &["project", "create", "acme"]);

@@ -349,7 +349,7 @@ fn normalize_paths(registry: &mut ProjectRegistry) {
 /// releases it when its holder exits, so a crash leaves no stale lock; a
 /// second handle of the same process waits like another process.
 fn lock(dir: &Path) -> Result<File, RegistryError> {
-    std::fs::create_dir_all(dir)?;
+    crate::runtime::device::create_config_dir(dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
