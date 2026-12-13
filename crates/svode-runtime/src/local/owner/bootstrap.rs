@@ -330,6 +330,9 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
         if physical.dev() != metadata.dev() || physical.ino() != metadata.ino() {
             return Err(RoutineDiscoveryError::Unverified.into());
         }
+        #[cfg(target_os = "macos")]
+        OwnedAppConfigDirectory::verify_macos_config_ancestor(scope, ancestor, &held)?;
+        #[cfg(not(target_os = "macos"))]
         svode_install::require_plain_unix_descriptor_permissions(ancestor, &held)?;
     }
     #[cfg(windows)]

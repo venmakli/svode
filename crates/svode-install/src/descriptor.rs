@@ -135,18 +135,7 @@ pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_acl {
-    use std::ffi::c_void;
-    use std::os::raw::{c_char, c_int};
-
-    // Native SDK sys/acl.h; acl_get_*_np returns owned acl_t or NULL.
-    pub(super) const ACL_TYPE_EXTENDED: c_int = 0x100;
-    unsafe extern "C" {
-        pub(super) fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
-        pub(super) fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
-        pub(super) fn acl_free(acl: *mut c_void) -> c_int;
-    }
-}
+mod macos_acl;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
@@ -226,6 +215,17 @@ mod owned_config {
     }
 
     impl OwnedAppConfigDirectory {
+        /// Check the held parent before creating a missing native configuration.
+        /// Only this scope can use the standard macOS directory delete guard.
+        #[cfg(target_os = "macos")]
+        pub fn verify_macos_config_ancestor(
+            config: &Path,
+            ancestor: &Path,
+            file: &File,
+        ) -> Result<(), InstallError> {
+            macos_acl::verify_config_ancestor(config, ancestor, file, crate::effective_home)
+        }
+
         pub fn open(path: &Path) -> Result<Self, InstallError> {
             Self::open_or_create(path, false)
         }
@@ -253,7 +253,7 @@ mod owned_config {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(parent_path)
                 .map_err(|e| InstallError::io(parent_path, e))?;
-            safe_owned_parent(parent_path, &parent)?;
+            safe_owned_parent(path, &parent)?;
             if create {
                 // SAFETY: exact fixed native leaf name under the verified
                 // open parent; mkdirat never adopts an existing leaf.
@@ -318,13 +318,12 @@ mod owned_config {
         }
 
         fn observe(&self) -> Result<OwnedAppConfigObservation, InstallError> {
-            let parent_path = self.path.parent().ok_or_else(config_changed)?;
             if fs::canonicalize(&self.path).map_err(|e| InstallError::io(&self.path, e))?
                 != self.path
             {
                 return Err(config_changed());
             }
-            let parent = safe_owned_parent(parent_path, &self.parent)?;
+            let parent = safe_owned_parent(&self.path, &self.parent)?;
             let directory = require_open(&self.path, &self.directory)?;
             if !directory.is_dir()
                 || directory.dev() != parent.device
@@ -341,7 +340,7 @@ mod owned_config {
             };
             // Bind the path to both held physical descriptors again, without
             // traversing any child in the application's data directory.
-            if safe_owned_parent(parent_path, &self.parent)? != observed.parent
+            if safe_owned_parent(&self.path, &self.parent)? != observed.parent
                 || ObservedIdentity::from(&require_open(&self.path, &self.directory)?)
                     != observed.directory
                 || fs::canonicalize(&self.path).map_err(|e| InstallError::io(&self.path, e))?
@@ -366,13 +365,16 @@ mod owned_config {
         )
     }
 
-    fn safe_owned_parent(path: &Path, file: &File) -> Result<ObservedIdentity, InstallError> {
+    fn safe_owned_parent(config: &Path, file: &File) -> Result<ObservedIdentity, InstallError> {
+        let path = config.parent().ok_or_else(config_changed)?;
         let info = require_open(path, file)?;
         if !info.is_dir() || info.mode() & 0o022 != 0 {
             return Err(changed());
         }
-        require_plain_mode_filesystem(path, file)?;
-        no_acl(path, file)?;
+        #[cfg(target_os = "macos")]
+        OwnedAppConfigDirectory::verify_macos_config_ancestor(config, path, file)?;
+        #[cfg(target_os = "linux")]
+        crate::require_plain_unix_descriptor_permissions(path, file)?;
         Ok(ObservedIdentity::from(&info))
     }
 
