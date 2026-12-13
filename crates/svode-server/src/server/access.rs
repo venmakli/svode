@@ -498,6 +498,7 @@ impl ProjectAccess {
     {
         let path = request.path.clone();
         let _gate = self.provisioning.lock().await;
+        let existing = svode_core::project::root::check_create_target(&path)?;
         let (_preparing, _lease) = self.prepare_path(&path)?;
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let mut topology = self
@@ -510,7 +511,11 @@ impl ProjectAccess {
         check_origin.await?;
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology.as_mut() {
-            topology.reserve_new_root()?;
+            if let Some(identity) = existing {
+                topology.reserve_existing_creation(&path, identity)?;
+            } else {
+                topology.reserve_new_root()?;
+            }
         }
         // Existing folders can be initialized, as in Desktop. Respect any
         // other runtime's existing claim before touching their files.
@@ -527,18 +532,31 @@ impl ProjectAccess {
         } else {
             (path, None)
         };
-        request.path = path;
-        let project = svode_core::project::root::create(
+        request.path = path.clone();
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let recheck = || {
+            topology
+                .as_ref()
+                .is_some_and(|change| change.creation_current(&path))
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let guard = topology
+            .as_ref()
+            .map(|_| &recheck as &(dyn Fn() -> bool + Sync));
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let guard = None;
+        let project = svode_core::project::root::create_checked(
             self.placement.git_runtime(),
             self.placement.git_service().as_ref(),
             Some(self.placement.identity().config_dir()),
             request,
+            guard,
         )
         .await?;
         drop(claim);
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(topology) = topology {
-            topology.finish().await?;
+            topology.finish_creation(&project).await?;
         }
         Ok(project)
     }

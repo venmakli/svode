@@ -146,6 +146,7 @@ The JSON result is the MCP `structuredContent` of the capability, for example `p
 `project create <path>` creates a new Project through the shared creation operation, with the scaffold, Git effects, storage defaults and registration of a Project created in the desktop app. It needs no Project: `--project` and `--space` are not used, and `<path>` is absolute or relative to the current directory (`.` is the current directory).
 
 - The folder is created when missing. An existing folder without `.svode/config.json` is accepted, a Git repository included, for example your own code repository: Svode adds `.svode/`, a `README.md` and the `.gitignore` block to its working tree.
+- On a protected server the folder must also have no prior Svode registration, `.svode` directory or other Svode management records.
 - `--name` defaults to the folder name and is also the title of the README.
 - Git: a folder without Git gets a new repository (`git init` with the initial branch of the user's `init.defaultBranch`, else `main`) when Git is found, otherwise the Project has no repository (`gitNotFound`); an existing repository gets no `git init`, its write access is checked and it is prepared like in the desktop app.
 - Storage: the Project owns its storage policy: local strategy, binary routing with no Git LFS extensions and a 10 MB threshold.

@@ -205,10 +205,33 @@ pub fn register(dir: &Path, path: &Path) -> Result<String, RegistryError> {
         if let Some(entry) = registry.spaces.iter().find(|entry| entry.path == path) {
             return entry.id.clone();
         }
-        let id = super::scaffold::new_space_id();
-        registry.spaces.push(RegistryEntry::new(&id, &path));
-        id
+        append(registry, &path)
     })
+}
+
+/// A protected creator cannot reuse a registration that appeared while
+/// waiting for the writer lock, or recreate a missing anchored registry.
+pub(super) fn register_new(
+    dir: &Path,
+    path: &Path,
+    recheck: impl FnOnce() -> Result<(), super::ProjectError>,
+) -> Result<String, super::ProjectError> {
+    let _lock = lock(dir)?;
+    let mut registry = read_existing(dir)?;
+    recheck()?;
+    let path = system_path::user_facing_path(path);
+    if registry.spaces.iter().any(|entry| entry.path == path) {
+        return Err(RegistryError::Ambiguous.into());
+    }
+    let id = append(&mut registry, &path);
+    persist(dir, &registry)?;
+    Ok(id)
+}
+
+fn append(registry: &mut ProjectRegistry, path: &str) -> String {
+    let id = super::scaffold::new_space_id();
+    registry.spaces.push(RegistryEntry::new(&id, path));
+    id
 }
 
 /// Add the Project `id` at `path` unless the list has that id.

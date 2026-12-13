@@ -608,6 +608,14 @@ pub enum AppError {
     #[error("Project already exists at: {0}")]
     ProjectAlreadyExists(String),
 
+    #[error("This folder has no Svode project. Choose Create project and select this folder.")]
+    ProjectFolderUninitialized,
+
+    #[error(
+        "Required local Routine records are missing. Choose Clone in Svode and select a new folder."
+    )]
+    ProjectRoutineHistoryMissing,
+
     #[error("{path} is inside the Svode project {project}: create a space in that project instead")]
     ProjectNested { path: String, project: String },
 
@@ -793,6 +801,8 @@ impl AppError {
             AppError::AppProjectNotOpen => "app_project_not_open",
             AppError::ProjectLiveWork { .. } => "project_live_work",
             AppError::ProjectAlreadyExists(_) => "project_already_exists",
+            AppError::ProjectFolderUninitialized => "project_folder_uninitialized",
+            AppError::ProjectRoutineHistoryMissing => "project_routine_history_missing",
             AppError::ProjectNested { .. } => "project_nested",
             AppError::AgentCliNotFound(_) => "agent_cli_not_found",
             AppError::AgentSpawnFailed(_) => "agent_spawn_failed",
@@ -904,7 +914,9 @@ impl Serialize for AppError {
             AppError::GitBranchBlocked { reason } => {
                 serde_json::json!({ "kind": self.kind(), "reason": reason }).serialize(serializer)
             }
-            AppError::GitVersionAuthorConflict => serde_json::json!({ "kind": self.kind(), "message": self.to_string() }).serialize(serializer),
+            AppError::ProjectFolderUninitialized
+            | AppError::ProjectRoutineHistoryMissing
+            | AppError::GitVersionAuthorConflict => serde_json::json!({ "kind": self.kind(), "message": self.to_string() }).serialize(serializer),
             AppError::GitConflictMarkers { path } => {
                 serde_json::json!({ "kind": self.kind(), "message": self.to_string(), "reason": "markers", "path": path }).serialize(serializer)
             }

@@ -121,6 +121,8 @@ pub struct ProtectedTopology<'a> {
     root: PathBuf,
     registration: Option<Registration>,
     created: Option<(PathBuf, Arc<same_file::Handle>)>,
+    existing_creation: Option<same_file::Handle>,
+    created_control: Option<Arc<same_file::Handle>>,
     cloned_children: Vec<(PathBuf, Arc<same_file::Handle>)>,
     preparation: Option<ProjectLease>,
     finished: bool,
@@ -214,6 +216,8 @@ impl ProjectRuntime {
             root,
             registration,
             created: None,
+            existing_creation: None,
+            created_control: None,
             cloned_children: Vec::new(),
             preparation: None,
             finished: false,
@@ -281,6 +285,69 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
+    /// Only explicit Create can reserve a pre-existing, unmanaged folder.
+    /// This is a physical lease, not yet proof of a new source.
+    pub fn reserve_existing_creation(
+        &mut self,
+        original: &Path,
+        identity: same_file::Handle,
+    ) -> Result<(), crate::error::AppError> {
+        self.check_before().map_err(denied)?;
+        if self.registration.is_some()
+            || !original.symlink_metadata()?.is_dir()
+            || original.canonicalize()? != self.root
+        {
+            return Err(denied(unverified()));
+        }
+        self.claim_creation(&identity)?;
+        self.existing_creation = Some(identity);
+        Ok(())
+    }
+
+    pub fn creation_current(&self, path: &Path) -> bool {
+        self.preparation.as_ref().is_some_and(|lease| {
+            self.check_before().is_ok()
+                && self.gate.allows_preparation(&self.root, lease)
+                && path.canonicalize().ok().as_ref() == Some(&self.root)
+                && self
+                    .existing_creation
+                    .as_ref()
+                    .or_else(|| self.reserved_root())
+                    .is_some_and(|expected| {
+                        same_file::Handle::from_path(path).ok().as_ref() == Some(expected)
+                    })
+        })
+    }
+
+    pub async fn finish_creation(
+        mut self,
+        created: &svode_core::project::root::ProjectCreated,
+    ) -> Result<(), crate::error::AppError> {
+        self.created_control = Some(
+            created
+                .created_control
+                .clone()
+                .ok_or_else(|| denied(unverified()))?,
+        );
+        self.check_control().map_err(denied)?;
+        self.finish().await
+    }
+
+    fn check_control(&self) -> Result<(), RoutineDiscoveryError> {
+        if let Some(identity) = &self.created_control {
+            let control = self.root.join(".svode");
+            if control.canonicalize()? != control
+                || same_file::Handle::from_path(&control)? != **identity
+                || self.existing_creation.as_ref().is_some_and(|root| {
+                    same_file::Handle::from_path(&self.root).ok().as_ref() != Some(root)
+                })
+            {
+                return Err(unverified());
+            }
+        }
+        Ok(())
+    }
+
     /// Reserve the originally absent physical destination with an exclusive
     /// mkdir, before the shared project creator/clone writes files. An
     /// existing path (even empty) is not positive fresh evidence.
@@ -296,6 +363,13 @@ impl ProtectedTopology<'_> {
         std::fs::create_dir(&self.root)?;
         let identity = Arc::new(same_file::Handle::from_path(&self.root)?);
         self.created = Some((self.root.clone(), identity.clone()));
+        self.claim_creation(&identity)
+    }
+
+    fn claim_creation(
+        &mut self,
+        identity: &same_file::Handle,
+    ) -> Result<(), crate::error::AppError> {
         let lease = self.gate.owner.claim_project(&self.root)?;
         if same_file::Handle::from_path(&self.root)? != *identity
             || self.root.canonicalize()? != self.root
@@ -308,10 +382,10 @@ impl ProtectedTopology<'_> {
             .owner
             .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
             .map_err(denied)?;
-        if markers
-            .iter()
-            .any(|marker| marker.physical_binding().matches_project_key(&physical))
-        {
+        if markers.iter().any(|marker| {
+            marker.physical_binding().matches_project_key(&physical)
+                || marker.physical_binding().matches_space_key(&physical)
+        }) {
             return Err(denied(unverified()));
         }
         let mut claims = self.runtime.claims.lock().unwrap();
@@ -326,7 +400,6 @@ impl ProtectedTopology<'_> {
         drop(claims);
         self.gate.inventory.lock().unwrap().preparation =
             Some((self.root.clone(), lease.observe_generation()));
-        self.created = Some((self.root.clone(), identity));
         self.preparation = Some(lease);
         Ok(())
     }
@@ -354,6 +427,15 @@ impl ProtectedTopology<'_> {
         }
         // This is observation of an existing known Svode source, not a
         // positive creation witness. No scaffolding or missing-store repair.
+        match self.root.join(".svode").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                lease.validate(&self.root)?;
+                return Err(crate::error::AppError::ProjectFolderUninitialized);
+            }
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_dir() => return Err(denied(unverified())),
+            Ok(_) => {}
+        }
         svode_core::space_config::read(&self.root)?;
         let mut directories = vec![self.root.clone()];
         for space in observe_space_registrations(&self.root).map_err(denied)? {
@@ -366,11 +448,28 @@ impl ProtectedTopology<'_> {
             if markers.iter().any(|marker| {
                 marker.physical_binding().matches_space_key(&physical)
                     || marker.physical_binding().matches_project_key(&physical)
-            }) || !svode_core::routines::authority::storage_was_created(&dir)?
-                || svode_core::routines::authority::recovery_required(&dir)?
-                || !svode_core::routines::storage::database_path(&dir).is_file()
-            {
+            }) {
                 return Err(denied(unverified()));
+            }
+            let mut missing = false;
+            for file in [
+                dir.join(".svode/local.json"),
+                svode_core::routines::storage::database_path(&dir),
+            ] {
+                match file.symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                    }
+                    Err(error) => return Err(error.into()),
+                    Ok(metadata) if !metadata.is_file() => return Err(denied(unverified())),
+                    Ok(_) => {}
+                }
+            }
+            if svode_core::routines::authority::recovery_required(&dir)? {
+                return Err(denied(unverified()));
+            }
+            if missing || !svode_core::routines::authority::storage_was_created(&dir)? {
+                return Err(crate::error::AppError::ProjectRoutineHistoryMissing);
             }
         }
         let mut claims = self.runtime.claims.lock().unwrap();
@@ -972,6 +1071,11 @@ impl ProtectedTopology<'_> {
                 .ok_or_else(unverified)?;
             let claim = lease.observe_generation();
             let target = self.gate.target(&address, &registrations, &lease)?;
+            if self.created_control.is_some()
+                && (!target.spaces.is_empty() || target.stores.len() != 1)
+            {
+                return Err(unverified());
+            }
             if let Some(expected) = &self.space_changes {
                 let old = old.as_ref().ok_or_else(unverified)?;
                 if old
@@ -1037,8 +1141,15 @@ impl ProtectedTopology<'_> {
                                 && same_file::Handle::from_path(path)
                                     .is_ok_and(|current| current == **identity)
                         });
+                let identity = created.map(|(_, identity)| identity.as_ref()).or_else(|| {
+                    (self.created_control.is_some()
+                        && source.dir == self.root
+                        && matches!(source.key, IndexKey::Root(_)))
+                    .then_some(self.existing_creation.as_ref())
+                    .flatten()
+                });
                 if old_source.is_none()
-                    && let Some((_, identity)) = created
+                    && let Some(identity) = identity
                 {
                     let hold = StartupStoreHold {
                         gate: Arc::downgrade(self.gate),
@@ -1049,7 +1160,8 @@ impl ProtectedTopology<'_> {
                     };
                     let check = || -> Result<(), RoutineDiscoveryError> {
                         hold.recheck()?;
-                        if same_file::Handle::from_path(&source.dir)? != **identity
+                        self.check_control()?;
+                        if same_file::Handle::from_path(&source.dir)? != *identity
                             || self
                                 .gate
                                 .owner
@@ -1109,6 +1221,7 @@ impl ProtectedTopology<'_> {
         self.gate
             .owner
             .finish_routine_discovery_cut(&self.gate.host, &final_cut, |after| {
+                self.check_control()?;
                 self.gate.verify_complete_sources(&registrations)?;
                 let mut inventory = self.gate.inventory.lock().unwrap();
                 if inventory.registrations.as_ref() != Some(&self.registrations)

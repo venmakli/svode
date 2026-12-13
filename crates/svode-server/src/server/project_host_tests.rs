@@ -911,6 +911,9 @@ async fn contextual_external_mcp_create_project_preserves_session_and_host_scope
     for (target, folder) in [(None, "initial"), (Some(f.project.as_path()), "elsewhere")] {
         let (client, server) = external_agent_client(&f, &mut listener, target, &f.config).await;
         let new = f.project.with_file_name(folder);
+        if target.is_none() {
+            fs::create_dir(&new).unwrap();
+        }
         let project = external_tool(&client, "create_project", json!({"path":new}))
             .await
             .unwrap();
@@ -2801,6 +2804,228 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
         })
         .unwrap();
     drop(work);
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_existing_folder_creation_and_reopen() {
+    use std::os::unix::fs::MetadataExt;
+    use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    f.placement.recover_prepared_startup().await.unwrap();
+    let (client, server) = protected_topology_client(&f).await;
+    for folder in ["empty", "code", "repo"] {
+        let path = f.project.with_file_name(folder);
+        fs::create_dir(&path).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        if folder != "empty" {
+            fs::write(path.join("main.rs"), "fn main() {}").unwrap();
+            fs::write(path.join("README.md"), "# My code").unwrap();
+            fs::write(path.join(".gitignore"), "target/\n").unwrap();
+        }
+        let git = (folder == "repo").then(|| {
+            init_tool_repository(&path);
+            fs::read(path.join(".git/config")).unwrap()
+        });
+        let result = client
+            .call_keyed(
+                RequestAddress::Host,
+                "create_project",
+                object(json!({"name":"Existing","icon":"", "path":path, "description":null})),
+                client.operation_key(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+        assert!(svode_core::routines::authority::storage_was_created(&path).unwrap());
+        let db_inode = database_path(&path).metadata().unwrap().ino();
+        assert_eq!(
+            registry::find_by_path(&f.config, &path).unwrap().id,
+            result["id"]
+        );
+        if let Some(config) = git {
+            assert_eq!(fs::read(path.join(".git/config")).unwrap(), config);
+        }
+        if folder != "empty" {
+            assert_eq!(fs::read(path.join("main.rs")).unwrap(), b"fn main() {}");
+            assert_eq!(fs::read(path.join("README.md")).unwrap(), b"# My code");
+            assert!(
+                fs::read(path.join(".gitignore"))
+                    .unwrap()
+                    .starts_with(b"target/\n")
+            );
+        }
+        let reopened = client
+            .call_keyed(
+                RequestAddress::Host,
+                OPEN_FOLDER_OPERATION,
+                object(json!({"path":path})),
+                client.operation_key(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened["id"], result["id"]);
+        assert_eq!(database_path(&path).metadata().unwrap().ino(), db_inode);
+    }
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_creation_rejects_replaced_or_appearing_root() {
+    use svode_core::project::root::ProjectCreate;
+    use svode_runtime::error::AppError;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    f.placement.recover_prepared_startup().await.unwrap();
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    for (name, existing) in [("appeared", false), ("replaced", true)] {
+        let path = f.project.with_file_name(name);
+        let original = path.with_file_name("original");
+        if existing {
+            fs::create_dir(&path).unwrap();
+        }
+        let request = ProjectCreate {
+            path: path.clone(),
+            name: None,
+            icon: None,
+            description: None,
+        };
+        // The producer recheck runs after the original observation and
+        // before any filesystem reservation, with the scan still held.
+        let result = f
+            .access
+            .create_project_result::<AppError>(request, async {
+                if existing {
+                    fs::rename(&path, &original)?;
+                }
+                fs::create_dir(&path)?;
+                fs::write(path.join("foreign"), "keep")?;
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read(path.join("foreign")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        if existing {
+            assert_eq!(fs::read_dir(original).unwrap().count(), 0);
+        }
+        assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_existing_folder_refusals_and_rollback() {
+    use std::os::unix::fs::symlink;
+    use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    f.placement.recover_prepared_startup().await.unwrap();
+    let (client, server) = protected_topology_client(&f).await;
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    let code = f.project.with_file_name("code");
+    fs::create_dir(&code).unwrap();
+    let config = fs::read(f.replacement.join(".svode/config.json")).unwrap();
+    for (path, expected) in [
+        (&f.replacement, "project_routine_history_missing"),
+        (&code, "project_folder_uninitialized"),
+    ] {
+        let result = client
+            .call_keyed(
+                RequestAddress::Host,
+                OPEN_FOLDER_OPERATION,
+                object(json!({"path":path})),
+                client.operation_key(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ChannelError::Operation(RuntimeError::Operation { ref code, ref evidence })) if code == expected && evidence["kind"] == expected),
+            "{result:?}"
+        );
+        assert!(!database_path(path).exists());
+    }
+    assert!(fs::read_dir(&code).unwrap().next().is_none());
+    for folder in [
+        "empty-control",
+        "control-alias",
+        "broken",
+        "gitignore",
+        "partial",
+        "invalid-repo",
+        "detached",
+        "nested",
+        "existing",
+    ] {
+        let path = match folder {
+            "nested" => f.replacement.join("child"),
+            "existing" => f.replacement.clone(),
+            _ => f.project.with_file_name(folder),
+        };
+        fs::create_dir_all(&path).unwrap();
+        let control = path.join(".svode");
+        match folder {
+            "empty-control" => fs::create_dir(&control).unwrap(),
+            "control-alias" => symlink(f.project.join(".svode"), &control).unwrap(),
+            "broken" => symlink(path.join("missing"), &control).unwrap(),
+            "gitignore" => fs::write(path.join(".gitignore"), "# svode:local:start\n").unwrap(),
+            "partial" => {
+                fs::create_dir(&control).unwrap();
+                fs::write(database_path(&path), "old").unwrap();
+            }
+            "invalid-repo" => fs::write(path.join(".git"), "invalid").unwrap(),
+            "detached" => {
+                // Access succeeds, then the ordinary repository repair
+                // refuses the detached checkout after exclusive mkdir.
+                init_tool_repository(&path);
+                for args in [
+                    &["commit", "--allow-empty", "-qm", "Initial"][..],
+                    &["checkout", "--detach", "-q"][..],
+                ] {
+                    assert!(
+                        std::process::Command::new("git")
+                            .arg("-C")
+                            .arg(&path)
+                            .args(args)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+            }
+            _ => {}
+        }
+        fs::write(path.join("keep"), "original").unwrap();
+        let entries = || {
+            fs::read_dir(&path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original = entries();
+        let result = client
+            .call_keyed(
+                RequestAddress::Host,
+                "create_project",
+                object(json!({"name":"Refused","icon":"","path":path,"description":null})),
+                client.operation_key(),
+            )
+            .await;
+        assert!(result.is_err(), "{folder}: {result:?}");
+        assert_eq!(entries(), original, "{folder}");
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+        assert!(!f.placement.projects().owns_project(&path));
+        if folder == "partial" {
+            assert_eq!(fs::read(database_path(&path)).unwrap(), b"old");
+        }
+    }
+    assert_eq!(
+        fs::read(f.replacement.join(".svode/config.json")).unwrap(),
+        config
+    );
+    assert!(!database_path(&f.replacement).exists());
     client.close().await.unwrap();
     server.await.unwrap();
 }

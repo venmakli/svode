@@ -311,6 +311,8 @@
   "home_open_project": "Open project",
   "home_clone_project": "Clone repo",
   "home_open_project_error": "Could not open this folder as a project",
+  "home_project_folder_uninitialized": "This folder has no Svode project. Choose “Create project” and select this folder.",
+  "home_project_routine_history_missing": "This folder lacks the records Svode needs to tell which tasks have already run. Choose “Clone repo” and select a new folder. The original folder is unchanged.",
   "home_project_already_exists": "This folder is already a Svode project. Opening it instead.",
   "home_clone_title": "Clone project",
   "home_clone_url_label": "Repository URL",

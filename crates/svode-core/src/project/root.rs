@@ -9,6 +9,7 @@
 //! has the default, manual flags.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::ProjectError;
 use super::registry;
@@ -50,6 +51,9 @@ pub struct ProjectCreated {
     pub storage: AppliedStorage,
     /// The files the creation wrote, absolute.
     pub changed_paths: Vec<PathBuf>,
+    /// Only a creation under a retained physical claim can hand this
+    /// exclusive directory witness to the protected topology transaction.
+    pub created_control: Option<Arc<same_file::Handle>>,
 }
 
 /// Whether the Project is in the list of Projects of the device.
@@ -82,8 +86,19 @@ pub async fn create(
     registry_dir: Option<&Path>,
     request: ProjectCreate,
 ) -> Result<ProjectCreated, ProjectError> {
-    let path = request.path.clone();
-    let shown = system_path::user_facing_path(&path);
+    create_checked(runtime, host, registry_dir, request, None).await
+}
+
+/// Check the initial intent before a host reserves a missing directory.
+pub fn check_create_target(path: &Path) -> Result<Option<same_file::Handle>, ProjectError> {
+    if validate_target(path)? {
+        return Ok(Some(same_file::Handle::from_path(path)?));
+    }
+    Ok(None)
+}
+
+fn validate_target(path: &Path) -> Result<bool, ProjectError> {
+    let shown = system_path::user_facing_path(path);
     let exists = match path.symlink_metadata() {
         Ok(_) if path.is_dir() => true,
         Ok(_) => return Err(ProjectError::PathNotAccessible(shown)),
@@ -93,13 +108,77 @@ pub async fn create(
     if path.join(CONFIG_FILE).symlink_metadata().is_ok() {
         return Err(ProjectError::ProjectAlreadyExists(shown));
     }
-    if let Some(project) = enclosing_project(&path) {
+    if let Some(project) = enclosing_project(path) {
         return Err(ProjectError::ProjectNested {
             path: shown,
             project: system_path::user_facing_path(&project),
         });
     }
-    if exists && tempfile::tempfile_in(&path).is_err() {
+    Ok(exists)
+}
+
+/// Reject control paths, including broken links. A user's own ignore
+/// pattern alone says nothing about whether Svode managed this checkout.
+fn check_unmanaged_folder(path: &Path) -> Result<(), ProjectError> {
+    let refused = || ProjectError::PathNotAccessible(system_path::user_facing_path(path));
+    for name in [
+        ".svode",
+        ".git",
+        ".git/info",
+        ".git/info/exclude",
+        ".gitignore",
+        ".gitattributes",
+        scaffold::README_FILE,
+    ] {
+        if name.starts_with(".git/") && !path.join(".git").is_dir() {
+            continue;
+        }
+        let entry = path.join(name);
+        let metadata = match entry.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let safe = match name {
+            ".svode" => false,
+            ".git" => metadata.is_file() || metadata.is_dir(),
+            ".git/info" => metadata.is_dir(),
+            _ => metadata.is_file(),
+        };
+        if !safe {
+            return Err(refused());
+        }
+        if matches!(name, ".gitignore" | ".gitattributes" | ".git/info/exclude")
+            && std::fs::read_to_string(entry)?.lines().any(|line| {
+                line.trim_start().starts_with("# svode:")
+                    || line.trim() == crate::git::policy::LEGACY_HEADER
+            })
+        {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+/// The protected host already holds the physical root. Recheck that
+/// admission around Git and registration, and never adopt an existing
+/// control directory. Ordinary embedded creation retains its prior policy.
+pub async fn create_checked(
+    runtime: &GitRuntime,
+    host: &dyn GitHost,
+    registry_dir: Option<&Path>,
+    request: ProjectCreate,
+    admitted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<ProjectCreated, ProjectError> {
+    let path = request.path.clone();
+    let shown = system_path::user_facing_path(&path);
+    let exists = validate_target(&path)?;
+    if admitted.is_some() {
+        if !exists {
+            return Err(ProjectError::PathNotAccessible(shown));
+        }
+        check_unmanaged_folder(&path)?;
+    } else if exists && tempfile::tempfile_in(&path).is_err() {
         return Err(ProjectError::PathNotAccessible(shown));
     }
     let name = request
@@ -111,17 +190,32 @@ pub async fn create(
         .unwrap_or_else(|| folder_name(&path));
 
     let existing_repository = exists && path.join(".git").symlink_metadata().is_ok();
-    let mut prepared = false;
+    let mut journal = Journal::new(&path, exists);
+    journal.check(admitted)?;
     if existing_repository {
         host.authorize_repository(&path).await?;
         crate::git::version_context::admit_repositories([path.clone()]).await?;
-        // Preparing the repository (local repair) is not part of the
-        // creation and is not rolled back, but its changes are reported.
-        prepared = local_repair::require_scope_repair(runtime, host, &path, &path).await?
-            == local_repair::RepairOutcome::Changed;
+        if admitted.is_some() {
+            let tracked = runtime
+                .cli()?
+                .exec(&path, &["ls-files", "--cached", "--", ".svode"])
+                .await?;
+            if tracked.exit_code != 0 || !tracked.stdout.is_empty() {
+                return Err(ProjectError::PathNotAccessible(shown));
+            }
+        }
     }
 
-    let mut journal = Journal::new(&path, exists);
+    journal.check(admitted)?;
+    if admitted.is_some() {
+        check_unmanaged_folder(&path)?;
+        if existing_repository != path.join(".git").try_exists()? {
+            return Err(ProjectError::PathNotAccessible(shown));
+        }
+        let control = path.join(".svode");
+        std::fs::create_dir(&control)?;
+        journal.created_control = Some(Arc::new(same_file::Handle::from_path(control)?));
+    }
     match write(
         &mut journal,
         runtime,
@@ -129,20 +223,21 @@ pub async fn create(
         &request,
         &name,
         existing_repository,
+        host,
+        admitted,
     )
     .await
     {
-        Ok(mut created) => {
-            if prepared {
-                created.changed_paths.push(path.join(".gitignore"));
-            }
-            Ok(created)
-        }
+        Ok(created) => Ok(created),
         // Another creator scaffolded the folder first; it owns everything
         // there.
         Err(ProjectError::Config(SpaceConfigError::Exists)) => {
             Err(ProjectError::ProjectAlreadyExists(shown))
         }
+        Err(error) if journal.check(admitted).is_err() => Err(ProjectError::RollbackIncomplete {
+            cause: Box::new(error),
+            remaining: vec![shown],
+        }),
         Err(error) => Err(journal.rollback(error)),
     }
 }
@@ -154,12 +249,26 @@ async fn write(
     request: &ProjectCreate,
     name: &str,
     existing_repository: bool,
+    host: &dyn GitHost,
+    admitted: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<ProjectCreated, ProjectError> {
     let path = &request.path;
     if !journal.existed {
         journal.created_root = first_missing(path);
         std::fs::create_dir_all(path)
             .map_err(|_| ProjectError::PathNotAccessible(system_path::user_facing_path(path)))?;
+    }
+    journal.check(admitted)?;
+    // Existing repository repair remains independent of the scaffold.
+    let prepared = existing_repository
+        && local_repair::require_scope_repair(runtime, host, path, path).await?
+            == local_repair::RepairOutcome::Changed;
+    journal.check(admitted)?;
+    if journal.created_control.is_some() && std::fs::read_dir(path.join(".svode"))?.next().is_some()
+    {
+        return Err(ProjectError::PathNotAccessible(
+            system_path::user_facing_path(path),
+        ));
     }
     journal.note_existing();
 
@@ -187,6 +296,7 @@ async fn write(
         changed.push(path.join(scaffold::README_FILE));
     }
 
+    journal.check(admitted)?;
     let repository = if existing_repository {
         let upstream = match runtime.detected() {
             Some(cli) => matches!(upstream::of_current_branch(cli, path).await, Ok(Some(_))),
@@ -218,7 +328,13 @@ async fn write(
         ProjectRepository::GitNotFound
     };
 
+    if prepared {
+        changed.push(path.join(".gitignore"));
+    }
     let registration = match registry_dir {
+        Some(dir) if admitted.is_some() => Registration::Registered {
+            id: registry::register_new(dir, path, || journal.check(admitted))?,
+        },
         Some(dir) => Registration::Registered {
             id: registry::register(dir, path)?,
         },
@@ -236,6 +352,7 @@ async fn write(
             assets: config.assets,
         },
         changed_paths: changed,
+        created_control: journal.created_control.clone(),
     })
 }
 
@@ -289,6 +406,7 @@ struct Journal {
     /// The outermost folder the creation made.
     created_root: Option<PathBuf>,
     svode_dir: bool,
+    created_control: Option<Arc<same_file::Handle>>,
     /// The contents of `.svode/local.json` before the creation.
     local: Option<Vec<u8>>,
     readme: bool,
@@ -306,12 +424,29 @@ impl Journal {
             existed,
             created_root: None,
             svode_dir: false,
+            created_control: None,
             local: None,
             readme: false,
             config: false,
             git: false,
             gitignore: None,
         }
+    }
+
+    fn check(&self, admitted: Option<&(dyn Fn() -> bool + Sync)>) -> Result<(), ProjectError> {
+        if admitted.is_some_and(|check| !check())
+            || self.created_control.as_ref().is_some_and(|identity| {
+                let control = self.path.join(".svode");
+                !control.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    || same_file::Handle::from_path(control).ok().as_ref()
+                        != Some(identity.as_ref())
+            })
+        {
+            return Err(ProjectError::PathNotAccessible(
+                system_path::user_facing_path(&self.path),
+            ));
+        }
+        Ok(())
     }
 
     /// Remember which scaffold files were there before.
@@ -385,9 +520,22 @@ impl Journal {
                 } else {
                     remove(&self.path.join(".svode"), true, &mut remaining);
                 }
-            } else if !self.svode_dir {
+            } else if !self.svode_dir && self.created_control.is_none() {
                 // Only an empty `.svode` the scaffold made before it failed.
                 let _ = std::fs::remove_dir(self.path.join(".svode"));
+            }
+            if self.created_control.is_some() {
+                let control = self.path.join(".svode");
+                if self.config {
+                    remove(
+                        &control.join(crate::variables::files::LOCK_FILE),
+                        false,
+                        &mut remaining,
+                    );
+                }
+                if std::fs::remove_dir(&control).is_err() {
+                    remaining.push(system_path::user_facing_path(&control));
+                }
             }
         }
         if remaining.is_empty() {

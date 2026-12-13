@@ -493,6 +493,87 @@ async fn a_failed_registration_removes_what_the_creation_wrote() {
 }
 
 #[tokio::test]
+async fn protected_creation_rolls_back_only_its_original_control_directory() {
+    let fixture = Fixture::without_git();
+    std::fs::write(fixture.device(), "not a directory").unwrap();
+    let path = fixture.path("existing");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("README.md"), "# Existing").unwrap();
+    let before = snapshot(&path);
+    let result = super::root::create_checked(
+        &fixture.runtime,
+        &fixture.host,
+        Some(&fixture.device()),
+        request(&path, None),
+        Some(&|| true),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(ProjectError::Registry(_))),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&path), before);
+
+    // Replace the directory after scaffold but before registration.
+    // Neither the replacement nor the moved original may be deleted.
+    let original = fixture.path("original");
+    let control = path.join(".svode");
+    let recheck = || {
+        if control.join("config.json").is_file() && !original.exists() {
+            std::fs::rename(&control, &original).unwrap();
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("config.json"), "foreign").unwrap();
+        }
+        true
+    };
+    let result = super::root::create_checked(
+        &fixture.runtime,
+        &fixture.host,
+        Some(&fixture.device()),
+        request(&path, None),
+        Some(&recheck),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(ProjectError::RollbackIncomplete { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(control.join("config.json")).unwrap(),
+        b"foreign"
+    );
+    assert!(original.join("config.json").is_file());
+}
+
+#[tokio::test]
+async fn protected_creation_refuses_tracked_but_missing_control_files() {
+    let fixture = Fixture::new();
+    let path = fixture.path("code");
+    std::fs::create_dir(&path).unwrap();
+    stdout(git(&path, &["init", "-q"]));
+    let control = path.join(".svode");
+    std::fs::create_dir(&control).unwrap();
+    std::fs::write(control.join("config.json"), "{}").unwrap();
+    stdout(git(&path, &["add", ".svode/config.json"]));
+    std::fs::remove_dir_all(&control).unwrap();
+    let before = snapshot(&path);
+    let result = super::root::create_checked(
+        &fixture.runtime,
+        &fixture.host,
+        Some(&fixture.device()),
+        request(&path, None),
+        Some(&|| true),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(ProjectError::PathNotAccessible(_))),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&path), before);
+    assert!(!registry::file(&fixture.device()).exists());
+}
+
+#[tokio::test]
 async fn without_a_device_directory_the_project_is_created_unregistered() {
     let fixture = Fixture::new();
     let path = fixture.path("loose");
