@@ -351,7 +351,7 @@ impl Drop for PreparationClaim<'_> {
 }
 
 impl ProjectRuntime {
-    fn startup_allows_path(&self, _path: &Path) -> bool {
+    pub fn startup_allows_path(&self, _path: &Path) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(gate) = &self.startup {
             return gate.allows_path(_path);
@@ -685,7 +685,9 @@ impl ProjectRuntime {
         if self.startup_allows_path(project) {
             host.repair_project(project).await;
         }
-
+        if !self.startup_allows_path(project) {
+            return Err(PageSourceError::Access(project.display().to_string()));
+        }
         let prepared = self
             .index
             .open_project_with_routines(project, &self.routines)

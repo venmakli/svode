@@ -131,12 +131,23 @@ pub(crate) async fn local_window_snapshot(
     id: String,
 ) -> Result<SpaceInfo, RuntimeError> {
     ensure_home(app).await?;
+    verified_window_project(app, id).await
+}
+
+pub(crate) async fn verified_window_project(
+    app: &AppHandle,
+    id: String,
+) -> Result<SpaceInfo, RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
     let host = routes
         .retained_local_home()
         .await
         .ok_or(RuntimeError::RuntimeUnavailable)?;
-    host.registered_snapshot(&host.address(id)).await
+    let info = host.registered_snapshot(&host.address(id)).await?;
+    if info.status != svode_core::index::resolver::SpaceStatus::Ready {
+        return Err(RuntimeError::AddressDenied);
+    }
+    Ok(info)
 }
 
 pub(crate) async fn remember_view(app: &AppHandle, view: LastView) -> Result<(), RuntimeError> {
@@ -261,8 +272,14 @@ async fn enter(
     let routes = app.state::<RemoteRoutes>();
     let attempt = routes.begin_copy_opening(label);
     if let WindowBinding::OtherWindow(owner) = app_windows::window_binding(app, label, &id) {
+        if !crate::runtime::copy_address::is_remote_key(&id) {
+            verified_window_project(app, id.clone()).await?;
+        }
         return routes.finish_copy_opening(label, attempt, || {
-            if recheck.is_some() {
+            if recheck.is_some()
+                || app_windows::window_binding(app, label, &id)
+                    != WindowBinding::OtherWindow(owner.clone())
+            {
                 return Err(RuntimeError::AddressDenied);
             }
             app_windows::hand_off_to_project_window(app, &owner, &request)?;
@@ -286,6 +303,9 @@ async fn enter(
             .is_some_and(|expected| expected.address != address)
         {
             return Err(RuntimeError::AddressDenied);
+        }
+        if explicit && recheck.is_some() {
+            host.recheck_projects().await?;
         }
         let outcome = routes
             .prepare_local_opening(
@@ -367,6 +387,7 @@ pub(in crate::runtime) async fn retry_project(
         return Err(RuntimeError::AddressDenied);
     }
     let host = routes.local_host(LocalHostIntent::JoinOnly).await?;
+    host.recheck_projects().await?;
     routes.retry_prepared_route(label, route, host).await
 }
 

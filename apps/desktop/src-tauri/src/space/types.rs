@@ -122,6 +122,7 @@ mod tests {
             last_opened: None,
             status: SpaceStatus::Ready,
             lfs_state: LfsState::NotApplicable,
+            project_restriction: None,
             config_unreadable: Some(Unreadable::Field {
                 field: "name".to_string(),
             }),

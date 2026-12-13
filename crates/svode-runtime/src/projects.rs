@@ -30,6 +30,15 @@ pub enum ProjectWindowRequest<T> {
 
 // --- Frontend view type ---
 
+/// Additional limits on a saved project, from the serving owner only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectRestriction {
+    MissingFolder,
+    Unverified,
+    TopologyLocked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceInfo {
@@ -52,6 +61,8 @@ pub struct SpaceInfo {
     pub has_app: bool,
     pub last_opened: Option<String>,
     pub status: SpaceStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_restriction: Option<ProjectRestriction>,
     #[serde(default)]
     pub lfs_state: LfsState,
     /// Why the project or space config exists but cannot be read; it is then

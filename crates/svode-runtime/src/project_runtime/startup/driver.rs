@@ -58,16 +58,24 @@ impl StartupGate {
     /// within the native namespace transaction; it takes no second one.
     pub(super) fn verify_complete_sources(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
     ) -> Result<(), RoutineDiscoveryError> {
-        if self.registrations()? != registrations
+        if self.observe_registrations()? != *registrations
             || !self
                 .inventory
                 .lock()
                 .unwrap()
                 .clean
                 .iter()
-                .all(|(address, clean)| self.is_current(address, registrations, clean))
+                .all(|(address, clean)| {
+                    if registrations.detached(&clean.target.registration) {
+                        // Keep the witness of this exact generation. It
+                        // cannot admit the detached registration.
+                        self.retains_clean_claim(clean)
+                    } else {
+                        self.is_current(address, registrations, clean)
+                    }
+                })
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -76,7 +84,7 @@ impl StartupGate {
 
     fn prior_markers_for_cut(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         inventory: &Inventory,
         markers: Vec<RoutineDiscoveryMarker>,
     ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
@@ -86,11 +94,11 @@ impl StartupGate {
             .collect();
         // A previously clean project cannot be reopened as a recovery
         // source by this driver, including on a later retry.
-        if inventory.clean.values().any(|clean| {
-            prior
-                .iter()
-                .any(|marker| Self::matches_prior(marker, &clean.target.registration))
-        }) {
+        if inventory
+            .clean
+            .values()
+            .any(|clean| prior.iter().any(|marker| clean.target.affected_by(marker)))
+        {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(prior)
@@ -98,7 +106,7 @@ impl StartupGate {
 
     fn begin_complete_cut(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
     ) -> Result<Arc<RoutineDiscoveryCut>, RoutineDiscoveryError> {
         self.verify_complete_sources(registrations)?;
         let (anchor, markers) = self.owner.read_prior_recovery_inventory(&self.host)?;
@@ -109,6 +117,9 @@ impl StartupGate {
             previous.same_incarnation(&anchor)?;
             if prior != inventory.prior {
                 return Err(RoutineDiscoveryError::Unverified);
+            }
+            if inventory.registrations.as_ref() == Some(registrations) {
+                return Ok(previous.clone());
             }
         }
         // Retain the actual initial incarnation and exact prior set, even
@@ -121,7 +132,7 @@ impl StartupGate {
 
     fn current_prior_snapshot(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         anchor: &RoutineDiscoveryCut,
     ) -> Result<(RoutineDiscoveryCut, Vec<RoutineDiscoveryMarker>), RoutineDiscoveryError> {
         self.verify_complete_sources(registrations)?;
@@ -135,7 +146,7 @@ impl StartupGate {
 
     fn fresh_prior_snapshot(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         anchor: &RoutineDiscoveryCut,
     ) -> Result<(RoutineDiscoveryCut, Vec<RoutineDiscoveryMarker>), RoutineDiscoveryError> {
         let (current, prior) = self.current_prior_snapshot(registrations, anchor)?;
@@ -147,7 +158,7 @@ impl StartupGate {
 
     fn fresh_prior_markers(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         anchor: &RoutineDiscoveryCut,
     ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
         self.fresh_prior_snapshot(registrations, anchor)
@@ -156,7 +167,7 @@ impl StartupGate {
 
     fn confirm_marker_readback(
         &self,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         anchor: &RoutineDiscoveryCut,
         marker: &RoutineDiscoveryMarker,
         positive: bool,
@@ -185,7 +196,7 @@ impl StartupGate {
     async fn recover_complete_project(
         &self,
         runtime: &ProjectRuntime,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         registration: &Registration,
         anchor: &RoutineDiscoveryCut,
         project: &mut StartupRecoveryProject,
@@ -194,6 +205,17 @@ impl StartupGate {
     ) -> Result<(), RoutineDiscoveryError> {
         let markers = self.fresh_prior_markers(registrations, anchor)?;
         let address = &project.address;
+        if !registrations.separated(self, registration, &self.inventory.lock().unwrap())
+            || (registrations.partial()
+                && markers
+                    .iter()
+                    .any(|marker| registrations.affects(marker, registration)))
+        {
+            // Partial discovery must not clear a marker or reopen a
+            // source which could belong to the unavailable registration.
+            project.state = StartupRecoveryState::Blocked;
+            return Ok(());
+        }
         if self.inventory.lock().unwrap().clean.contains_key(address) {
             project.state = StartupRecoveryState::Clean;
             return Ok(());
@@ -326,14 +348,37 @@ impl StartupGate {
         Ok(())
     }
 
+    // A retry can prove the same published clean sources without closing
+    // all live MCP observations in the middle of the synchronous readback.
+    fn published_clean_cut(
+        &self,
+        registrations: &RegistrationCut,
+    ) -> Option<Arc<RoutineDiscoveryCut>> {
+        let inventory = self.inventory.lock().unwrap();
+        if inventory.publication != Publication::CompleteDriver
+            || inventory.changing.is_some()
+            || inventory.registrations.as_ref() != Some(registrations)
+            || !registrations.available.iter().all(|entry| {
+                self.allows_in_cut(
+                    &inventory,
+                    registrations,
+                    &self.host.local_project_address(entry.id.clone()),
+                )
+            })
+        {
+            return None;
+        }
+        inventory.anchor.clone()
+    }
+
     fn finish_complete_cut(
         &self,
-        registrations: &[Registration],
-        anchor: &RoutineDiscoveryCut,
+        registrations: &RegistrationCut,
+        anchor: &Arc<RoutineDiscoveryCut>,
         report: &mut StartupRecoveryReport,
     ) -> Result<(), RoutineDiscoveryError> {
         self.verify_complete_sources(registrations)?;
-        let before = Arc::new(self.owner.begin_routine_discovery_cut(&self.host)?);
+        let before = self.owner.begin_routine_discovery_cut(&self.host)?;
         anchor.same_incarnation(&before)?;
         self.owner
             .finish_routine_discovery_cut(&self.host, &before, |markers| {
@@ -351,9 +396,17 @@ impl StartupGate {
                         space_id: marker.owner().space_id.clone(),
                         action: marker.action(),
                         affected_projects: registrations
+                            .available
                             .iter()
-                            .filter(|entry| Self::matches_prior(marker, entry))
+                            .filter(|entry| registrations.affects(marker, entry))
                             .map(|entry| self.host.local_project_address(entry.id.clone()))
+                            .chain(
+                                registrations
+                                    .unavailable
+                                    .iter()
+                                    .filter(|entry| entry.id == marker.project_id())
+                                    .map(|entry| self.host.local_project_address(entry.id.clone())),
+                            )
                             .collect(),
                     })
                     .collect();
@@ -378,9 +431,12 @@ impl StartupGate {
                 // empty registry/anchor (not missing files).
                 report.prior = Some(diagnostics);
                 inventory.prior = prior;
-                inventory.anchor = Some(before.clone());
-                inventory.registrations = Some(registrations.to_vec());
-                inventory.complete_driver = true;
+                // Keep the proven incarnation (also held by accepted MCP
+                // snapshots). The fresh, exact readback above guards this
+                // publication, even when current Work advanced the anchor.
+                inventory.anchor = Some(anchor.clone());
+                inventory.registrations = Some(registrations.clone());
+                inventory.publication = Publication::CompleteDriver;
                 Ok(())
             })
     }
@@ -418,10 +474,11 @@ impl ProjectRuntime {
             .startup
             .as_ref()
             .ok_or(RoutineDiscoveryError::Unverified)?;
-        let complete = gate.registrations().ok();
+        let observed = gate.registration_snapshot().ok();
+        let complete = observed.as_ref().filter(|cut| cut.verified());
         let candidates = complete
-            .clone()
-            .unwrap_or_else(|| gate.observe_registrations(true).unwrap_or_default());
+            .map(|cut| cut.available.as_slice())
+            .unwrap_or_default();
         let mut report = StartupRecoveryReport {
             state: StartupRecoveryState::Unknown,
             projects: candidates
@@ -431,6 +488,16 @@ impl ProjectRuntime {
                     state: StartupRecoveryState::Unknown,
                     failed_markers: Vec::new(),
                 })
+                .chain(
+                    complete
+                        .iter()
+                        .flat_map(|cut| &cut.unavailable)
+                        .map(|entry| StartupRecoveryProject {
+                            address: gate.host.local_project_address(entry.id.clone()),
+                            state: StartupRecoveryState::Blocked,
+                            failed_markers: Vec::new(),
+                        }),
+                )
                 .collect(),
             prior: None,
         };
@@ -444,11 +511,34 @@ impl ProjectRuntime {
             holds.push(self.lifecycle_gate(root).lock_owned().await);
         }
         let _scan = gate.scan.lock().await;
+        if let Some(cut) = complete
+            && let Some(anchor) = gate.published_clean_cut(cut)
+        {
+            for project in report.projects.iter_mut().take(candidates.len()) {
+                project.state = StartupRecoveryState::Clean;
+            }
+            if gate.finish_complete_cut(cut, &anchor, &mut report).is_err() {
+                gate.unknown();
+                return Ok(report.unknown());
+            }
+            return Ok(report);
+        }
         // A partial project result is never a complete startup credential.
         gate.unknown();
-        let anchor = complete
-            .as_ref()
-            .and_then(|registrations| gate.begin_complete_cut(registrations).ok());
+        if let Some(cut) = &observed {
+            // Even if anchor discovery fails, a later retry is not
+            // authority to forget or retarget a saved registration.
+            let mut inventory = gate.inventory.lock().unwrap();
+            if inventory
+                .registrations
+                .as_ref()
+                .is_some_and(|previous| !cut.same_topology(previous, &inventory))
+            {
+                return Ok(report.unknown());
+            }
+            inventory.registrations.get_or_insert_with(|| cut.clone());
+        }
+        let anchor = complete.and_then(|registrations| gate.begin_complete_cut(registrations).ok());
 
         let mut retained_claims = Vec::with_capacity(candidates.len());
         for (entry, project) in candidates.iter().zip(&mut report.projects) {
@@ -466,7 +556,7 @@ impl ProjectRuntime {
             ) {
                 project.state = StartupRecoveryState::Blocked;
             }
-            if let (Some(registrations), Some(anchor)) = (&complete, &anchor)
+            if let (Some(registrations), Some(anchor)) = (complete, &anchor)
                 && gate.fresh_prior_markers(registrations, anchor).is_err()
             {
                 return Ok(report.unknown());
@@ -476,6 +566,7 @@ impl ProjectRuntime {
             return Ok(report.unknown());
         };
         for ((entry, project), retained) in registrations
+            .available
             .iter()
             .zip(&mut report.projects)
             .zip(retained_claims)
@@ -497,7 +588,7 @@ impl ProjectRuntime {
             if gate
                 .recover_complete_project(
                     self,
-                    &registrations,
+                    registrations,
                     entry,
                     &anchor,
                     project,
@@ -511,7 +602,7 @@ impl ProjectRuntime {
             }
         }
         if gate
-            .finish_complete_cut(&registrations, &anchor, &mut report)
+            .finish_complete_cut(registrations, &anchor, &mut report)
             .is_err()
         {
             return Ok(report.unknown());

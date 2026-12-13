@@ -21,6 +21,29 @@ use crate::ssh::catalog::copies::CopyContext;
     reason = "prepared target, host hold delivery completed in 7.3b.3"
 )]
 impl LocalHostRoute {
+    /// Only explicit Retry invokes the owner scan. Catalogue calls, signal
+    /// reads and reconnections stay join-only, even for a missing folder.
+    pub(crate) async fn recheck_projects(&self) -> Result<(), RuntimeError> {
+        let channel = self.catalogue_client()?;
+        if !channel
+            .hello()
+            .capabilities
+            .contains(&Capability::LocalProjectOpen)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        decode(
+            channel
+                .call(
+                    RequestAddress::Host,
+                    svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+                    Map::new(),
+                )
+                .await
+                .map_err(channel_error)?,
+        )
+    }
+
     fn catalogue_client(&self) -> Result<&ChannelClient, RuntimeError> {
         if !self
             .channel
@@ -170,7 +193,9 @@ impl RemoteRoutes {
             return Err(RuntimeError::AddressDenied);
         }
         let snapshot = host.registered_snapshot(&record.address).await?;
-        if Path::new(&snapshot.path) != path {
+        if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready
+            || Path::new(&snapshot.path) != path
+        {
             return Err(RuntimeError::AddressDenied);
         }
         let canonical = tokio::task::spawn_blocking({

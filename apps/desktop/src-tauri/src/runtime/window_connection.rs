@@ -93,6 +93,13 @@ impl WindowConnectionRequest {
                         super::remote::local::windows::ensure_home(app)
                             .await
                             .map_err(super::remote::local::windows::home_failure)?;
+                        routes
+                            .retained_local_home()
+                            .await
+                            .ok_or(RuntimeError::RuntimeUnavailable)?
+                            .recheck_projects()
+                            .await
+                            .map_err(super::remote::local::windows::home_failure)?;
                         return Ok(Value::Null);
                     }
                     if copy_session.is_none() {

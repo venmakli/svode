@@ -121,6 +121,8 @@ export interface SpaceInfoDto {
   hasApp?: boolean;
   lastOpened: string | null;
   status: SpaceStatusDto;
+  /** Local owner evidence. Absent for embedded and ordinary project lists. */
+  projectRestriction?: "missingFolder" | "unverified" | "topologyLocked";
   lfsState: LfsStateDto;
   /** The config exists but cannot be read; the name is then the folder's. */
   configUnreadable?: SpaceConfigUnreadableDto;

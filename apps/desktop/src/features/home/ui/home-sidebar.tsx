@@ -60,11 +60,10 @@ export function HomeSidebar({
     beforeRootOpen: onBeforeNavigation,
     onRootOpened: onActivateContent,
   });
-  const { setCreateDialogOpen } = workflow;
-  const openCreateDialog = useCallback(
-    () => setCreateDialogOpen(true),
-    [setCreateDialogOpen],
-  );
+  const { setCreateDialogOpen, topologyLocked } = workflow;
+  const openCreateDialog = useCallback(() => {
+    if (!topologyLocked) setCreateDialogOpen(true);
+  }, [setCreateDialogOpen, topologyLocked]);
   useCreateProjectShortcut(openCreateDialog);
   const {
     projects,
@@ -85,7 +84,10 @@ export function HomeSidebar({
       <SidebarContent>
         <SidebarMenu className="px-2 py-2">
           <SidebarMenuItem>
-            <SidebarMenuButton onClick={openCreateDialog}>
+            <SidebarMenuButton
+              disabled={topologyLocked}
+              onClick={openCreateDialog}
+            >
               <FolderPlus />
               <span>{m.home_create_project()}</span>
             </SidebarMenuButton>
@@ -101,6 +103,7 @@ export function HomeSidebar({
           </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
+              disabled={topologyLocked}
               onClick={() => void workflow.handleOpenProjectFolder()}
             >
               <FolderOpen />
@@ -109,6 +112,7 @@ export function HomeSidebar({
           </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
+              disabled={topologyLocked}
               onClick={() => workflow.setCloneDialogOpen(true)}
             >
               <FolderGit2 />
@@ -136,7 +140,7 @@ export function HomeSidebar({
           )}
           {projects.map((project) => (
             <HomeProjectRow
-              key={`${rowKey(project)}:${project.id}`}
+              key={`${rowKey(project)}:${project.id}:${project.projectRestriction ?? ""}`}
               rowKey={rowKey(project)}
               project={project}
               availability={availability(project)}

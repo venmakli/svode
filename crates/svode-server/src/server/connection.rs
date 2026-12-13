@@ -186,9 +186,11 @@ impl ClientPlacement {
             let folder = access.clone();
             let registered = access.clone();
             let repair = access.clone();
+            let recheck = access.clone();
             let repair_host = host.clone();
             capabilities.push(svode_runtime::project_open::bind(
                 host.placement.runtime_handle(),
+                lifecycle.clone(),
                 move |path| {
                     let access = access.clone();
                     async move { access.open(path).await.map_err(RuntimeError::from) }
@@ -220,6 +222,10 @@ impl ClientPlacement {
                             .repair_config(address, path, canonical, action, host.as_ref())
                             .await
                     }
+                },
+                move || {
+                    let access = recheck.clone();
+                    async move { access.recheck_startup().await }
                 },
             ));
         }
@@ -277,6 +283,9 @@ impl AddressResolver for ClientPlacement {
             && let Address::Project(path) = address
         {
             let path = PathBuf::from(path);
+            if !self.placement.projects().startup_allows_path(&path) {
+                return Err(AppError::PathNotAccessible(path.display().to_string()));
+            }
             let search = svode_runtime::project_open::registered_search_operation(operation);
             if search && self.placement.serves(&path) {
                 return self.admit(address).await;

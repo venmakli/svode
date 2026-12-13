@@ -818,6 +818,7 @@ impl ProjectPlacement {
         path.canonicalize().is_ok_and(|path| {
             self.projects().owns_project(&path)
                 && self.projects().project_for_path(&path).as_ref() == Some(&path)
+                && self.projects().startup_allows_path(&path)
         })
     }
 

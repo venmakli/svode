@@ -33,7 +33,9 @@ use crate::{Kind, RuntimeError, Scope};
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
 mod active_projection;
+mod availability;
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
+use availability::RegistrationCut;
 mod current_dispatch;
 pub use current_dispatch::{
     AcceptedCurrentRoutineExecution, CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest,
@@ -77,6 +79,7 @@ impl Registration {
 struct StoreSource {
     key: IndexKey,
     dir: PathBuf,
+    physical: String,
     binding: RoutinePhysicalBootBinding,
 }
 
@@ -124,12 +127,23 @@ struct Target {
     stores: Vec<StoreSource>,
 }
 
+impl Target {
+    fn affected_by(&self, marker: &RoutineDiscoveryMarker) -> bool {
+        StartupGate::matches_prior(marker, &self.registration)
+            || self.stores.iter().any(|source| {
+                let binding = marker.physical_binding();
+                binding.matches_project_key(&source.physical)
+                    || binding.matches_space_key(&source.physical)
+            })
+    }
+}
+
 /// A non-index store hold retains the exact registered recovery-only
 /// generation and complete target; it cannot keep a replaced gate alive.
 struct StartupStoreHold {
     gate: Weak<StartupGate>,
     address: ProjectAddress,
-    registrations: Vec<Registration>,
+    registrations: RegistrationCut,
     target: Target,
     lease: ProjectLease,
 }
@@ -150,7 +164,7 @@ impl StartupRoutineStoreHold for StartupStoreHold {
             .clean
             .contains_key(&self.address)
             || !gate
-                .registrations()
+                .observe_registrations()
                 .is_ok_and(|current| current == self.registrations)
             || !gate
                 .recovery_claim(&self.target.registration)
@@ -171,13 +185,20 @@ struct CleanProject {
     databases: Vec<DatabaseIncarnation>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Publication {
+    #[default]
+    Closed,
+    SingleSource,
+    CompleteDriver,
+}
+
 #[derive(Default)]
 struct Inventory {
-    // None is an unknown complete inventory, never a clean empty list.
-    registrations: Option<Vec<Registration>>,
-    // Claim-only local ephemeral addressing requires the actual complete
-    // driver's final publication, not a single registered-source cut.
-    complete_driver: bool,
+    // Retain the last topology even while closed. A retry may reobserve
+    // availability, but can never publish external changes to the registry.
+    registrations: Option<RegistrationCut>,
+    publication: Publication,
     anchor: Option<Arc<RoutineDiscoveryCut>>,
     prior: Vec<RoutineDiscoveryMarker>,
     clean: HashMap<ProjectAddress, CleanProject>,
@@ -212,60 +233,10 @@ impl StartupGate {
         }
     }
 
-    // A missing registry cannot be treated as an empty installation.
-    fn registrations(&self) -> Result<Vec<Registration>, RoutineDiscoveryError> {
-        self.observe_registrations(false)
-    }
-
-    // Claim-only observation may skip an unavailable unrelated physical
-    // source. This is never a complete inventory or a clean credential:
-    // the ordinary startup observation above refuses any such gap.
-    fn observe_registrations(
-        &self,
-        skip_unavailable: bool,
-    ) -> Result<Vec<Registration>, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
-        let registry = registry::read_existing(self.host.config_dir()).map_err(|_| unverified())?;
-        let mut ids = HashSet::new();
-        let mut roots = HashSet::new();
-        let mut physical = HashSet::new();
-        let mut registrations = Vec::with_capacity(registry.spaces.len());
-        for entry in registry.spaces {
-            // Even unavailable paths participate in logical uniqueness.
-            if entry.id.is_empty() || !ids.insert(entry.id.clone()) {
-                return Err(unverified());
-            }
-            let root = match Path::new(&entry.path).canonicalize() {
-                Ok(root) => root,
-                Err(_) if skip_unavailable => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !roots.insert(root.clone()) {
-                return Err(unverified());
-            }
-            let key = match LocalOwner::physical_directory_key(&root) {
-                Ok(key) => key,
-                Err(_) if skip_unavailable => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !physical.insert(key.clone()) {
-                return Err(unverified());
-            }
-            registrations.push(Registration {
-                id: entry.id,
-                path: entry.path,
-                root,
-                physical: key,
-            });
-        }
-        registrations.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(registrations)
-    }
-
     fn target(
         &self,
         address: &ProjectAddress,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         lease: &ProjectLease,
     ) -> Result<Target, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
@@ -273,10 +244,14 @@ impl StartupGate {
             return Err(unverified());
         }
         let registration = registrations
+            .available
             .iter()
             .find(|entry| entry.id == address.project_id)
             .cloned()
             .ok_or_else(unverified)?;
+        if !registrations.distinct(&registration) {
+            return Err(unverified());
+        }
         let spaces = observe_space_registrations(&registration.root)?;
         let mut store_ids = vec!["root".to_owned()];
         store_ids.extend(
@@ -306,15 +281,17 @@ impl StartupGate {
                 address.machine_id,
                 &descriptor,
             )?;
+            let physical = LocalOwner::physical_directory_key(&source.space_path)?;
             if source.project_path != registration.root
                 || !binding.matches_project_key(&registration.physical)
-                || !source_keys.insert(LocalOwner::physical_directory_key(&source.space_path)?)
+                || !source_keys.insert(physical.clone())
             {
                 return Err(unverified());
             }
             stores.push(StoreSource {
                 key: source.index_key,
                 dir: source.space_path,
+                physical,
                 binding,
             });
         }
@@ -332,7 +309,8 @@ impl StartupGate {
         if address.machine_id != self.host.identity().machine.id {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        self.observe_registrations(true)?
+        self.observe_registrations()?
+            .available
             .into_iter()
             .find(|entry| entry.id == address.project_id)
             .ok_or(RoutineDiscoveryError::Unverified)
@@ -439,10 +417,14 @@ impl StartupGate {
 
         // Ordinary open consumes this exact retained startup lease only
         // after a clean cut. There is no unbound preclean ordinary path.
-        let Ok(registrations) = self.registrations() else {
+        let Ok(registrations) = self.observe_registrations() else {
             return false;
         };
-        let Some(registration) = registrations.iter().find(|entry| entry.root == root) else {
+        let Some(registration) = registrations
+            .available
+            .iter()
+            .find(|entry| entry.root == root)
+        else {
             return false;
         };
         self.recovery_claim(registration)
@@ -466,8 +448,9 @@ impl StartupGate {
         space_dir: &Path,
     ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
         let denied = unavailable_startup_source;
-        let registrations = self.registrations().map_err(|_| denied())?;
+        let registrations = self.observe_registrations().map_err(|_| denied())?;
         let registration = registrations
+            .available
             .iter()
             .find(|entry| entry.root == key.project())
             .ok_or_else(denied)?;
@@ -497,7 +480,7 @@ impl StartupGate {
     fn is_current(
         &self,
         address: &ProjectAddress,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         clean: &CleanProject,
     ) -> bool {
         let Some(lease) = self.recovery_claim(&clean.target.registration) else {
@@ -515,17 +498,25 @@ impl StartupGate {
                 .is_ok_and(|target| target == clean.target)
     }
 
+    fn retains_clean_claim(&self, clean: &CleanProject) -> bool {
+        self.recovery_claim(&clean.target.registration)
+            .is_some_and(|lease| lease.matches_generation(&clean.claim))
+    }
+
     fn matches_prior(marker: &RoutineDiscoveryMarker, registration: &Registration) -> bool {
         marker.project_id() == registration.id
             || marker
                 .physical_binding()
                 .matches_project_key(&registration.physical)
+            || marker
+                .physical_binding()
+                .matches_space_key(&registration.physical)
     }
 
     fn is_prior(
         &self,
         marker: &RoutineDiscoveryMarker,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         inventory: &Inventory,
     ) -> bool {
         let address = self
@@ -533,6 +524,18 @@ impl StartupGate {
             .local_project_address(marker.project_id().to_owned());
         marker.runtime().instance_id != self.host.identity().instance_id
             || !inventory.clean.get(&address).is_some_and(|clean| {
+                if registrations.detached(&clean.target.registration) {
+                    // A marker already owned by this runtime stays bound
+                    // to the retained claim and store while detached. The
+                    // partial cut admits no work for that source.
+                    return self.retains_clean_claim(clean)
+                        && clean.target.stores.iter().zip(&clean.databases).any(
+                            |(source, database)| {
+                                &source.binding == marker.physical_binding()
+                                    && *database == marker.database_incarnation()
+                            },
+                        );
+                }
                 marker
                     .physical_binding()
                     .matches_project_key(&clean.target.registration.physical)
@@ -540,14 +543,14 @@ impl StartupGate {
             })
     }
 
-    fn current_continuity(&self, inventory: &Inventory, registrations: &[Registration]) -> bool {
+    fn current_continuity(&self, inventory: &Inventory, registrations: &RegistrationCut) -> bool {
         self.current_continuity_at(inventory, registrations, None)
     }
 
     fn current_continuity_at(
         &self,
         inventory: &Inventory,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         held: Option<&HeldRoutineDiscovery<'_>>,
     ) -> bool {
         let Some(anchor) = &inventory.anchor else {
@@ -583,16 +586,28 @@ impl StartupGate {
         let Some(registrations) = &inventory.registrations else {
             return false;
         };
+        inventory.publication != Publication::Closed
+            && self
+                .observe_registrations()
+                .is_ok_and(|current| &current == registrations)
+            && self.current_continuity_at(inventory, registrations, held)
+            && self.allows_in_cut(inventory, registrations, address)
+    }
+
+    fn allows_in_cut(
+        &self,
+        inventory: &Inventory,
+        registrations: &RegistrationCut,
+        address: &ProjectAddress,
+    ) -> bool {
         let Some(clean) = inventory.clean.get(address) else {
             return false;
         };
-        self.registrations()
-            .is_ok_and(|current| &current == registrations)
-            && self.current_continuity_at(inventory, registrations, held)
+        registrations.separated(self, &clean.target.registration, inventory)
             && !inventory
                 .prior
                 .iter()
-                .any(|marker| Self::matches_prior(marker, &clean.target.registration))
+                .any(|marker| clean.target.affected_by(marker))
             && self.is_current(address, registrations, clean)
     }
 
@@ -644,7 +659,31 @@ impl StartupGate {
                 return false;
             }
             let inventory = self.inventory.lock().unwrap();
-            return inventory.changing.is_none() && self.topology_current_locked(&inventory);
+            if inventory.changing.is_some() {
+                return false;
+            }
+            if operation == crate::project_open::LOCAL_RECHECK_OPERATION {
+                return self.checked_registry().is_ok();
+            }
+            if matches!(
+                operation.as_str(),
+                crate::project_open::LOCAL_SELECT_OPERATION
+                    | crate::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+            ) {
+                // This lease protects only dispatch. The exact address
+                // and retained generation are mandatory at selection.
+                return self.full_observation_locked(&inventory)
+                    || (operation == crate::project_open::LOCAL_SELECT_OPERATION
+                        && inventory
+                            .registrations
+                            .as_ref()
+                            .is_some_and(RegistrationCut::partial)
+                        && inventory
+                            .clean
+                            .keys()
+                            .any(|address| self.allows_locked(&inventory, address)));
+            }
+            return self.topology_current_locked(&inventory);
         };
         if let Work::Operation { address, .. } = work {
             if !matches!(address,
@@ -655,6 +694,11 @@ impl StartupGate {
             }
         }
         let inventory = self.inventory.lock().unwrap();
+        if matches!(work, Work::Operation { operation, .. } if operation == "create_space")
+            && !self.topology_current_locked(&inventory)
+        {
+            return false;
+        }
         if Self::changing_project(&inventory, project) || !self.allows_locked(&inventory, project) {
             return false;
         }
@@ -676,7 +720,11 @@ impl StartupGate {
         let Some(registrations) = &inventory.registrations else {
             return false;
         };
-        let Some(entry) = registrations.iter().find(|entry| entry.root == root) else {
+        let Some(entry) = registrations
+            .available
+            .iter()
+            .find(|entry| entry.root == root)
+        else {
             return false;
         };
         self.allows_locked(
@@ -690,13 +738,14 @@ impl StartupGate {
         let Some(registrations) = &inventory.registrations else {
             return false;
         };
-        inventory.changing.is_none()
+        inventory.publication != Publication::Closed
+            && inventory.changing.is_none()
             && inventory.prior.is_empty()
             && self
                 .registrations()
                 .is_ok_and(|current| &current == registrations)
             && self.current_continuity(&inventory, registrations)
-            && registrations.iter().all(|entry| {
+            && registrations.available.iter().all(|entry| {
                 let address = self.host.local_project_address(entry.id.clone());
                 inventory
                     .clean
@@ -707,8 +756,7 @@ impl StartupGate {
 
     fn unknown(&self) {
         let mut inventory = self.inventory.lock().unwrap();
-        inventory.registrations = None;
-        inventory.complete_driver = false;
+        inventory.publication = Publication::Closed;
     }
 
     async fn observe(
@@ -721,6 +769,16 @@ impl StartupGate {
         // Do not reclassify current owner's ordinary runs as startup history.
         if self.allows_project(address) {
             return Ok(true);
+        }
+        if self
+            .inventory
+            .lock()
+            .unwrap()
+            .registrations
+            .as_ref()
+            .is_some_and(|cut| cut.partial() || !cut.verified())
+        {
+            return Err(RoutineDiscoveryError::Unverified);
         }
         // An old successful cut cannot be rebound to a changed source.
         // The later recovery/consumer composition owns that transition.
@@ -745,8 +803,16 @@ impl StartupGate {
         let _scan = self.scan.lock().await;
         // No recovery writer may obtain authority from a previously clean
         // current owner or from an already-admitted current Work.
-        if self.inventory.lock().unwrap().clean.contains_key(address) {
-            return Err(RoutineDiscoveryError::Unverified);
+        {
+            let inventory = self.inventory.lock().unwrap();
+            if inventory.clean.contains_key(address)
+                || inventory
+                    .registrations
+                    .as_ref()
+                    .is_some_and(|cut| cut.partial() || !cut.verified())
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
         }
         let result = self
             .recover_prior_action_initial(address, runtime, action, observe_boot, remote)
@@ -768,6 +834,7 @@ impl StartupGate {
         let unverified = || RoutineDiscoveryError::Unverified;
         let registrations = self.registrations()?;
         let registration = registrations
+            .available
             .iter()
             .find(|entry| entry.id == address.project_id)
             .ok_or_else(unverified)?;
@@ -879,6 +946,7 @@ impl StartupGate {
         let unverified = || RoutineDiscoveryError::Unverified;
         let registrations = self.registrations()?;
         let registration = registrations
+            .available
             .iter()
             .find(|entry| entry.id == address.project_id)
             .cloned()
@@ -903,7 +971,7 @@ impl StartupGate {
         &self,
         address: &ProjectAddress,
         routines: &RoutineStoreState,
-        registrations: &[Registration],
+        registrations: &RegistrationCut,
         lease: &ProjectLease,
         target: &Target,
         claim: crate::local::ProjectLeaseWitness,
@@ -944,7 +1012,7 @@ impl StartupGate {
             .owner
             .finish_routine_discovery_cut(&self.host, &before, |after| {
                 entered = true;
-                if self.registrations().map_err(inventory_error)? != registrations {
+                if self.observe_registrations().map_err(inventory_error)? != *registrations {
                     return Err(inventory_error(unverified()));
                 }
                 if self.target(address, registrations, lease)? != *target
@@ -974,16 +1042,14 @@ impl StartupGate {
                 }
                 let clean = permit_clean
                     && !blocked
-                    && !prior
-                        .iter()
-                        .any(|marker| Self::matches_prior(marker, registration));
+                    && !prior.iter().any(|marker| target.affected_by(marker));
                 inventory.prior = prior;
                 inventory.anchor = Some(before.clone());
                 // The complete driver withholds ordinary admission until
                 // the final global readback, not a partial successful source.
                 if complete_cut.is_none() {
-                    inventory.registrations = Some(registrations.to_vec());
-                    inventory.complete_driver = false;
+                    inventory.registrations = Some(registrations.clone());
+                    inventory.publication = Publication::SingleSource;
                 }
                 if clean {
                     inventory.clean.insert(
@@ -1045,7 +1111,7 @@ impl ProjectRuntime {
         let registrations = gate.registrations()?;
         let mut targets = Vec::new();
         let mut physical = HashSet::new();
-        for registration in &registrations {
+        for registration in &registrations.available {
             let address = gate.host.local_project_address(registration.id.clone());
             gate.retain_registered_claim_locked(&address, registration.clone())
                 .await?;
@@ -1135,7 +1201,7 @@ impl ProjectRuntime {
         let registrations = gate.registrations()?;
         let mut targets = Vec::new();
         let mut physical = HashSet::new();
-        for registration in &registrations {
+        for registration in &registrations.available {
             recheck_installation()?;
             let address = gate.host.local_project_address(registration.id.clone());
             gate.retain_registered_claim_locked(&address, registration.clone())
@@ -1215,6 +1281,7 @@ impl ProjectRuntime {
             &gate.host,
             startup,
             registrations
+                .available
                 .iter()
                 .map(|registration| registration.physical.clone()),
         )?;
@@ -1474,8 +1541,9 @@ impl ProjectRuntime {
     }
 
     /// Initial observation uses only the existing registered recovery-only
-    /// physical claim and verified existing stores, without ordinary open. A refused old claim or partial inventory cannot
-    /// authorize a new Work, and a retry never creates a replacement store.
+    /// physical claim and verified existing stores, without ordinary open.
+    /// Single-source observation cannot promote a partial inventory,
+    /// and a retry never creates a replacement store.
     pub async fn observe_startup_project(
         &self,
         address: &ProjectAddress,

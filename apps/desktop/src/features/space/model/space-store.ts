@@ -213,7 +213,17 @@ function retainActiveCopy(
   const copy = current.rootSpaces.find(
     (project) => project.id === current.activeRootId,
   );
-  return copy ? upsertSpaceSnapshot(projects, copy) : projects;
+  // A degraded window keeps its config snapshot, but the live owner's
+  // restriction wins in both directions, including after explicit retry.
+  if (
+    !copy ||
+    copy.projectRestriction ||
+    projects.some(
+      (project) => project.id === copy.id && project.projectRestriction,
+    )
+  )
+    return projects;
+  return upsertSpaceSnapshot(projects, copy);
 }
 
 const NO_LFS: LfsStatus = { state: "n/a", missing: null, unsent: null };
@@ -298,8 +308,11 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       beforeEnter,
     }),
 
-  activateHomeRoot: (id, request) =>
-    get().activeRootId === id
+  activateHomeRoot: (id, request) => {
+    const project = get().rootSpaces.find((item) => item.id === id);
+    if (project?.projectRestriction && project.status !== "ready")
+      return Promise.resolve("failed");
+    return get().activeRootId === id
       ? Promise.resolve("opened")
       : switchRoot(
           id,
@@ -307,7 +320,8 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
           {
             records: false,
           },
-        ),
+        );
+  },
 
   openRootWindow: async (id: string) => {
     await spaceActions.openRootProjectWindow(id);

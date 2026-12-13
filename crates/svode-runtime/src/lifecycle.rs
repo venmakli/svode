@@ -585,6 +585,11 @@ impl Lifecycle {
             .is_some_and(|gate| Arc::ptr_eq(gate, startup))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn startup_gate(&self) -> Option<&crate::project_runtime::StartupGate> {
+        self.0.startup.as_deref()
+    }
+
     fn startup_blocks_shutdown(&self) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(startup) = &self.0.startup {
@@ -1619,12 +1624,11 @@ impl Lifecycle {
             RequestAddress::Host => return Err(RuntimeError::AddressDenied),
         };
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if self
-            .0
-            .startup
-            .as_ref()
-            .is_some_and(|gate| gate.topology_blocks_observation(&project))
-        {
+        if self.0.startup.as_ref().is_some_and(|gate| {
+            gate.topology_blocks_observation(&project)
+                || (crate::project_open::registered_metadata_operation(&operation)
+                    && !gate.allows_project(&project))
+        }) {
             return Err(RuntimeError::operation(
                 "routine_startup_recovery_fenced",
                 (),

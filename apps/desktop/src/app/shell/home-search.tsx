@@ -43,7 +43,7 @@ export function HomeSearch({
   const project = projects.find(
     (candidate) => candidate.id === (projectId ?? activeRootId),
   );
-  if (!project) return null;
+  if (!project || project.status !== "ready") return null;
   return (
     <HomeProjectSearch
       key={project.id}
@@ -64,6 +64,7 @@ export function useOpenHomeProjectSearch() {
   const openProjectSearch = useOpenProjectSearch();
   return useCallback(
     async (project: SpaceInfo) => {
+      if (project.status !== "ready") return;
       if (availability(project) === "otherWindow") {
         const handedOff = await sendProjectWindowRequest(project.id, {
           kind: "search",

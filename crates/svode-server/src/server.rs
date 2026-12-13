@@ -713,7 +713,16 @@ async fn serve(
             spec.guarantees,
         )?;
         let report = Box::pin(placement.recover_prepared_startup()).await?;
-        if report.prior.is_none() {
+        // A verified bare local owner can still publish the saved list
+        // and accept an explicit rescan. Do not complete a handoff, admit
+        // service or open a requested source on diagnostic evidence.
+        if (report.prior.is_none()
+            && (permanent
+                || restart.is_some()
+                || !spec.paths.is_empty()
+                || !placement.projects().startup_catalogue_available()))
+            || (restart.is_some() && lifecycle.has_pending_work())
+        {
             return Err("Protected startup inventory could not be verified".into());
         }
         (placement, lifecycle)

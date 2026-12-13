@@ -118,7 +118,45 @@ impl ProjectAccess {
         &self,
         path: &Path,
     ) -> std::result::Result<ProjectLease, AppError> {
-        self.claim_registered_project(path, path, None)
+        let claim = self.claim_registered_project(path, path, None)?;
+        if !self.placement.projects().startup_allows_path(path) {
+            return Err(AppError::PathNotAccessible(path.display().to_string()));
+        }
+        Ok(claim)
+    }
+
+    pub(super) async fn recheck_startup(&self) -> std::result::Result<(), RuntimeError> {
+        let gate = self.provisioning.clone().lock_owned().await;
+        let startup = try_lock_startup(self.placement.identity().config_dir())
+            .await
+            .map_err(AppError::from)?;
+        if !self.placement.projects().routines().is_protected() {
+            return Ok(());
+        }
+        let placement = self.placement.clone();
+        let executor = tokio::runtime::Handle::current();
+        // The existing recovery future borrows its store verification
+        // callbacks. Poll it on one thread and keep both guards through
+        // readback, even if the requesting connection is dropped.
+        tokio::task::spawn_blocking(move || {
+            let _guards = (gate, startup);
+            executor.block_on(async {
+                Box::pin(placement.recover_prepared_startup())
+                    .await
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                if !placement.projects().startup_catalogue_available() {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                placement
+                    .signals()
+                    .publish(&svode_runtime::signals::Signal::Project(
+                        svode_runtime::signals::ProjectSignal::RegistryChanged(()),
+                    ));
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
     }
 
     /// Automation may open only an existing, exact clean registration.
@@ -193,6 +231,7 @@ impl ProjectAccess {
             }
         };
         let selected_path = path.clone();
+        let mut isolated = false;
         // The old embedded open still returned its fallback project snapshot
         // when an existing config was unreadable. Retain that explicit
         // selection under the physical lease, but do not open or publish
@@ -210,9 +249,24 @@ impl ProjectAccess {
             if Path::new(&entry.path) != selected_path {
                 return Err(RuntimeError::AddressDenied);
             }
+            if !self.placement.projects().startup_allows_path(&canonical)
+                && !self
+                    .placement
+                    .projects()
+                    .startup_allows_config_repair(&id, &canonical, &claim)
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
             let (cfg, unreadable) =
                 svode_runtime::project_provisioning::read_registered_config(&path)?;
             if unreadable.is_some() {
+                if !self
+                    .placement
+                    .projects()
+                    .startup_allows_config_repair(&id, &canonical, &claim)
+                {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 if record_open {
                     registry::record_opened_exact(host.config_dir(), &id, &selected_path)
                         .map_err(AppError::from)?;
@@ -230,29 +284,38 @@ impl ProjectAccess {
                     canonical_path: canonical,
                 });
             }
+            isolated = self.placement.projects().isolated_selection(&canonical);
+            if !self.placement.projects().startup_allows_path(&canonical) {
+                return Err(RuntimeError::AddressDenied);
+            }
             Some(claim)
         } else {
             None
         };
         let address = self
-            .open_project(path, expected.as_deref(), authority.is_local(), |id| {
-                if authority.is_local() {
-                    if record_open {
-                        registry::record_opened_exact(host.config_dir(), id, &selected_path)?;
+            .open_project(
+                path,
+                expected.as_deref(),
+                authority.is_local() && !isolated,
+                |id| {
+                    if authority.is_local() {
+                        if record_open && !isolated {
+                            registry::record_opened_exact(host.config_dir(), id, &selected_path)?;
+                        }
+                        Ok(())
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            service::record_selection(&_startup, host, id)
+                                .map_err(|error| AppError::Storage(error.to_string()))
+                        }
+                        #[cfg(windows)]
+                        Err(AppError::General(
+                            "Non-local selection is not available on Windows".into(),
+                        ))
                     }
-                    Ok(())
-                } else {
-                    #[cfg(unix)]
-                    {
-                        service::record_selection(&_startup, host, id)
-                            .map_err(|error| AppError::Storage(error.to_string()))
-                    }
-                    #[cfg(windows)]
-                    Err(AppError::General(
-                        "Non-local selection is not available on Windows".into(),
-                    ))
-                }
-            })
+                },
+            )
             .await?;
         Ok(LocalSelectionOutcome::Opened { address })
     }
@@ -292,6 +355,13 @@ impl ProjectAccess {
         let (_preparing, _lease) = self.prepare_path(&root)?;
         let claim =
             self.claim_registered_project(&root, &expected_path, Some(&address.project_id))?;
+        if !self.placement.projects().startup_allows_config_repair(
+            &address.project_id,
+            &root,
+            &claim,
+        ) {
+            return Err(RuntimeError::AddressDenied);
+        }
         let _claim = self.placement.projects().preparation_claim(&root, claim)?;
         config_repair::exact_file(&root)?;
         let (_, unreadable) = svode_runtime::project_provisioning::read_registered_config(&root)?;
@@ -697,6 +767,9 @@ impl ProjectAccess {
             self.open_claimed(&path, claim).await?;
         }
         let result = check_registration(config, &path, expected).and_then(|id| {
+            if !self.placement.projects().startup_allows_path(&path) {
+                return Err(AppError::PathNotAccessible(path.display().to_string()));
+            }
             approve(&id)?;
             Ok(id)
         });

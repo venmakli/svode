@@ -12,6 +12,8 @@ export function homeProjectUnavailableReason(
       return m.home_project_other_window();
     case "missing":
       return m.home_project_missing();
+    case "unverified":
+      return m.home_project_unverified();
     case "broken":
       return m.home_project_broken();
   }

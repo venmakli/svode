@@ -17,6 +17,55 @@ if (process.env.SVODE_HOME_CATALOGUE_ERROR_DOM !== "1") {
     if (child.status !== 0) throw new Error(child.stdout + child.stderr);
   }, 30_000);
 } else {
+  test("an owner refusal retains the verified list and retries explicitly", async () => {
+    const dom = await createTestDom();
+    const { HomeCatalogueError } = await import("./home-catalogue-error");
+    const { mockNativeIpc, clearNativeMocks } =
+      await import("@/platform/native/testing");
+    const { getSpaceSnapshot } = await import("@/features/space");
+    const m = await import("@/paraglide/messages.js");
+    let retries = 0;
+    mockNativeIpc(
+      (_, args) => {
+        const { request } = args as {
+          request: { type: string; operation?: string };
+        };
+        if (request.type === "retry_local_home") {
+          retries++;
+          return null;
+        }
+        expect(request.operation).toBe("list_projects");
+        return [
+          {
+            id: "p",
+            name: "Project",
+            path: "/p",
+            status: retries ? "ready" : "broken",
+            projectRestriction: retries ? undefined : "unverified",
+          },
+        ];
+      },
+      { rawRuntimeRequests: true },
+    );
+    try {
+      await dom.render(<HomeCatalogueError />);
+      await act(async () => getSpaceSnapshot().loadRootSpaces());
+      expect(getSpaceSnapshot().rootListError).toBeNull();
+      expect(dom.document.body.textContent).toContain(m.home_projects_locked());
+      expect(dom.document.body.textContent).toContain(
+        m.home_projects_recheck(),
+      );
+      expect(retries).toBe(0);
+      await act(async () => dom.document.querySelector("button")?.click());
+      expect(retries).toBe(1);
+      expect(getSpaceSnapshot().rootSpaces[0].status).toBe("ready");
+      expect(dom.document.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
+
   test("passive reads do not start, explicit Retry restores the existing Home list", async () => {
     const dom = await createTestDom();
     const { HomeCatalogueError } = await import("./home-catalogue-error");

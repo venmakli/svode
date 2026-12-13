@@ -932,6 +932,7 @@ fn ready_space_info(
         last_opened: None,
         status: SpaceStatus::Ready,
         lfs_state: LfsState::NotApplicable,
+        project_restriction: None,
         config_unreadable,
     }
 }

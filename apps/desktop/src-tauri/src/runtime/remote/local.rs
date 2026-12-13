@@ -511,6 +511,9 @@ impl RemoteRoutes {
                             return Err(RuntimeError::AddressDenied);
                         }
                         let snapshot = host.registered_snapshot(&address).await?;
+                        if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready {
+                            return Err(RuntimeError::AddressDenied);
+                        }
                         let path = PathBuf::from(&snapshot.path);
                         if recheck.is_some_and(|expected| expected.path != path) {
                             return Err(RuntimeError::AddressDenied);
@@ -539,7 +542,7 @@ impl RemoteRoutes {
                         // explicit open stamps the registry. Deliver the
                         // post-open projection, still fenced to the chosen path.
                         let current = host.registered_snapshot(&opened).await?;
-                        if Path::new(&current.path) != path {
+                        if current.status != svode_core::index::resolver::SpaceStatus::Ready || Path::new(&current.path) != path {
                             return Err(RuntimeError::AddressDenied);
                         }
                         snapshot = Some(Box::new(current));

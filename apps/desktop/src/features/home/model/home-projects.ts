@@ -8,6 +8,7 @@ export type HomeProjectAvailability =
   | "available"
   | "otherWindow"
   | "missing"
+  | "unverified"
   | "broken";
 
 /** Projects of the list, the last opened first; never opened ones last. */
@@ -24,6 +25,8 @@ export function homeProjectAvailability(
   project: SpaceInfo,
   otherWindowProjectIds: ReadonlySet<string>,
 ): HomeProjectAvailability {
+  if (project.projectRestriction === "unverified") return "unverified";
+  if (project.projectRestriction === "missingFolder") return "missing";
   if (project.status === "missing" || project.status === "broken") {
     return project.status;
   }

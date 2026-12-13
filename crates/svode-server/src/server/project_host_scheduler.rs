@@ -143,11 +143,17 @@ impl ProjectPlacement {
             return;
         }
         let path = std::path::Path::new(&candidate.path);
-        if !self.serves(path)
-            && let Err(error) = access.open_automation_project(candidate).await
-        {
-            tracing::debug!(project = %candidate.address.project_id, %error, "routine scheduler paused");
-            return;
+        // Only this candidate is about to be opened. Filtering every
+        // candidate on each eligibility read would rescan every source
+        // tree for every pair of projects in the tick.
+        if !self.serves(path) {
+            if !self.projects().startup_allows_path(path) {
+                return;
+            }
+            if let Err(error) = access.open_automation_project(candidate).await {
+                tracing::debug!(project = %candidate.address.project_id, %error, "routine scheduler paused");
+                return;
+            }
         }
         let address = &candidate.address;
         let approved = || self.service_automation_approved(address);

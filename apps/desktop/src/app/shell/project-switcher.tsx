@@ -71,6 +71,7 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
     setCloneAuthOpen,
     setCloneDialogOpen,
     setCreateDialogOpen,
+    topologyLocked,
   } = useRootProjectWorkflow({
     beforeRootOpen: passNavigationGuards,
     onRootOpened: openContentSurface,
@@ -107,15 +108,24 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
                   </DropdownMenuShortcut>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => setCreateDialogOpen(true)}>
+                <DropdownMenuItem
+                  disabled={topologyLocked}
+                  onClick={() => setCreateDialogOpen(true)}
+                >
                   <FolderPlus />
                   {m.home_create_project()}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleOpenProjectFolder}>
+                <DropdownMenuItem
+                  disabled={topologyLocked}
+                  onClick={handleOpenProjectFolder}
+                >
                   <FolderOpen />
                   {m.home_open_project()}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => setCloneDialogOpen(true)}>
+                <DropdownMenuItem
+                  disabled={topologyLocked}
+                  onClick={() => setCloneDialogOpen(true)}
+                >
                   <FolderGit2 />
                   {m.home_clone_project()}
                 </DropdownMenuItem>

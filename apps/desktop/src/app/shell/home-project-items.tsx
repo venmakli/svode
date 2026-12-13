@@ -62,7 +62,7 @@ export function HomeProjectItems({
   onBeforeNavigation,
 }: HomeProjectItemsProps) {
   const activeRootId = useSpace((state) => state.activeRootId);
-  if (availability === "missing" || availability === "broken") {
+  if (availability !== "available" && availability !== "otherWindow") {
     return <MutedRow>{homeProjectUnavailableReason(availability)}</MutedRow>;
   }
   if (project.id === activeRootId) {

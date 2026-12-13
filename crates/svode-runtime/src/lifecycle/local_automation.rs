@@ -53,14 +53,13 @@ impl Lifecycle {
                 candidates: Vec::new(),
             });
         }
-        let records = runtime.projects();
+        let records = crate::project_open::catalogue_registry(runtime, Some(self));
         // Do not expose a candidate set if Stop or the last detachment won
         // while the short registry read was underway.
         let active_connections = self.local_automation_clients();
         let candidates = match active_connections {
             0 => Vec::new(),
-            _ => records
-                .map_err(crate::error::AppError::from)?
+            _ => records?
                 .spaces
                 .into_iter()
                 .map(|entry| KnownProject {

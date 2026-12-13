@@ -74,6 +74,7 @@ export function useStartHomeChat() {
   const showProjectChat = useShowProjectChat();
   return useCallback(
     async (project: SpaceInfo) => {
+      if (project.status !== "ready") return;
       const elsewhere = availability(project) === "otherWindow";
       if (!elsewhere && !(await passNavigationGuards())) return;
       const entry = await activateHomeRoot(project.id, { kind: "newChat" });
@@ -113,7 +114,7 @@ export function useHomeDraftSpaceChoices(): DraftSpaceChoices {
       })),
       choose: async (path: string) => {
         const project = choices.find((candidate) => candidate.path === path);
-        if (!project) return false;
+        if (!project || project.status !== "ready") return false;
         if (project.id === getSpaceSnapshot().activeRootId) return true;
         if (!(await passNavigationGuards())) return false;
         return (

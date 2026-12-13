@@ -569,6 +569,474 @@ async fn complete_startup_native_global_unknown_after_earlier_clean_is_never_dow
 }
 
 #[tokio::test]
+async fn complete_startup_unavailable_preserves_claims_and_rejects_replacement_on_return() {
+    use crate::mcp::context::{CallerPaths, resolve_context};
+
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let active = f.project.clone();
+    let folder = add_clean(&f, "disk").await;
+    let parked = folder.with_file_name("offline");
+    let config = f.config.clone();
+    let registry_bytes = fs::read(registry::file(&config)).unwrap();
+    let anchor = fs::read(integrity_anchor(&config)).unwrap();
+    let startup = GlobalFixture::restart(f).await;
+    let scan = || {
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+    };
+    assert_eq!(scan().await.unwrap().state, StartupRecoveryState::Clean);
+    let database = fs::read(database_path(&folder)).unwrap();
+    fs::rename(&folder, &parked).unwrap();
+    assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+    let report = scan().await.unwrap();
+    assert_eq!(state(&report, "disk"), StartupRecoveryState::Blocked);
+    assert_eq!(state(&report, &id), StartupRecoveryState::Clean);
+    drop(startup.lifecycle.admit(startup.work(&id)).unwrap());
+    let context = |path: &Path| {
+        resolve_context(
+            Some(startup.host.config_dir()),
+            CallerPaths {
+                project_path: Some(path),
+                caller_cwd: None,
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let retained = startup
+        .runtime
+        .prepare_local_mcp_claim(&context(&active))
+        .await
+        .unwrap();
+    assert!(!retained.is_ephemeral());
+    assert!(
+        startup
+            .runtime
+            .prepare_local_mcp_claim(&context(&parked))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        startup.owner.project_owner(&parked).unwrap(),
+        Some(startup.owner.identity())
+    );
+    assert!(
+        startup
+            .runtime
+            .begin_protected_topology(&folder)
+            .await
+            .is_err()
+    );
+    assert!(!startup.lifecycle.stop_if_idle());
+    assert!(
+        !startup
+            .lifecycle
+            .stop_for_update(Some(&startup.lifecycle.status().confirmation))
+    );
+    // A copy of every logical record is not the former physical claim.
+    fs::create_dir_all(folder.join(".svode")).unwrap();
+    for name in ["config.json", "local.json", "routines.db"] {
+        fs::copy(
+            parked.join(".svode").join(name),
+            folder.join(".svode").join(name),
+        )
+        .unwrap();
+    }
+    assert!(startup.runtime.recheck_local_mcp_claim(&retained).is_err());
+    assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+    for _ in 0..2 {
+        assert!(scan().await.unwrap().prior.is_none());
+        assert!(startup.lifecycle.admit(startup.work("disk")).is_err());
+        assert!(!startup.lifecycle.stop_if_idle());
+        assert_eq!(
+            startup.owner.project_owner(&parked).unwrap(),
+            Some(startup.owner.identity())
+        );
+    }
+    fs::rename(&folder, folder.with_file_name("copy")).unwrap();
+    fs::rename(&parked, &folder).unwrap();
+    assert_eq!(scan().await.unwrap().state, StartupRecoveryState::Clean);
+    drop(startup.lifecycle.admit(startup.work("disk")).unwrap());
+    assert_eq!(fs::read(database_path(&folder)).unwrap(), database);
+    assert_eq!(fs::read(registry::file(&config)).unwrap(), registry_bytes);
+    assert_eq!(fs::read(integrity_anchor(&config)).unwrap(), anchor);
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_preserves_a_current_marker_without_fencing_an_independent_source()
+ {
+    let f = Fixture::new().await;
+    let mut admission = f.admission(false, true);
+    let id = f.project_id.clone();
+    let project = f.project.clone();
+    let parked = project.with_file_name("offline");
+    let safe = add_clean(&f, "safe").await;
+    let startup = GlobalFixture::restart(f).await;
+    let scan = || {
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("current marker"))
+    };
+    assert_eq!(scan().await.unwrap().state, StartupRecoveryState::Clean);
+    admission.runtime.instance_id = startup.host.identity().instance_id;
+    admission.initiator = RoutineRunInitiator::Explicit {
+        caller: startup.host.identity().owner(),
+    };
+    let intent = RoutineDiscoveryIntent::generate();
+    let definition = RoutineDefinition {
+        name: Some("Routine".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "Fixture".into(),
+    };
+    let lease = startup.owner.claim_project(&project).unwrap();
+    startup
+        .runtime
+        .open_claimed_project(&NoEffects, &project, lease.clone())
+        .await
+        .unwrap();
+    startup.runtime.await_index_tasks().await;
+    let work = startup.lifecycle.admit(startup.work(&id)).unwrap();
+    let marker = startup
+        .owner
+        .prepare_routine_discovery(
+            &startup.host,
+            &lease,
+            &startup.runtime,
+            &intent,
+            &NewAdmittedRoutineRun {
+                routine_run_id: "current",
+                routine_id: "routine",
+                definition_fingerprint: "fixture",
+                definition: &definition,
+                admission: &admission,
+                operation_key: None,
+                launch_id: Some("fixture-launch"),
+                accepted_at: fixture_time(),
+            },
+        )
+        .await
+        .unwrap();
+    let store = fs::read(database_path(&project)).unwrap();
+    fs::rename(&project, &parked).unwrap();
+    for _ in 0..2 {
+        let report = scan().await.unwrap();
+        assert_eq!(state(&report, &id), StartupRecoveryState::Blocked);
+        assert_eq!(state(&report, "safe"), StartupRecoveryState::Clean);
+        assert!(startup.runtime.startup_allows_path(&safe));
+        drop(startup.lifecycle.admit(startup.work("safe")).unwrap());
+        assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+        assert!(
+            startup
+                .owner
+                .routine_discovery_inventory(&startup.host)
+                .unwrap()
+                == std::slice::from_ref(&marker)
+        );
+        assert_eq!(fs::read(database_path(&parked)).unwrap(), store);
+    }
+    fs::rename(&parked, &project).unwrap();
+    assert_eq!(scan().await.unwrap().state, StartupRecoveryState::Clean);
+    drop(work);
+    startup
+        .runtime
+        .close_project(&NoEffects, &project, false)
+        .await;
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_of_a_previously_unverified_project_fences_changes() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let project = f.project.clone();
+    let child_store = database_path(&project.join("child"));
+    let missing_store = child_store.with_extension("backup");
+    let parked = project.with_file_name("offline");
+    let safe = add_clean(&f, "safe").await;
+    let startup = GlobalFixture::restart(f).await;
+    let scan = || {
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+    };
+    fs::rename(&child_store, &missing_store).unwrap();
+    assert_eq!(
+        state(&scan().await.unwrap(), "safe"),
+        StartupRecoveryState::Clean
+    );
+    assert!(!startup.runtime.startup_allows_path(&project));
+
+    fs::rename(&project, &parked).unwrap();
+    assert!(scan().await.unwrap().prior.is_none());
+    assert!(startup.runtime.startup_catalogue_available());
+    assert!(!startup.runtime.startup_allows_path(&safe));
+    assert!(startup.lifecycle.admit(startup.work("safe")).is_err());
+    fs::rename(&parked, &project).unwrap();
+    fs::rename(&missing_store, &child_store).unwrap();
+    assert_eq!(
+        state(&scan().await.unwrap(), &id),
+        StartupRecoveryState::Clean
+    );
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_keeps_prior_space_fence_and_independent_source() {
+    let mut f = Fixture::new().await;
+    relabel(&mut f, "disk");
+    let independent = add_clean(&f, "clean").await;
+    let intent = RoutineDiscoveryIntent::generate();
+    admit_marker_acp_with_state(
+        &f,
+        &intent,
+        "old",
+        true,
+        true,
+        true,
+        fixture_boot(f.host.identity().machine.id),
+    )
+    .await;
+    let marker = f.path(&intent);
+    let marker_bytes = fs::read(&marker).unwrap();
+    let project = f.project.clone();
+    let child = project.join("child");
+    let adopted = independent.join("adopted");
+    let parked = project.with_file_name("parked");
+    let safe = add_clean(&f, "safe").await;
+    let startup = GlobalFixture::restart(f).await;
+    fs::rename(&child, &adopted).unwrap();
+    fs::rename(&project, &parked).unwrap();
+    fs::write(
+        independent.join(".svode/config.json"),
+        r#"{"name":"Changed","spaces":[{"id":"renamed","path":"adopted"}]}"#,
+    )
+    .unwrap();
+    let old_store = fs::read(database_path(&adopted)).unwrap();
+    for _ in 0..2 {
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("detached marker"))
+            .await
+            .unwrap();
+        let prior = report.prior.as_ref().unwrap();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].intent_id, intent.id());
+        for id in ["disk", "clean"] {
+            assert!(
+                prior[0]
+                    .affected_projects
+                    .contains(&startup.host.local_project_address(id.into()))
+            );
+            assert_eq!(state(&report, id), StartupRecoveryState::Blocked);
+            assert!(startup.lifecycle.admit(startup.work(id)).is_err());
+        }
+        assert!(startup.runtime.startup_allows_path(&safe));
+        drop(startup.lifecycle.admit(startup.work("safe")).unwrap());
+        assert!(startup.lifecycle.has_pending_work());
+        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+        assert_eq!(fs::read(database_path(&adopted)).unwrap(), old_store);
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_does_not_forget_a_verified_registry_after_failed_observation()
+{
+    for malformed in [true, false] {
+        let f = Fixture::new().await;
+        let config = f.config.clone();
+        let active = f.project.clone();
+        let id = f.project_id.clone();
+        let absent = active.with_file_name("absent");
+        let file = active.join(".svode/config.json");
+        let bytes = fs::read(&file).unwrap();
+        registry::add(&config, "disk", absent.to_str().unwrap()).unwrap();
+        let startup = GlobalFixture::restart(f).await;
+        if malformed {
+            fs::write(&file, b"{").unwrap();
+        } else {
+            std::os::unix::fs::symlink(absent.with_file_name("not-mounted"), &absent).unwrap();
+        }
+        let scan = || {
+            startup
+                .runtime
+                .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+        };
+        assert!(scan().await.unwrap().prior.is_none());
+        assert!(startup.runtime.startup_catalogue_available());
+        if malformed {
+            fs::write(&file, &bytes).unwrap();
+        } else {
+            fs::remove_file(&absent).unwrap();
+        }
+        registry::remove(&config, "disk").unwrap();
+        for _ in 0..2 {
+            assert!(scan().await.unwrap().prior.is_none());
+            assert!(!startup.runtime.startup_catalogue_available());
+            assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+            assert!(!startup.lifecycle.stop_if_idle());
+        }
+        registry::add(&config, "disk", absent.to_str().unwrap()).unwrap();
+        let report = scan().await.unwrap();
+        assert_eq!(state(&report, &id), StartupRecoveryState::Clean);
+        assert_eq!(state(&report, "disk"), StartupRecoveryState::Blocked);
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_preserves_observed_space_before_any_clean_publication() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let child = f.project.join("child");
+    let parked = f.project.with_file_name("original-child");
+    let dangling = f.project.with_file_name("disk");
+    std::os::unix::fs::symlink(dangling.with_file_name("not-mounted"), &dangling).unwrap();
+    registry::add(&f.config, "disk", dangling.to_str().unwrap()).unwrap();
+    let startup = GlobalFixture::restart(f).await;
+    let scan = || {
+        startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+    };
+    assert!(scan().await.unwrap().prior.is_none());
+    fs::remove_file(dangling).unwrap();
+    fs::rename(&child, &parked).unwrap();
+    fs::create_dir_all(child.join(".svode")).unwrap();
+    for name in ["config.json", "local.json", "routines.db"] {
+        fs::copy(
+            parked.join(".svode").join(name),
+            child.join(".svode").join(name),
+        )
+        .unwrap();
+    }
+    assert!(scan().await.unwrap().prior.is_none());
+    assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+    assert!(!startup.lifecycle.stop_if_idle());
+    fs::rename(&child, child.with_file_name("replacement")).unwrap();
+    fs::rename(&parked, &child).unwrap();
+    let report = scan().await.unwrap();
+    assert_eq!(state(&report, &id), StartupRecoveryState::Clean);
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_ready_space_overlap_stays_blocked_after_independent_return() {
+    let f = Fixture::new().await;
+    let disk = add_clean(&f, "disk").await;
+    let parked = disk.with_file_name("offline");
+    let id = f.project_id.clone();
+    let child = f.project.join("child");
+    registry::add(&f.config, "second-owner", child.to_str().unwrap()).unwrap();
+    let startup = GlobalFixture::restart(f).await;
+    let db = fs::read(database_path(&child)).unwrap();
+    let authority = fs::read(child.join(".svode/local.json")).unwrap();
+    fs::rename(&disk, &parked).unwrap();
+    for attempt in 0..3 {
+        if attempt == 1 {
+            fs::rename(&parked, &disk).unwrap();
+        }
+        let report = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
+            .await
+            .unwrap();
+        assert_eq!(report.state, StartupRecoveryState::Blocked);
+        for address in [id.as_str(), "second-owner"] {
+            assert_eq!(state(&report, address), StartupRecoveryState::Blocked);
+            assert!(startup.lifecycle.admit(startup.work(address)).is_err());
+        }
+        assert_eq!(
+            startup.lifecycle.admit(startup.work("disk")).is_ok(),
+            attempt > 0
+        );
+        assert!(!startup.lifecycle.stop_if_idle());
+        assert_eq!(fs::read(database_path(&child)).unwrap(), db);
+        assert_eq!(
+            fs::read(child.join(".svode/local.json")).unwrap(),
+            authority
+        );
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
+async fn complete_startup_unavailable_dangling_alias_invalid_registration_and_race_fail_closed() {
+    for case in [
+        "dangling",
+        "ancestor",
+        "relative",
+        "duplicate",
+        "changed",
+        "not-dir",
+        "physical",
+    ] {
+        let f = Fixture::new().await;
+        let id = f.project_id.clone();
+        let other = f.project.with_file_name("other");
+        let path = match case {
+            "dangling" => {
+                std::os::unix::fs::symlink(other.with_file_name("nonexistent"), &other).unwrap();
+                other
+            }
+            "ancestor" => {
+                std::os::unix::fs::symlink(&f.project, &other).unwrap();
+                other.join("absent")
+            }
+            "relative" => PathBuf::from("unknown/relative"),
+            "not-dir" => {
+                fs::write(&other, b"file").unwrap();
+                other.join("absent")
+            }
+            "physical" => {
+                std::os::unix::fs::symlink(&f.project, &other).unwrap();
+                other
+            }
+            "duplicate" => {
+                registry::add(&f.config, "ambiguous", other.to_str().unwrap()).unwrap();
+                other
+            }
+            _ => other,
+        };
+        registry::add(&f.config, "missing", path.to_str().unwrap()).unwrap();
+        let root = f.project.clone();
+        let startup = GlobalFixture::restart(f).await;
+        let (_, guard) = startup.runtime.observation_gate(&root).await;
+        let attempt = startup
+            .runtime
+            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"));
+        tokio::pin!(attempt);
+        if case == "changed" {
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(attempt.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            fs::create_dir(&path).unwrap();
+        }
+        drop(guard);
+        let report = attempt.await.unwrap();
+        assert!(report.prior.is_none(), "{case}");
+        assert!(startup.lifecycle.admit(startup.work(&id)).is_err());
+        assert!(!startup.lifecycle.stop_if_idle());
+        assert_eq!(
+            startup.runtime.startup_catalogue_available(),
+            !matches!(case, "relative" | "duplicate")
+        );
+        startup.assert_no_ordinary_open().await;
+    }
+}
+
+#[tokio::test]
 async fn complete_startup_native_verified_empty_is_not_missing_or_unknown_installation() {
     for mode in [
         "empty",
@@ -612,6 +1080,14 @@ async fn complete_startup_native_verified_empty_is_not_missing_or_unknown_instal
             assert!(report.projects.is_empty());
             assert!(!startup.lifecycle.has_pending_work());
             assert!(startup.lifecycle.stop_if_idle());
+        } else if mode == "missing-root" {
+            assert_eq!(report.prior, Some(vec![]));
+            assert_eq!(state(&report, "missing"), StartupRecoveryState::Blocked);
+            assert_eq!(state(&report, &id), StartupRecoveryState::Clean);
+            drop(startup.lifecycle.admit(startup.work(&id)).unwrap());
+            assert!(startup.lifecycle.admit(startup.work("missing")).is_err());
+            assert!(startup.lifecycle.has_pending_work());
+            assert!(!startup.lifecycle.stop_if_idle());
         } else {
             assert_eq!(report.state, StartupRecoveryState::Unknown);
             assert_eq!(report.prior, None);
@@ -624,14 +1100,16 @@ async fn complete_startup_native_verified_empty_is_not_missing_or_unknown_instal
             startup.runtime.owns_project(&original),
             mode == "missing-root"
         );
-        assert!(
-            startup
-                .runtime
-                .routines()
-                .open_keys_for_project(&original)
-                .await
-                .is_empty()
-        );
+        if mode != "missing-root" {
+            assert!(
+                startup
+                    .runtime
+                    .routines()
+                    .open_keys_for_project(&original)
+                    .await
+                    .is_empty()
+            );
+        }
         assert_eq!(registry::file(&config).exists(), mode != "missing-registry");
         assert_eq!(integrity_anchor(&config).exists(), mode != "unknown-anchor");
         startup.assert_no_ordinary_open().await;

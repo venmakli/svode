@@ -61,6 +61,7 @@ pub fn list_spaces(parent_path: &Path) -> Result<Vec<SpaceInfo>, AppError> {
                     svode_core::page::SpaceReadiness::Broken => SpaceStatus::Broken,
                 },
                 lfs_state: LfsState::NotApplicable,
+                project_restriction: None,
                 config_unreadable: child.config_unreadable,
             })
             .collect(),

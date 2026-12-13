@@ -546,6 +546,20 @@ pub fn listed_project_info(entry: &RegistryEntry) -> SpaceInfo {
             config_unreadable,
         );
     }
+    unavailable_project_info(
+        entry,
+        if path.is_dir() {
+            SpaceStatus::Broken
+        } else {
+            SpaceStatus::Missing
+        },
+    )
+}
+
+/// A diagnostic row needs only the validated registry entry. Do not
+/// follow a replaced path into a different project's config or stores.
+pub(crate) fn unavailable_project_info(entry: &RegistryEntry, status: SpaceStatus) -> SpaceInfo {
+    let path = Path::new(&entry.path);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -563,11 +577,8 @@ pub fn listed_project_info(entry: &RegistryEntry) -> SpaceInfo {
         has_schema: false,
         has_app: false,
         last_opened: entry.last_opened.clone(),
-        status: if path.is_dir() {
-            SpaceStatus::Broken
-        } else {
-            SpaceStatus::Missing
-        },
+        status,
+        project_restriction: None,
         lfs_state: LfsState::NotApplicable,
         config_unreadable: None,
     }
@@ -594,6 +605,7 @@ pub fn root_project_info(
         has_app: svode_core::apps::manifest::has_direct_app_manifest(path),
         last_opened,
         status: SpaceStatus::Ready,
+        project_restriction: None,
         lfs_state: LfsState::NotApplicable,
         config_unreadable,
     }

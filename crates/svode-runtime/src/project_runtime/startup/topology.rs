@@ -28,7 +28,18 @@ impl StartupGate {
     }
 
     pub(super) fn topology_current_locked(&self, inventory: &Inventory) -> bool {
-        inventory.complete_driver
+        self.full_observation_locked(inventory)
+            && inventory.registrations.as_ref().is_some_and(|cut| {
+                cut.available.iter().all(|entry| {
+                    inventory
+                        .clean
+                        .contains_key(&self.host.local_project_address(entry.id.clone()))
+                })
+            })
+    }
+
+    pub(super) fn full_observation_locked(&self, inventory: &Inventory) -> bool {
+        inventory.publication == Publication::CompleteDriver
             && inventory
                 .registrations
                 .as_ref()
@@ -58,7 +69,7 @@ impl StartupGate {
                         && lease.matches_generation(witness)
                         && lease.validate(path).is_ok()
                 })
-            || !inventory.complete_driver
+            || inventory.publication != Publication::CompleteDriver
         {
             return false;
         }
@@ -72,9 +83,13 @@ impl StartupGate {
             return false;
         };
         if previous
+            .available
             .iter()
             .filter(|entry| entry.root != path)
-            .ne(registrations.iter().filter(|entry| entry.root != path))
+            .ne(registrations
+                .available
+                .iter()
+                .filter(|entry| entry.root != path))
             || inventory.clean.iter().any(|(address, clean)| {
                 clean.target.registration.root != path
                     && !self.is_current(address, &registrations, clean)
@@ -89,8 +104,9 @@ impl StartupGate {
                     marker.physical_binding().matches_project_key(&physical)
                         || marker.physical_binding().matches_space_key(&physical)
                         || previous
+                            .available
                             .iter()
-                            .chain(&registrations)
+                            .chain(&registrations.available)
                             .filter(|entry| entry.root == path)
                             .any(|entry| Self::matches_prior(marker, entry))
                 }) && markers
@@ -116,7 +132,7 @@ pub struct ProtectedTopology<'a> {
     gate: &'a Arc<StartupGate>,
     _lifecycle: tokio::sync::OwnedMutexGuard<()>,
     _scan: tokio::sync::MutexGuard<'a, ()>,
-    registrations: Vec<Registration>,
+    registrations: RegistrationCut,
     anchor: Arc<RoutineDiscoveryCut>,
     root: PathBuf,
     registration: Option<Registration>,
@@ -178,6 +194,7 @@ impl ProjectRuntime {
         // path candidates must have been resolved by the existing path
         // admission owner before this call.
         let registration = registrations
+            .available
             .iter()
             .find(|entry| entry.root == root)
             .cloned();
@@ -980,6 +997,7 @@ impl ProtectedTopology<'_> {
     async fn finish_inner(&mut self) -> Result<(), RoutineDiscoveryError> {
         let registrations = self.gate.registrations()?;
         let current = registrations
+            .available
             .iter()
             .find(|entry| entry.root == self.root)
             .cloned();
@@ -988,9 +1006,13 @@ impl ProtectedTopology<'_> {
         // never a continuation of a previous clean physical root.
         if self
             .registrations
+            .available
             .iter()
             .filter(|entry| entry.root != self.root)
-            .ne(registrations.iter().filter(|entry| entry.root != self.root))
+            .ne(registrations
+                .available
+                .iter()
+                .filter(|entry| entry.root != self.root))
             || self
                 .registration
                 .as_ref()
@@ -1021,7 +1043,7 @@ impl ProtectedTopology<'_> {
         let old = {
             let mut inventory = self.gate.inventory.lock().unwrap();
             if inventory.registrations.as_ref() != Some(&self.registrations)
-                || !inventory.complete_driver
+                || inventory.publication != Publication::CompleteDriver
                 || inventory.clean.iter().any(|(id, clean)| {
                     id != &address && !self.gate.is_current(id, &registrations, clean)
                 })

@@ -246,6 +246,59 @@ pub(super) async fn clean_open_project(f: &RecoveryClaimFixture) -> PathBuf {
 }
 
 #[tokio::test]
+async fn actual_native_local_active_projection_survives_unchanged_unavailable_retry() {
+    use svode_runtime::project_open::LOCAL_RECHECK_OPERATION;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let absent = f.project.with_file_name("absent");
+    registry::add(&f.config, "disk", absent.to_str().unwrap()).unwrap();
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Blocked);
+    let projects = f.placement.projects();
+    let claim = f.listener.owner().claim_project(&f.project).unwrap();
+    projects
+        .open_claimed_project(&f.placement, &f.project, claim)
+        .await
+        .unwrap();
+    let (client, server) = connect_interface(&f).await;
+    publish(
+        &client,
+        set(1, f.host.local_project_address("unopened".into()), None),
+    )
+    .await
+    .unwrap();
+    let target = projects.current_local_mcp_active_context().await.unwrap();
+    let accepted = projects.prepare_local_mcp_claim(&target).await.unwrap();
+    for _ in 0..2 {
+        client
+            .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+            .await
+            .unwrap();
+        assert_context(&f, &f.project, None).await;
+        projects.recheck_local_mcp_claim(&accepted).unwrap();
+        assert!(!absent.exists());
+    }
+
+    // Same bytes under a replacement anchor are a different incarnation.
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    let old = anchor.with_extension("old");
+    fs::rename(&anchor, &old).unwrap();
+    fs::copy(&old, &anchor).unwrap();
+    client
+        .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+        .await
+        .unwrap();
+    no_context(&f).await;
+    assert!(projects.recheck_local_mcp_claim(&accepted).is_err());
+    close(client, server).await;
+}
+
+#[tokio::test]
 async fn actual_native_local_active_projection_generation_and_revision() {
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let child = clean_open_project(&f).await;

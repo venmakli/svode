@@ -10,14 +10,17 @@ use serde_json::Value;
 use crate::channel::ResolvedAddress;
 use crate::error::AppError;
 use crate::identity::{ProjectAddress, RuntimeHost};
+use crate::lifecycle::Lifecycle;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
+use svode_core::project::registry::{ProjectRegistry, RegistryEntry};
 
 pub const OPEN_OPERATION: &str = "local_project_open";
 pub const OPEN_FOLDER_OPERATION: &str = "open_project_folder";
 pub const LOCAL_LAST_VIEW_OPERATION: &str = "local_last_view";
 pub const LOCAL_SET_LAST_VIEW_OPERATION: &str = "local_set_last_view";
 pub const LOCAL_SELECT_OPERATION: &str = "local_project_select";
+pub const LOCAL_RECHECK_OPERATION: &str = "local_recheck_projects";
 pub const LOCAL_CONFIG_REPAIR_READ: &str = "local_config_repair_read";
 pub const LOCAL_CONFIG_REPAIR_RESOLVE: &str = "local_config_repair_resolve";
 pub const LOCAL_NATIVE_PROJECT_PATH: &str = "local_native_project_path";
@@ -101,12 +104,14 @@ pub struct KnownProject {
 
 /// Only the standalone local placement binds this operation. Its socket
 /// authenticates the operating-system account before requesting a registry.
-pub fn bind<F, T, G, U, H, V, R, W>(
+pub fn bind<F, T, G, U, H, V, R, W, C, X>(
     runtime: Arc<RuntimeHost>,
+    lifecycle: Lifecycle,
     owner: F,
     folder: G,
     registered: H,
     repair: R,
+    recheck: C,
 ) -> ChannelCapability
 where
     F: Fn(PathBuf) -> T + Send + Sync + 'static,
@@ -120,20 +125,23 @@ where
         + Sync
         + 'static,
     W: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+    C: Fn() -> X + Send + Sync + 'static,
+    X: Future<Output = Result<(), RuntimeError>> + Send + 'static,
 {
     let owner = Arc::new(owner);
     let folder = Arc::new(folder);
     let registered = Arc::new(registered);
     let repair = Arc::new(repair);
+    let recheck = Arc::new(recheck);
     ChannelCapability {
         capability: Capability::LocalProjectOpen,
         select: crate::registry::OperationMembership::Interface(|name| match name {
             LOCAL_LAST_VIEW_OPERATION | LOCAL_NATIVE_PROJECT_PATH | LOCAL_CONFIG_REPAIR_READ => {
                 Some((Scope::Host, Kind::Read))
             }
-            LOCAL_SET_LAST_VIEW_OPERATION | LOCAL_CONFIG_REPAIR_RESOLVE => {
-                Some((Scope::Host, Kind::Change))
-            }
+            LOCAL_SET_LAST_VIEW_OPERATION
+            | LOCAL_CONFIG_REPAIR_RESOLVE
+            | LOCAL_RECHECK_OPERATION => Some((Scope::Host, Kind::Change)),
             OPEN_OPERATION | OPEN_FOLDER_OPERATION | LOCAL_SELECT_OPERATION => {
                 Some((Scope::Host, Kind::Create))
             }
@@ -141,6 +149,8 @@ where
         }),
         dispatch: Box::new(move |name, invocation| {
             let runtime = runtime.clone();
+            let lifecycle = lifecycle.clone();
+            let retry = (name == LOCAL_RECHECK_OPERATION).then(|| recheck.clone());
             let view_operation = matches!(
                 name,
                 LOCAL_LAST_VIEW_OPERATION | LOCAL_SET_LAST_VIEW_OPERATION
@@ -160,8 +170,13 @@ where
             let is_registered = name == LOCAL_SELECT_OPERATION;
             Box::pin(async move {
                 let params = host_parameters(invocation)?;
+                if let Some(recheck) = retry {
+                    let _: ListParameters = decode_parameters(params)?;
+                    recheck().await?;
+                    return project_reply(()).await;
+                }
                 if let Some(write) = view_operation {
-                    return local_view_reply(runtime, write, params).await;
+                    return local_view_reply(runtime, lifecycle, write, params).await;
                 }
                 if let Some(write) = repair_write {
                     let params: ConfigRepairParameters = decode_parameters(params)?;
@@ -185,6 +200,21 @@ where
                         let entry = runtime
                             .resolve_project(&params.address)
                             .map_err(|_| RuntimeError::AddressDenied)?;
+                        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                        if let Some(gate) = lifecycle.startup_gate() {
+                            let registry = catalogue_registry(&runtime, Some(&lifecycle))?;
+                            if !registry.spaces.contains(&entry)
+                                || !gate
+                                    .catalogue_rows(&registry, std::slice::from_ref(&entry))?
+                                    .first()
+                                    .is_some_and(|info| {
+                                        info.status
+                                            == svode_core::index::resolver::SpaceStatus::Ready
+                                    })
+                            {
+                                return Err(RuntimeError::AddressDenied);
+                            }
+                        }
                         if Path::new(&entry.path) != params.expected_path
                             || !svode_core::project::registry::find_by_path(
                                 runtime.config_dir(),
@@ -247,6 +277,7 @@ struct SetLocalLastView {
 
 async fn local_view_reply(
     runtime: Arc<RuntimeHost>,
+    lifecycle: Lifecycle,
     write: bool,
     params: Value,
 ) -> Result<ChannelReply, RuntimeError> {
@@ -258,6 +289,12 @@ async fn local_view_reply(
         }
         tokio::task::spawn_blocking(move || {
             if let LastView::Project { project_id } = &view {
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                if lifecycle.startup_gate().is_some_and(|gate| {
+                    !gate.allows_project(&runtime.local_project_address(project_id.clone()))
+                }) {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 runtime
                     .resolve_project(&runtime.local_project_address(project_id.clone()))
                     .map_err(|_| RuntimeError::AddressDenied)?;
@@ -272,8 +309,8 @@ async fn local_view_reply(
     }
     let _: ListParameters = decode_parameters(params)?;
     let view = tokio::task::spawn_blocking(move || {
-        let registry = runtime.projects().map_err(AppError::from)?;
-        Ok::<_, AppError>(LocalLastView {
+        let registry = catalogue_registry(&runtime, Some(&lifecycle))?;
+        Ok::<_, RuntimeError>(LocalLastView {
             last_view: registry.last_view,
             last_active: registry.last_active,
         })
@@ -304,6 +341,7 @@ pub fn registered_metadata_operation(operation: &str) -> bool {
 /// authority. Existing owner-device channels keep their original capability.
 impl ChannelRegistry {
     pub fn with_project_catalogue(mut self, runtime: Arc<RuntimeHost>) -> Self {
+        let lifecycle = self.lifecycle.clone();
         self.push(ChannelCapability {
             capability: Capability::ProjectCatalogue,
             select: crate::registry::OperationMembership::Interface(|name| match name {
@@ -314,10 +352,12 @@ impl ChannelRegistry {
             }),
             dispatch: Box::new(move |name, invocation| {
                 let runtime = runtime.clone();
+                let lifecycle = lifecycle.clone();
                 let operation =
                     CatalogueOperation::lookup(name).expect("selected catalogue operation");
                 Box::pin(async move {
-                    catalogue_reply(runtime, operation, host_parameters(invocation)?).await
+                    catalogue_reply(runtime, lifecycle, operation, host_parameters(invocation)?)
+                        .await
                 })
             }),
             routine_outcome: None,
@@ -334,6 +374,7 @@ impl ChannelRegistry {
         T: Future<Output = Result<ProjectAddress, RuntimeError>> + Send + 'static,
     {
         let open = Arc::new(open);
+        let lifecycle = self.lifecycle.clone();
         self.push(ChannelCapability {
             capability: Capability::ProjectSelection,
             select: crate::registry::OperationMembership::Interface(|name| match name {
@@ -344,11 +385,12 @@ impl ChannelRegistry {
             dispatch: Box::new(move |name, invocation| {
                 let catalogue = CatalogueOperation::lookup(name);
                 let runtime = runtime.clone();
+                let lifecycle = lifecycle.clone();
                 let open = open.clone();
                 Box::pin(async move {
                     let params = host_parameters(invocation)?;
                     if let Some(operation) = catalogue {
-                        return catalogue_reply(runtime, operation, params).await;
+                        return catalogue_reply(runtime, lifecycle, operation, params).await;
                     }
                     let selection: ProjectSelection = decode_parameters(params)?;
                     if matches!(&selection, ProjectSelection::Path { path } if !path.is_absolute())
@@ -385,26 +427,62 @@ impl CatalogueOperation {
     }
 }
 
+pub(crate) fn catalogue_registry(
+    runtime: &RuntimeHost,
+    lifecycle: Option<&Lifecycle>,
+) -> Result<ProjectRegistry, RuntimeError> {
+    let lifecycle = lifecycle.ok_or(RuntimeError::AddressDenied)?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(gate) = lifecycle.startup_gate() {
+        if !gate.matches_catalogue_host(runtime) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        return gate
+            .saved_registry()
+            .map_err(|_| RuntimeError::AddressDenied);
+    }
+    Ok(runtime.projects().map_err(AppError::from)?)
+}
+
+fn catalogue_rows(
+    lifecycle: Option<&Lifecycle>,
+    registry: &ProjectRegistry,
+    entries: &[RegistryEntry],
+) -> Result<Vec<crate::projects::SpaceInfo>, RuntimeError> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(gate) = lifecycle.and_then(Lifecycle::startup_gate) {
+        return gate.catalogue_rows(registry, entries);
+    }
+    Ok(entries
+        .iter()
+        .map(crate::project_provisioning::listed_project_info)
+        .collect())
+}
+
 async fn catalogue_reply(
     runtime: Arc<RuntimeHost>,
+    lifecycle: Option<Lifecycle>,
     operation: CatalogueOperation,
     params: Value,
 ) -> Result<ChannelReply, RuntimeError> {
     match operation {
         CatalogueOperation::LocalList => {
             let _: ListParameters = decode_parameters(params)?;
-            let list =
-                tokio::task::spawn_blocking(move || crate::project_catalogue::list(&runtime))
-                    .await
-                    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            let list = tokio::task::spawn_blocking(move || {
+                let registry = catalogue_registry(&runtime, lifecycle.as_ref())?;
+                catalogue_rows(lifecycle.as_ref(), &registry, &registry.spaces)
+            })
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
             project_reply(list).await
         }
         CatalogueOperation::Addresses => {
             let _: ListParameters = decode_parameters(params)?;
             let records = tokio::task::spawn_blocking(move || {
-                Ok::<_, AppError>(
-                    runtime
-                        .projects()?
+                // Include unavailable registrations: copy reconciliation
+                // treats an omitted address as confirmed removal.
+                Ok::<_, RuntimeError>(
+                    catalogue_registry(&runtime, lifecycle.as_ref())?
                         .spaces
                         .into_iter()
                         .map(|record| KnownProject {
@@ -421,10 +499,21 @@ async fn catalogue_reply(
         CatalogueOperation::Snapshot => {
             let SnapshotParameters { address } = decode_parameters(params)?;
             let info = tokio::task::spawn_blocking(move || {
-                let entry = runtime
-                    .resolve_project(&address)
-                    .map_err(|_| RuntimeError::AddressDenied)?;
-                Ok::<_, RuntimeError>(crate::project_provisioning::listed_project_info(&entry))
+                if address.machine_id != runtime.identity().machine.id {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                let registry = catalogue_registry(&runtime, lifecycle.as_ref())?;
+                let mut entries = registry
+                    .spaces
+                    .iter()
+                    .filter(|entry| entry.id == address.project_id);
+                let entry = entries.next().ok_or(RuntimeError::AddressDenied)?;
+                if entry.id.is_empty() || entries.next().is_some() {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                catalogue_rows(lifecycle.as_ref(), &registry, std::slice::from_ref(entry))?
+                    .pop()
+                    .ok_or(RuntimeError::AddressDenied)
             })
             .await
             .map_err(|_| RuntimeError::RuntimeUnavailable)??;

@@ -66,6 +66,21 @@ test("takes the first project of the list that is neither elsewhere nor unavaila
   ).toBeNull();
 });
 
+test("owner refusal wins over another window and the most recent opening", () => {
+  const blocked = project("last", "2026-10-10T00:00:00Z", {
+    projectRestriction: "unverified",
+    status: "broken",
+  });
+  const clean = project("clean", null, {
+    projectRestriction: "topologyLocked",
+  });
+  expect(homeProjectAvailability(blocked, new Set(["last"]))).toBe(
+    "unverified",
+  );
+  expect(firstAvailableHomeProject([blocked], new Set())).toBeNull();
+  expect(firstAvailableHomeProject([blocked, clean], new Set())).toBe(clean);
+});
+
 test("finds projects whose name another project shares", () => {
   const shared = homeProjectsWithSharedNames([
     project("a", null, { name: "Svode" }),

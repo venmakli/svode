@@ -195,6 +195,12 @@ impl LocalOwner {
         self.0.identity
     }
 
+    /// Catalogue diagnostics need the actual elected owner even when
+    /// the routine discovery anchor is unavailable.
+    pub(crate) fn verify_catalogue_owner(&self, host: &RuntimeHost) -> Result<(), LocalError> {
+        self.verified_namespace(host, host.config_dir()).map(|_| ())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn observe_agent_accepting_owner(
         &self,

@@ -18,8 +18,11 @@ export function HomeChatUnavailable() {
   const inOtherWindows = projects.filter(
     (project) => availability(project) === "otherWindow",
   ).length;
-  const description =
-    inOtherWindows === projects.length
+  const description = projects.some(
+    (project) => availability(project) === "unverified",
+  )
+    ? m.home_projects_recheck()
+    : inOtherWindows === projects.length
       ? m.home_chat_no_project_other_windows()
       : inOtherWindows === 0
         ? m.home_chat_no_project_unavailable()

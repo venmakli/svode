@@ -161,6 +161,60 @@ if (process.env.SVODE_SPACE_CONFIG_ALERT_DOM !== "1") {
     clearNativeMocks();
   });
 
+  test("a degraded binding accepts the owner lifting a restriction on retry", async () => {
+    useSpaceStore.setState(initialState, true);
+    const fallback = space("root", "/project", {
+      configUnreadable: { kind: "notJson" },
+    });
+    const disk = space("disk", "/disk");
+    let retries = 0;
+    mockNativeIpc(
+      (_, args) => {
+        const { request } = args as {
+          request: { type: string; operation?: string };
+        };
+        if (request.type === "retry_local_home") {
+          retries++;
+          return null;
+        }
+        expect(request.operation).toBe("list_projects");
+        return retries
+          ? [fallback, disk]
+          : [
+              space("root", "/project", {
+                status: "broken",
+                projectRestriction: "unverified",
+              }),
+              {
+                ...disk,
+                status: "missing",
+                projectRestriction: "missingFolder",
+              },
+            ];
+      },
+      { rawRuntimeRequests: true },
+    );
+    try {
+      useSpaceStore.setState({
+        activeRootId: fallback.id,
+        activeRootPath: fallback.path,
+        activeRootDegradedRoute: true,
+        rootSpaces: [fallback, disk],
+      });
+      await useSpaceStore.getState().refreshRootSpaces();
+      expect(useSpaceStore.getState().rootSpaces[0]?.projectRestriction).toBe(
+        "unverified",
+      );
+      expect(retries).toBe(0);
+      await useSpaceStore.getState().retryRootSpaces();
+      expect(retries).toBe(1);
+      expect(useSpaceStore.getState().rootSpaces).toEqual([fallback, disk]);
+      expect(useSpaceStore.getState().activeRootDegradedRoute).toBe(true);
+    } finally {
+      clearNativeMocks();
+    }
+  });
+
   test("prepared degraded root recheck admits the exact window before loading stores", async () => {
     useSpaceStore.setState(initialState, true);
     const fallback = space("root", "/project", {

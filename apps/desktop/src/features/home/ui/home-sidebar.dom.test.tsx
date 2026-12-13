@@ -89,7 +89,7 @@ if (process.env.SVODE_HOME_SIDEBAR_DOM !== "1") {
     status,
     lfsState: "n/a" as const,
   });
-  const spaceState = {
+  const spaceState: { rootSpaces: import("@/features/space").SpaceInfo[] } = {
     rootSpaces: [
       project("a", "Svode", "2026-10-01T00:00:00Z"),
       project("b", "Svode", "2026-10-05T00:00:00Z"),
@@ -112,6 +112,9 @@ if (process.env.SVODE_HOME_SIDEBAR_DOM !== "1") {
   }));
   mock.module("@/features/home/hooks/use-root-project-workflow", () => ({
     useRootProjectWorkflow: () => ({
+      topologyLocked: spaceState.rootSpaces.some(
+        (item) => item.projectRestriction,
+      ),
       cloningProject: {
         name: "repo",
         path: "/projects/repo",
@@ -525,6 +528,46 @@ if (process.env.SVODE_HOME_SIDEBAR_DOM !== "1") {
       await settle();
     });
     expect(rowButton("Svode")).toHaveLength(2);
+  });
+
+  test("a protected project keeps a focusable reason without commands or a stale expansion", async () => {
+    const previous = spaceState.rootSpaces;
+    try {
+      spaceState.rootSpaces = previous.map((item) => ({
+        ...item,
+        projectRestriction:
+          item.id === "c"
+            ? "unverified"
+            : item.id === "d"
+              ? "missingFolder"
+              : "topologyLocked",
+        status: item.id === "c" ? "broken" : item.status,
+      }));
+      localStorage.setItem("svode:home-project-expanded:c", "1");
+      await render();
+      const [row] = rowButton("Gone");
+      expect(row.getAttribute("aria-disabled")).toBe("true");
+      expect(row.textContent).toContain(m.home_project_missing());
+      expect(rowButton("Notes")[0].textContent).toContain(
+        m.home_project_unverified(),
+      );
+      expect(document.querySelector('[data-testid="items-c"]')).toBeNull();
+      expect(
+        row.closest("[data-sidebar=menu-item]")!.querySelectorAll("button"),
+      ).toHaveLength(1);
+      expect(rowButton(m.home_create_project())[0].disabled).toBe(true);
+      expect(document.body.textContent).toContain(m.home_projects_partial());
+      const opened = calls.open.length;
+      await act(async () => row.focus());
+      expect(document.activeElement).toBe(row);
+      await act(async () => row.click());
+      expect(calls.open.length).toBe(opened);
+      await act(async () => rowButton("Svode")[1].click());
+      expect(calls.open.at(-1)).toBe("a");
+    } finally {
+      localStorage.removeItem("svode:home-project-expanded:c");
+      spaceState.rootSpaces = previous;
+    }
   });
 
   test("the collapsed Projects group stays collapsed on this device", async () => {

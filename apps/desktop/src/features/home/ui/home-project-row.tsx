@@ -97,6 +97,40 @@ export function HomeProjectRow({
   const reason = homeProjectUnavailableReason(availability);
   const activeRootId = useSpace((state) => state.activeRootId);
 
+  if (
+    project.projectRestriction === "missingFolder" ||
+    project.projectRestriction === "unverified"
+  ) {
+    // Keep a keyboard stop for the explanation. Do not mount even a
+    // previously expanded project's queries, commands or remove dialog.
+    return (
+      <li>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <SidebarMenuButton
+                  type="button"
+                  aria-disabled
+                  className="h-auto cursor-default text-muted-foreground hover:bg-transparent hover:text-muted-foreground aria-disabled:pointer-events-auto aria-disabled:opacity-100"
+                >
+                  <span aria-hidden>{project.icon || <Box />}</span>
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate">{project.name}</span>
+                    <span className="text-xs whitespace-normal">{reason}</span>
+                  </span>
+                </SidebarMenuButton>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="max-w-80 break-all">
+                {project.path}
+              </TooltipContent>
+            </Tooltip>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </li>
+    );
+  }
+
   if (isRemoteProjectKey(project.id)) {
     // The saved remote address opens through the SSH workflow rather than
     // mounting local inactive-project surfaces. Those migrate in 3.6.
@@ -324,16 +358,20 @@ export function HomeProjectRow({
                   <Copy />
                   {m.home_project_copy_path()}
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  variant="destructive"
-                  onSelect={() => setRemoveOpen(true)}
-                >
-                  <Trash2 />
-                  {rowKey !== project.id
-                    ? m.project_copies_remove_copy()
-                    : m.project_remove()}
-                </DropdownMenuItem>
+                {!project.projectRestriction && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={() => setRemoveOpen(true)}
+                    >
+                      <Trash2 />
+                      {rowKey !== project.id
+                        ? m.project_copies_remove_copy()
+                        : m.project_remove()}
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
             <HomeProjectSearchAction
@@ -352,7 +390,7 @@ export function HomeProjectRow({
               <SquarePen />
             </SidebarMenuAction>
             <RemoveProjectDialog
-              open={removeOpen}
+              open={removeOpen && !project.projectRestriction}
               onOpenChange={setRemoveOpen}
               onRemove={onRemove}
               localCopyName={rowKey !== project.id ? project.name : undefined}

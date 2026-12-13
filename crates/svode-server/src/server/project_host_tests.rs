@@ -135,14 +135,13 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         assert!(placement.projects().routines().get_or_create(&key, &project).await.is_err());
         assert!(!routine_db.exists());
 
-        // Registered passive metadata and project-scoped read-only
-        // observation remain available without ordinary service. A Space
-        // route still requires that service; claiming alone cannot grant it.
+        // Only the verified catalogue remains available. A metadata
+        // operation could open a short session and update derived files.
         let project_scope = RequestAddress::Project { project: address.clone() };
         let read = client.call(RequestAddress::Host, "read_host_project_snapshot", object(json!({"address": address}))).await.unwrap();
-        assert_eq!(read["name"], "Prepared");
-        let spaces = client.call(project_scope.clone(), "list_spaces", Map::new()).await.unwrap();
-        assert_eq!(spaces, json!([]));
+        assert_eq!(read["projectRestriction"], "unverified");
+        assert_eq!(read["status"], "broken");
+        assert!(client.call(project_scope.clone(), "list_spaces", Map::new()).await.is_err());
         fenced(client.call(project_scope, "navigation_forget", object(json!({"keys": []}))).await);
         let scope = RequestAddress::Space { project: address.clone(), space_id: None };
         assert!(client.call(scope.clone(), "get_space_config", Map::new()).await.is_err());
@@ -1748,6 +1747,8 @@ async fn protected_topology_client(
                     caller.identity().device_id.to_string(),
                     caller.identity(),
                 )
+                .with_project_catalogue(host.clone())
+                .with_local_automation(host.clone())
             },
             "protected-topology-fixture",
             |_, _, entry| placement.serves(Path::new(&entry.path)),
@@ -1762,6 +1763,274 @@ async fn protected_topology_client(
     });
     let client = ChannelClient::connect(io, hello()).await.unwrap();
     (client, server)
+}
+
+#[tokio::test]
+async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_owner() {
+    use svode_core::routines::store_state::RoutineStoreState;
+    use svode_runtime::project_open::{
+        LIST_OPERATION, LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION, SNAPSHOT_OPERATION,
+    };
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::add(&f.config, "disk", f.replacement.to_str().unwrap()).unwrap();
+    let previous = RoutineStoreState::new();
+    for root in [&f.project, &f.replacement] {
+        previous
+            .get_or_create(&IndexKey::Root(root.clone()), root)
+            .await
+            .unwrap();
+    }
+    previous.close_all().await;
+    let parked = f.project.with_file_name("offline");
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    let store = fs::read(database_path(&f.replacement)).unwrap();
+    fs::rename(&f.replacement, &parked).unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(report.prior, Some(vec![]));
+    let (client, server) = protected_topology_client(&f).await;
+    let host = async |name: &str, params: Value| {
+        client
+            .call(RequestAddress::Host, name, object(params))
+            .await
+    };
+    let clean = f.host.local_project_address("unopened".into());
+    let disk = f.host.local_project_address("disk".into());
+    let open = async |address: &svode_runtime::identity::ProjectAddress, path: &Path| {
+        client
+            .call_keyed(
+                RequestAddress::Host,
+                LOCAL_SELECT_OPERATION,
+                object(json!({
+                    "address":address, "expectedPath":path, "recordOpen":true
+                })),
+                client.operation_key(),
+            )
+            .await
+    };
+    let list = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list[0]["status"], "ready");
+    assert_eq!(list[0]["projectRestriction"], "topologyLocked");
+    assert_eq!(list[1]["status"], "missing");
+    assert_eq!(list[1]["projectRestriction"], "missingFolder");
+    assert_eq!(
+        host(LIST_OPERATION, json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        host(SNAPSHOT_OPERATION, json!({"address":disk}))
+            .await
+            .unwrap(),
+        list[1]
+    );
+    assert!(open(&disk, &f.replacement).await.is_err());
+    assert!(!f.replacement.exists());
+    assert_eq!(open(&clean, &f.alias).await.unwrap()["outcome"], "opened");
+    host(
+        svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+        json!({"enabled":true}),
+    )
+    .await
+    .unwrap();
+    let address = RequestAddress::Project {
+        project: clean.clone(),
+    };
+    let params = object(json!({"item": {"key":{"kind":"space"},"title":"Verified"}}));
+    client
+        .call(address.clone(), "navigation_pin", params.clone())
+        .await
+        .unwrap();
+    let before = client
+        .call(address.clone(), "navigation_read", Map::new())
+        .await
+        .unwrap();
+    assert_eq!(before["pinned"].as_array().unwrap().len(), 1);
+    assert!(
+        host(
+            "delete_project",
+            json!({"id":"unopened","hostAddress":clean,"deleteFiles":false})
+        )
+        .await
+        .is_err()
+    );
+    assert!(!f.lifecycle.stop_if_idle());
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    fs::rename(&parked, &f.replacement).unwrap();
+    // The returned path invalidates the old cut. A list read, an open
+    // window, search and a saved address cannot refresh or bypass it.
+    let denied = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+        .await
+        .unwrap();
+    assert!(
+        denied
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["projectRestriction"] == "unverified")
+    );
+    assert!(
+        client
+            .call(address.clone(), "navigation_pin", params)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(address.clone(), "list_spaces", Map::new())
+            .await
+            .is_err()
+    );
+    assert!(open(&disk, &f.replacement).await.is_err());
+    f.placement.tick_current_automation(&f.access).await;
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(!f.replacement.join(".svode/index.db").exists());
+    for _ in 0..2 {
+        host(LOCAL_RECHECK_OPERATION, json!({})).await.unwrap();
+        let list = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+            .await
+            .unwrap();
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["status"] == "ready" && row.get("projectRestriction").is_none())
+        );
+        assert_eq!(
+            client
+                .call(address.clone(), "navigation_read", Map::new())
+                .await
+                .unwrap(),
+            before
+        );
+    }
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert_eq!(fs::read(database_path(&f.replacement)).unwrap(), store);
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(!f.replacement.join(".svode/index.db").exists());
+    // A missing anchor after opening revokes existing-path access too.
+    // Rechecking cannot synthesize a replacement or erase the list.
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::rename(&anchor, anchor.with_extension("offline")).unwrap();
+    assert!(!f.placement.serves(&f.project));
+    host(LOCAL_RECHECK_OPERATION, json!({})).await.unwrap();
+    let blocked = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+        .await
+        .unwrap();
+    assert!(
+        blocked
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["projectRestriction"] == "unverified")
+    );
+    assert!(!anchor.exists());
+    assert!(open(&clean, &f.alias).await.is_err());
+    assert!(
+        client
+            .call(address, "navigation_read", Map::new())
+            .await
+            .is_err()
+    );
+    assert!(!f.lifecycle.stop_if_idle());
+    assert!(
+        !f.lifecycle
+            .stop_for_update(Some(&f.lifecycle.status().confirmation))
+    );
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    // A registry that cannot be trusted gives neither details nor
+    // addresses. In particular it cannot look like an empty copy list.
+    registry::mutate(&f.config, |registry| {
+        registry.spaces.push(registry.spaces[0].clone())
+    })
+    .unwrap();
+    for operation in [
+        LIST_LOCAL_PROJECTS_OPERATION,
+        LIST_OPERATION,
+        LOCAL_RECHECK_OPERATION,
+    ] {
+        assert!(host(operation, json!({})).await.is_err());
+    }
+    assert!(
+        host(SNAPSHOT_OPERATION, json!({"address":disk}))
+            .await
+            .is_err()
+    );
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_unavailable_rejects_degraded_selection_until_full_recheck() {
+    use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::add(&f.config, "disk", f.replacement.to_str().unwrap()).unwrap();
+    let parked = f.project.with_file_name("offline");
+    let config_file = f.project.join(".svode/config.json");
+    fs::write(&config_file, b"{").unwrap();
+    let registry_before = fs::read(registry::file(&f.config)).unwrap();
+    f.placement.recover_prepared_startup().await.unwrap();
+    let (client, server) = protected_topology_client(&f).await;
+    let address = f.host.local_project_address("unopened".into());
+    let select = async || {
+        client
+            .call_keyed(
+                RequestAddress::Host,
+                LOCAL_SELECT_OPERATION,
+                object(json!({
+                    "address":address, "expectedPath":f.alias, "recordOpen":false
+                })),
+                client.operation_key(),
+            )
+            .await
+    };
+    assert_eq!(select().await.unwrap()["outcome"], "config_unreadable");
+    fs::rename(&f.replacement, &parked).unwrap();
+    client
+        .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+        .await
+        .unwrap();
+    assert!(select().await.is_err());
+    let list = client
+        .call(
+            RequestAddress::Host,
+            LIST_LOCAL_PROJECTS_OPERATION,
+            Map::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list[0]["projectRestriction"], "unverified");
+    assert_eq!(list[1]["projectRestriction"], "missingFolder");
+    fs::rename(&parked, &f.replacement).unwrap();
+    assert!(select().await.is_err());
+    client
+        .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+        .await
+        .unwrap();
+    assert_eq!(select().await.unwrap()["outcome"], "config_unreadable");
+    assert_eq!(fs::read(config_file).unwrap(), b"{");
+    assert_eq!(
+        fs::read(registry::file(&f.config)).unwrap(),
+        registry_before
+    );
+    assert!(!database_path(&f.project).exists());
+    assert!(!database_path(&f.replacement).exists());
+    client.close().await.unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -2359,9 +2628,9 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
     );
     assert!(!database_path(&replacement).exists());
     let candidate = f.project.parent().unwrap().join("refused-fresh");
-    // The verified registration no longer matches. Neither a dual-scope
-    // Project write nor a Host write can proceed on this old cut.
-    fenced(
+    // The project address fails revalidation before operation dispatch.
+    // The Host write still reaches the installation startup fence.
+    assert!(matches!(
         client
             .call(
                 RequestAddress::Project { project },
@@ -2369,7 +2638,8 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
                 object(json!({"source":{"scope":"project"}})),
             )
             .await,
-    );
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
     fenced(
         client
             .call(

@@ -515,11 +515,28 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
         let state = app.state::<AppWindowState>();
         if let Err(error) = crate::runtime::remote::local::windows::ensure_home(&app).await {
             tracing::warn!(?error, "local runtime startup failed");
-            return state
-                .intent_for_window(window.label())
-                .unwrap_or(WindowOpenIntent::Home);
+            if let Some(WindowOpenIntent::Project { project_id }) =
+                state.intent_for_window(window.label())
+                && crate::runtime::copy_address::is_remote_key(&project_id)
+            {
+                return WindowOpenIntent::Project { project_id };
+            }
+            state.show_home(window.label());
+            return WindowOpenIntent::Home;
         }
         if let Some(intent) = state.intent_for_window(window.label()) {
+            if let WindowOpenIntent::Project { project_id } = &intent
+                && !crate::runtime::copy_address::is_remote_key(project_id)
+                && crate::runtime::remote::local::windows::verified_window_project(
+                    &app,
+                    project_id.clone(),
+                )
+                .await
+                .is_err()
+            {
+                state.show_home(window.label());
+                return WindowOpenIntent::Home;
+            }
             return intent;
         }
         let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
@@ -638,13 +655,23 @@ fn remember_last_view(app: &AppHandle) {
 /// calling one; false when no other window has the project. The calling window
 /// is not bound to the project either way.
 #[tauri::command]
-pub fn send_project_window_request(
+pub async fn send_project_window_request(
     app: AppHandle,
     window: Window,
     project_id: String,
     request: ProjectWindowRequest,
 ) -> Result<bool, AppError> {
     let _topology = crate::native_quit::topology_change(&app)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .is_client_only()
+        && !crate::runtime::copy_address::is_remote_key(&project_id)
+    {
+        crate::runtime::remote::local::windows::verified_window_project(&app, project_id.clone())
+            .await
+            .map_err(crate::runtime::remote::remote_open_error)?;
+    }
     match window_binding(&app, window.label(), &project_id) {
         WindowBinding::OtherWindow(owner) => {
             hand_off_to_project_window(&app, &owner, &request)?;
@@ -1252,6 +1279,10 @@ async fn open_prepared_project_window(
     let _topology = crate::native_quit::topology_change(app)?;
     let state = app.state::<AppWindowState>();
     let _opening = state.project_window_open.lock().await;
+    let snapshot =
+        crate::runtime::remote::local::windows::local_window_snapshot(app, project_id.to_owned())
+            .await
+            .map_err(crate::runtime::remote::remote_open_error)?;
     if let Some(label) = state.project_window_label(project_id) {
         if let Some(window) = app.get_webview_window(&label) {
             focus_window(&window)?;
@@ -1262,20 +1293,6 @@ async fn open_prepared_project_window(
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, &label);
-    }
-    let snapshot =
-        crate::runtime::remote::local::windows::local_window_snapshot(app, project_id.to_owned())
-            .await
-            .map_err(crate::runtime::remote::remote_open_error)?;
-    // Recheck after the host read (another window may have taken it).
-    if let Some(label) = state.project_window_label(project_id)
-        && let Some(window) = app.get_webview_window(&label)
-    {
-        focus_window(&window)?;
-        return Ok(window);
-    }
-    if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready {
-        return Err(AppError::SpaceNotFound(project_id.into()));
     }
     let label = project_window_label(project_id);
     state.reserve_project_window(project_id, &label);

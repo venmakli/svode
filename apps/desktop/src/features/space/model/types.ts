@@ -6,6 +6,7 @@ import type {
   MoveContentResultDto,
   ProjectWindowRequestDto,
   SpaceConfigUnreadableDto,
+  SpaceInfoDto,
 } from "@/platform/space/space-types";
 
 export type SpaceGitType = "inline" | "independent" | "submodule";
@@ -67,6 +68,7 @@ export interface SpaceInfo {
   hasApp?: boolean;
   lastOpened: string | null;
   status: SpaceStatus;
+  projectRestriction?: SpaceInfoDto["projectRestriction"];
   lfsState: LfsState;
   /** With `lfsState` `ready`, set when not every LFS file is downloaded. */
   lfsMissing?: LfsMissing | null;

@@ -15,7 +15,10 @@ export function useRootProjectWorkflow({
   beforeRootOpen,
   onRootOpened,
 }: UseRootProjectWorkflowInput = {}) {
-  const { loadRootSpaces, explicitHome } = useSpace();
+  const { loadRootSpaces, explicitHome, rootSpaces } = useSpace();
+  const topologyLocked = rootSpaces.some(
+    (project) => project.projectRestriction,
+  );
   const { getWindowOpenIntent } = useSpaceActions();
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
@@ -50,7 +53,10 @@ export function useRootProjectWorkflow({
     openProject,
     setCreateDialogOpen,
   });
-  const handleOpenProjectFolder = useOpenRootProjectFolder({ openProject });
+  const openFolder = useOpenRootProjectFolder({ openProject });
+  const handleOpenProjectFolder = useCallback(async () => {
+    if (!topologyLocked) await openFolder();
+  }, [openFolder, topologyLocked]);
   const cloneProject = useCloneRootProject({ openProject, setCloneDialogOpen });
   const handleDeleteProject = useDeleteRootProject();
 
@@ -60,9 +66,10 @@ export function useRootProjectWorkflow({
     cloneAuthError: cloneProject.authError,
     cloneAuthOpen: cloneProject.authOpen,
     cloneAuthSaving: cloneProject.authSaving,
-    cloneDialogOpen,
+    topologyLocked,
+    cloneDialogOpen: !topologyLocked && cloneDialogOpen,
     cloningProject: cloneProject.cloningProject,
-    createDialogOpen,
+    createDialogOpen: !topologyLocked && createDialogOpen,
     explicitHome,
     handleCloneProject: cloneProject.handleCloneProject,
     handleCreateProject,

@@ -19,13 +19,13 @@ struct ReadySource {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct SourceTree {
+pub(super) struct SourceTree {
     registrations: Vec<SpaceRegistration>,
     sources: Vec<ReadySource>,
 }
 
 impl SourceTree {
-    fn observe(root: &Path) -> Result<Self, RoutineDiscoveryError> {
+    pub(super) fn observe(root: &Path) -> Result<Self, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
         let registrations = observe_space_registrations(root)?;
         let mut sources = Vec::new();
@@ -58,18 +58,22 @@ impl SourceTree {
         &self.sources[0]
     }
 
-    fn contains(&self, key: &str) -> bool {
+    pub(super) fn contains(&self, key: &str) -> bool {
         self.sources.iter().any(|source| source.physical == key)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    pub(super) fn has_root(&self, key: &str) -> bool {
+        self.root().physical == key
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
         other
             .sources
             .iter()
             .any(|source| self.contains(&source.physical))
     }
 
-    fn matches_marker(&self, marker: &RoutineDiscoveryMarker) -> bool {
+    pub(super) fn matches_marker(&self, marker: &RoutineDiscoveryMarker) -> bool {
         let binding = marker.physical_binding();
         self.sources.iter().any(|source| {
             binding.matches_project_key(&source.physical)
@@ -120,6 +124,10 @@ pub(in crate::project_runtime) struct EphemeralClaimEntry {
 }
 
 impl EphemeralClaimEntry {
+    pub(super) fn overlaps(&self, tree: &SourceTree) -> bool {
+        self.source.overlaps(tree)
+    }
+
     pub(super) fn contains_physical(&self, key: &str) -> bool {
         self.source.contains(key)
     }
@@ -371,13 +379,14 @@ impl StartupGate {
         }) {
             return Err(unverified());
         }
-        let registrations = self.registrations()?;
-        let mut registered = Vec::with_capacity(registrations.len());
-        for registration in &registrations {
-            let tree = SourceTree::observe(&registration.root)?;
-            if tree.root().physical != registration.physical {
-                return Err(unverified());
-            }
+        let registrations = self.observe_registrations()?;
+        let mut registered = Vec::with_capacity(registrations.available.len());
+        for registration in &registrations.available {
+            let tree = registrations
+                .trees
+                .get(&registration.id)
+                .ok_or_else(unverified)?
+                .clone();
             registered.push(RegisteredTree {
                 registration: registration.clone(),
                 tree,
@@ -402,13 +411,21 @@ impl StartupGate {
         // of an inventory or its continuity is never a fresh local source.
         let inventory = self.inventory.lock().unwrap();
         let anchor = inventory.anchor.as_ref().ok_or_else(unverified)?;
-        if !inventory.complete_driver
+        if inventory.publication != Publication::CompleteDriver
             || inventory.registrations.as_ref() != Some(&registrations)
-            || self.registrations()? != registrations
-            || !inventory
-                .clean
-                .iter()
-                .all(|(address, clean)| self.is_current(address, &registrations, clean))
+            || self.observe_registrations()? != registrations
+            || (registrations.partial()
+                && owner.is_none_or(|index| {
+                    let entry = &registered[index].registration;
+                    !self.allows_locked(
+                        &inventory,
+                        &self.host.local_project_address(entry.id.clone()),
+                    )
+                }))
+            || !inventory.clean.iter().all(|(address, clean)| {
+                registrations.detached(&clean.target.registration)
+                    || self.is_current(address, &registrations, clean)
+            })
             || !self.current_continuity(&inventory, &registrations)
             || inventory.prior.iter().any(|marker| {
                 candidate.matches_marker(marker)
