@@ -2974,9 +2974,16 @@ async fn actual_prepared_child_alias_preserves_public_root_and_physical_data_own
         assert_eq!(request.target().active_space_id, None);
         assert_eq!(request.uses_served_index(), served);
         let work = f.placement.git_service().local_turn_work();
+        // Keep the debug test's poll frame from reserving a full tool
+        // future at every call site. The server runs one call per task.
         let call = |name, args| {
-            f.placement
-                .call_admitted_local_tool(&request, None, work.as_ref(), name, args)
+            Box::pin(f.placement.call_admitted_local_tool(
+                &request,
+                None,
+                work.as_ref(),
+                name,
+                args,
+            ))
         };
         let info = call("get_project_info", json!({})).await;
         assert!(!info.is_error, "{info:?}");
