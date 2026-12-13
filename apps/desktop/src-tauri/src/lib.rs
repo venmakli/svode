@@ -154,9 +154,7 @@ pub fn run() {
             app_windows::handle_window_event(app, window, event);
         })
         .setup(|app| {
-            if let Ok(dir) = app.path().app_log_dir() {
-                logging::open_log_files(&dir);
-            }
+            logging::open_app_log_files(app.handle());
             app.manage(runtime::identity::EmbeddedHost::new(
                 app.path().app_config_dir()?,
             ));

@@ -1,7 +1,8 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use tauri::{AppHandle, Manager, Runtime};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::{EitherWriter, MakeWriter};
@@ -55,7 +56,7 @@ fn env_filter(rust_log: Option<&str>) -> EnvFilter {
         })
 }
 
-/// Desktop events go to stdout and, once [`open_log_files`] succeeds, to the
+/// Desktop events go to stdout and, once [`open_app_log_files`] succeeds, to the
 /// log files too: a release build on Windows has no console, so a file is the
 /// only trace a crash leaves. Files are written without buffering, so the
 /// last lines before an abort are kept.
@@ -73,10 +74,16 @@ pub(crate) fn init() {
     log_panics();
 }
 
-/// Start writing the log into daily files of `dir`. A failure leaves the
-/// log on stdout alone.
-pub(crate) fn open_log_files(dir: &Path) {
-    match daily_log_files(dir) {
+/// Start writing daily logs as soon as Desktop setup begins.
+pub(crate) fn open_app_log_files<R: Runtime>(app: &AppHandle<R>) {
+    let dir = match app_log_dir(app) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(%error, "the log directory could not be resolved");
+            return;
+        }
+    };
+    match daily_log_files(&dir) {
         Ok(files) => {
             if LOG_FILES.set(files).is_ok() {
                 tracing::info!(dir = %dir.display(), "writing the log to files");
@@ -86,6 +93,26 @@ pub(crate) fn open_log_files(dir: &Path) {
             tracing::warn!(dir = %dir.display(), %error, "the log files did not open");
         }
     }
+}
+
+fn app_log_dir<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        // Tauri puts its default log directory inside the installation data
+        // scope. Keep early logs beside that scope so opening them cannot
+        // invalidate the installed server's clean first-admission check.
+        Ok(linux_log_dir(
+            &app.path().local_data_dir()?,
+            &app.config().identifier,
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    app.path().app_log_dir()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_log_dir(data_home: &Path, identifier: &str) -> PathBuf {
+    data_home.join(format!("{identifier}.logs"))
 }
 
 fn daily_log_files(
@@ -226,6 +253,28 @@ mod tests {
             std::fs::read_to_string(dir.join(&names[0])).unwrap(),
             "line\n"
         );
+    }
+
+    #[test]
+    fn linux_startup_logs_leave_installation_data_and_webkit_profile_absent() {
+        use std::io::Write;
+        use svode_core::runtime::device::PRODUCT_IDENTIFIER;
+
+        let home = tempfile::tempdir().unwrap();
+        let data_home = home.path().join(".local/share");
+        let config_home = home.path().join(".config");
+        for identifier in [PRODUCT_IDENTIFIER, "app.svode.desktop.qa"] {
+            let dir = linux_log_dir(&data_home, identifier);
+            assert_eq!(dir, data_home.join(format!("{identifier}.logs")));
+            let files = daily_log_files(&dir).unwrap();
+            files.make_writer().write_all(b"startup\n").unwrap();
+            let log = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap();
+            assert_eq!(std::fs::read(log.path()).unwrap(), b"startup\n");
+            assert!(!data_home.join(identifier).exists());
+            assert!(!data_home.join(format!("{identifier}.webview")).exists());
+            assert!(!config_home.exists());
+        }
+        assert!(!data_home.join(PRODUCT_IDENTIFIER).exists());
     }
 
     #[test]
