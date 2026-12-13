@@ -504,9 +504,11 @@ pub fn manual_config_text(machine: &Machine, client: Client) -> String {
             "claude mcp add --transport stdio --scope user svode -- {}",
             shell_quote(&command)
         ),
-        Kit::CodexMcp => {
-            entry::codex_block(Path::new(&command), false, !machine.server_agent_config)
-        }
+        Kit::CodexMcp => entry::codex_block(
+            Path::new(&command),
+            false,
+            entry::codex_token_env(machine.uses_server_agent_config()),
+        ),
         Kit::AgentMcp(kind) => kind
             .manual(&shell_quote(&command))
             .unwrap_or_else(|| mcp_servers_json(&command)),

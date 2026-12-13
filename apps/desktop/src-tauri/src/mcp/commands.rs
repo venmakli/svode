@@ -81,7 +81,7 @@ impl McpHost for LocalRuntime<'_> {
                 .map(|context| PathBuf::from(context.project_path))
         }))
     }
-    async fn mcp_desktop_bridge_probe(&self) -> Option<svode_connect::BridgeProbe> {
+    async fn mcp_bridge_probe(&self) -> Option<svode_connect::BridgeProbe> {
         Some(svode_mcp::bridge::probe().await)
     }
     fn emit_mcp_changed(&self) {

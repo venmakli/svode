@@ -80,16 +80,16 @@ pub(crate) fn is_canonical(entry: &Entry, launcher: &Path) -> bool {
 
 /// The canonical Codex entry forwards the originating runtime's token
 /// name, not the secret value (which exists only in the child environment).
-pub(crate) fn is_canonical_codex(entry: &Entry, launcher: &Path, forward_token: bool) -> bool {
-    canonical(
-        entry,
-        launcher,
-        &[if forward_token {
-            ROUTINE_CALLER_TOKEN_ENV
-        } else {
-            MANAGED_AGENT_TOKEN_ENV
-        }],
-    )
+pub(crate) fn codex_token_env(server_agent_config: bool) -> &'static str {
+    if server_agent_config {
+        MANAGED_AGENT_TOKEN_ENV
+    } else {
+        ROUTINE_CALLER_TOKEN_ENV
+    }
+}
+
+pub(crate) fn is_canonical_codex(entry: &Entry, launcher: &Path, token_env: &str) -> bool {
+    canonical(entry, launcher, &[token_env])
 }
 
 fn canonical(entry: &Entry, launcher: &Path, env_vars: &[&str]) -> bool {
@@ -99,17 +99,21 @@ fn canonical(entry: &Entry, launcher: &Path, env_vars: &[&str]) -> bool {
             && launch.env_vars == env_vars)
 }
 
-pub(crate) fn write_codex(machine: &Machine, launcher: &Path) -> Result<(), ConnectError> {
+pub(crate) fn write_codex(
+    machine: &Machine,
+    launcher: &Path,
+    token_env: &str,
+) -> Result<(), ConnectError> {
     let path = machine.codex_config();
     let before = read_text(&path)?;
     let cleaned = remove_toml_block(&before);
-    let block = codex_block(launcher, true, !machine.server_agent_config);
+    let block = codex_block(launcher, true, token_env);
     let after = if cleaned.trim().is_empty() {
         block
     } else {
         format!("{}\n\n{}", cleaned.trim_end(), block)
     };
-    if !is_canonical_codex(&codex_entry(&after), launcher, !machine.server_agent_config) {
+    if !is_canonical_codex(&codex_entry(&after), launcher, token_env) {
         return Err(unsupported_form(&path));
     }
     write_if_unchanged(&path, &before, &after)
@@ -149,16 +153,11 @@ pub(crate) fn unsupported_form(path: &Path) -> ConnectError {
 
 /// Manual Codex config: the same launch, without the marker, so the
 /// manager never takes over an entry the user added by hand.
-pub(crate) fn codex_block(launcher: &Path, marked: bool, forward_token: bool) -> String {
+pub(crate) fn codex_block(launcher: &Path, marked: bool, token_env: &str) -> String {
     let mut block = format!(
         "[mcp_servers.svode]\ncommand = \"{}\"\n",
         toml_escape(&launcher.to_string_lossy())
     );
-    let token_env = if forward_token {
-        ROUTINE_CALLER_TOKEN_ENV
-    } else {
-        MANAGED_AGENT_TOKEN_ENV
-    };
     block.push_str(&format!("env_vars = [\"{token_env}\"]\n"));
     if marked {
         block.push_str(&format!(
@@ -522,15 +521,15 @@ mod tests {
 
     #[test]
     fn the_codex_block_is_canonical_and_carries_no_approval_setting() {
-        let block = codex_block(Path::new(LAUNCHER), true, true);
+        let block = codex_block(Path::new(LAUNCHER), true, ROUTINE_CALLER_TOKEN_ENV);
         assert!(is_canonical_codex(
             &codex_entry(&block),
             Path::new(LAUNCHER),
-            true,
+            ROUTINE_CALLER_TOKEN_ENV,
         ));
         assert!(!block.contains("approval"));
         assert!(!block.contains("args"));
-        let manual = codex_block(Path::new(LAUNCHER), false, true);
+        let manual = codex_block(Path::new(LAUNCHER), false, ROUTINE_CALLER_TOKEN_ENV);
         assert!(!manual.contains(MARKER_ENV));
         assert_eq!(codex_entry(&manual), Entry::Custom);
     }
@@ -543,16 +542,24 @@ mod tests {
             ))
         };
         let launcher = Path::new(LAUNCHER);
-        assert!(!is_canonical_codex(&entry(""), launcher, true));
+        assert!(!is_canonical_codex(
+            &entry(""),
+            launcher,
+            ROUTINE_CALLER_TOKEN_ENV
+        ));
         assert!(!is_canonical_codex(
             &entry("env_vars = [\"OTHER\"]\n"),
             launcher,
-            true,
+            ROUTINE_CALLER_TOKEN_ENV,
         ));
         let forwarded = entry(&format!(
             "env_vars = [{{ name = \"{ROUTINE_CALLER_TOKEN_ENV}\" }}]\n"
         ));
-        assert!(is_canonical_codex(&forwarded, launcher, true));
+        assert!(is_canonical_codex(
+            &forwarded,
+            launcher,
+            ROUTINE_CALLER_TOKEN_ENV
+        ));
         assert!(!is_canonical(&forwarded, launcher));
     }
 
@@ -564,7 +571,11 @@ mod tests {
 
     #[test]
     fn paths_are_escaped_in_toml() {
-        let block = codex_block(Path::new(r#"C:\Svode "A"\svode-mcp.exe"#), true, true);
+        let block = codex_block(
+            Path::new(r#"C:\Svode "A"\svode-mcp.exe"#),
+            true,
+            ROUTINE_CALLER_TOKEN_ENV,
+        );
         match codex_entry(&block) {
             Entry::Managed(Some(launch)) => {
                 assert_eq!(launch.command, r#"C:\Svode "A"\svode-mcp.exe"#)

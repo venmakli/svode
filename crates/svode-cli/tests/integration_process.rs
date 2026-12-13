@@ -59,7 +59,16 @@ impl Home {
         let mut full = vec!["integration"];
         full.extend_from_slice(args);
         let home = self.home.to_str().unwrap();
-        json_with(&self.home, &full, None, &[("HOME", home)])
+        let config = self.home.join(".config");
+        json_with(
+            &self.home,
+            &full,
+            None,
+            &[
+                ("HOME", home),
+                ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            ],
+        )
     }
 
     fn client<'a>(result: &'a Value, id: &str) -> &'a Value {
@@ -93,6 +102,50 @@ fn without_a_runtime_status_answers_and_connect_is_refused() {
     assert_eq!(failure["error"]["code"], "RUNTIME_UNAVAILABLE");
     assert!(!home.path(".agents/skills/svode").exists());
     assert!(!home.path(".codex/config.toml").exists());
+}
+
+#[test]
+fn standalone_sync_repairs_codex_once_and_does_not_open_a_runtime() {
+    let home = Home::new();
+    let source = home.path("archive");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    for binary in svode_install::RUNTIME_BINARIES {
+        svode_testkit::write_executable(
+            source.join("bin").join(binary),
+            "#!/bin/sh\n[ \"$*\" = '--version' ]\n",
+        )
+        .unwrap();
+    }
+    let payload = source.join(svode_install::PAYLOAD);
+    write(
+        &payload.join(".claude-plugin/plugin.json"),
+        r#"{"name":"svode","version":"0.0.11"}"#,
+    );
+    write(&payload.join("skills/svode/SKILL.md"), "fixture");
+    svode_install::install_standalone(&Layout::at(home.path(".svode")), &source, "0.0.11").unwrap();
+    let config = home.path(".codex/config.toml");
+    write(
+        &config,
+        "[mcp_servers.svode]\ncommand = \"old\"\nenv_vars = [\"SVODE_MCP_ROUTINE_CALLER_TOKEN\"]\n[mcp_servers.svode.env]\nSVODE_MCP_MANAGED = \"svode-connection-v1\"\n",
+    );
+    for expected in [true, false] {
+        let (code, result) = home.integration(&["sync"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["changed"], expected);
+        assert_eq!(Home::client(&result, "codex")["complete"], true);
+    }
+    let text = fs::read_to_string(config).unwrap();
+    assert!(text.contains("env_vars = [\"SVODE_MCP_MANAGED_AGENT_TOKEN\"]"));
+    assert!(!text.contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
+    let (code, status) = home.integration(&["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(Home::client(&status, "codex")["complete"], true);
+    assert!(
+        !home
+            .path("Library/Application Support/app.svode.desktop.test")
+            .exists()
+    );
+    assert!(!home.path(".config/app.svode.desktop.test").exists());
 }
 
 #[test]

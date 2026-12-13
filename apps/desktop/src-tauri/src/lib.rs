@@ -230,17 +230,22 @@ pub fn run() {
             macos_fullscreen::install(app.handle());
             app.state::<svode_runtime::agent_sessions::AgentSessionCatalog>()
                 .follow_acp_changes(tauri::async_runtime::handle().inner(), &agents);
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let updated_from = installation::take_ownership(&handle).await;
-                mcp::commands::reconcile_clients(&handle, updated_from).await;
-            });
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = mcp::ipc::start_desktop_ipc(handle).await {
-                    tracing::warn!("failed to start MCP desktop IPC: {}", error.message);
-                }
-            });
+            if !app
+                .state::<runtime::remote::RemoteRoutes>()
+                .is_client_only()
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let updated_from = installation::take_ownership(&handle).await;
+                    mcp::commands::reconcile_clients(&handle, updated_from).await;
+                });
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = mcp::ipc::start_desktop_ipc(handle).await {
+                        tracing::warn!("failed to start MCP desktop IPC: {}", error.message);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(commands::ordered::ordered_handler![

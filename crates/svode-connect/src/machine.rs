@@ -222,8 +222,6 @@ pub struct Machine {
     /// PATH the agent executables are searched in instead of the process
     /// PATH, e.g. the login shell PATH of a GUI app.
     pub(crate) search_path: Option<OsString>,
-    /// Prepared server generation uses native origin; no forwarded token.
-    pub(crate) server_agent_config: bool,
 }
 
 impl Machine {
@@ -255,7 +253,6 @@ impl Machine {
             codex_requirements: PathBuf::from("/etc/codex/requirements.toml"),
             qwen_system_settings: system_qwen_settings(),
             search_path: None,
-            server_agent_config: false,
         }
     }
 
@@ -272,12 +269,20 @@ impl Machine {
         Ok(())
     }
 
-    /// Select the configuration/diagnostics contract of the server
-    /// Agent bridge at cutover. Keep the installed stable launcher and the
-    /// same existing managed entry owner.
-    pub fn with_server_agent_config(mut self) -> Self {
-        self.server_agent_config = true;
-        self
+    /// Settings, CLI and MCP all describe the generation the stable
+    /// launcher runs. Neither a pending candidate nor a standby changes
+    /// this choice. Keep the linked Desktop exception only until 7.6b.
+    pub fn uses_server_agent_config(&self) -> bool {
+        self.active_agent_config() == Some(true)
+    }
+
+    pub(crate) fn active_agent_config(&self) -> Option<bool> {
+        #[cfg(any(unix, windows))]
+        return svode_install::Layout::at(self.home.join(".svode"))
+            .verified_active_runtime()
+            .map(|active| !active.is_linked_desktop());
+        #[cfg(not(any(unix, windows)))]
+        None
     }
 
     /// Searches agent executables in `path` instead of the process PATH.

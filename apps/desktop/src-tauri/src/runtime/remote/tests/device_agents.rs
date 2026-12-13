@@ -51,15 +51,59 @@ fn install_synthetic_mcp_artifacts(home: &Path) {
         "---\nname: svode\n---\n",
     )
     .unwrap();
-    svode_install::take_desktop_ownership(
+    let runtime = svode_install::DesktopRuntime {
+        binaries: &bundle,
+        payload: &payload,
+        version: "0.0.11",
+    };
+    svode_install::prepare_immutable_desktop_ownership(
         &svode_install::Layout::at(home.join(".svode")),
-        &svode_install::DesktopRuntime {
-            binaries: &bundle,
-            payload: &payload,
-            version: "0.0.11",
-        },
+        &runtime,
+        &runtime.immutable_image_sha256().unwrap(),
     )
     .unwrap();
+}
+
+async fn check_startup_repair(routes: &RemoteRoutes, home: &Path) {
+    let config = home.join(".codex/config.toml");
+    let skill = home.join(".agents/skills/svode");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "# keep\n[mcp_servers.svode]\ncommand = \"old\"\n[mcp_servers.svode.env]\nSVODE_MCP_MANAGED = \"svode-desktop-bridge-v1\"\n").unwrap();
+    assert!(!skill.is_symlink());
+    // This Desktop joined an already live server. No Settings request.
+    let launch = routes.begin_local_home_startup().unwrap();
+    routes.finish_local_home_startup(launch, Ok(())).await;
+    let restored = fs::read_to_string(&config).unwrap();
+    assert!(restored.starts_with("# keep"));
+    assert!(restored.contains("env_vars = [\"SVODE_MCP_MANAGED_AGENT_TOKEN\"]"));
+    assert!(!restored.contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
+    assert_eq!(
+        fs::read_link(&skill).unwrap(),
+        home.join(".svode/current/plugins/svode/skills/svode")
+    );
+    assert!(routes.begin_local_home_startup().is_none());
+    // A second window on this Desktop cannot repeat the startup mutation.
+    fs::remove_file(&skill).unwrap();
+    routes
+        .retain_local_home(
+            local::LocalHostIntent::JoinOnly,
+            &crate::mcp::active::ActiveProjectState::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(!skill.is_symlink());
+    let status = host_call(routes, "mcp_get_status", json!({})).await;
+    assert!(skill.is_symlink());
+    assert!(
+        status["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "codex" && entry["complete"] == true)
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), restored);
+    host_call(routes, "mcp_remove_client", json!({"client":"codex"})).await;
 }
 
 fn fake_providers(home: &Path) -> PathBuf {
@@ -178,6 +222,8 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert!(host_call(&routes,"mcp_get_status",json!({})).await["clients"].is_array());
         let (tx,mut notifications)=tokio::sync::mpsc::unbounded_channel();
         routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), move |signal| { let _=tx.send(serde_json::to_value(signal).unwrap()); }).await.unwrap();
+        install_synthetic_mcp_artifacts(&home);
+        check_startup_repair(&routes, &home).await;
         let first=routes.open_local_project("root",routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(),project.clone()).await.unwrap();
         let channel=first.connect(None).await.unwrap();
         while notifications.try_recv().is_ok() {}
@@ -211,7 +257,6 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert_eq!(receive_until(&mut notifications,|v|v["name"]=="agents:custom-changed").await["name"],"agents:custom-changed");
         assert_eq!(receive_until(&mut notifications,|v|v["name"]=="agents:enabled-changed").await["name"],"agents:enabled-changed");
 
-        install_synthetic_mcp_artifacts(&home);
         let status=host_call(&routes,"mcp_get_status",json!({})).await;
         assert!(status["manualConfig"]["command"].as_str().unwrap().starts_with(home.to_str().unwrap()));
         let doctor=host_call(&routes,"mcp_run_doctor",json!({})).await;

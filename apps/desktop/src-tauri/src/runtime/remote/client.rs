@@ -1799,6 +1799,16 @@ impl RemoteProject {
                 }
                 let mut state = self.state.lock().await;
                 self.require_client(&state, &client)?;
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if declaration.capability == Capability::Mcp
+                    && let ProjectPlacement::Local {
+                        control,
+                        compatibility_owner: None,
+                        ..
+                    } = &self.placement
+                {
+                    control.present_mcp_status(&mut value);
+                }
                 if declaration.capability == Capability::AgentSessions {
                     self.scope_agent_result(
                         &client,

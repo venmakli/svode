@@ -76,11 +76,13 @@ pub(crate) fn complete(machine: &Machine, client: Client, inspection: &Inspectio
     inspection.skill == Link::Managed
         && match client.kit {
             Kit::ClaudePlugin => !inspection.entry.is_svode(),
-            Kit::CodexMcp => entry::is_canonical_codex(
-                &inspection.entry,
-                &stable.launcher_mcp,
-                !machine.server_agent_config,
-            ),
+            Kit::CodexMcp => machine.active_agent_config().is_some_and(|server| {
+                entry::is_canonical_codex(
+                    &inspection.entry,
+                    &stable.launcher_mcp,
+                    entry::codex_token_env(server),
+                )
+            }),
             Kit::AgentMcp(_) => entry::is_canonical(&inspection.entry, &stable.launcher_mcp),
             Kit::HermesSkills => {
                 entry::is_canonical(&inspection.entry, Path::new(hermes::SHARED_DIR))
@@ -98,7 +100,7 @@ fn stable(machine: &Machine) -> Result<&Stable, ConnectError> {
     })
 }
 
-fn installed(machine: &Machine) -> Result<&Stable, ConnectError> {
+fn installed(machine: &Machine) -> Result<(&Stable, &'static str), ConnectError> {
     machine.guard_ingress()?;
     let stable = stable(machine)?;
     if !stable.installed() {
@@ -115,7 +117,15 @@ fn installed(machine: &Machine) -> Result<&Stable, ConnectError> {
             ),
         ));
     }
-    Ok(stable)
+    // A stranded launcher, payload or standby is insufficient to choose
+    // which token to forward. Never repair against an unknown active owner.
+    let server = machine.active_agent_config().ok_or_else(|| {
+        ConnectError::new(
+            "RUNTIME_UNAVAILABLE",
+            "the Svode runtime in ~/.svode does not start: reinstall Svode Desktop and start it once, or run the standalone Svode installer",
+        )
+    })?;
+    Ok((stable, entry::codex_token_env(server)))
 }
 
 /// Connects `client` completely: its own part and the shared part its kit
@@ -137,13 +147,7 @@ pub fn connect(machine: &Machine, client: Client) -> Result<bool, ConnectError> 
             ),
         ));
     }
-    let stable = installed(machine)?;
-    if stable.runtime(&machine.home).is_none() {
-        return Err(ConnectError::new(
-            "RUNTIME_UNAVAILABLE",
-            "the Svode runtime in ~/.svode does not start: reinstall Svode Desktop and start it once, or run the standalone Svode installer",
-        ));
-    }
+    let (stable, token_env) = installed(machine)?;
     let inspection = inspect(machine, client);
     if let Some(path) = inspection.higher.clone()? {
         return Err(ConnectError::new(
@@ -170,7 +174,7 @@ pub fn connect(machine: &Machine, client: Client) -> Result<bool, ConnectError> 
     {
         return Err(agent_mcp::not_found(client.agent()));
     }
-    let (changed, result) = apply(machine, stable, client, &inspection);
+    let (changed, result) = apply(machine, stable, client, &inspection, token_env);
     result.map(|()| changed)
 }
 
@@ -198,8 +202,8 @@ pub fn reconcile(machine: &Machine) -> (bool, Vec<(Client, ConnectError)>) {
             continue;
         }
         let result = match installed(machine) {
-            Ok(stable) => {
-                let (wrote, result) = apply(machine, stable, client, &inspection);
+            Ok((stable, token_env)) => {
+                let (wrote, result) = apply(machine, stable, client, &inspection, token_env);
                 changed |= wrote;
                 result
             }
@@ -220,6 +224,7 @@ fn apply(
     stable: &Stable,
     client: Client,
     inspection: &Inspection,
+    token_env: &str,
 ) -> (bool, Result<(), ConnectError>) {
     if let Err(error) = machine.guard_ingress() {
         return (false, Err(error));
@@ -237,18 +242,16 @@ fn apply(
         }
         (Kit::ClaudePlugin, _) => Ok(false),
         (Kit::CodexMcp, current)
-            if entry::is_canonical_codex(
-                current,
-                &stable.launcher_mcp,
-                !machine.server_agent_config,
-            ) =>
+            if entry::is_canonical_codex(current, &stable.launcher_mcp, token_env) =>
         {
             Ok(false)
         }
         (Kit::AgentMcp(_), current) if entry::is_canonical(current, &stable.launcher_mcp) => {
             Ok(false)
         }
-        (Kit::CodexMcp, _) => entry::write_codex(machine, &stable.launcher_mcp).map(|()| true),
+        (Kit::CodexMcp, _) => {
+            entry::write_codex(machine, &stable.launcher_mcp, token_env).map(|()| true)
+        }
         (Kit::AgentMcp(kind), _) => {
             agent_mcp::write(machine, kind, &stable.launcher_mcp).map(|()| true)
         }

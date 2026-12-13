@@ -121,6 +121,9 @@ pub async fn request_stop(
 pub struct LocalControl {
     config: PathBuf,
     build: String,
+    // The restart notice belongs to this Desktop launch. It must not be
+    // overwritten by another window or broadcast to other server clients.
+    updated_from: std::sync::OnceLock<String>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     installed: bool,
 }
@@ -130,6 +133,7 @@ impl LocalControl {
         Self {
             config: config.into(),
             build: build.into(),
+            updated_from: std::sync::OnceLock::new(),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             installed: false,
         }
@@ -146,6 +150,16 @@ impl LocalControl {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn requires_installed_source(&self) -> bool {
         self.installed
+    }
+
+    /// Decorate only the active version in a local ConnectionsStatus.
+    /// The notice is presentation state, never an update instruction.
+    pub fn present_mcp_status(&self, status: &mut serde_json::Value) {
+        if let Some(previous) = self.updated_from.get()
+            && status["server"]["version"].as_str() == Some(self.build.as_str())
+        {
+            status["runtimeUpdatedFrom"] = json!(previous);
+        }
     }
 
     fn hello(&self) -> ClientHello {
@@ -316,12 +330,15 @@ impl LocalControl {
         if layout_after.root() != layout.root() {
             return Err(ControlError::InvalidBootstrap);
         }
-        let executable = tokio::task::spawn_blocking(move || {
+        let (executable, updated_from) = tokio::task::spawn_blocking(move || {
             svode_install::guard_effective_account_ingress()?;
             source.prepare(&layout, fresh).map_err(ControlError::from)
         })
         .await
         .map_err(LocalError::Task)??;
+        if let Some(version) = updated_from {
+            let _ = self.updated_from.set(version);
+        }
         // The server's existing bootstrap owns the startup lock itself.
         drop(startup);
         if fresh {
@@ -503,4 +520,49 @@ async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
         return Err(ControlError::Stopping);
     }
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_restart_notice_is_local_to_this_launch_and_the_version_actually_activated() {
+        use svode_install::{Ownership, RuntimeKind, RuntimeRecord};
+        let previous = RuntimeRecord {
+            version: "1".into(),
+            kind: RuntimeKind::Standalone,
+            binaries: None,
+            ssh_bridge: true,
+        };
+        let replacement = Ownership::Taken {
+            previous: Some(previous.clone()),
+        };
+        assert_eq!(replacement.replaced_version("1"), None);
+        assert_eq!(Ownership::Unchanged.replaced_version("2"), None);
+        assert_eq!(
+            Ownership::Taken { previous: None }.replaced_version("2"),
+            None
+        );
+        assert_eq!(
+            Ownership::Pending { active: previous }.replaced_version("2"),
+            None
+        );
+
+        let first = LocalControl::installed("fixture", "2");
+        first
+            .updated_from
+            .set(replacement.replaced_version("2").unwrap())
+            .unwrap();
+        let status = |client: &LocalControl, version: &str| {
+            let mut value = json!({"server": {"version": version}, "runtimeUpdatedFrom": null});
+            client.present_mcp_status(&mut value);
+            value["runtimeUpdatedFrom"].clone()
+        };
+        assert_eq!(status(&first, "2"), "1");
+        let second = LocalControl::installed("fixture", "2");
+        assert_eq!(status(&second, "2"), serde_json::Value::Null);
+        assert_eq!(status(&first, "2"), "1");
+        assert_eq!(status(&first, "3"), serde_json::Value::Null);
+    }
 }

@@ -721,14 +721,18 @@ impl LocalHostRoute {
                     .await
             }
         };
-        reply.map_err(|error| match error {
+        let mut value = reply.map_err(|error| match error {
             ChannelError::Closed | ChannelError::UnexpectedReply => match (key, declaration.kind) {
                 (Some(key), _) => RuntimeError::CreationOutcomeUnknown { key },
                 (_, Kind::Read) => RuntimeError::RuntimeUnavailable,
                 _ => RuntimeError::OperationOutcomeUnknown,
             },
             error => channel_error(error),
-        })
+        })?;
+        if declaration.capability == Capability::Mcp {
+            self.control.present_mcp_status(&mut value);
+        }
+        Ok(value)
     }
 }
 

@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod agent;
 pub mod context;
 pub mod host;
 use serde::Serialize;

@@ -243,14 +243,27 @@ fn reconcile_makes_a_managed_codex_entry_forward_the_routine_caller_token() {
 
 #[test]
 fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
-    let home = Home::with_desktop();
-    connect(&home.machine(), codex_client()).unwrap();
-    let content = format!(
-        "# user settings\nmodel = \"test\"\n\n{}",
-        home.read(".codex/config.toml")
-    );
+    let home = Home::new();
+    let machine = home.machine();
+    let layout = Layout::at(home.path(".svode"));
+    let payload = home.bundle.join("../Resources/plugins/svode");
+    runtime_files(&home.bundle, &payload, "0.0.11");
+    let source = DesktopRuntime {
+        binaries: &home.bundle,
+        payload: &payload,
+        version: "0.0.11",
+    };
+    svode_install::prepare_immutable_desktop_ownership(
+        &layout,
+        &source,
+        &source.immutable_image_sha256().unwrap(),
+    )
+    .unwrap();
+    let previous =
+        crate::entry::codex_block(&home.launcher(), true, "SVODE_MCP_ROUTINE_CALLER_TOKEN");
+    let content = format!("# user settings\nmodel = \"test\"\n\n{previous}");
     home.write(".codex/config.toml", &content);
-    let machine = home.machine().with_server_agent_config();
+    assert!(machine.uses_server_agent_config());
     assert_eq!(reconcile(&machine), (true, Vec::new()));
     let config = home.read(".codex/config.toml");
     assert!(config.starts_with("# user settings\nmodel = \"test\""));
@@ -259,6 +272,8 @@ fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
     assert!(config.contains(crate::MARKER));
     assert!(client(&status(&machine, &[], None), codex_client()).complete);
     assert_eq!(reconcile(&machine), (false, Vec::new()));
+    assert!(!connect(&home.machine(), codex_client()).unwrap());
+    assert_eq!(home.read(".codex/config.toml"), config);
     assert!(
         !crate::manual_config_text(&machine, codex_client())
             .contains("SVODE_MCP_ROUTINE_CALLER_TOKEN")
@@ -274,6 +289,99 @@ fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
     home.write(".codex/config.toml", custom);
     assert_eq!(reconcile(&machine), (false, Vec::new()));
     assert_eq!(home.read(".codex/config.toml"), custom);
+
+    // An executable with different bytes cannot authorize repairing a kit.
+    let active = layout.active().unwrap();
+    let binary = active.binary("svode-mcp");
+    svode_testkit::write_executable(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::remove_file(home.path(".agents/skills/svode")).unwrap();
+    home.write(".codex/config.toml", &content);
+    assert!(!machine.uses_server_agent_config());
+    let (changed, errors) = reconcile(&machine);
+    assert!(!changed);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1.code, "RUNTIME_UNAVAILABLE");
+    assert_eq!(home.read(".codex/config.toml"), content);
+    assert!(home.link(".agents/skills/svode").is_none());
+}
+
+#[test]
+fn pending_candidate_does_not_change_the_active_codex_profile() {
+    let home = Home::new();
+    let layout = Layout::at(home.path(".svode"));
+    let source = home.path("archive");
+    runtime_files(
+        &source.join("bin"),
+        &source.join(svode_install::PAYLOAD),
+        "0.0.9",
+    );
+    svode_install::install_standalone(&layout, &source, "0.0.9").unwrap();
+    let machine = home.machine();
+    assert!(connect(&machine, codex_client()).unwrap());
+    let path = ".codex/config.toml";
+    let config = home.read(path);
+    assert!(config.contains("SVODE_MCP_MANAGED_AGENT_TOKEN"));
+    let executable = layout.active_server_binary().canonicalize().unwrap();
+    let svode_install::ServingBundle::Installed(lease) =
+        layout.serving_bundle(&executable, None).unwrap()
+    else {
+        panic!("expected installed server")
+    };
+    let payload = home.bundle.join("../Resources/plugins/svode");
+    runtime_files(&home.bundle, &payload, "0.0.11");
+    let desktop = DesktopRuntime {
+        binaries: &home.bundle,
+        payload: &payload,
+        version: "0.0.11",
+    };
+    assert!(matches!(
+        take_desktop_ownership(&layout, &desktop).unwrap(),
+        svode_install::Ownership::Pending { .. }
+    ));
+    assert_eq!(reconcile(&machine), (false, Vec::new()));
+    assert_eq!(home.read(path), config);
+    drop(lease);
+    assert!(layout.apply_idle_update().unwrap());
+    assert_eq!(reconcile(&machine), (true, Vec::new()));
+    assert!(home.read(path).contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
+    assert!(!home.read(path).contains("SVODE_MCP_MANAGED_AGENT_TOKEN"));
+}
+
+#[test]
+fn missing_active_binary_does_not_authorize_repair_against_a_standby() {
+    let home = Home::new();
+    let layout = Layout::at(home.path(".svode"));
+    let source = home.path("archive");
+    runtime_files(
+        &source.join("bin"),
+        &source.join(svode_install::PAYLOAD),
+        "0.0.9",
+    );
+    svode_install::install_standalone(&layout, &source, "0.0.9").unwrap();
+    let payload = home.bundle.join("../Resources/plugins/svode");
+    runtime_files(&home.bundle, &payload, "0.0.11");
+    take_desktop_ownership(
+        &layout,
+        &DesktopRuntime {
+            binaries: &home.bundle,
+            payload: &payload,
+            version: "0.0.11",
+        },
+    )
+    .unwrap();
+    home.previous_entries();
+    let before = home.read(".codex/config.toml");
+    fs::remove_file(home.bundle.join("svode-mcp")).unwrap();
+    let (changed, errors) = reconcile(&home.machine());
+    assert!(!changed);
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .all(|(_, error)| error.code == "RUNTIME_UNAVAILABLE")
+    );
+    assert_eq!(home.read(".codex/config.toml"), before);
+    assert!(home.link(".agents/skills/svode").is_none());
 }
 
 #[test]

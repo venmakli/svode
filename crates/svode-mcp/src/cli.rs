@@ -60,17 +60,15 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
         }
         Some("doctor") => {
             let machine = machine()?;
-            let report = if args.get(1).map(String::as_str) == Some("--app")
+            let explicit_server = args.get(1).map(String::as_str) == Some("--app")
                 && args.get(2).map(String::as_str) == Some("server")
-                && args.len() == 3
-            {
-                svode_connect::doctor(
-                    &machine.with_server_agent_config(),
-                    Some(&agent::probe().await),
-                )
+                && args.len() == 3;
+            let probe = if explicit_server || machine.uses_server_agent_config() {
+                svode_runtime::mcp::agent::probe(MCP_VERSION).await
             } else {
-                svode_connect::doctor(&machine, Some(&bridge::probe().await))
+                bridge::probe().await
             };
+            let report = svode_connect::doctor(&machine, Some(&probe));
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -79,7 +77,7 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
                 && args.get(2).map(String::as_str) == Some("server")
                 && args.len() == 3
             {
-                println!("{}", agent::protocol());
+                println!("{}", svode_runtime::mcp::agent::protocol());
             } else {
                 println!("{MCP_BRIDGE_PROTOCOL}");
             }

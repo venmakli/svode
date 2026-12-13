@@ -89,7 +89,7 @@ impl VerifiedDesktopSource {
         &self,
         layout: &svode_install::Layout,
         first_open: bool,
-    ) -> Result<PathBuf, svode_install::InstallError> {
+    ) -> Result<(PathBuf, Option<String>), svode_install::InstallError> {
         self.installation.require_current().map_err(|error| {
             svode_install::InstallError::new("INSTALL_SOURCE_UNVERIFIED", error.to_string())
         })?;
@@ -98,12 +98,15 @@ impl VerifiedDesktopSource {
             payload: &self.payload,
             version: svode_install::VERSION,
         };
-        if first_open {
-            svode_install::prepare_immutable_desktop_first_open(layout, &runtime, &self.image)?;
+        let ownership = if first_open {
+            svode_install::prepare_immutable_desktop_first_open(layout, &runtime, &self.image)?
         } else {
-            svode_install::prepare_immutable_desktop_ownership(layout, &runtime, &self.image)?;
-        }
-        svode_install::select_installed_server(layout)
+            svode_install::prepare_immutable_desktop_ownership(layout, &runtime, &self.image)?
+        };
+        Ok((
+            svode_install::select_installed_server(layout)?,
+            ownership.replaced_version(runtime.version),
+        ))
     }
 }
 

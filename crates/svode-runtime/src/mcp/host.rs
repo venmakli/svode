@@ -9,19 +9,23 @@ use tokio::sync::Mutex;
 pub trait McpHost: Sync {
     fn mcp_config(&self) -> &McpConfigState;
     fn mcp_project(&self, selected: Option<&str>) -> Result<Option<PathBuf>, AppError>;
-    /// Observe the transitional Desktop bridge only in a Desktop placement.
-    /// Standalone placements have no Desktop bridge to observe.
-    fn mcp_desktop_bridge_probe(
-        &self,
-    ) -> impl std::future::Future<Output = Option<BridgeProbe>> + Send {
-        async { None }
+    /// The prepared server probes the same authenticated Agent endpoint
+    /// as the CLI. A host without an Agent listener reports no observation.
+    fn mcp_bridge_probe(&self) -> impl std::future::Future<Output = Option<BridgeProbe>> + Send {
+        async {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if self.mcp_config().has_agent_listener {
+                return Some(super::agent::probe(svode_install::VERSION).await);
+            }
+            None
+        }
     }
     fn emit_mcp_changed(&self);
 }
 
 #[derive(Default)]
 pub struct McpConfigState {
-    server_agent_config: bool,
+    has_agent_listener: bool,
     operation_lock: Mutex<()>,
     /// Version of the active runtime that this start of the app replaced
     /// with its own.
@@ -33,20 +37,11 @@ impl McpConfigState {
         Self::default()
     }
 
-    pub fn for_server_agent_config(server_agent_config: bool) -> Self {
+    pub fn for_server_agent_config(has_agent_listener: bool) -> Self {
         Self {
-            server_agent_config,
+            has_agent_listener,
             ..Self::default()
         }
-    }
-
-    async fn machine(&self, project: Option<&Path>) -> Result<Machine, AppError> {
-        let machine = machine(project).await?;
-        Ok(if self.server_agent_config {
-            machine.with_server_agent_config()
-        } else {
-            machine
-        })
     }
 }
 
@@ -59,15 +54,12 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = self
-            .mcp_config()
-            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
-            .await?;
-        let (changed, errors) = reconcile(&machine).await;
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
+        let (changed, errors) = reconcile(&machine).await?;
         if changed {
             self.emit_mcp_changed();
         }
-        Ok(status(self, state, &machine, &errors).await)
+        status(self, state, &machine, errors).await
     }
 
     /// Connects the client completely: skill, `svode` and MCP.
@@ -103,24 +95,21 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = self
-            .mcp_config()
-            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
-            .await?;
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
         let changed = svode_connect::remove_shared_skill(&machine).map_err(app_error)?;
         if changed {
             self.emit_mcp_changed();
         }
-        Ok(status(self, state, &machine, &[]).await)
+        status(self, state, &machine, Vec::new()).await
     }
 
     async fn mcp_run_doctor(&self, project_path: Option<String>) -> Result<DoctorReport, AppError> {
-        let machine = self
-            .mcp_config()
-            .machine(self.mcp_project(project_path.as_deref())?.as_deref())
-            .await?;
-        let bridge = self.mcp_desktop_bridge_probe().await;
-        Ok(svode_connect::doctor(&machine, bridge.as_ref()))
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
+        let bridge = self.mcp_bridge_probe().await;
+        blocking(&machine, move |machine| {
+            Ok(svode_connect::doctor(machine, bridge.as_ref()))
+        })
+        .await
     }
 }
 
@@ -133,32 +122,35 @@ async fn change_client(
 ) -> Result<ConnectionsStatus, AppError> {
     let client = Client::parse(client).map_err(app_error)?;
     let _guard = state.operation_lock.lock().await;
-    let machine = state
-        .machine(host.mcp_project(project_path.as_deref())?.as_deref())
-        .await?;
+    let machine = machine(host.mcp_project(project_path.as_deref())?.as_deref()).await?;
     // A step may run the agent's own command, which can take seconds.
     let changed = blocking(&machine, move |machine| step(machine, client)).await?;
     if changed {
         host.emit_mcp_changed();
     }
-    Ok(status(host, state, &machine, &[]).await)
+    status(host, state, &machine, Vec::new()).await
 }
 
 async fn status(
     host: &impl McpHost,
     state: &McpConfigState,
     machine: &Machine,
-    failed: &[(Client, ConnectError)],
-) -> ConnectionsStatus {
-    let bridge = host.mcp_desktop_bridge_probe().await;
-    ConnectionsStatus {
-        status: svode_connect::status(machine, failed, bridge.as_ref()),
+    failed: Vec<(Client, ConnectError)>,
+) -> Result<ConnectionsStatus, AppError> {
+    let bridge = host.mcp_bridge_probe().await;
+    // Both status and Doctor ask the active MCP binary for its protocol.
+    let status = blocking(machine, move |machine| {
+        Ok(svode_connect::status(machine, &failed, bridge.as_ref()))
+    })
+    .await?;
+    Ok(ConnectionsStatus {
+        status,
         runtime_updated_from: state
             .runtime_updated_from
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone(),
-    }
+    })
 }
 
 /// The user of the app, checking the project and local entries of the
@@ -184,10 +176,12 @@ async fn blocking<T: Send + 'static>(
 
 /// Reconcile repairs with the agents' own commands, so it runs off the
 /// async runtime too.
-async fn reconcile(machine: &Machine) -> (bool, Vec<(Client, ConnectError)>) {
-    blocking(machine, |machine| Ok(svode_connect::reconcile(machine)))
-        .await
-        .unwrap_or_else(|_| (false, Vec::new()))
+async fn reconcile(machine: &Machine) -> Result<(bool, Vec<(Client, ConnectError)>), AppError> {
+    let result = blocking(machine, |machine| Ok(svode_connect::reconcile(machine))).await?;
+    for (client, error) in &result.1 {
+        tracing::warn!("{} connection was not completed: {error}", client.name());
+    }
+    Ok(result)
 }
 
 fn app_error(error: ConnectError) -> AppError {
@@ -209,18 +203,16 @@ pub async fn reconcile_clients(
         .runtime_updated_from
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated_from;
-    let machine = match state.machine(project).await {
+    let machine = match machine(project).await {
         Ok(machine) => machine,
         Err(error) => {
             tracing::warn!("agent client connections were not reconciled: {error}");
             return;
         }
     };
-    let (changed, errors) = reconcile(&machine).await;
-    for (client, error) in errors {
-        tracing::warn!("{} connection was not completed: {error}", client.name());
-    }
-    if changed {
-        emit();
+    match reconcile(&machine).await {
+        Ok((true, _)) => emit(),
+        Ok((false, _)) => {}
+        Err(error) => tracing::warn!("agent client connections were not reconciled: {error}"),
     }
 }

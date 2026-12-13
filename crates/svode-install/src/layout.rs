@@ -42,6 +42,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Only the pre-cutover Desktop points back into its mutable app bundle.
+    /// Standalone and immutable Desktop generations carry their own binaries.
+    pub fn is_linked_desktop(&self) -> bool {
+        self.record.kind == RuntimeKind::Desktop && self.image_sha256.is_none()
+    }
+
     /// A copied image remains runnable after its Desktop package is gone.
     /// Only complete removal, not a transient unreadable or partial update,
     /// allows the idle launcher to fall back to a checked standalone.
@@ -241,6 +247,16 @@ impl Layout {
 
     pub fn active(&self) -> Option<Runtime> {
         self.runtime_behind(CURRENT)
+    }
+
+    /// Read and validate only the active generation without changing the
+    /// selection or recovering an update. A standby is never evidence for
+    /// changing the configuration of clients attached to this installation.
+    pub fn verified_active_runtime(&self) -> Option<Runtime> {
+        self.guard_ordinary_pending().ok()?;
+        let active = self.active()?;
+        check_installed(&active).ok()?;
+        Some(active)
     }
 
     pub fn standalone(&self) -> Option<Runtime> {

@@ -37,6 +37,18 @@ pub enum Ownership {
     Pending { active: RuntimeRecord },
 }
 
+impl Ownership {
+    /// Only a completed version change warrants a restart notice in Settings.
+    pub fn replaced_version(&self, version: &str) -> Option<String> {
+        match self {
+            Self::Taken {
+                previous: Some(previous),
+            } if previous.version != version => Some(previous.version.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Makes the desktop runtime the active one, also over a standalone runtime
 /// of a newer version, which stays installed and inactive.
 pub fn take_desktop_ownership(
@@ -249,7 +261,7 @@ fn create_source_runtime(
 
 fn prepared_previous(layout: &Layout) -> Result<Option<Runtime>, InstallError> {
     if let Some(active) = layout.active() {
-        if active.record.kind == RuntimeKind::Desktop && active.image_sha256.is_none() {
+        if active.is_linked_desktop() {
             return Err(InstallError::new(
                 "INSTALL_LEGACY_DESKTOP",
                 "The active Desktop generation has no verified immutable image. A supported installed transition is required.",

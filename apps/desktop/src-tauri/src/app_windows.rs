@@ -1327,14 +1327,11 @@ pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
     {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = crate::runtime::remote::local::windows::ensure_home(&handle).await {
-                // Keep the window available for the explicit connection retry.
-                tracing::warn!(
-                    ?error,
-                    "local runtime startup failed before renderer bootstrap"
-                );
-            }
-            complete.send_replace(true);
+            let result = crate::runtime::remote::local::windows::ensure_home(&handle).await;
+            handle
+                .state::<crate::runtime::remote::RemoteRoutes>()
+                .finish_local_home_startup(complete, result)
+                .await;
         });
     }
     if let Some(config) = app.config().app.windows.first() {

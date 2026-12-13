@@ -19,20 +19,14 @@ pub async fn take_ownership(app: &AppHandle) -> Option<String> {
         match tauri::async_runtime::spawn_blocking(move || take(&app)).await {
             Ok(Ok(Some(ownership))) => {
                 tracing::info!("stable location ~/.svode: {ownership:?}");
-                match ownership {
-                    svode_install::Ownership::Taken {
-                        previous: Some(previous),
-                    } if previous.version != version => Some(previous.version),
-                    svode_install::Ownership::Pending { active } => {
-                        tracing::info!(
-                            active = %active.version,
-                            candidate = %version,
-                            "Installed update is waiting for the Svode runtime"
-                        );
-                        None
-                    }
-                    _ => None,
+                if let svode_install::Ownership::Pending { active } = &ownership {
+                    tracing::info!(
+                        active = %active.version,
+                        candidate = %version,
+                        "Installed update is waiting for the Svode runtime"
+                    );
                 }
+                ownership.replaced_version(&version)
             }
             Ok(Ok(None)) => None,
             Ok(Err(error)) => {

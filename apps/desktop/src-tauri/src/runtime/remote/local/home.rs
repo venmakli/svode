@@ -139,6 +139,30 @@ impl RemoteRoutes {
         Some(complete)
     }
 
+    /// Only the first native launch runs this step, including when it
+    /// joined a live server. Recovery and later windows do not repeat it.
+    pub(crate) async fn finish_local_home_startup(
+        &self,
+        complete: tokio::sync::watch::Sender<bool>,
+        result: Result<(), RuntimeError>,
+    ) {
+        // Client repair can run a provider command. Release the renderer
+        // immediately, even when startup failed and needs explicit Retry.
+        complete.send_replace(true);
+        if let Err(error) = result {
+            tracing::warn!(
+                ?error,
+                "local runtime startup failed before renderer bootstrap"
+            );
+            return;
+        }
+        if let Some(host) = self.retained_local_home().await
+            && let Err(error) = host.call("mcp_get_status", json!({})).await
+        {
+            tracing::warn!(?error, "startup agent client reconciliation failed");
+        }
+    }
+
     pub(crate) async fn await_local_home_startup(&self) {
         let startup = self.local_home_startup.lock().unwrap().clone();
         if let Some(mut wait) = startup {
