@@ -453,7 +453,7 @@ impl Layout {
     }
 
     #[cfg(unix)]
-    fn try_shared_installation_lock(&self) -> Result<File, InstallError> {
+    pub(crate) fn try_shared_installation_lock(&self) -> Result<File, InstallError> {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = self.root().parent().unwrap_or(self.root());
         let transaction = fs::OpenOptions::new()

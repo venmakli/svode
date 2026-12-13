@@ -144,21 +144,32 @@ impl RemoteRoutes {
     pub(crate) async fn finish_local_home_startup(
         &self,
         complete: tokio::sync::watch::Sender<bool>,
-        result: Result<(), RuntimeError>,
+        result: Result<Arc<LocalHostRoute>, RuntimeError>,
     ) {
-        // Client repair can run a provider command. Release the renderer
-        // immediately, even when startup failed and needs explicit Retry.
+        // A provider repair can take time. Release renderer bootstrap as
+        // soon as Home admission has finished.
         complete.send_replace(true);
-        if let Err(error) = result {
-            tracing::warn!(
-                ?error,
-                "local runtime startup failed before renderer bootstrap"
-            );
+        let host = match result {
+            Ok(host) => host,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "local runtime startup failed before renderer bootstrap"
+                );
+                return;
+            }
+        };
+        // Initialization belongs to the exact admitted stream. A reconnect
+        // may already have replaced it by the time the renderer is released.
+        if self.client_exiting.load(Ordering::SeqCst)
+            || !self
+                .retained_local_home()
+                .await
+                .is_some_and(|current| Arc::ptr_eq(&current, &host))
+        {
             return;
         }
-        if let Some(host) = self.retained_local_home().await
-            && let Err(error) = host.call("mcp_get_status", json!({})).await
-        {
+        if let Err(error) = host.call("mcp_get_status", json!({})).await {
             tracing::warn!(?error, "startup agent client reconciliation failed");
         }
     }
@@ -257,16 +268,16 @@ impl RemoteRoutes {
         intent: LocalHostIntent<'_>,
         active: &ActiveProjectState,
         deliver: impl Fn(Signal) + Send + Sync + 'static,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Arc<LocalHostRoute>, RuntimeError> {
         let mut home = self.local_home.lock().await;
         if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        if home
+        if let Some(prior) = home
             .as_ref()
-            .is_some_and(|prior| !prior.host.channel.is_closed())
+            .filter(|prior| !prior.host.channel.is_closed())
         {
-            return Ok(());
+            return Ok(prior.host.clone());
         }
         drop(home.take());
         let host = self.admit_local_home(intent).await?;
@@ -305,7 +316,7 @@ impl RemoteRoutes {
             }
         });
         *home = Some(LocalHomeConnection {
-            host,
+            host: host.clone(),
             relay,
             delivery,
             active_revision: Arc::default(),
@@ -314,7 +325,7 @@ impl RemoteRoutes {
         if let Err(error) = self.publish_prepared_mcp_context(active).await {
             tracing::debug!(?error, "local active context publication refused");
         }
-        Ok(())
+        Ok(host)
     }
 
     /// A confirmed Stop retires this client's recovery for that instance.

@@ -4,11 +4,12 @@
 //! Runtime binaries are scripts that print which runtime they belong to.
 #![cfg(unix)]
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
 use serde_json::Value;
 use svode_install::host_inspection::{HostInspection, HostInstallation};
@@ -1783,6 +1784,42 @@ fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pend
     assert!(after.is_file());
     // The previous physical path is never rebound to the new image.
     assert!(!before.exists());
+}
+
+#[test]
+fn immutable_desktop_selection_shares_reads_and_refuses_a_held_writer() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let expected = svode_install::select_installed_server(&layout).unwrap();
+
+    let select_while_locked = |lock: File| {
+        let layout = layout.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            send.send(svode_install::select_installed_server(&layout))
+                .unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(lock);
+        observer.join().unwrap();
+        result.expect("installed selection should finish while the lock is held")
+    };
+    let reader = File::open(layout.root().parent().unwrap()).unwrap();
+    reader.lock_shared().unwrap();
+    assert_eq!(select_while_locked(reader).unwrap(), expected);
+
+    let writer = File::open(layout.root().parent().unwrap()).unwrap();
+    writer.lock().unwrap();
+    assert_eq!(
+        select_while_locked(writer).unwrap_err().code,
+        "INSTALL_UPDATE_IN_PROGRESS"
+    );
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        expected
+    );
 }
 
 #[test]

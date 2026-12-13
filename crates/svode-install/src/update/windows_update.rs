@@ -62,7 +62,7 @@ impl Layout {
         PrivateFileLock::acquire(self.root(), INSTALL_LOCK_FILE, LockMode::ExclusiveTry, true)
     }
 
-    pub(super) fn try_shared_installation_lock(
+    pub(crate) fn try_shared_installation_lock(
         &self,
     ) -> Result<Option<InstallationLock>, InstallError> {
         PrivateFileLock::acquire_existing_shared_try(self.root(), INSTALL_LOCK_FILE)

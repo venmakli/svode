@@ -102,7 +102,9 @@ impl LocalHostRoute {
     }
 }
 
-pub(crate) async fn ensure_home(app: &AppHandle) -> Result<(), RuntimeError> {
+pub(crate) async fn ensure_home(
+    app: &AppHandle,
+) -> Result<std::sync::Arc<LocalHostRoute>, RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
     let handle = app.clone();
     routes

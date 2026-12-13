@@ -88,7 +88,13 @@ pub fn prepare_immutable_desktop_first_open(
 /// or a PATH candidate. The ordinary server owns any later idle update,
 /// compatible join, serving lease and rollback.
 pub fn select_installed_server(layout: &Layout) -> Result<PathBuf, InstallError> {
-    let _transaction = layout.installation_lock()?;
+    // Peer verification may run alongside the server's MCP ingress check.
+    // Both are readers of the same installed generation.
+    let transaction = layout.try_shared_installation_lock()?;
+    #[cfg(unix)]
+    let _transaction = transaction;
+    #[cfg(windows)]
+    let _transaction = transaction.ok_or_else(missing_active)?;
     layout.guard_ordinary_pending()?;
     let runtime = prepared_previous(layout)?.ok_or_else(missing_active)?;
     layout::check_installed(&runtime)?;

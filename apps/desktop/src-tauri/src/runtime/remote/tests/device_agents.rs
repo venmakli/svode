@@ -64,15 +64,65 @@ fn install_synthetic_mcp_artifacts(home: &Path) {
     .unwrap();
 }
 
-async fn check_startup_repair(routes: &RemoteRoutes, home: &Path) {
+async fn check_startup_repair(
+    routes: &RemoteRoutes,
+    host: Arc<local::LocalHostRoute>,
+    home: &Path,
+    runtime_config: &Path,
+) {
     let config = home.join(".codex/config.toml");
     let skill = home.join(".agents/skills/svode");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, "# keep\n[mcp_servers.svode]\ncommand = \"old\"\n[mcp_servers.svode.env]\nSVODE_MCP_MANAGED = \"svode-desktop-bridge-v1\"\n").unwrap();
     assert!(!skill.is_symlink());
-    // This Desktop joined an already live server. No Settings request.
+
+    // Retire the initially admitted stream before its startup action. A
+    // replacement stream to the same process must not inherit that action.
+    let replaced = RemoteRoutes::client_only(runtime_config.to_owned());
+    let active = crate::mcp::active::ActiveProjectState::new();
+    let launch = replaced.begin_local_home_startup().unwrap();
+    let initial = replaced
+        .retain_local_home(local::LocalHostIntent::JoinOnly, &active, |_| {})
+        .await
+        .unwrap();
+    replaced.detach_local_home().await;
+    replaced
+        .retain_local_home(local::LocalHostIntent::JoinOnly, &active, |_| {})
+        .await
+        .unwrap();
+    let original = fs::read(&config).unwrap();
+    replaced
+        .finish_local_home_startup(launch, Ok(initial))
+        .await;
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!skill.is_symlink());
+    replaced.detach_local_home().await;
+
+    let blocked = RemoteRoutes::client_only(runtime_config.to_owned());
+    let launch = blocked.begin_local_home_startup().unwrap();
+    let admitted = blocked
+        .retain_local_home(local::LocalHostIntent::JoinOnly, &active, |_| {})
+        .await
+        .unwrap();
+    let writer = fs::File::open(home).unwrap();
+    writer.lock().unwrap();
+    blocked
+        .finish_local_home_startup(launch, Ok(admitted))
+        .await;
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!skill.is_symlink());
+    drop(writer);
+    assert!(blocked.begin_local_home_startup().is_none());
+    blocked.detach_local_home().await;
+
+    // This Desktop joined an already live server. A concurrent read of
+    // installation evidence may overlap startup without looking like an
+    // update. Capture the config before any Settings request.
+    let reader = fs::File::open(home).unwrap();
+    reader.lock_shared().unwrap();
     let launch = routes.begin_local_home_startup().unwrap();
-    routes.finish_local_home_startup(launch, Ok(())).await;
+    routes.finish_local_home_startup(launch, Ok(host)).await;
+    drop(reader);
     let restored = fs::read_to_string(&config).unwrap();
     assert!(restored.starts_with("# keep"));
     assert!(restored.contains("env_vars = [\"SVODE_MCP_MANAGED_AGENT_TOKEN\"]"));
@@ -221,9 +271,9 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         // not acquire a Home automation hold or start any provider.
         assert!(host_call(&routes,"mcp_get_status",json!({})).await["clients"].is_array());
         let (tx,mut notifications)=tokio::sync::mpsc::unbounded_channel();
-        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), move |signal| { let _=tx.send(serde_json::to_value(signal).unwrap()); }).await.unwrap();
+        let retained=routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), move |signal| { let _=tx.send(serde_json::to_value(signal).unwrap()); }).await.unwrap();
         install_synthetic_mcp_artifacts(&home);
-        check_startup_repair(&routes, &home).await;
+        check_startup_repair(&routes, retained, &home, &config).await;
         let first=routes.open_local_project("root",routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(),project.clone()).await.unwrap();
         let channel=first.connect(None).await.unwrap();
         while notifications.try_recv().is_ok() {}
