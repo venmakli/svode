@@ -10,9 +10,8 @@ use svode_core::default_agent::DefaultAgent;
 use svode_core::index::IndexKey;
 use svode_core::project::{registry, scaffold};
 use svode_core::routines::model::{
-    RoutineAction, RoutineAutomaticConsent, RoutineDefinition, RoutineHistoryPage,
-    RoutineOwnerDescriptor, RoutineOwnerInputKind, RoutineOwnerKind, RoutineRunTerminalStatus,
-    RoutineTrigger,
+    RoutineAction, RoutineDefinition, RoutineHistoryPage, RoutineOwnerDescriptor,
+    RoutineOwnerInputKind, RoutineOwnerKind, RoutineRunTerminalStatus, RoutineTrigger,
 };
 use svode_core::routines::operational::RoutineRunChangeResult;
 use svode_core::routines::{parser, service, store_state::RoutineStoreState};
@@ -33,8 +32,11 @@ use svode_runtime::routine_execution::Operation;
 use super::{CurrentRoutineTaskStart, ProjectPlacement};
 use crate::server::{access::ProjectAccess, foreground_spec, hello};
 
-const WINDOWS_ACTOR_ID: &str = "windows-routine-actor";
-const WINDOWS_ROUTINE_PORTABLE_ID: &str = "windows-routine-fixture";
+const WINDOWS_ACTOR_ID: &str = "01arz3ndektsv4rrffq69g5fav";
+const WINDOWS_ROUTINE_PORTABLE_ID: &str = "01arz3ndektsv4rrffq69g5faw";
+// These tests include real NTFS flushes, Git, and PowerShell startup.
+// One protected dispatch alone can take over 45s on a loaded Windows host.
+const FIXTURE_TRANSITION: Duration = Duration::from_secs(60);
 
 fn object(value: Value) -> Map<String, Value> {
     value.as_object().unwrap().clone()
@@ -60,7 +62,9 @@ fn write_windows_acp_script(path: &Path) {
     // must terminate the Job and observe ActiveProcesses == 0 before
     // releasing the execution fence, live Work, and discovery marker.
     let script = r#"$ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+# Console.In is a synchronized TextReader. Its ReadLineAsync blocks until
+# the next request, so it cannot watch both cancellation and hold removal.
+$reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false))
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $base = $PSCommandPath
 $holdPrompt = "$base.hold-prompt"
@@ -74,7 +78,7 @@ while ($true) {
         $line = $pendingRead.GetAwaiter().GetResult()
         $pendingRead = $null
     } else {
-        $line = [Console]::In.ReadLine()
+        $line = $reader.ReadLine()
     }
     if ($null -eq $line) { break }
     if ($line -match '"method"\s*:\s*"initialize"') {
@@ -94,9 +98,9 @@ while ($true) {
             [System.IO.File]::WriteAllText($tokenFile, $env:SVODE_MCP_MANAGED_AGENT_TOKEN, [System.Text.UTF8Encoding]::new($false))
         }
         Add-Content -Path $prompted -Value $line -Encoding UTF8
-        $pendingRead = [Console]::In.ReadLineAsync()
-        $i = 0
-        while ((Test-Path $holdPrompt) -and ($i -lt 500)) {
+        $pendingRead = $reader.ReadLineAsync()
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ((Test-Path $holdPrompt) -and ($wait.Elapsed.TotalSeconds -lt 60)) {
             if ($pendingRead.IsCompleted) {
                 $nextLine = $pendingRead.GetAwaiter().GetResult()
                 $pendingRead = $null
@@ -106,10 +110,9 @@ while ($true) {
                     if (Test-Path $holdPrompt) { Remove-Item -Path $holdPrompt -Force -ErrorAction SilentlyContinue }
                     break
                 }
-                $pendingRead = [Console]::In.ReadLineAsync()
+                $pendingRead = $reader.ReadLineAsync()
             }
             Start-Sleep -Milliseconds 20
-            $i++
         }
         if (Test-Path $holdPrompt) { exit 73 }
         $mode = 'end'
@@ -237,7 +240,7 @@ impl WindowsProtectedFixture {
         let definition = RoutineDefinition {
             name: Some("Windows Review".into()),
             description: None,
-            enabled: Some(true),
+            enabled: None,
             trigger: RoutineTrigger::Manual,
             action: RoutineAction::RunAgent {
                 executor: format!("agent:{WINDOWS_ACTOR_ID}"),
@@ -302,8 +305,44 @@ impl WindowsProtectedFixture {
     }
 }
 
+// Even an external server checks the installed bundle under a per-profile
+// lock. Keep that transaction outside the caller's installation.
+async fn run_in_private_profile(test: &str) -> bool {
+    const CHILD: &str = "SVODE_PROTECTED_SERVE_FIXTURE_HOME";
+    if let Some(home) = std::env::var_os(CHILD) {
+        assert_eq!(std::env::var_os("USERPROFILE"), Some(home));
+        return false;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("fixture-home");
+    let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    crate::server::windows_service::isolate_fixture_child(&mut command, root.path()).unwrap();
+    let output = command
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD, &home)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success() && home.join(".svode-locks/install.lock").is_file(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[tokio::test]
 async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_cessation() {
+    if run_in_private_profile(
+        "actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_cessation",
+    )
+    .await
+    {
+        return;
+    }
     let f = Box::pin(WindowsProtectedFixture::new()).await;
     let hold_prompt = f.script.with_extension("ps1.hold-prompt");
     let prompted = f.script.with_extension("ps1.prompted");
@@ -349,33 +388,33 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
             "ownerPath": ".",
             "ownerKind": "registered_space",
         }));
-        let initial_consent: RoutineAutomaticConsent = serde_json::from_value(
-            client
-                .call(
-                    target.clone(),
-                    Operation::GetAutomaticConsent.name(),
-                    consent_params.clone(),
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(!initial_consent.enabled);
+        let initial_consent = client
+            .call(
+                target.clone(),
+                Operation::GetAutomaticConsent.name(),
+                consent_params.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            initial_consent,
+            json!({"enabled": false, "storageResetPending": false})
+        );
 
         let mut set_consent_params = consent_params;
         set_consent_params.insert("enabled".into(), json!(true));
-        let updated_consent: RoutineAutomaticConsent = serde_json::from_value(
-            client
-                .call(
-                    target.clone(),
-                    Operation::SetAutomaticConsent.name(),
-                    set_consent_params,
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(updated_consent.enabled);
+        let updated_consent = client
+            .call(
+                target.clone(),
+                Operation::SetAutomaticConsent.name(),
+                set_consent_params,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated_consent,
+            json!({"enabled": true, "storageResetPending": false})
+        );
 
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
@@ -423,7 +462,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
         // Release the ACP turn; Windows Job Object termination and confirmed
         // ActiveProcesses == 0 must clear Work, fence, and discovery marker.
         fs::remove_file(&hold_prompt).unwrap();
-        let release_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let release_deadline = tokio::time::Instant::now() + FIXTURE_TRANSITION;
         loop {
             if status(&second).await.unwrap().work.is_empty() {
                 break;
@@ -460,12 +499,11 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
         drop(second);
     };
 
-    let (served, ()) = tokio::time::timeout(Duration::from_secs(45), async {
-        tokio::join!(serving, smoke)
+    tokio::time::timeout(FIXTURE_TRANSITION * 3, async {
+        tokio::join!(async { serving.await.unwrap() }, smoke)
     })
     .await
-    .unwrap();
-    served.unwrap();
+    .expect("Windows protected R2 lifecycle timed out");
 }
 
 #[tokio::test]
@@ -553,7 +591,7 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
         .stop_current_routine_run(&lifecycle, &caller, &address, &run_id)
         .await
         .unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(20), completion)
+    let outcome = tokio::time::timeout(FIXTURE_TRANSITION, completion)
         .await
         .unwrap()
         .unwrap()
@@ -583,6 +621,13 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
     };
 
+    if run_in_private_profile(
+        "actual_windows_protected_contextual_agent_external_active_and_routine_token",
+    )
+    .await
+    {
+        return;
+    }
     let f = Box::pin(WindowsProtectedFixture::new()).await;
     let outside = f._root.path().canonicalize().unwrap().join("outside");
     scaffold::scaffold(&outside, "Outside Home", "", "", scaffold::Storage::Own).unwrap();
@@ -639,6 +684,12 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
     ));
 
     let smoke = async {
+        // The Agent pipe is bound after protected recovery. Wait for the
+        // Interface handshake, without publishing any active window yet.
+        let io = local::connect(&config).await.unwrap();
+        let client = ChannelClient::connect(io, hello()).await.unwrap();
+        assert_eq!(client.hello().instance_id, instance);
+
         // 1. Tokenless external OS-local MCP on an unregistered explicit project outside Home.
         let external = connect_agent_with_context(
             &config,
@@ -699,8 +750,6 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
 
         // 2. Publish active local window context over the Interface pipe; a tokenless
         //    Agent call with non-project cwd resolves via active window fallback.
-        let io = local::connect(&config).await.unwrap();
-        let client = ChannelClient::connect(io, hello()).await.unwrap();
         assert!(
             client
                 .hello()
@@ -793,7 +842,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
             .unwrap();
         assert_eq!(launched["status"], "started");
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + FIXTURE_TRANSITION;
         let routine_token = loop {
             if let Ok(token) = fs::read_to_string(&token_file) {
                 let token = token.trim().trim_start_matches('\u{feff}').to_owned();
@@ -882,7 +931,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         fs::remove_file(&hold_prompt).unwrap();
         let io = local::connect(&config).await.unwrap();
         let second = ChannelClient::connect(io, hello()).await.unwrap();
-        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let settle_deadline = tokio::time::Instant::now() + FIXTURE_TRANSITION;
         loop {
             if status(&second).await.unwrap().work.is_empty() {
                 break;
@@ -980,7 +1029,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
             "{mcp_started:?}"
         );
         assert_eq!(mcp_started["structuredContent"]["status"], "started");
-        let settle_deadline_2 = tokio::time::Instant::now() + Duration::from_secs(20);
+        let settle_deadline_2 = tokio::time::Instant::now() + FIXTURE_TRANSITION;
         loop {
             if status(&second).await.unwrap().work.is_empty() {
                 break;
@@ -1017,10 +1066,9 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         drop(second);
     };
 
-    let (served, ()) = tokio::time::timeout(Duration::from_secs(45), async {
-        tokio::join!(serving, smoke)
+    tokio::time::timeout(FIXTURE_TRANSITION * 5, async {
+        tokio::join!(async { serving.await.unwrap() }, smoke)
     })
     .await
-    .unwrap();
-    served.unwrap();
+    .expect("Windows protected Agent and two Routine dispatches timed out");
 }

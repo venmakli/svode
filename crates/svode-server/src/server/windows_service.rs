@@ -387,7 +387,7 @@ async fn service_control(
 /// A Task Scheduler action does not inherit the QA caller's HOME or PATH.
 /// The fixture child must not discover the actual account's Git config,
 /// profile, application credentials or shell/user executable directories.
-fn isolate_fixture_child(command: &mut Command, private: &Path) -> Result<()> {
+pub(super) fn isolate_fixture_child(command: &mut Command, private: &Path) -> Result<()> {
     let system = PathBuf::from(
         std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?,
     );

@@ -882,13 +882,15 @@ impl RoutineRunner for ServerToolHost<'_> {
             };
             // Run protected dispatch outside the caller's VersionWork: the new
             // Routine owns its own independent Git turn and Work lifecycle.
-            let prepared =
-                VersionWork::unscoped(self.placement.prepare_current_agent_manual_dispatch(
-                    request,
-                    &descriptor,
-                    &routine_id,
-                    &expected_fingerprint,
-                ))
+            // As in the Interface path, box before entering the task-local
+            // scope so it does not carry the full dispatch futures by value.
+            let prepare = Box::pin(self.placement.prepare_current_agent_manual_dispatch(
+                request,
+                &descriptor,
+                &routine_id,
+                &expected_fingerprint,
+            ));
+            let prepared = VersionWork::unscoped(prepare)
                 .await
                 .map_err(manual_dispatch_error)?;
             match prepared {
@@ -942,12 +944,10 @@ impl RoutineRunner for ServerToolHost<'_> {
                 }
                 PreparedCurrentManualDispatch::ScopePrepared(handoff) => {
                     let run = handoff.record().clone();
-                    let started =
-                        VersionWork::unscoped(self.placement.start_current_routine_task(handoff))
-                            .await
-                            .map_err(|error| {
-                                ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
-                            })?;
+                    let start = Box::pin(self.placement.start_current_routine_task(handoff));
+                    let started = VersionWork::unscoped(start).await.map_err(|error| {
+                        ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
+                    })?;
                     match started {
                         CurrentRoutineTaskStart::Accepted { publication, .. } => {
                             let session = publication.session();
