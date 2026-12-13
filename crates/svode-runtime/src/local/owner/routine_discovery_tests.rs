@@ -443,6 +443,8 @@ async fn discovery_marker_refuses_extended_acl_on_private_file_or_namespace() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn discovery_marker_refuses_extended_acl_on_private_file_or_namespace() {
+    use std::os::fd::AsRawFd;
+
     let f = Fixture::new().await;
     let intent = RoutineDiscoveryIntent::generate();
     let admitted = f.admission(false, true);
