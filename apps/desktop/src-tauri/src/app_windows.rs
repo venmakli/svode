@@ -16,6 +16,9 @@ use svode_core::project::registry::{self, LastView, ProjectRegistry, RegistryEnt
 use svode_runtime::navigation::NavigationItem;
 use svode_runtime::project_provisioning::read_registered_config;
 
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+mod linux_webview;
+
 const MENU_NEW_WINDOW: &str = "app:new-window";
 const MENU_OPEN_FOLDER: &str = "app:open-folder";
 const MENU_OPEN_RECENT_PREFIX: &str = "app:open-recent:";
@@ -1312,6 +1315,8 @@ fn open_or_focus_project_window(
 /// The first window, declared in `tauri.conf.json` without being created so
 /// that it gets the handler of new windows like every other one.
 pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    linux_webview::prepare(app)?;
     // The first renderer's Git/identity gates need the local host before
     // `get_window_open_intent` can be reached. This is the actual Desktop
     // launch, not a passive Git read or a reconnect from a renderer.
@@ -1333,9 +1338,10 @@ pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
         });
     }
     if let Some(config) = app.config().app.windows.first() {
-        WebviewWindowBuilder::from_config(app, config)?
-            .on_new_window(new_window_handler(app))
-            .build()?;
+        let builder = WebviewWindowBuilder::from_config(app, config)?;
+        #[cfg(target_os = "linux")]
+        let builder = linux_webview::configure(app, builder)?;
+        builder.on_new_window(new_window_handler(app)).build()?;
     }
     Ok(())
 }
@@ -1373,6 +1379,10 @@ fn build_window(app: &AppHandle, label: &str, title: &str) -> Result<WebviewWind
         .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .decorations(true);
+
+    #[cfg(target_os = "linux")]
+    let builder = linux_webview::configure(app, builder)
+        .map_err(|error| AppError::General(error.to_string()))?;
 
     #[cfg(target_os = "macos")]
     let builder = builder
