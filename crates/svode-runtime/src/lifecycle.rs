@@ -33,7 +33,9 @@ use crate::local::ProjectLease;
 use crate::project_runtime::CurrentRoutineExecutionCustody;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, ProtectedSessionError};
-use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
+use crate::registry::{
+    ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
+};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
 use crate::routine_execution::boot_witness::{RoutinePromptProducer, VerifiedRoutineScopeRelease};
@@ -687,7 +689,27 @@ impl Lifecycle {
         work: Work,
         project: Option<ProjectAddress>,
     ) -> Result<WorkLease, RuntimeError> {
-        self.admit_work_entry(WorkEntry::ordinary(work), project, None)
+        self.admit_work_entry(WorkEntry::ordinary(work), project, None, None)
+    }
+
+    /// Keep the bound operation group for Host admission. HostOrProject
+    /// calls addressed to a project still require that project's claim.
+    pub(crate) fn admit_channel_work(
+        &self,
+        work: Work,
+        membership: &OperationMembership,
+    ) -> Result<WorkLease, RuntimeError> {
+        if matches!(
+            &work,
+            Work::Operation {
+                address: RequestAddress::Host,
+                ..
+            }
+        ) {
+            self.admit_work_entry(WorkEntry::ordinary(work), None, None, Some(membership))
+        } else {
+            self.admit(work)
+        }
     }
 
     /// Check the existing Work's exact original request when the durable
@@ -720,7 +742,7 @@ impl Lifecycle {
         let project = operation.project.clone();
         let mut entry = WorkEntry::ordinary(work);
         entry.manual_operation = Some(operation);
-        self.admit_work_entry(entry, Some(project), None)
+        self.admit_work_entry(entry, Some(project), None, None)
     }
 
     /// Accept one exact current automatic intent into the same Work map.
@@ -783,7 +805,7 @@ impl Lifecycle {
         };
         let mut entry = WorkEntry::ordinary(work);
         entry.automatic_operation = Some(operation);
-        self.admit_work_entry(entry, Some(project.clone()), Some(service_approved))
+        self.admit_work_entry(entry, Some(project.clone()), Some(service_approved), None)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -815,6 +837,7 @@ impl Lifecycle {
         entry: WorkEntry,
         project: Option<ProjectAddress>,
         automatic_service_approval: Option<&(dyn Fn() -> bool + Sync)>,
+        membership: Option<&OperationMembership>,
     ) -> Result<WorkLease, RuntimeError> {
         let automatic_service = automatic_service_approval
             .map(|approved| self.0.guarantees.mode == RuntimeMode::Permanent && approved());
@@ -848,7 +871,7 @@ impl Lifecycle {
             .0
             .startup
             .as_ref()
-            .is_some_and(|gate| !gate.allows_work(&entry.work, project.as_ref()))
+            .is_some_and(|gate| !gate.allows_work(&entry.work, project.as_ref(), membership))
         {
             return Err(RuntimeError::operation(
                 "routine_startup_recovery_fenced",
@@ -897,7 +920,7 @@ impl Lifecycle {
                 }
             }),
         };
-        if project.is_some() && !startup.allows_work(&work, project.as_ref()) {
+        if project.is_some() && !startup.allows_work(&work, project.as_ref(), None) {
             return Err(fenced());
         }
         if state

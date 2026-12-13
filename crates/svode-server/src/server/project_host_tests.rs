@@ -1474,6 +1474,301 @@ async fn protected_topology_client(
 }
 
 #[tokio::test]
+async fn actual_protected_host_operations_require_live_registry_and_complete_startup() {
+    // Exercise the real Git owner in a process with no inherited Git or
+    // client configuration. Never change the test runner's environment.
+    const CHILD: &str = "SVODE_PROTECTED_HOST_FIXTURE_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}::actual_protected_host_operations_require_live_registry_and_complete_startup",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("CFFIXED_USER_HOME", home.path())
+            .env("SHELL", "/bin/sh")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.path().join(".gitconfig"))
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && home.path().join(".gitconfig").is_file(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let git_config = Path::new(&home).join(".gitconfig");
+    assert_eq!(std::env::var_os("HOME").unwrap(), home);
+    assert_eq!(
+        PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap()),
+        git_config
+    );
+    assert!(!git_config.exists());
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    let (client, server) = protected_topology_client(&f).await;
+    assert_eq!(client.hello().instance_id, f.host.identity().instance_id);
+    let host = async |name: &str, params: Value| {
+        client
+            .call(RequestAddress::Host, name, object(params))
+            .await
+    };
+    let first = host("get_git_identity", json!({})).await.unwrap();
+    assert!(first["global"].is_null());
+    let params = json!({
+        "name":"Fixture", "email":"fixture@example.invalid",
+        "expectedFingerprint":first["fingerprint"]
+    });
+    fenced(host("set_git_identity", params.clone()).await);
+    assert!(!git_config.exists());
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let saved = host("set_git_identity", params.clone()).await.unwrap();
+    assert_eq!(saved["status"], "updated");
+    assert_eq!(saved["canonical"]["global"]["name"], "Fixture");
+    assert_eq!(
+        host("get_git_identity", json!({})).await.unwrap(),
+        saved["canonical"]
+    );
+    let saved_bytes = fs::read(&git_config).unwrap();
+    assert!(String::from_utf8_lossy(&saved_bytes).contains("fixture@example.invalid"));
+
+    // Handwritten, dual-scope and keyed Interface bindings share the
+    // same Work gate. A repeated key still returns the original creation.
+    host("local_set_last_view", json!({"view":{"kind":"home"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        host("local_last_view", json!({})).await.unwrap()["lastView"]["kind"],
+        "home"
+    );
+    let recovery = host(
+        "recover_app_variables",
+        json!({"source":{"scope":"global"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery["completed"], false);
+    let key = client.operation_key();
+    let create =
+        object(json!({"definition":{"name":"Fixture","command":"fixture-absent"},"checked":false}));
+    let agent = client
+        .call_keyed(
+            RequestAddress::Host,
+            "agent_custom_add",
+            create.clone(),
+            key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent["name"], "Fixture");
+    assert_eq!(
+        client
+            .call_keyed(RequestAddress::Host, "agent_custom_add", create, key)
+            .await
+            .unwrap(),
+        agent
+    );
+    check_protected_sign_in(&f, &client, Path::new(&home)).await;
+    check_protected_owner_device(&f, params).await;
+
+    // The string alone is not a request. No raw Host Work, foreign
+    // addressed calls or injected project path can use this admission.
+    for operation in [
+        "opaque",
+        "local_mcp_request",
+        "create_space",
+        "set_git_identity",
+        OPEN_OPERATION,
+    ] {
+        assert!(matches!(f.lifecycle.admit(Work::Operation {
+            operation: operation.into(),
+            address: RequestAddress::Host,
+        }), Err(RuntimeError::Operation { ref code, .. }) if code == "routine_startup_recovery_fenced"));
+    }
+    assert!(matches!(
+        host("opaque", json!({})).await,
+        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+    ));
+    assert!(matches!(
+        host("git_credential_save_clone", json!({})).await,
+        Err(ChannelError::Operation(
+            RuntimeError::InvalidParameters { .. }
+        ))
+    ));
+    assert!(matches!(
+        host("mcp_get_status", json!({"projectPath":f.project})).await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    let unserved = RequestAddress::Project {
+        project: f.host.local_project_address("unopened".into()),
+    };
+    assert!(matches!(
+        client
+            .call(
+                unserved,
+                "recover_app_variables",
+                object(json!({"source":{"scope":"project"}}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    assert!(f.lifecycle.status().work.is_empty());
+
+    // Losing the anchor closes even this same live channel to new writes.
+    fs::rename(
+        f.config.join("routine-discovery-integrity-v1"),
+        f.config.join("lost"),
+    )
+    .unwrap();
+    fenced(
+        host(
+            "set_git_identity",
+            json!({
+                "name":"Refused", "email":"refused@example.invalid",
+                "expectedFingerprint":saved["canonical"]["fingerprint"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(fs::read(git_config).unwrap(), saved_bytes);
+    assert!(!f.lifecycle.stop_if_idle());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+async fn check_protected_owner_device(f: &RecoveryClaimFixture, params: Value) {
+    use svode_core::runtime::identity::{DeviceIdentity, ParticipantProfile, ProfileMutation};
+    let (io, server) = local_active_context::accepted_interface(f).await;
+    let owner = ChannelClient::connect_owner(
+        io,
+        svode_runtime::channel::ClientHello {
+            client_class: svode_runtime::channel::ClientClass::Desktop,
+            ..hello()
+        },
+        DeviceIdentity {
+            id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            name: "Remote owner device".into(),
+        },
+        Some(f.host.identity().machine.id),
+    )
+    .await
+    .unwrap();
+    let profile = ParticipantProfile {
+        name: "Remote".into(),
+        email: "remote@example.invalid".into(),
+    };
+    assert_eq!(
+        owner.confirm_owner_profile(&profile).await.unwrap(),
+        profile
+    );
+    let revision = owner.read_owner_profile().await.unwrap().revision;
+    let updated = ParticipantProfile {
+        name: "Updated".into(),
+        ..profile
+    };
+    assert!(matches!(
+        owner.update_owner_profile(revision, &updated).await.unwrap(),
+        ProfileMutation::Saved { canonical } if canonical.profile == Some(updated)
+    ));
+    for (name, args) in [
+        ("set_git_identity", params),
+        ("mcp_get_status", json!({})),
+        ("local_agent_sign_in_start", json!({"agent":"codex"})),
+    ] {
+        assert!(
+            matches!(
+                owner.call(RequestAddress::Host, name, object(args)).await,
+                Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+            ),
+            "{name}"
+        );
+    }
+    owner.close().await.unwrap();
+    server.await.unwrap();
+}
+
+async fn check_protected_sign_in(f: &RecoveryClaimFixture, client: &ChannelClient, home: &Path) {
+    use svode_core::agent_adapters::AgentAdapterKind;
+    use svode_runtime::terminal::local_sign_in::{self, CLOSE, START};
+
+    // The short request returns, but a separate Work must hold the real
+    // PTY until the synthetic provider exits or is explicitly closed.
+    let program = home.join("fixture-login");
+    svode_testkit::write_executable(
+        &program,
+        "#!/bin/sh\n[ \"$1\" = login ] || exit 1\n: > login-started\nread answer\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".svode")).unwrap();
+    fs::write(
+        home.join(".svode/local.json"),
+        json!({"agent":{"cliPaths":{"codex":program}}}).to_string(),
+    )
+    .unwrap();
+    let (_, executable, _) =
+        local_sign_in::plan_sign_in(f.placement.setup(), AgentAdapterKind::Codex)
+            .await
+            .unwrap();
+    assert_eq!(Path::new(&executable), program);
+    let session = client
+        .call(
+            RequestAddress::Host,
+            START,
+            object(json!({"agent":"codex"})),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !home.join("login-started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let status = f.lifecycle.status();
+    assert_eq!(status.work.len(), 1);
+    assert_eq!(
+        status.work[0].work,
+        Work::Operation {
+            operation: START.into(),
+            address: RequestAddress::Host
+        }
+    );
+    assert!(!f.lifecycle.stop_if_idle());
+    assert!(!f.lifecycle.stop_for_update(None));
+    assert!(matches!(
+        local::control::request_stop(client, None).await.unwrap(),
+        svode_runtime::lifecycle::StopOutcome::NeedsConfirmation { status: current } if current == status
+    ));
+    client
+        .call(
+            RequestAddress::Host,
+            CLOSE,
+            object(json!({"ptyId":session["ptyId"]})),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.status().work.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn actual_protected_topology_native_project_space_create_close_remove() {
     use svode_runtime::channel::RequestAddress;
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -1717,6 +2012,21 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
     );
     assert!(!database_path(&f.replacement).exists());
     assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    // A Host-addressed repair still needs the exact registered claim.
+    let project = f.host.local_project_address("unopened".into());
+    assert!(matches!(
+        client
+            .call(
+                RequestAddress::Host,
+                "local_config_repair_resolve",
+                object(json!({
+                    "address":project, "expectedPath":f.alias, "expectedCanonical":f.replacement,
+                    "action":{"kind":"resolve","resolution":{"type":"side","side":"ours"}}
+                }))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
     // Physical alias selects the original retained registration rather
     // than creating a second owner or registry entry.
     client
@@ -1758,6 +2068,26 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
     );
     assert!(!database_path(&replacement).exists());
     let candidate = f.project.parent().unwrap().join("refused-fresh");
+    // The verified registration no longer matches. Neither a dual-scope
+    // Project write nor a Host write can proceed on this old cut.
+    fenced(
+        client
+            .call(
+                RequestAddress::Project { project },
+                "recover_app_variables",
+                object(json!({"source":{"scope":"project"}})),
+            )
+            .await,
+    );
+    fenced(
+        client
+            .call(
+                RequestAddress::Host,
+                "local_set_last_view",
+                object(json!({"view":{"kind":"home"}})),
+            )
+            .await,
+    );
     assert!(
         client
             .call_keyed(

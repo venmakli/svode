@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::identity::{RuntimeHost, scope_version_work};
 use crate::lifecycle::{Work, WorkLease};
 use crate::outcomes;
-use crate::registry::{ChannelCallContext, ChannelReply, Invocation, encode_result};
+use crate::registry::{
+    ChannelCallContext, ChannelReply, Invocation, OperationMembership, encode_result,
+};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
@@ -330,11 +332,15 @@ enum Response {
 }
 
 impl Server<'_> {
-    fn admit_work(&self, work: Work) -> Result<Option<WorkLease>, RuntimeError> {
+    fn admit_work(
+        &self,
+        work: Work,
+        membership: &OperationMembership,
+    ) -> Result<Option<WorkLease>, RuntimeError> {
         self.registry
             .lifecycle
             .as_ref()
-            .map(|owner| owner.admit(work))
+            .map(|owner| owner.admit_channel_work(work, membership))
             .transpose()
     }
 
@@ -561,7 +567,7 @@ impl Server<'_> {
                             // Keep the common request hold until its original
                             // admission or definite refusal. Routine owns its
                             // separate exact AgentTurn and Git authority.
-                            let lease = self.admit_work(work)?;
+                            let lease = self.admit_work(work, &group.select)?;
                             let version = if routine_manual {
                                 None
                             } else {
@@ -595,10 +601,13 @@ impl Server<'_> {
                             Kind::Read | Kind::Subscription => {
                                 owner.admit_project_observation(operation.clone(), address)
                             }
-                            Kind::Change | Kind::Create => owner.admit(Work::Operation {
-                                operation: operation.clone(),
-                                address,
-                            }),
+                            Kind::Change | Kind::Create => owner.admit_channel_work(
+                                Work::Operation {
+                                    operation: operation.clone(),
+                                    address,
+                                },
+                                &group.select,
+                            ),
                         })
                         .transpose()?
                 } else {

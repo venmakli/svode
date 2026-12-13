@@ -17,7 +17,6 @@ use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
 
-use crate::RuntimeError;
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
 use crate::lifecycle::{Guarantees, Lifecycle, Work};
@@ -25,9 +24,11 @@ use crate::local::{
     HeldRoutineDiscovery, LocalOwner, Placement, ProjectLease, RoutineDiscoveryCut,
     RoutineDiscoveryError, RoutineDiscoveryMarker,
 };
+use crate::registry::OperationMembership;
 use crate::routine_execution::boot_witness::{
     RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
 };
+use crate::{Kind, RuntimeError, Scope};
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
@@ -610,19 +611,40 @@ impl StartupGate {
             && self.allows_locked_at(&inventory, address, Some(held))
     }
 
-    pub(crate) fn allows_work(&self, work: &Work, project: Option<&ProjectAddress>) -> bool {
+    pub(crate) fn allows_work(
+        &self,
+        work: &Work,
+        project: Option<&ProjectAddress>,
+        membership: Option<&OperationMembership>,
+    ) -> bool {
         let Some(project) = project else {
-            let idle = self.inventory.lock().unwrap().changing.is_none();
-            return matches!(work, Work::Operation {
-                operation, address: RequestAddress::Host
-            } if matches!(operation.as_str(),
-                "create_project" | "project_clone" |
-                crate::project_open::OPEN_OPERATION |
-                crate::project_open::OPEN_FOLDER_OPERATION |
-                crate::project_open::LOCAL_SELECT_OPERATION |
-                crate::project_open::SELECT_OPERATION))
-                && idle
-                && self.topology_current();
+            let Work::Operation {
+                operation,
+                address: RequestAddress::Host,
+            } = work
+            else {
+                return false;
+            };
+            let admitted = match membership {
+                // Reuse the exact group bound by this Interface connection.
+                Some(OperationMembership::Interface(select)) => matches!(
+                    select(operation),
+                    Some((
+                        Scope::Host | Scope::HostOrProject,
+                        Kind::Create | Kind::Change
+                    ))
+                ),
+                Some(OperationMembership::Agent(_)) => false,
+                // The Agent ToolHost admits project creation itself after
+                // checking the caller and target. No other unscoped label
+                // (including project-scoped create_space) conveys authority.
+                None => operation == crate::project_provisioning::Operation::CreateProject.name(),
+            };
+            if !admitted {
+                return false;
+            }
+            let inventory = self.inventory.lock().unwrap();
+            return inventory.changing.is_none() && self.topology_current_locked(&inventory);
         };
         if let Work::Operation { address, .. } = work {
             if !matches!(address,

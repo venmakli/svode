@@ -5,7 +5,9 @@ use super::*;
 use crate::channel::{RequestAddress, ResolvedAddress};
 use crate::identity::RuntimeHost;
 use crate::lifecycle::{Lifecycle, Work};
-use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
+use crate::registry::{
+    ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
+};
 use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
 use serde_json::Value;
 use svode_agents::host::AgentSetupHost;
@@ -18,6 +20,12 @@ pub const RESIZE: &str = "local_agent_sign_in_resize";
 pub const CLOSE: &str = "local_agent_sign_in_close";
 pub const PATHS: &str = "local_agent_sign_in_paths";
 pub const RESOURCES: &str = "local_agent_sign_in_resources";
+
+const OPERATIONS: OperationMembership = OperationMembership::Interface(|name| match name {
+    START | WRITE | RESIZE | CLOSE => Some((Scope::Host, Kind::Change)),
+    PATHS | RESOURCES => Some((Scope::Host, Kind::Read)),
+    _ => None,
+});
 
 /// Both the compatibility Desktop and the prepared host use these exact
 /// local arguments and executable resolution. No remote provider guesses.
@@ -144,10 +152,13 @@ impl TerminalManager {
             panels.retain(|_, entry| entry.owner.origin != origin);
         }
         let (cwd, program, args) = plan_sign_in(setup, agent).await?;
-        let work = lifecycle.admit(Work::Operation {
-            operation: START.into(),
-            address: RequestAddress::Host,
-        })?;
+        let work = lifecycle.admit_channel_work(
+            Work::Operation {
+                operation: START.into(),
+                address: RequestAddress::Host,
+            },
+            &OPERATIONS,
+        )?;
         let manager = self.clone();
         super::operations::blocking(move || {
             let session = manager.spawn_with_mcp_context(
@@ -274,12 +285,7 @@ impl ChannelRegistry {
         let owner = runtime.identity().owner().device_id;
         self.push(ChannelCapability {
             capability: Capability::LocalAgentSignIn,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                START => Some((Scope::Host, Kind::Change)),
-                WRITE | RESIZE | CLOSE => Some((Scope::Host, Kind::Change)),
-                PATHS | RESOURCES => Some((Scope::Host, Kind::Read)),
-                _ => None,
-            }),
+            select: OPERATIONS,
             dispatch: Box::new(move |name, invocation| {
                 let (setup, manager, runtime, connection, lifecycle) = (
                     setup.clone(),

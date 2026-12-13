@@ -24,7 +24,10 @@ impl StartupGate {
     }
 
     pub(super) fn topology_current(&self) -> bool {
-        let inventory = self.inventory.lock().unwrap();
+        self.topology_current_locked(&self.inventory.lock().unwrap())
+    }
+
+    pub(super) fn topology_current_locked(&self, inventory: &Inventory) -> bool {
         inventory.complete_driver
             && inventory
                 .registrations
@@ -36,7 +39,7 @@ impl StartupGate {
                             .clean
                             .iter()
                             .all(|(address, clean)| self.is_current(address, registrations, clean))
-                        && self.current_continuity(&inventory, registrations)
+                        && self.current_continuity(inventory, registrations)
                 })
     }
 

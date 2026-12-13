@@ -53,7 +53,7 @@ fn desktop_hello() -> ClientHello {
 
 // Actual accept precedes Hello. A pre-existing connection with delayed
 // Hello must keep its original native acceptance generation.
-async fn accepted_interface(f: &RecoveryClaimFixture) -> (UnixStream, JoinHandle<()>) {
+pub(super) async fn accepted_interface(f: &RecoveryClaimFixture) -> (UnixStream, JoinHandle<()>) {
     accepted_interface_with_provenance(f, true).await
 }
 
