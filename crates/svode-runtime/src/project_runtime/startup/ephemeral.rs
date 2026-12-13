@@ -93,6 +93,7 @@ struct ClaimSnapshot {
     registered: Vec<RegisteredTree>,
     candidate: SourceTree,
     owner: Option<usize>,
+    clean_owner: Option<Weak<CleanProject>>,
 }
 
 impl ClaimSnapshot {
@@ -110,6 +111,18 @@ impl ClaimSnapshot {
             && self.registered == other.registered
             && self.candidate == other.candidate
             && self.owner == other.owner
+    }
+
+    fn same_cached_source(&self, current: &Self) -> bool {
+        self.same(current)
+            || (self
+                .clean_owner
+                .as_ref()
+                .zip(current.clean_owner.as_ref())
+                .is_some_and(|(previous, current)| previous.ptr_eq(current))
+                && self.registered_owner() == current.registered_owner()
+                && self.candidate == current.candidate
+                && self.anchor.same_incarnation(&current.anchor).is_ok())
     }
 }
 
@@ -438,11 +451,20 @@ impl StartupGate {
         {
             return Err(unverified());
         }
+        let clean_owner = owner
+            .and_then(|index| {
+                let address = self
+                    .host
+                    .local_project_address(registered[index].registration.id.clone());
+                inventory.clean.get(&address)
+            })
+            .map(Arc::downgrade);
         Ok(ClaimSnapshot {
             anchor: anchor.clone(),
             registered,
             candidate,
             owner,
+            clean_owner,
         })
     }
 
@@ -731,12 +753,31 @@ impl ProjectRuntime {
         &self,
         claim: &PreparedLocalMcpClaim,
     ) -> Result<(), RoutineDiscoveryError> {
+        self.recheck_local_mcp_claim_with(claim, ClaimSnapshot::same)
+    }
+
+    /// A complete topology publication can retain the same clean registered
+    /// source even when it replaces the installation-wide cut. Only the
+    /// cache may follow that continuity. Requests still use their frozen cut.
+    pub(crate) fn recheck_local_mcp_cache_claim(
+        &self,
+        claim: &PreparedLocalMcpClaim,
+    ) -> Result<(), RoutineDiscoveryError> {
+        self.recheck_local_mcp_claim_with(claim, ClaimSnapshot::same_cached_source)
+    }
+
+    fn recheck_local_mcp_claim_with(
+        &self,
+        claim: &PreparedLocalMcpClaim,
+        matches_snapshot: fn(&ClaimSnapshot, &ClaimSnapshot) -> bool,
+    ) -> Result<(), RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
         let gate = self.startup.as_ref().ok_or_else(unverified)?;
         if !claim.gate.ptr_eq(&Arc::downgrade(gate))
-            || !claim
-                .snapshot
-                .same(&gate.snapshot_local_mcp_candidate(&claim.target)?)
+            || !matches_snapshot(
+                &claim.snapshot,
+                &gate.snapshot_local_mcp_candidate(&claim.target)?,
+            )
         {
             return Err(unverified());
         }

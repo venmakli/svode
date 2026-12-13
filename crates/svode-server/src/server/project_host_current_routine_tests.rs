@@ -8449,7 +8449,12 @@ fn spawn_contextual_agent_server(
 async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     use svode_core::git::policy::{GitUserPolicy, write_user_policy};
     use svode_core::routines::storage::database_path;
+    use svode_core::system_path::user_facing_path;
+    use svode_runtime::channel::AgentHelloContext;
+    use svode_runtime::local::{Placement, RoutineDiscoveryError, connect_agent_with_context};
     use svode_runtime::mcp::agent::{FrozenToolTarget, TopologyResult, call_short_topology};
+    use svode_runtime::mcp::context::ActiveProjectContext;
+    use svode_runtime::project_sessions::ProtectedSessionError;
     use svode_tools::host::RequestTarget;
     use svode_tools::standalone::StandaloneHost;
 
@@ -8492,6 +8497,14 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     )
     .await;
     seed_current_fixture(&f).await;
+    let sibling = f.replacement.clone();
+    registry::add(&config, "sibling", sibling.to_str().unwrap()).unwrap();
+    let stores = RoutineStoreState::new();
+    stores
+        .get_or_create(&IndexKey::Root(sibling.clone()), &sibling)
+        .await
+        .unwrap();
+    stores.close_all().await;
     open_clean_current_fixture(&f).await;
     let host = StandaloneHost::new("foreground-short-topology");
     let existing = f.project.parent().unwrap().join("existing");
@@ -8540,6 +8553,53 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
         .unwrap();
     let agent_server =
         spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+    let read_once = async |root: &Path| {
+        let path = user_facing_path(root);
+        let client = connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "short-topology-readback",
+            AgentHelloContext {
+                caller_cwd: Some(path.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let tool = client
+            .agent_catalogue()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.definition["name"] == "get_project_info")
+            .unwrap();
+        let result = client
+            .call(tool.address, "get_project_info", object(json!({})))
+            .await
+            .unwrap_or_else(|error| panic!("first read of {path}: {error:?}"));
+        assert_eq!(result["structuredContent"]["projectPath"], path, "{result}");
+        client.close().await.unwrap();
+    };
+    for root in [&f.project, &sibling] {
+        read_once(root).await;
+    }
+    let prepare_read = async || {
+        let project_path = user_facing_path(&f.project);
+        let claim = f
+            .placement
+            .projects()
+            .prepare_local_mcp_claim(&ActiveProjectContext {
+                project_path: project_path.clone(),
+                active_space_id: None,
+                active_space_path: project_path,
+            })
+            .await
+            .unwrap();
+        f.placement.prepare_local_mcp_request(claim).await.unwrap()
+    };
+    let stale = prepare_read().await;
+    assert!(f.lifecycle.status().work.is_empty());
+
     let TopologyResult::Owner(project) =
         call_short_topology(&host, None, "create_project", create_args, false)
             .await
@@ -8552,6 +8612,16 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     assert_eq!(project["session"]["addressing"], "per_command");
     assert_eq!(project["registration"]["registered"], true);
     assert!(database_path(&existing).is_file());
+    for root in [&f.project, &sibling, &existing] {
+        read_once(root).await;
+    }
+    assert!(matches!(
+        f.placement.admit_local_mcp_request(stale).await,
+        Err(ProtectedSessionError::Source(
+            RoutineDiscoveryError::Unverified
+        ))
+    ));
+    assert!(f.lifecycle.status().work.is_empty());
 
     write_user_policy(
         &existing,
@@ -8569,6 +8639,12 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
         routine_caller: None,
     })
     .unwrap();
+    let in_flight = f
+        .placement
+        .admit_local_mcp_request(prepare_read().await)
+        .await
+        .unwrap();
+    let held = f.lifecycle.status().work[0].id;
     let TopologyResult::Owner(space) = call_short_topology(
         &host,
         Some(&target),
@@ -8586,6 +8662,22 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
         "manual"
     );
     assert!(database_path(&existing.join("child")).is_file());
+    for root in [&f.project, &sibling, &existing] {
+        read_once(root).await;
+    }
+    let work = f.lifecycle.status().work;
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].id, held);
+    assert!(matches!(
+        f.placement
+            .projects()
+            .recheck_admitted_local_mcp_request(&f.lifecycle, &in_flight)
+            .await,
+        Err(ProtectedSessionError::Source(
+            RoutineDiscoveryError::Unverified
+        ))
+    ));
+    drop(in_flight);
     assert_eq!(
         git.exec_redacted(&existing, &["rev-parse", "HEAD"])
             .await
@@ -8597,7 +8689,7 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
         fs::read(existing.join("Keep.md")).unwrap(),
         b"keep original bytes"
     );
-    assert_eq!(registry::read(&config).unwrap().spaces.len(), 2);
+    assert_eq!(registry::read(&config).unwrap().spaces.len(), 3);
 
     let smoke = f
         .lifecycle

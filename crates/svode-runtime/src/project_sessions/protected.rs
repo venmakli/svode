@@ -470,8 +470,8 @@ fn recheck_selected_entry(
     {
         return Err(ProtectedSessionError::Unavailable);
     }
+    runtime.recheck_local_mcp_cache_claim(&protected.claim)?;
     runtime.recheck_local_mcp_claim(&request.claim)?;
-    runtime.recheck_local_mcp_claim(&protected.claim)?;
     Ok(())
 }
 
@@ -509,7 +509,7 @@ impl ProjectSessions {
             {
                 return Err(ProtectedSessionError::Unavailable);
             }
-            if let Err(error) = runtime.recheck_local_mcp_claim(&protected.claim) {
+            if let Err(error) = runtime.recheck_local_mcp_cache_claim(&protected.claim) {
                 let _ = entry.begin_protected_close(&self.inner, &key);
                 return Err(error.into());
             }

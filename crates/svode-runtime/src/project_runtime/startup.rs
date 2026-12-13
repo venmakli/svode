@@ -201,7 +201,7 @@ struct Inventory {
     publication: Publication,
     anchor: Option<Arc<RoutineDiscoveryCut>>,
     prior: Vec<RoutineDiscoveryMarker>,
-    clean: HashMap<ProjectAddress, CleanProject>,
+    clean: HashMap<ProjectAddress, Arc<CleanProject>>,
     // A provisioning claim is visible only to the existing preparation
     // Git host, never to ordinary Work, stores or service open.
     preparation: Option<(PathBuf, crate::local::ProjectLeaseWitness)>,
@@ -1054,11 +1054,11 @@ impl StartupGate {
                 if clean {
                     inventory.clean.insert(
                         address.clone(),
-                        CleanProject {
+                        Arc::new(CleanProject {
                             target: target.clone(),
                             claim,
                             databases: stores.iter().map(|store| store.incarnation()).collect(),
-                        },
+                        }),
                     );
                 }
                 Ok(clean)
