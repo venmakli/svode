@@ -5172,6 +5172,7 @@ dependencies = [
  "svode-connect",
  "svode-core",
  "svode-install",
+ "svode-runtime",
  "svode-testkit",
  "svode-tools",
  "tempfile",

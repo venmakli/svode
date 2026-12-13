@@ -95,11 +95,26 @@ pub struct AppliedStorage {
     pub assets: Option<AssetsSpaceConfig>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CreationVersioning {
+    ProjectPolicy,
+    Manual,
+}
+
 /// Create the child Space `request` describes.
 pub async fn create(
     runtime: &GitRuntime,
     host: &dyn GitHost,
     request: SpaceCreate,
+) -> Result<SpaceCreated, ProjectError> {
+    create_with_versioning(runtime, host, request, CreationVersioning::ProjectPolicy).await
+}
+
+pub async fn create_with_versioning(
+    runtime: &GitRuntime,
+    host: &dyn GitHost,
+    request: SpaceCreate,
+    versioning: CreationVersioning,
 ) -> Result<SpaceCreated, ProjectError> {
     let name = request.name.trim().to_string();
     if name.is_empty() {
@@ -165,13 +180,18 @@ pub async fn create(
                     if prepared && !created.changed_paths.contains(&gitignore) {
                         created.changed_paths.push(gitignore);
                     }
-                    if project_repository {
+                    if project_repository && versioning == CreationVersioning::ProjectPolicy {
                         runtime.record_space_creation(
                             &project,
                             &created.id,
                             created.git_type,
                             &created.folder,
                         );
+                    }
+                    if versioning == CreationVersioning::Manual {
+                        for repository in &mut created.repositories {
+                            repository.commit = CreationCommit::Manual;
+                        }
                     }
                     Ok(created)
                 }

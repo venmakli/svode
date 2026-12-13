@@ -813,6 +813,7 @@ async fn external_agent_client(
                 managed_token: None,
                 project_path: explicit,
                 caller_cwd: Some(cwd),
+                ..Default::default()
             },
         )
         .await

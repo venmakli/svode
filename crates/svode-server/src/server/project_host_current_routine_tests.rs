@@ -8445,6 +8445,178 @@ fn spawn_contextual_agent_server(
     })
 }
 
+#[tokio::test]
+async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_core::routines::storage::database_path;
+    use svode_runtime::mcp::agent::{FrozenToolTarget, TopologyResult, call_short_topology};
+    use svode_tools::host::RequestTarget;
+    use svode_tools::standalone::StandaloneHost;
+
+    const CHILD: &str = "SVODE_SHORT_TOPOLOGY_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::Builder::new()
+            .prefix("st-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let name = format!(
+            "{}::short_topology_uses_the_elected_owner_and_preserves_git_head",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("SVODE_PRODUCT_IDENTIFIER", "svode-fixture-topology")
+            .env("HOME", home.path())
+            .env("CFFIXED_USER_HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env_remove(svode_tools::host::MANAGED_AGENT_TOKEN_ENV)
+            .env_remove(svode_tools::host::ROUTINE_CALLER_TOKEN_ENV)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let config = svode_core::runtime::device::config_dir().unwrap();
+    let f = RecoveryClaimFixture::new_with_config_relative(
+        Path::new("/tmp"),
+        true,
+        foreground_spec(vec![]).guarantees,
+        &config,
+    )
+    .await;
+    seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    let host = StandaloneHost::new("foreground-short-topology");
+    let existing = f.project.parent().unwrap().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("Keep.md"), b"keep original bytes").unwrap();
+    let git = f.placement.git_runtime().require_cli().unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "Keep.md"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Original",
+        ],
+    ] {
+        let output = git.exec_redacted(&existing, &args).await.unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    }
+    let head = git
+        .exec_redacted(&existing, &["rev-parse", "HEAD"])
+        .await
+        .unwrap()
+        .stdout;
+    let create_args = json!({"path": existing, "name": "Existing checkout"});
+    let registry_file = registry::file(&config);
+    let unchanged_registry = fs::read(&registry_file).unwrap();
+    let error = call_short_topology(&host, None, "create_project", create_args.clone(), false)
+        .await
+        .err()
+        .expect("an elected owner before Agent readiness must prevent direct creation");
+    assert_eq!(error.code, "RUNTIME_UNAVAILABLE");
+    assert_eq!(fs::read(&registry_file).unwrap(), unchanged_registry);
+    assert!(!existing.join(".svode").exists());
+
+    let listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let agent_server =
+        spawn_contextual_agent_server(listener, f.placement.clone(), f.access.clone());
+    let TopologyResult::Owner(project) =
+        call_short_topology(&host, None, "create_project", create_args, false)
+            .await
+            .unwrap()
+    else {
+        panic!("creation must use the elected owner")
+    };
+    assert!(!project.is_error, "{project:?}");
+    let project = project.structured_content.unwrap();
+    assert_eq!(project["session"]["addressing"], "per_command");
+    assert_eq!(project["registration"]["registered"], true);
+    assert!(database_path(&existing).is_file());
+
+    write_user_policy(
+        &existing,
+        &GitUserPolicy {
+            auto_commit_structural: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let path = svode_core::system_path::user_facing_path(&existing);
+    let target = FrozenToolTarget::new(RequestTarget {
+        project_path: path.clone(),
+        default_space_id: None,
+        default_space_path: path,
+        routine_caller: None,
+    })
+    .unwrap();
+    let TopologyResult::Owner(space) = call_short_topology(
+        &host,
+        Some(&target),
+        "create_space",
+        json!({"name":"Short child","folder":"child"}),
+        true,
+    )
+    .await
+    .unwrap() else {
+        panic!("Space creation must use the elected owner")
+    };
+    assert!(!space.is_error, "{space:?}");
+    assert_eq!(
+        space.structured_content.unwrap()["repositories"][0]["commit"]["by"],
+        "manual"
+    );
+    assert!(database_path(&existing.join("child")).is_file());
+    assert_eq!(
+        git.exec_redacted(&existing, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout,
+        head
+    );
+    assert_eq!(
+        fs::read(existing.join("Keep.md")).unwrap(),
+        b"keep original bytes"
+    );
+    assert_eq!(registry::read(&config).unwrap().spaces.len(), 2);
+
+    let smoke = f
+        .lifecycle
+        .admit(Work::Operation {
+            operation: "fixture_readback".into(),
+            address: RequestAddress::Project {
+                project: f.host.local_project_address("unopened".into()),
+            },
+        })
+        .unwrap();
+    drop(smoke);
+    assert!(f.lifecycle.status().work.is_empty());
+    assert!(
+        f.lifecycle.stop_if_idle(),
+        "topology left the former owner fenced"
+    );
+    agent_server.abort();
+}
+
 async fn wait_for_nonempty_lines(path: &Path, expected: usize) -> Vec<String> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -8639,6 +8811,7 @@ done
             managed_token: Some(routine_token),
             project_path: Some(f.project.to_string_lossy().into_owned()),
             caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+            ..Default::default()
         },
     )
     .await
@@ -8825,6 +8998,7 @@ done
             managed_token: Some(pty_token),
             project_path: Some(f.project.to_string_lossy().into_owned()),
             caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+            ..Default::default()
         },
     )
     .await
@@ -9092,6 +9266,7 @@ done
             managed_token: Some(token_1),
             project_path: Some(f.project.to_string_lossy().into_owned()),
             caller_cwd: Some(f.project.to_string_lossy().into_owned()),
+            ..Default::default()
         },
     )
     .await

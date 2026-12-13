@@ -63,14 +63,34 @@ pub fn runtime_failure(error: std::io::Error, json: bool) -> Rendered {
 
 /// Runs a parsed command in `cwd` on `host`.
 pub async fn run(host: &impl ToolHost, cli: Cli, cwd: &Path) -> Rendered {
+    render(host, cli, cwd, false).await
+}
+
+/// Runs the real binary's command with local ownership admission.
+pub async fn run_standalone(
+    host: &svode_tools::standalone::StandaloneHost,
+    cli: Cli,
+    cwd: &Path,
+) -> Rendered {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    svode_runtime::mcp::agent::guard_standalone_routine_storage(host);
+    render(host, cli, cwd, true).await
+}
+
+async fn render(host: &impl ToolHost, cli: Cli, cwd: &Path, route_topology: bool) -> Rendered {
     let json = cli.json;
-    match execute(host, cli, cwd).await {
+    match execute(host, cli, cwd, route_topology).await {
         Ok(outcome) => output::success(&outcome, json),
         Err(error) => output::failure(&error, json),
     }
 }
 
-async fn execute(host: &impl ToolHost, cli: Cli, cwd: &Path) -> Result<Outcome, CliError> {
+async fn execute(
+    host: &impl ToolHost,
+    cli: Cli,
+    cwd: &Path,
+    route_topology: bool,
+) -> Result<Outcome, CliError> {
     let selectors = Selectors {
         project: cli.project.as_deref(),
         space: cli.space.as_deref(),
@@ -97,7 +117,7 @@ async fn execute(host: &impl ToolHost, cli: Cli, cwd: &Path) -> Result<Outcome, 
             if let Some(target) = &target {
                 target.open(host).await?;
             }
-            tools::run(host, target.as_ref(), command).await
+            tools::run(host, target.as_ref(), command, route_topology).await
         }
     }
 }

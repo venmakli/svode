@@ -811,6 +811,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
                 managed_token: Some("bogus-token".into()),
                 project_path: Some(user_facing_path(&outside)),
                 caller_cwd: Some(user_facing_path(&project)),
+                ..Default::default()
             },
         )
         .await
@@ -963,6 +964,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
                 managed_token: Some(routine_token),
                 project_path: Some(user_facing_path(&outside)),
                 caller_cwd: Some(user_facing_path(&project)),
+                ..Default::default()
             },
         )
         .await

@@ -1,17 +1,23 @@
 //! One native Agent client for stdio and the host connection diagnostics.
 //! Probes use the same OS-private transport, context and origin checks.
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
     RuntimeError,
-    channel::{AgentHelloContext, ChannelClient, ChannelError, Rejection},
+    channel::{AgentHelloContext, ChannelClient, ChannelError, Rejection, ShortTopologyContext},
     framing::FrameError,
     local::{AgentConnectError, Placement, connect_agent_with_context},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
+use svode_tools::dispatch::{call_tool, decode};
 use svode_tools::error::ToolError;
+use svode_tools::host::{RequestTarget, ToolHost};
+use svode_tools::result::ToolCallResult;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn protocol() -> String {
     format!("svode-agent-r2-generation-{}", crate::channel::GENERATION)
@@ -28,7 +34,15 @@ pub async fn connect(build: &str) -> Result<ChannelClient, ToolError> {
             "Svode config directory is unavailable",
         )
     })?;
-    connect_agent_with_context(&config, Placement::Standalone, build, process_context()?)
+    connect_context(&config, build, process_context()?).await
+}
+
+async fn connect_context(
+    config: &Path,
+    build: &str,
+    context: AgentHelloContext,
+) -> Result<ChannelClient, ToolError> {
+    connect_agent_with_context(config, Placement::Standalone, build, context)
         .await
         .map_err(|error| match error {
             AgentConnectError::Channel(error) => channel_error(error),
@@ -42,17 +56,15 @@ pub async fn connect(build: &str) -> Result<ChannelClient, ToolError> {
         })
 }
 
-fn process_context() -> Result<AgentHelloContext, ToolError> {
+fn managed_token() -> Result<Option<String>, ToolError> {
     // A present invalid credential must never become tokenless. This
     // includes non-Unicode OS values and the retained legacy Routine
     // origin (which the new server cannot confirm as a managed token).
-    use svode_tools::host::{
-        MANAGED_AGENT_TOKEN_ENV, MCP_PROJECT_PATH_ENV, ROUTINE_CALLER_TOKEN_ENV,
-    };
+    use svode_tools::host::{MANAGED_AGENT_TOKEN_ENV, ROUTINE_CALLER_TOKEN_ENV};
     let token = [MANAGED_AGENT_TOKEN_ENV, ROUTINE_CALLER_TOKEN_ENV]
         .into_iter()
         .find_map(|key| std::env::var_os(key).filter(|token| !token.is_empty()));
-    let managed_token = token
+    token
         .map(|token| {
             token.into_string().map_err(|_| {
                 ToolError::new(
@@ -61,7 +73,13 @@ fn process_context() -> Result<AgentHelloContext, ToolError> {
                 )
             })
         })
-        .transpose()?;
+        .transpose()
+}
+
+fn process_context() -> Result<AgentHelloContext, ToolError> {
+    use svode_tools::host::MCP_PROJECT_PATH_ENV;
+
+    let managed_token = managed_token()?;
     if managed_token.is_some() {
         // The live server is the sole source of a managed project's
         // identity. Unmanaged caller paths cannot affect that selection.
@@ -99,7 +117,190 @@ fn process_context() -> Result<AgentHelloContext, ToolError> {
         managed_token,
         project_path,
         caller_cwd: Some(caller_cwd),
+        ..Default::default()
     })
+}
+
+/// Existing protected sources cannot lazily replace or create operational
+/// history when accessed by a short standalone reader or writer.
+pub fn guard_standalone_routine_storage(host: &svode_tools::standalone::StandaloneHost) {
+    if svode_core::runtime::device::config_dir()
+        .as_deref()
+        .is_some_and(crate::local::has_protected_state)
+    {
+        host.require_existing_routine_store();
+    }
+}
+
+pub fn is_topology_tool(name: &str) -> bool {
+    matches!(name, "create_project" | "create_space")
+}
+
+/// A long-lived CLI-style session must keep the original physical sources
+/// even if a path is replaced before its first server call.
+#[derive(Clone)]
+pub struct FrozenToolTarget {
+    target: RequestTarget,
+    project: Arc<same_file::Handle>,
+    space: Arc<same_file::Handle>,
+}
+
+impl FrozenToolTarget {
+    pub fn new(target: RequestTarget) -> Result<Self, ToolError> {
+        let project = Arc::new(same_file::Handle::from_path(&target.project_path)?);
+        let space = Arc::new(same_file::Handle::from_path(&target.default_space_path)?);
+        let frozen = Self {
+            target,
+            project,
+            space,
+        };
+        frozen.current()?;
+        Ok(frozen)
+    }
+
+    pub fn current(&self) -> Result<&RequestTarget, ToolError> {
+        self.observed_context()?;
+        Ok(&self.target)
+    }
+
+    fn observed_context(&self) -> Result<super::context::ActiveProjectContext, ToolError> {
+        let stale = || {
+            ToolError::new(
+                "PROJECT_UNAVAILABLE",
+                "The session's original project or Space is no longer available.",
+            )
+        };
+        let current = super::context::build_context(
+            self.target.project_path.clone(),
+            self.target.default_space_id.clone(),
+            Some(self.target.default_space_path.clone()),
+        )
+        .map_err(|_| stale())?;
+        let displayed = |path: &str| svode_core::system_path::user_facing_path(Path::new(path));
+        let matches_handle = |path: &str, expected: &same_file::Handle| {
+            same_file::Handle::from_path(path).is_ok_and(|handle| &handle == expected)
+        };
+        if !matches_handle(&self.target.project_path, &self.project)
+            || !matches_handle(&self.target.default_space_path, &self.space)
+            || current.project_path != displayed(&self.target.project_path)
+            || current.active_space_id != self.target.default_space_id
+            || current.active_space_path != displayed(&self.target.default_space_path)
+        {
+            return Err(stale());
+        }
+        Ok(current)
+    }
+}
+
+pub enum TopologyResult {
+    Direct(ToolCallResult),
+    Owner(ToolCallResult),
+}
+
+pub async fn call_short_topology(
+    host: &impl ToolHost,
+    target: Option<&FrozenToolTarget>,
+    name: &str,
+    args: Value,
+    session: bool,
+) -> Result<TopologyResult, ToolError> {
+    if !is_topology_tool(name) {
+        return Err(ToolError::new("UNKNOWN_TOOL", "Expected a topology tool"));
+    }
+    if managed_token()?.is_some() {
+        return Err(ToolError::new(
+            "AGENT_CALLER_ORIGIN_UNVERIFIED",
+            "A managed Agent must use its runtime connection for provisioning.",
+        ));
+    }
+    let Some(config) = svode_core::runtime::device::config_dir() else {
+        let target = target.map(FrozenToolTarget::current).transpose()?;
+        return Ok(TopologyResult::Direct(
+            call_tool(host, target, name, args).await,
+        ));
+    };
+    let unavailable = |message: String| ToolError::new("RUNTIME_UNAVAILABLE", message);
+    let needs_owner = crate::local::topology_requires_owner(&config)
+        .await
+        .map_err(|error| unavailable(error.to_string()))?;
+    if !needs_owner {
+        let target = target.map(FrozenToolTarget::current).transpose()?;
+        return Ok(TopologyResult::Direct(
+            call_tool(host, target, name, args).await,
+        ));
+    }
+    let (client, tool) = tokio::time::timeout(SHORT_CONNECT_TIMEOUT, async {
+        let short_topology = ShortTopologyContext {
+            session,
+            target: target.map(FrozenToolTarget::observed_context).transpose()?,
+        };
+        let client = connect_context(
+            &config,
+            host.version(),
+            AgentHelloContext {
+                short_topology: Some(short_topology),
+                ..Default::default()
+            },
+        )
+        .await?;
+        crate::local::control::verify_agent_owner(&config, &client)
+            .await
+            .map_err(|error| unavailable(error.to_string()))?;
+        let tool = client
+            .agent_catalogue()
+            .await
+            .map_err(channel_error)?
+            .into_iter()
+            .find(|tool| tool.definition["name"].as_str() == Some(name))
+            .ok_or_else(|| {
+                ToolError::new(
+                    "MODE_UNAVAILABLE",
+                    "The current owner does not serve this topology tool",
+                )
+            })?;
+        Ok::<_, ToolError>((client, tool))
+    })
+    .await
+    .map_err(|_| unavailable("Server topology connection timed out".into()))??;
+    target.map(FrozenToolTarget::current).transpose()?;
+    let args = decode::<Map<String, Value>>(args)?;
+    let result = client
+        .call(tool.address, name, args)
+        .await
+        .map_err(|error| call_error(error, false))?;
+    let unknown = || {
+        channel_error(ChannelError::Operation(
+            RuntimeError::OperationOutcomeUnknown,
+        ))
+    };
+    let result: ToolCallResult = serde_json::from_value(result).map_err(|_| unknown())?;
+    if result.content.is_empty()
+        || !result
+            .structured_content
+            .as_ref()
+            .is_some_and(Value::is_object)
+    {
+        return Err(unknown());
+    }
+    Ok(TopologyResult::Owner(result))
+}
+
+// Once a mutation was dispatched, a lost terminal reply supplies no
+// evidence of its source outcome. Callers must never retry it here.
+pub fn call_error(error: ChannelError, read_only: bool) -> ToolError {
+    if matches!(
+        error,
+        ChannelError::Closed
+            | ChannelError::UnexpectedReply
+            | ChannelError::Frame(FrameError::Io(_) | FrameError::Truncated)
+    ) {
+        return channel_error(ChannelError::Operation(if read_only {
+            RuntimeError::RuntimeUnavailable
+        } else {
+            RuntimeError::OperationOutcomeUnknown
+        }));
+    }
+    channel_error(error)
 }
 
 pub fn channel_error(error: ChannelError) -> ToolError {

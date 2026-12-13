@@ -4,6 +4,7 @@ pub(crate) mod apps;
 pub(crate) mod collections;
 pub(crate) mod content;
 pub(crate) mod creation;
+pub use creation::mark_project_result_bound;
 pub(crate) mod import;
 pub(crate) mod pages;
 pub(crate) mod project;

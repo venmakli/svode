@@ -6,9 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
-use svode_tools::dispatch::{call_tool, requires_project};
+use svode_runtime::mcp::agent::{
+    FrozenToolTarget, TopologyResult, call_short_topology, guard_standalone_routine_storage,
+    is_topology_tool,
+};
+use svode_tools::dispatch::{call_tool, mark_project_result_bound, requires_project};
 use svode_tools::error::ToolError;
-use svode_tools::host::{RequestTarget, ToolHost};
+use svode_tools::host::ToolHost;
 use svode_tools::result::ToolCallResult;
 use svode_tools::standalone::{StandaloneHost, request_target};
 use svode_tools::target::{project_for_cwd, resolve_default_space, resolve_project};
@@ -51,10 +55,12 @@ async fn open_target(
     project: &Path,
     space: Option<&str>,
     cwd: &Path,
-) -> Result<RequestTarget, ToolError> {
+) -> Result<FrozenToolTarget, ToolError> {
     let project = resolve_project(project)?;
-    let target = request_target(&resolve_default_space(project, space, cwd)?);
-    host.open_project(Path::new(&target.project_path)).await?;
+    let target =
+        FrozenToolTarget::new(request_target(&resolve_default_space(project, space, cwd)?))?;
+    host.open_project(Path::new(&target.current()?.project_path))
+        .await?;
     Ok(target)
 }
 
@@ -62,20 +68,21 @@ async fn open_target(
 /// session without one takes the Project its host bound by creating it
 /// (Stage 11 05 «Сессия MCP после создания проекта»).
 struct SessionTarget {
-    target: Mutex<Result<RequestTarget, ToolError>>,
+    target: Mutex<Result<FrozenToolTarget, ToolError>>,
     cwd: PathBuf,
 }
 
 impl SessionTarget {
-    fn current(&self, host: &StandaloneHost) -> Result<RequestTarget, ToolError> {
+    fn current(&self, host: &StandaloneHost) -> Result<FrozenToolTarget, ToolError> {
         let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
         if target.is_err()
             && let Some(project) = host.project()
         {
             match resolve_project(project)
                 .and_then(|project| resolve_default_space(project, None, &self.cwd))
+                .and_then(|space| FrozenToolTarget::new(request_target(&space)))
             {
-                Ok(space) => *target = Ok(request_target(&space)),
+                Ok(frozen) => *target = Ok(frozen),
                 Err(error) => {
                     tracing::warn!(
                         "the created project cannot be the session target: {}",
@@ -90,7 +97,7 @@ impl SessionTarget {
 
 async fn serve(
     host: StandaloneHost,
-    target: Result<RequestTarget, ToolError>,
+    target: Result<FrozenToolTarget, ToolError>,
     cwd: PathBuf,
 ) -> Result<(), ToolError> {
     let target = SessionTarget {
@@ -115,12 +122,77 @@ async fn request(
 ) -> Result<IpcResponse, ToolError> {
     Ok(match bridge_request(host, &method, &params) {
         BridgeCall::Respond(response) => response,
-        BridgeCall::CallTool { name, args } => tool_response(match target.current(host) {
-            Ok(target) => call_tool(host, Some(&target), &name, args).await,
-            Err(_) if !requires_project(&name) => call_tool(host, None, &name, args).await,
-            Err(error) => ToolCallResult::business_error(error),
-        }),
+        BridgeCall::CallTool { name, args } => {
+            guard_standalone_routine_storage(host);
+            let current = target.current(host);
+            let result = if is_topology_tool(&name) {
+                topology(host, target, current, &name, args).await
+            } else {
+                match current
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(FrozenToolTarget::current)
+                {
+                    Ok(target) => call_tool(host, Some(target), &name, args).await,
+                    Err(_) if !requires_project(&name) => call_tool(host, None, &name, args).await,
+                    Err(error) => ToolCallResult::business_error(error),
+                }
+            };
+            tool_response(result)
+        }
     })
+}
+
+async fn topology(
+    host: &StandaloneHost,
+    session: &SessionTarget,
+    current: Result<FrozenToolTarget, ToolError>,
+    name: &str,
+    args: Value,
+) -> ToolCallResult {
+    let target = match current.as_ref() {
+        Ok(target) => Some(target),
+        Err(error) if requires_project(name) || host.project().is_some() => {
+            return ToolCallResult::business_error(error.clone());
+        }
+        Err(_) => None,
+    };
+    let mut result = match call_short_topology(host, target, name, args, true).await {
+        Ok(TopologyResult::Direct(result)) => {
+            // Capture the physical target immediately after local binding.
+            let _ = session.current(host);
+            return result;
+        }
+        Ok(TopologyResult::Owner(result)) => result,
+        Err(error) => return ToolCallResult::business_error(error),
+    };
+    if result.is_error {
+        return result;
+    }
+    if name == "create_space" {
+        host.reload_spaces().await;
+    } else if target.is_none()
+        && let Some(path) = result
+            .structured_content
+            .as_ref()
+            .and_then(|value| value["project"]["path"].as_str())
+    {
+        match open_target(host, Path::new(path), None, &session.cwd).await {
+            Ok(frozen) => {
+                let path = path.to_owned();
+                *session
+                    .target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Ok(frozen);
+                mark_project_result_bound(&mut result, &path);
+            }
+            Err(error) => tracing::warn!(
+                "the created project cannot be the session target: {}",
+                error.message
+            ),
+        }
+    }
+    result
 }
 
 fn tool_response(result: ToolCallResult) -> IpcResponse {

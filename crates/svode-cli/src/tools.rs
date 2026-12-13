@@ -611,6 +611,7 @@ pub async fn run(
     host: &impl ToolHost,
     target: Option<&Target>,
     command: ToolCommand,
+    route_topology: bool,
 ) -> Result<Outcome, CliError> {
     let mut known = target.map(Target::envelope).unwrap_or_default();
     known.extend(command.selectors);
@@ -621,7 +622,38 @@ pub async fn run(
         args.insert("spaceId".into(), json!(target.space_id()));
     }
     let request = target.map(Target::request);
-    let result = call_tool(host, request.as_ref(), command.tool, Value::Object(args)).await;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let protected = route_topology && svode_runtime::mcp::agent::is_topology_tool(command.tool);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let protected = false;
+    let result = if protected {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use svode_runtime::mcp::agent::{
+                FrozenToolTarget, TopologyResult, call_short_topology,
+            };
+            match async {
+                let frozen = request.map(FrozenToolTarget::new).transpose()?;
+                call_short_topology(
+                    host,
+                    frozen.as_ref(),
+                    command.tool,
+                    Value::Object(args),
+                    false,
+                )
+                .await
+            }
+            .await
+            {
+                Ok(TopologyResult::Direct(result) | TopologyResult::Owner(result)) => result,
+                Err(error) => svode_tools::result::ToolCallResult::business_error(error),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        unreachable!()
+    } else {
+        call_tool(host, request.as_ref(), command.tool, Value::Object(args)).await
+    };
     let summary = result
         .content
         .first()

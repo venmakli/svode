@@ -6,10 +6,8 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use svode_runtime::{
-    RuntimeError,
     channel::{AgentTool, ChannelClient, ChannelError},
-    framing::FrameError,
-    mcp::agent::{channel_error, connect},
+    mcp::agent::{call_error, channel_error, connect},
 };
 use svode_tools::error::ToolError;
 
@@ -113,28 +111,10 @@ async fn request(
     Ok(response)
 }
 
-// After dispatch, a lost terminal reply is not evidence that a mutation
-// did not happen. Use the accepting owner's published annotation just for
-// the error outcome, never for authority or local dispatch.
-fn call_error(error: ChannelError, read_only: bool) -> ToolError {
-    if matches!(
-        error,
-        ChannelError::Closed
-            | ChannelError::UnexpectedReply
-            | ChannelError::Frame(FrameError::Io(_) | FrameError::Truncated)
-    ) {
-        return channel_error(ChannelError::Operation(if read_only {
-            RuntimeError::RuntimeUnavailable
-        } else {
-            RuntimeError::OperationOutcomeUnknown
-        }));
-    }
-    channel_error(error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_runtime::RuntimeError;
 
     #[test]
     fn preserves_business_error_evidence_and_transport_class() {

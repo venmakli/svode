@@ -54,6 +54,17 @@ pub struct AgentHelloContext {
     pub project_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_topology: Option<ShortTopologyContext>,
+}
+
+/// The short CLI or headless MCP topology route has already selected
+/// its target. In particular, an unbound session must stay unbound here.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShortTopologyContext {
+    pub session: bool,
+    pub target: Option<crate::mcp::context::ActiveProjectContext>,
 }
 
 impl std::fmt::Debug for AgentHelloContext {

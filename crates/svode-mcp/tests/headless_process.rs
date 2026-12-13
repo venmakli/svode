@@ -1914,7 +1914,7 @@ fn the_last_run_is_projected_from_the_store_without_a_live_status() {
 }
 
 #[test]
-fn a_corrupt_store_is_quarantined_and_an_unsupported_one_is_left_untouched() {
+fn missing_corrupt_and_unsupported_routine_stores_are_left_untouched() {
     let Some(fixture) = routine_fixture() else {
         return;
     };
@@ -1928,31 +1928,35 @@ fn a_corrupt_store_is_quarantined_and_an_unsupported_one_is_left_untouched() {
     live.finish();
     assert_closed(project);
 
-    // A store this install created before, now unreadable.
+    // A store this install created before may vanish or become unreadable.
+    // The portable definitions can still be read with a diagnostic.
     let db = project.join(".svode/routines.db");
-    fs::write(&db, "not a database").unwrap();
-    let mut live = Live::start(fixture.temp.path(), &args);
-    let listed = live.ok("list_routines", root.clone());
-    assert_eq!(listed["total"], 1, "{listed}");
-    assert_eq!(listed["diagnostics"], json!([]), "{listed}");
-    live.finish();
-    let quarantined = fs::read_dir(project.join(".svode"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-        .filter(|name| name.starts_with("routines.db.corrupt-"))
-        .collect::<Vec<_>>();
-    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
-    assert_eq!(
-        fs::read(project.join(".svode").join(&quarantined[0])).unwrap(),
-        b"not a database"
-    );
-    let local: Value =
-        serde_json::from_str(&fs::read_to_string(project.join(".svode/local.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        local["routines"]["recovery"]["reason"], "corrupt",
-        "{local}"
-    );
+    let authority = project.join(".svode/local.json");
+    let authority_before = fs::read(&authority).unwrap();
+    fs::remove_file(&db).unwrap();
+    for bytes in [None, Some(b"not a database".as_slice())] {
+        if let Some(bytes) = bytes {
+            fs::write(&db, bytes).unwrap();
+        }
+        let mut live = Live::start(fixture.temp.path(), &args);
+        let listed = live.ok("list_routines", root.clone());
+        assert_eq!(listed["total"], 1, "{listed}");
+        assert_eq!(
+            listed["diagnostics"][0]["code"], "routine_cache_unavailable",
+            "{listed}"
+        );
+        assert_eq!(listed["automaticAuthorityEnabled"], Value::Null, "{listed}");
+        live.finish();
+        assert_eq!(fs::read(&db).ok().as_deref(), bytes);
+        assert_eq!(fs::read(&authority).unwrap(), authority_before);
+        assert!(fs::read_dir(project.join(".svode")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("routines.db.corrupt-")
+        }));
+    }
 
     // A store of a newer schema is never migrated or replaced.
     fs::remove_file(&db).unwrap();

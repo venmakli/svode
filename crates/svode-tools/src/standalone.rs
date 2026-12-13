@@ -156,7 +156,7 @@ impl StandaloneHost {
     pub fn new(version: &'static str) -> Self {
         Self {
             version,
-            session: ProjectSession::new(),
+            session: ProjectSession::standalone(),
             addressing: Addressing::PerCommand,
             project_list: None,
         }
@@ -183,6 +183,17 @@ impl StandaloneHost {
     /// The Project the runtime session is bound to, if any.
     pub fn project(&self) -> Option<&Path> {
         self.session.project()
+    }
+
+    pub fn require_existing_routine_store(&self) {
+        self.session.require_existing_standalone_routine_store();
+    }
+
+    /// Reconcile portable Space metadata after an owner-routed creation.
+    pub async fn reload_spaces(&self) {
+        if let Err(error) = self.session.reload_spaces().await {
+            tracing::warn!("the Spaces of the project could not be read again: {error}");
+        }
     }
 
     /// Closes every session-owned resource within a bounded wait.
@@ -217,6 +228,9 @@ impl ToolHost for StandaloneHost {
 
     async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
         if let Err(error) = self.session.prepare_mutation(paths).await {
+            if self.session.standalone_requires_existing_routine_store() {
+                return Err(error.into());
+            }
             tracing::warn!("the index a mutation publishes into could not be prepared: {error}");
         }
         Ok(())
@@ -305,9 +319,7 @@ impl ToolHost for StandaloneHost {
     /// The session resolves paths of the new Space to its own index from
     /// now on; nothing else in the process shows Spaces.
     async fn space_created(&self, _project: &Path, _created: &SpaceCreated) {
-        if let Err(error) = self.session.reload_spaces().await {
-            tracing::warn!("the Spaces of the project could not be read again: {error}");
-        }
+        self.reload_spaces().await;
     }
 
     fn project_list_dir(&self) -> Option<PathBuf> {

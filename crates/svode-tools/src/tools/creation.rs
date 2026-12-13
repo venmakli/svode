@@ -184,6 +184,29 @@ pub(crate) async fn create_project(
     ))
 }
 
+/// A short headless session binds only after the accepting owner returned
+/// a successful creation and the session actually opened that project.
+pub fn mark_project_result_bound(result: &mut ToolCallResult, project: &str) {
+    if result.is_error {
+        return;
+    }
+    let previous = next_requests_summary(&NextRequests::KeptProject(None), project);
+    let Some(summary) = result.content.first_mut() else {
+        return;
+    };
+    let Some(prefix) = summary.text.strip_suffix(&previous) else {
+        return;
+    };
+    let Some(content) = result.structured_content.as_mut() else {
+        return;
+    };
+    content["session"] = session(&NextRequests::BoundToCreated, project);
+    summary.text = format!(
+        "{prefix}{}",
+        next_requests_summary(&NextRequests::BoundToCreated, project)
+    );
+}
+
 /// The folder of a new Project: an absolute path, `.` and `..` resolved
 /// without following links.
 fn absolute_project_path(path: &str) -> Result<PathBuf, ToolError> {

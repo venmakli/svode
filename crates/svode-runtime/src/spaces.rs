@@ -89,6 +89,7 @@ pub async fn create_space<E>(
     runtime: &GitRuntime,
     autocommit: &svode_core::git::autocommit::AutocommitService,
     request: space_create::SpaceCreate,
+    versioning: space_create::CreationVersioning,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))] ephemeral: Option<
         &crate::project_runtime::PreparedLocalMcpClaim,
     >,
@@ -109,7 +110,7 @@ where
     // The managed caller may have expired while short readers drained.
     // The same topology owner then refuses before the core creator writes.
     check_origin.await?;
-    let created = space_create::create(runtime, git, request).await?;
+    let created = space_create::create_with_versioning(runtime, git, request, versioning).await?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(mut change) = topology {
         if let Some(claim) = ephemeral {
@@ -124,7 +125,9 @@ where
         change.finish().await?;
     }
     reconcile_spaces(host, &parent).await;
-    git.commit_space_creations(autocommit, &parent).await;
+    if versioning == space_create::CreationVersioning::ProjectPolicy {
+        git.commit_space_creations(autocommit, &parent).await;
+    }
     Ok(created)
 }
 
@@ -197,6 +200,7 @@ impl<T: SpaceHost> SpaceOperations for T {
                 icon: Some(icon),
                 description: None,
             },
+            space_create::CreationVersioning::ProjectPolicy,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             None,
             async { Ok(()) },

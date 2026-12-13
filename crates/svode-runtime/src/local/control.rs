@@ -90,6 +90,19 @@ pub async fn connect_existing(config: &Path) -> Result<Option<ClientStream>, Loc
     }
 }
 
+/// Prove that this Agent channel names the instance holding the current
+/// server election, independently of the successful same-account handshake.
+pub(crate) async fn verify_agent_owner(
+    config: &Path,
+    client: &ChannelClient,
+) -> Result<(), ControlError> {
+    if verify_server_instance(config, client.hello().instance_id).await? {
+        Ok(())
+    } else {
+        Err(ControlError::UnknownOwner)
+    }
+}
+
 pub async fn status(client: &ChannelClient) -> Result<LifecycleStatus, ControlError> {
     let value = timeout(
         CONNECT_TIMEOUT,

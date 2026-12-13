@@ -33,7 +33,7 @@ use flow::{Link, Writer};
 use messages::ServerMessage;
 pub use messages::{
     AgentHelloContext, AgentTool, ClientClass, ClientHello, Generations, Rejection, RequestAddress,
-    ServerHello,
+    ServerHello, ShortTopologyContext,
 };
 #[cfg(test)]
 use messages::{ClientMessage, Reply};

@@ -45,6 +45,8 @@ pub struct RoutineStoreState {
     // Immutable owner policy, chosen before any index/reader gets the Arc.
     protected_scope: Option<Arc<dyn RoutineStoreScopeGuard>>,
     startup_existing_only: bool,
+    standalone: bool,
+    standalone_existing_only: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -1692,6 +1694,24 @@ impl RoutineStoreState {
         Self::default()
     }
 
+    /// Short operations may open a legacy store without performing repair.
+    pub(crate) fn for_standalone() -> Self {
+        Self {
+            standalone: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn require_existing_standalone_store(&self) {
+        self.standalone_existing_only
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn standalone_requires_existing_store(&self) -> bool {
+        self.standalone_existing_only
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Opt-in for one actual local server composition. Every reader of the
     /// same store uses this policy from its first open, including index
     /// updates. Short standalone sessions and the existing default do not.
@@ -2001,7 +2021,7 @@ impl RoutineStoreState {
         policy: ReopenPolicy,
     ) -> Result<SqlitePool, RoutineStoreError> {
         self.require_protected_dir(space_dir, entry.protected_dir.as_ref())?;
-        if self.startup_existing_only {
+        if self.startup_existing_only || self.standalone {
             verify_initialization_paths(space_dir)?;
             if !authority::storage_was_created(space_dir)?
                 || authority::recovery_required(space_dir)?
@@ -2286,6 +2306,35 @@ impl RoutineStoreState {
         let (pool, verified_file) = if self.is_protected() {
             self.open_protected(space_dir, policy, key, protected_dir.as_ref(), source)
                 .await?
+        } else if self.standalone {
+            verify_initialization_paths(space_dir)?;
+            let existing_only = self.standalone_requires_existing_store();
+            match inspect_database_file(space_dir)? {
+                Some(identity) if existing_only => {
+                    Self::open_existing_verified(space_dir, identity).await?
+                }
+                Some(identity) => {
+                    if authority::recovery_required(space_dir)? {
+                        return Err(unavailable_file());
+                    }
+                    // Ordinary legacy stores keep their non-resetting
+                    // additive schema upgrade. The same file must survive it.
+                    let (pool, verified) =
+                        Self::open_current(space_dir, ReopenPolicy::VerifiedCurrent, false).await?;
+                    if let Err(error) = require_same_incarnation(space_dir, identity)
+                        .and_then(|()| mark_existing_storage_ready(space_dir))
+                    {
+                        pool.close().await;
+                        return Err(error);
+                    }
+                    (pool, verified)
+                }
+                None if !existing_only && policy == ReopenPolicy::OrdinaryCreate => {
+                    let (pool, identity) = create_verified_initial_pool(space_dir, None).await?;
+                    (pool, Some(identity))
+                }
+                None => return Err(unavailable_file()),
+            }
         } else if policy == ReopenPolicy::OrdinaryCreate {
             Self::open_ordinary(space_dir, false).await?
         } else {
@@ -2664,6 +2713,57 @@ mod prepared_tests {
     struct TestStartupScope {
         current: Arc<std::sync::atomic::AtomicBool>,
         ready: std::sync::atomic::AtomicBool,
+    }
+
+    #[tokio::test]
+    async fn standalone_store_preserves_missing_and_corrupt_history() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path();
+        std::fs::create_dir(dir.join(".svode")).unwrap();
+        let key = IndexKey::Root(dir.to_path_buf());
+        let database = storage::database_path(dir);
+        let store = RoutineStoreState::for_standalone();
+
+        store.get_or_create(&key, dir).await.unwrap();
+        store.close_all().await;
+        std::fs::remove_file(&database).unwrap();
+        let authority = std::fs::read(dir.join(".svode/local.json")).unwrap();
+        assert!(store.get_or_create(&key, dir).await.is_err());
+        assert!(!database.exists());
+        assert_eq!(
+            std::fs::read(dir.join(".svode/local.json")).unwrap(),
+            authority
+        );
+
+        let corrupt = b"unreadable prior history";
+        std::fs::write(&database, corrupt).unwrap();
+        assert!(store.get_or_create(&key, dir).await.is_err());
+        assert_eq!(std::fs::read(&database).unwrap(), corrupt);
+        assert_eq!(
+            std::fs::read(dir.join(".svode/local.json")).unwrap(),
+            authority
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.join(".svode"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains("quarantine"))
+                .count(),
+            0
+        );
+
+        let unproved = tempfile::tempdir().unwrap();
+        let dir = unproved.path();
+        std::fs::create_dir(dir.join(".svode")).unwrap();
+        store.require_existing_standalone_store();
+        assert!(
+            store
+                .get_or_create(&IndexKey::Root(dir.to_path_buf()), dir)
+                .await
+                .is_err()
+        );
+        assert!(!storage::database_path(dir).exists());
+        assert!(!dir.join(".svode/local.json").exists());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

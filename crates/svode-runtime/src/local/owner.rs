@@ -477,6 +477,41 @@ pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
     .await?
 }
 
+pub(crate) fn has_protected_state(config: &Path) -> bool {
+    LocalOwner::require_initial_anchor_absent(config).is_err()
+        || !matches!(
+            std::fs::symlink_metadata(config.join(".rt/d")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
+/// Only an installation with no elected-owner evidence can use legacy
+/// direct topology. Existing but unheld owner evidence is ambiguous even
+/// when its discovery anchor has disappeared.
+pub(crate) async fn topology_requires_owner(config: &Path) -> Result<bool, LocalError> {
+    let config = config.to_owned();
+    tokio::task::spawn_blocking(move || {
+        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
+            Ok(election) => {
+                if !try_exclusive(&election)? {
+                    return Ok(true);
+                }
+                LockedFile::new(election).release()?;
+                Err(LocalError::UnknownOwner(config))
+            }
+            Err(LocalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if has_protected_state(&config) {
+                    Err(LocalError::UnknownOwner(config))
+                } else {
+                    Ok(false)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await?
+}
+
 /// Serializes explicit launch requests and their manager configuration.
 pub struct LocalStartup {
     _lock: LockedFile,

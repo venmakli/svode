@@ -93,7 +93,23 @@ impl Default for ProjectSession {
 impl ProjectSession {
     /// Unbound session; constructing it touches no file or process.
     pub fn new() -> Self {
-        let routines = Arc::new(RoutineStoreState::new());
+        Self::with_own_store(RoutineStoreState::new())
+    }
+
+    pub fn standalone() -> Self {
+        Self::with_own_store(RoutineStoreState::for_standalone())
+    }
+
+    pub fn require_existing_standalone_routine_store(&self) {
+        self.routines.require_existing_standalone_store();
+    }
+
+    pub fn standalone_requires_existing_routine_store(&self) -> bool {
+        self.routines.standalone_requires_existing_store()
+    }
+
+    fn with_own_store(routines: RoutineStoreState) -> Self {
+        let routines = Arc::new(routines);
         Self {
             project: OnceCell::new(),
             index: IndexRuntimeState::default(),
@@ -280,6 +296,9 @@ impl ProjectSession {
     ) -> Result<(), crate::index::update::IndexUpdateError> {
         let gate = self.index_check_gate(key).await;
         let _check = gate.lock().await;
+        if self.standalone_requires_existing_routine_store() {
+            self.updates.routines_pool(&self.index, key).await?;
+        }
         if self.index.verified_within(key, INDEX_RECHECK_WINDOW).await {
             return Ok(());
         }

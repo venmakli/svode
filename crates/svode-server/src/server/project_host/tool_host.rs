@@ -21,6 +21,7 @@ use svode_core::routines::{
     },
     operational::{RoutineRunAdmitResult, RoutineRunChangeResult},
 };
+use svode_runtime::mcp::agent::{FrozenToolTarget, is_topology_tool};
 use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths, resolve_context};
 use svode_runtime::project_runtime::{
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,
@@ -158,6 +159,7 @@ enum ToolAuthority<'a> {
         origin: Option<&'a ManagedAgentOrigin>,
         external: Option<&'a PreparedLocalMcpClaim>,
         work: &'a VersionWork,
+        short_session: Option<bool>,
     },
 }
 
@@ -334,6 +336,7 @@ impl ProjectPlacement {
         work: &VersionWork,
         name: &str,
         args: Value,
+        short_session: Option<bool>,
     ) -> ToolCallResult {
         let target = origin
             .map(ManagedAgentOrigin::target)
@@ -346,6 +349,7 @@ impl ProjectPlacement {
                 origin,
                 external,
                 work,
+                short_session,
             },
             runtime: MutationRuntime {
                 index: self.projects().index(),
@@ -772,6 +776,7 @@ impl ToolHost for ServerToolHost<'_> {
         let ToolAuthority::Provisioning {
             target: Some(target),
             external,
+            short_session,
             ..
         } = self.authority
         else {
@@ -791,6 +796,11 @@ impl ToolHost for ServerToolHost<'_> {
             self.placement.git_runtime(),
             self.placement.autocommit(),
             request,
+            if short_session.is_some() {
+                svode_core::project::space::CreationVersioning::Manual
+            } else {
+                svode_core::project::space::CreationVersioning::ProjectPolicy
+            },
             external.filter(|claim| claim.is_ephemeral()),
             self.recheck(),
         )
@@ -802,10 +812,16 @@ impl ToolHost for ServerToolHost<'_> {
         _target: Option<&RequestTarget>,
         _created: &svode_core::project::root::ProjectCreated,
     ) -> NextRequests {
-        let ToolAuthority::Provisioning { target, .. } = self.authority else {
-            return NextRequests::PerCommand;
-        };
-        NextRequests::KeptProject(target.map(|target| PathBuf::from(&target.project_path)))
+        match self.authority {
+            ToolAuthority::Provisioning {
+                target,
+                short_session,
+                ..
+            } if short_session != Some(false) => {
+                NextRequests::KeptProject(target.map(|target| PathBuf::from(&target.project_path)))
+            }
+            _ => NextRequests::PerCommand,
+        }
     }
 
     fn content_relocating(&self, space: &Path) {
@@ -1204,6 +1220,10 @@ enum AgentCallAuthority {
     Native(std::sync::Arc<ManagedAgentOrigin>),
     Token(std::sync::Arc<str>),
     External,
+    ShortTopology {
+        session: bool,
+        frozen: Option<FrozenToolTarget>,
+    },
 }
 
 impl ProjectPlacement {
@@ -1226,6 +1246,9 @@ impl ProjectPlacement {
                 }
                 if let Some(token) = context.managed_token.filter(|token| !token.is_empty()) {
                     let token: std::sync::Arc<str> = token.into();
+                    if context.short_topology.is_some() {
+                        return ChannelRegistry::refused_agent_origin();
+                    }
                     if !placement.agents().runtime().is_live_managed_token(&token)
                         && !placement.projects().has_current_managed_pty_token(
                             &placement.0.lifecycle,
@@ -1241,6 +1264,34 @@ impl ProjectPlacement {
                         access,
                         None,
                     );
+                }
+                if let Some(short) = context.short_topology {
+                    let target = short.target;
+                    let verified = tokio::task::spawn_blocking(move || {
+                        let frozen = target.as_ref().map(|target| {
+                            FrozenToolTarget::new(RequestTarget {
+                                project_path: target.project_path.clone(),
+                                default_space_id: target.active_space_id.clone(),
+                                default_space_path: target.active_space_path.clone(),
+                                routine_caller: None,
+                            })
+                        }).transpose()?;
+                        Ok::<_, ToolError>((target, frozen))
+                    }).await;
+                    return match verified {
+                        Ok(Ok((target, frozen))) => placement.agent_tool_registry(
+                            AgentCallAuthority::ShortTopology { session: short.session, frozen },
+                            target,
+                            access,
+                            None,
+                        ),
+                        _ => ChannelRegistry::refused_agent_context(
+                            svode_runtime::RuntimeError::Operation {
+                                code: "PROJECT_UNAVAILABLE".into(),
+                                evidence: json!({"message":"The caller's frozen project or Space is no longer available."}),
+                            },
+                        ),
+                    };
                 }
                 let active = placement
                     .projects()
@@ -1296,8 +1347,12 @@ impl ProjectPlacement {
             .as_ref()
             .map(|target| PathBuf::from(&target.project_path));
         let owner = self.clone();
+        let short_session = match authority {
+            AgentCallAuthority::ShortTopology { session, .. } => Some(session),
+            _ => None,
+        };
         let group = ChannelCapability::bind_prepared_agent_tools(
-            |_| true,
+            |name| short_session.is_none() || is_topology_tool(name),
             move |name, params, address| {
                 let owner = owner.clone();
                 let authority = authority.clone();
@@ -1321,6 +1376,10 @@ impl ProjectPlacement {
                     if !addressed {
                         return Err(RuntimeError::AddressDenied);
                     }
+                    let frozen = match &authority {
+                        AgentCallAuthority::ShortTopology { frozen, .. } => frozen.clone(),
+                        _ => None,
+                    };
                     let origin = match authority {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         AgentCallAuthority::Native(origin) => Some((*origin).clone()),
@@ -1335,7 +1394,9 @@ impl ProjectPlacement {
                                 )
                                 .await?,
                         ),
-                        AgentCallAuthority::External => None,
+                        AgentCallAuthority::External | AgentCallAuthority::ShortTopology { .. } => {
+                            None
+                        }
                     };
                     if let Some(origin) = origin.as_ref()
                         && target.as_ref().is_some_and(|target| !{
@@ -1382,6 +1443,12 @@ impl ProjectPlacement {
                             )),
                             _ => None,
                         };
+                        if let Some(frozen) = frozen {
+                            frozen.current().map_err(|error| RuntimeError::Operation {
+                                code: error.code,
+                                evidence: json!({"message":error.message}),
+                            })?;
+                        }
                         let lifecycle = &owner.0.lifecycle;
                         let admitted = match (name.as_str(), &origin) {
                             ("create_project", _) => Some(lifecycle.admit(Work::Operation {
@@ -1419,6 +1486,7 @@ impl ProjectPlacement {
                                     &work,
                                     &name,
                                     Value::Object(params),
+                                    short_session,
                                 )
                                 .await
                         });

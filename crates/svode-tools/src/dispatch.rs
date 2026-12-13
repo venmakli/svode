@@ -1,5 +1,7 @@
 //! Execution of catalog tools against a host.
 
+pub use crate::tools::mark_project_result_bound;
+
 use std::{future::Future, pin::Pin};
 
 use serde::Deserialize;
