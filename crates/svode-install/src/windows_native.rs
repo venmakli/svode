@@ -27,19 +27,20 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SE_FILE_OBJECT,
         },
-        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
-        OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
+        GetTokenInformation, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
         FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileBasicInfo,
-        FileIdInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFileType, GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK,
-        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, UnlockFileEx,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+        FileBasicInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+        UnlockFileEx,
     },
     System::{
         Com::CoTaskMemFree,
@@ -349,11 +350,51 @@ fn verify_ntfs(file: &File, path: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+// Fresh Windows profiles can be created by LocalSystem. The OS grants this
+// capability traversal on the profile root itself, without listing, writing
+// or inheritance. Match the complete protected descriptor, never a SID prefix.
+const PROFILE_TRAVERSE_SID: &str = "S-1-15-3-65536-599108337-2355189375-1353122160-3480128286-3345335107-485756383-4087318168-230526575";
+
+fn system_profile_acl(
+    path: &Path,
+    account: &str,
+    object_owner: &str,
+    directory: bool,
+    private: bool,
+    protected: bool,
+    allowed: &[(String, u32, u32)],
+) -> bool {
+    let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    let expected = [
+        ("S-1-5-18", inherit, FILE_ALL_ACCESS),
+        ("S-1-5-32-544", inherit, FILE_ALL_ACCESS),
+        (account, inherit, FILE_ALL_ACCESS),
+        (PROFILE_TRAVERSE_SID, 0, FILE_TRAVERSE | SYNCHRONIZE),
+    ];
+    directory
+        && !private
+        && protected
+        && object_owner == "S-1-5-18"
+        && allowed.len() == expected.len()
+        && expected.into_iter().all(|entry| {
+            allowed
+                .iter()
+                .any(|(sid, flags, mask)| (sid.as_str(), *flags, *mask) == entry)
+        })
+        && effective_profile_dir().is_ok_and(|profile| {
+            path == profile
+                || profile
+                    .canonicalize()
+                    .is_ok_and(|canonical| path == canonical)
+        })
+}
+
 /// Verify an already-open Win32 handle: NTFS disk object, exact type, no
 /// reparse point, single link for regular files, owner SID, and DACL policy.
 /// When `private` is true, requires a protected owner-only DACL (1 ACE).
-/// When `private` is false, requires owner == current user and all ACEs limited
-/// to current user, LocalSystem (`S-1-5-18`), or Administrators (`S-1-5-32-544`).
+/// Ordinary objects require the current user as owner with ACEs limited to
+/// that user, LocalSystem or Administrators. Only the exact native profile
+/// parent can instead have the OS-created root descriptor above.
 pub(crate) fn verify_handle(
     file: &File,
     path: &Path,
@@ -392,7 +433,8 @@ pub(crate) fn verify_handle(
         ));
     }
     let _descriptor = LocalAllocation(descriptor);
-    if sid_string(sid)? != owner || acl.is_null() {
+    let object_owner = sid_string(sid)?;
+    if acl.is_null() {
         return Err(security_error(path));
     }
 
@@ -408,9 +450,10 @@ pub(crate) fn verify_handle(
     if private && (control & SE_DACL_PROTECTED == 0 || count != 1) {
         return Err(security_error(path));
     }
-    if count == 0 {
+    if count == 0 || (object_owner != owner && count != 4) {
         return Err(security_error(path));
     }
+    let mut profile = Vec::new();
     for index in 0..count {
         let mut ace = null_mut();
         // SAFETY: index < AceCount within this allocated ACL.
@@ -422,13 +465,32 @@ pub(crate) fn verify_handle(
         {
             return Err(security_error(path));
         }
-        // SAFETY: ACCESS_ALLOWED_ACE holds its inline SID at SidStart.
-        let trustee = unsafe { addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart) };
+        // SAFETY: type and size were checked above. The variable-length
+        // inline SID starts at SidStart, immediately after the access mask.
+        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+        let (trustee, mask) = unsafe { (addr_of!((*allowed).SidStart), (*allowed).Mask) };
         let trustee = sid_string(trustee.cast_mut().cast())?;
+        if object_owner != owner {
+            profile.push((trustee, u32::from(header.AceFlags), mask));
+            continue;
+        }
         if trustee != owner && (private || !matches!(trustee.as_str(), "S-1-5-18" | "S-1-5-32-544"))
         {
             return Err(security_error(path));
         }
+    }
+    if object_owner != owner
+        && !system_profile_acl(
+            path,
+            owner,
+            &object_owner,
+            directory,
+            private,
+            control & SE_DACL_PROTECTED != 0,
+            &profile,
+        )
+    {
+        return Err(security_error(path));
     }
     Ok(identity)
 }
@@ -999,6 +1061,73 @@ impl OwnedAppConfigDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_profile_is_exact_and_never_extends_to_a_child_or_private_object() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_LIST_DIRECTORY};
+
+        let root = effective_profile_dir().unwrap();
+        let user = owner_sid().unwrap();
+        let system = "S-1-5-18";
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let entries = [
+            (system.to_owned(), inherit, FILE_ALL_ACCESS),
+            ("S-1-5-32-544".to_owned(), inherit, FILE_ALL_ACCESS),
+            (user.clone(), inherit, FILE_ALL_ACCESS),
+            (
+                PROFILE_TRAVERSE_SID.to_owned(),
+                0,
+                SYNCHRONIZE | FILE_TRAVERSE,
+            ),
+        ];
+        let matches = |entries: &[(String, u32, u32)]| {
+            system_profile_acl(&root, &user, system, true, false, true, entries)
+        };
+        assert!(matches(&entries));
+        for path in [
+            root.join(".svode"),
+            root.join("AppData/Roaming"),
+            root.parent().unwrap().to_owned(),
+        ] {
+            assert!(!system_profile_acl(
+                &path, &user, system, true, false, true, &entries
+            ));
+        }
+        assert!(!system_profile_acl(
+            &root, &user, system, false, false, true, &entries
+        ));
+        assert!(!system_profile_acl(
+            &root, &user, system, true, true, true, &entries
+        ));
+        assert!(!system_profile_acl(
+            &root, &user, system, true, false, false, &entries
+        ));
+        assert!(!system_profile_acl(
+            &root,
+            &user,
+            "S-1-5-32-544",
+            true,
+            false,
+            true,
+            &entries
+        ));
+        assert!(!matches(&entries[..3]));
+        for extra in [FILE_ADD_FILE, FILE_LIST_DIRECTORY, READ_CONTROL] {
+            let mut changed = entries.clone();
+            changed[3].2 |= extra;
+            assert!(!matches(&changed));
+        }
+        for flags in [CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE] {
+            let mut changed = entries.clone();
+            changed[3].1 = flags;
+            assert!(!matches(&changed));
+        }
+        for index in 0..entries.len() {
+            let mut changed = entries.clone();
+            changed[index].0.push_str("-1");
+            assert!(!matches(&changed));
+        }
+    }
 
     #[test]
     fn private_file_lock_enforces_exclusive_shared_and_no_delete_share() {
