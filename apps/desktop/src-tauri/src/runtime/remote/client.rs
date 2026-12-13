@@ -9,10 +9,10 @@ use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
 };
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use svode_runtime::local::OwnerIdentity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::local::Placement;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use svode_runtime::local::{OwnerIdentity, control::ControlError};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 type OwnerIdentity = ();
 use svode_runtime::stream::Stream;
@@ -38,7 +38,7 @@ impl RemoteProject {
         check_only: bool,
         package: &tauri::PackageInfo,
     ) -> Result<Value, RuntimeError> {
-        let (channel, _) = self.connect_channel(None).await.map_err(|error| {
+        let (channel, _) = self.connect_channel(None, None).await.map_err(|error| {
             if matches!(error.error, RuntimeError::RuntimeUnavailable) {
                 RuntimeError::RemoteConnectionUnavailable
             } else {
@@ -78,7 +78,7 @@ impl RemoteProject {
                 // Never replay the destructive request. A fresh authenticated
                 // host registry read can confirm absence, not a pending or
                 // failed filesystem mutation.
-                let Ok((reader, _)) = self.connect_channel(None).await else {
+                let Ok((reader, _)) = self.connect_channel(None, None).await else {
                     return Err(RuntimeError::OperationOutcomeUnknown);
                 };
                 self.check_removal(&reader)
@@ -163,7 +163,9 @@ impl RemoteProject {
         let mut stop = self.stopped.subscribe();
         let mut pause = self.manually_paused.subscribe();
         let attempt = async {
-            let (client, owner) = self.connect_channel(expected).await?;
+            let (client, owner) = self
+                .connect_channel(expected, state.client.as_deref())
+                .await?;
             self.install_channel(&mut state, client, owner)
                 .await
                 .map_err(ConnectionFailure::hydration)
@@ -406,9 +408,10 @@ impl RemoteProject {
     async fn connect_channel(
         &self,
         expected: Option<OwnerIdentity>,
+        previous: Option<&ChannelClient>,
     ) -> Result<(ChannelClient, Option<OwnerIdentity>), ConnectionFailure> {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let _ = expected;
+        let _ = (expected, previous);
         let (client, owner) = match &self.placement {
             ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -433,17 +436,21 @@ impl RemoteProject {
                 if expected.is_some() && expected != owner {
                     return Err(RuntimeError::RuntimeRestarted.into());
                 }
-                let client = control
-                    .join_only()
-                    .await
-                    .map_err(super::local::control_error)?
-                    .ok_or_else(|| {
-                        if self.is_prepared_local() {
-                            ConnectionFailure::stopped_local()
-                        } else {
-                            RuntimeError::RuntimeUnavailable.into()
-                        }
-                    })?;
+                let client = match previous {
+                    Some(lost) if self.is_prepared_local() => control.rejoin_after_loss(lost).await,
+                    _ => control.join_only().await,
+                }
+                .map_err(|error| match error {
+                    ControlError::MachineChanged => ConnectionFailure::machine_changed(),
+                    error => super::local::control_error(error).into(),
+                })?
+                .ok_or_else(|| {
+                    if self.is_prepared_local() {
+                        ConnectionFailure::stopped_local()
+                    } else {
+                        RuntimeError::RuntimeUnavailable.into()
+                    }
+                })?;
                 if owner.is_some_and(|owner| client.hello().instance_id != owner.instance_id) {
                     return Err(RuntimeError::AddressDenied.into());
                 }

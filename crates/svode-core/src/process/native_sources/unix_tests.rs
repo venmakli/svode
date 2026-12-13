@@ -79,6 +79,30 @@ fn make_fixture(source: &Path, executable: &Path, marker: u8) {
 }
 
 #[test]
+fn peer_exit_rejects_incomplete_observations_and_reused_process_generations() {
+    let pid = std::process::id() as libc::pid_t;
+    let Presence::Present(observed) = platform::process(pid) else {
+        panic!("self observation");
+    };
+    assert!(!confirmed_exit(&observed, Presence::Present(observed)));
+    assert!(!confirmed_exit(&observed, Presence::Unknown));
+    // Missing process information alone cannot hide a live PID.
+    assert!(!confirmed_exit(&observed, Presence::Gone));
+    let mut exited = observed;
+    exited.generation.dead = true;
+    assert!(confirmed_exit(&observed, Presence::Present(exited)));
+    let mut reused = exited;
+    reused.generation.start.0 += 1;
+    assert!(!confirmed_exit(&observed, Presence::Present(reused)));
+    let mut changed = exited;
+    changed.generation.uid ^= 1;
+    assert!(!confirmed_exit(&observed, Presence::Present(changed)));
+    let mut reparented = exited;
+    reparented.parent ^= 1;
+    assert!(!confirmed_exit(&observed, Presence::Present(reparented)));
+}
+
+#[test]
 fn current_native_source_is_the_actual_loaded_generation() {
     let current = observe_current_native_source().unwrap();
     assert_eq!(

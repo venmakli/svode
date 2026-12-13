@@ -429,6 +429,15 @@ fn instance_file(instance: Uuid) -> String {
     format!("i-{}", instance.simple())
 }
 
+/// Read only existing evidence for an earlier authenticated channel. A
+/// successor may already own the election, but the old instance must be free.
+pub(super) fn instance_released(config: &Path, instance: Uuid) -> Result<bool, LocalError> {
+    let dir = StateDir::existing(config)?;
+    let _election = dir.lock_file("d", false)?;
+    let _transaction = lock_ownership_transaction(dir.lock_file("p", false)?)?;
+    Ok(!instance_alive_locked(&dir, instance)?)
+}
+
 /// Read-only evidence of a live elected server and its announced instance.
 pub(super) async fn verify_server_instance(
     config_dir: &Path,

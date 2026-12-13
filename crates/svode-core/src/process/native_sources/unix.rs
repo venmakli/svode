@@ -308,6 +308,29 @@ pub(super) fn direct_parent(child: &ProcessObservation, parent: &ProcessObservat
         && child.generation.start >= parent.generation.start
 }
 
+pub(super) fn exit_probe(observed: &ProcessObservation) -> impl Fn() -> bool + '_ {
+    move || confirmed_exit(observed, platform::process(observed.generation.pid))
+}
+
+fn confirmed_exit(observed: &ProcessObservation, current: Presence<ProcessObservation>) -> bool {
+    let pid = observed.generation.pid;
+    match current {
+        Presence::Present(current) => {
+            let mut exited = *observed;
+            exited.generation.dead = true;
+            current == exited
+        }
+        Presence::Gone => {
+            // A missing procfs entry can be a visibility restriction. Require
+            // independent kernel evidence that this PID no longer exists.
+            // SAFETY: signal zero only probes the observed positive PID.
+            let failed = unsafe { libc::kill(pid, 0) } == -1;
+            failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+        Presence::Unknown => false,
+    }
+}
+
 pub(super) fn recheck_ancestry(
     peer: &NativeProcessObservation,
     ancestor: &NativeProcessObservation,

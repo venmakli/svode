@@ -68,6 +68,14 @@ impl ConnectionFailure {
         }
     }
 
+    pub(super) fn machine_changed() -> Self {
+        Self {
+            error: RuntimeError::AddressDenied,
+            phase: ConnectionPhase::MachineChanged,
+            diagnostic: None,
+        }
+    }
+
     pub(super) fn hydration(error: RuntimeError) -> Self {
         if matches!(error, RuntimeError::AddressDenied) {
             // The handshake was authenticated, but the runtime does not
@@ -108,11 +116,7 @@ impl From<ChannelError> for ConnectionFailure {
             error,
             ChannelError::Rejected(Rejection::MachineChanged { .. })
         ) {
-            return Self {
-                error: RuntimeError::AddressDenied,
-                phase: ConnectionPhase::MachineChanged,
-                diagnostic: None,
-            };
+            return Self::machine_changed();
         }
         super::external_channel_open_error(error).into()
     }

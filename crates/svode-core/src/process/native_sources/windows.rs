@@ -16,7 +16,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
-        INVALID_HANDLE_VALUE, STATUS_PENDING,
+        INVALID_HANDLE_VALUE, STATUS_PENDING, WAIT_OBJECT_0,
     },
     Security::{EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser},
     Storage::FileSystem::{
@@ -32,8 +32,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
-            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject,
         },
     },
 };
@@ -356,6 +356,29 @@ pub(super) fn direct_parent(child: &ProcessObservation, parent: &ProcessObservat
         && child.generation.creation_time >= parent.generation.creation_time
 }
 
+pub(super) fn exit_probe(observed: &ProcessObservation) -> impl Fn() -> bool {
+    let generation = observed.generation;
+    // Pin the exact kernel object before the check. Failure to open or
+    // query a process, including a reused PID, never proves its exit.
+    // SAFETY: the PID is from the prior native observation, no pointers.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            generation.pid,
+        )
+    };
+    let process = std::ptr::NonNull::new(handle)
+        .map(|handle| OwnedHandle(handle.as_ptr()))
+        .filter(|handle| process_generation(handle.0, generation.pid) == Some(generation));
+    move || {
+        process.as_ref().is_some_and(|handle| {
+            // SAFETY: the retained process handle has SYNCHRONIZE access.
+            unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
+        })
+    }
+}
+
 pub(super) fn observe_executable_source(path: &Path) -> Option<NativeExecutableSource> {
     let canonical = std::fs::canonicalize(path).ok()?;
     if !safe_source_path(&canonical) {
@@ -490,4 +513,40 @@ pub(super) fn observe(
         return Err(NativeSourceProcessError::CurrentImageUnverified);
     }
     Ok(NoObservedLiveSource { _private: () })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "only run by the native process exit probe"]
+    fn wait_for_input_close() {
+        use std::io::Read;
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn peer_exit_requires_the_retained_handle_of_the_verified_generation() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "process::native_sources::native::tests::wait_for_input_close",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let peer = observe_same_account_process(child.id()).unwrap();
+        let exited = peer.exit_probe();
+        let mut reused = peer.clone();
+        reused.0.generation.creation_time ^= 1;
+        let other = reused.exit_probe();
+        assert!(!exited());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(exited());
+        assert!(!other());
+    }
 }

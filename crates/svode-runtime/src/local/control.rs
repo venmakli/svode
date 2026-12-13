@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Map, json};
+use svode_core::process::native_sources::{NativeExecutableSource, NativeProcessObservation};
 use svode_core::runtime::device;
 use svode_core::runtime::identity::{IdentityError, RuntimeIdentity};
 #[cfg(unix)]
@@ -54,6 +55,8 @@ pub enum ControlError {
     OwnerUnavailable,
     #[error("The local runtime did not authenticate the expected installation and instance")]
     UnknownOwner,
+    #[error("The authenticated local runtime belongs to a different machine")]
+    MachineChanged,
     #[error("The local runtime is stopping")]
     Stopping,
     #[error(transparent)]
@@ -128,6 +131,13 @@ pub struct LocalControl {
     installed: bool,
 }
 
+/// Kept only on the exact channel that passed both native checks, the R2
+/// handshake and the live instance verification. Never sent over the wire.
+pub(crate) struct InstalledPeer {
+    process: NativeProcessObservation,
+    source: NativeExecutableSource,
+}
+
 impl LocalControl {
     pub fn new(config: impl Into<PathBuf>, build: impl Into<String>) -> Self {
         Self {
@@ -170,7 +180,7 @@ impl LocalControl {
         }
     }
 
-    pub async fn verify(&self, client: &ChannelClient) -> Result<(), ControlError> {
+    async fn verify_identity(&self, client: &ChannelClient) -> Result<(), ControlError> {
         let config = self.config.clone();
         let (machine, caller) =
             tokio::task::spawn_blocking(move || RuntimeIdentity::read_local(&config))
@@ -183,7 +193,12 @@ impl LocalControl {
         {
             return Err(ControlError::UnknownOwner);
         }
-        match verify_server_instance(&self.config, hello.instance_id).await {
+        Ok(())
+    }
+
+    pub async fn verify(&self, client: &ChannelClient) -> Result<(), ControlError> {
+        self.verify_identity(client).await?;
+        match verify_server_instance(&self.config, client.hello().instance_id).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(ControlError::UnknownOwner),
             Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -196,7 +211,25 @@ impl LocalControl {
     /// Read-only admission: never launch, recover an installation or claim
     /// a server/project lease. None means no endpoint and no held server lease.
     pub async fn join_only(&self) -> Result<Option<ChannelClient>, ControlError> {
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        self.join(None).await
+    }
+
+    /// Only recovery of a previously admitted channel may distinguish the
+    /// exit of that exact installed peer from an unknown owner.
+    pub async fn rejoin_after_loss(
+        &self,
+        previous: &ChannelClient,
+    ) -> Result<Option<ChannelClient>, ControlError> {
+        if !previous.is_closed() {
+            return Err(ControlError::UnknownOwner);
+        }
+        self.join(Some(previous)).await
+    }
+
+    async fn join(
+        &self,
+        previous: Option<&ChannelClient>,
+    ) -> Result<Option<ChannelClient>, ControlError> {
         let installed_layout = self
             .installed
             .then(|| self.installed_layout())
@@ -208,12 +241,21 @@ impl LocalControl {
                 Ok(None)
             };
         };
+        self.authenticate(io, installed_layout, previous)
+            .await
+            .map(Some)
+    }
+
+    async fn authenticate(
+        &self,
+        io: ClientStream,
+        layout: Option<svode_install::Layout>,
+        previous: Option<&ChannelClient>,
+    ) -> Result<ChannelClient, ControlError> {
         // For an installed Desktop, bind this exact channel's native peer
         // to the current immutable installed generation. The fixture and
         // legacy clients retain their existing local identity handshake.
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        let installed = if let Some(layout) = installed_layout {
-            use svode_core::process::native_sources::NativeExecutableSource;
+        let installed = if let Some(layout) = layout {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             // SAFETY: geteuid has no pointer arguments; the stream already
             // passed the same-account private endpoint check.
@@ -222,37 +264,89 @@ impl LocalControl {
             #[cfg(windows)]
             let peer = super::windows::observe_native_server_peer(&io)
                 .ok_or(ControlError::UnknownOwner)?;
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    let executable = svode_install::select_installed_server(&layout)?;
-                    let source = NativeExecutableSource::observe(&executable)
-                        .filter(|source| source.matches_loaded(&peer))
-                        .ok_or(ControlError::UnknownOwner)?;
-                    Ok::<_, ControlError>((layout, executable, source, peer))
-                })
-                .await
-                .map_err(LocalError::Task)??,
-            )
+            let source = self.check_image(&layout, &peer, None, previous).await?;
+            Some((layout, peer, source))
         } else {
             None
         };
 
-        let client = timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
+        let mut client =
+            timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
         self.verify(&client).await?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if let Some((layout, executable, source, peer)) = installed {
-            tokio::task::spawn_blocking(move || {
-                if svode_install::select_installed_server(&layout)? != executable
-                    || !source.matches_loaded(&peer)
-                {
-                    return Err(ControlError::UnknownOwner);
-                }
-                Ok(())
-            })
-            .await
-            .map_err(LocalError::Task)??;
+        if let Some((layout, process, source)) = installed {
+            let same_instance =
+                previous.filter(|old| old.hello().instance_id == client.hello().instance_id);
+            let source = self
+                .check_image(&layout, &process, Some(source), same_instance)
+                .await?;
+            client.installed_peer = Some(Box::new(InstalledPeer { process, source }));
         }
-        Ok(Some(client))
+        // Only a fully authenticated replacement can prove that the local
+        // machine changed. The previous caller must never regain access
+        // through a different identity.
+        if let Some(old) = previous {
+            if old.hello().machine.id != client.hello().machine.id {
+                return Err(ControlError::MachineChanged);
+            }
+            if old.hello().caller != client.hello().caller {
+                return Err(ControlError::UnknownOwner);
+            }
+        }
+        Ok(client)
+    }
+
+    async fn check_image(
+        &self,
+        layout: &svode_install::Layout,
+        process: &NativeProcessObservation,
+        expected: Option<NativeExecutableSource>,
+        previous: Option<&ChannelClient>,
+    ) -> Result<NativeExecutableSource, ControlError> {
+        let prior = previous
+            .filter(|client| client.is_closed())
+            .and_then(|client| client.installed_peer.as_deref())
+            .filter(|old| old.process == *process)
+            .map(|old| old.source.clone());
+        let layout = layout.clone();
+        let process = process.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            // Selection verifies the entire immutable generation. The old
+            // server can finish shutting down while those bytes are read.
+            let exited = prior.as_ref().map(|_| process.exit_probe());
+            let executable = svode_install::select_installed_server(&layout)?;
+            let source =
+                NativeExecutableSource::observe(&executable).ok_or(ControlError::UnknownOwner)?;
+            if expected.is_some_and(|expected| expected != source) {
+                return Err(ControlError::UnknownOwner);
+            }
+            if prior.as_ref() == Some(&source) && exited.is_some_and(|probe| probe()) {
+                return Ok(None);
+            }
+            if !source.matches_loaded(&process) {
+                return Err(ControlError::UnknownOwner);
+            }
+            Ok(Some(source))
+        })
+        .await
+        .map_err(LocalError::Task)??;
+        if let Some(source) = checked {
+            return Ok(source);
+        }
+
+        // Report transport loss only. Neither this failed socket nor the
+        // former owner's evidence may authenticate the next connection.
+        let previous = previous.ok_or(ControlError::UnknownOwner)?;
+        self.verify_identity(previous).await?;
+        let config = self.config.clone();
+        let instance = previous.hello().instance_id;
+        if matches!(
+            tokio::task::spawn_blocking(move || super::owner::instance_released(&config, instance))
+                .await,
+            Ok(Ok(true))
+        ) {
+            return Err(ChannelError::Closed.into());
+        }
+        Err(ControlError::UnknownOwner)
     }
 
     /// Return the observed lifecycle without launching anything.
@@ -566,3 +660,7 @@ mod tests {
         assert_eq!(status(&first, "3"), serde_json::Value::Null);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "control_tests.rs"]
+mod control_tests;

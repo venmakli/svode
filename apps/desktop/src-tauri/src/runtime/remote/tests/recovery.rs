@@ -1,6 +1,10 @@
 use super::*;
+use crate::mcp::active::ActiveProjectState;
 use svode_runtime::channel::OperationKey;
 use svode_runtime::lifecycle::StopOutcome;
+use svode_runtime::lifecycle::local_automation::{
+    LOCAL_AUTOMATION_CONTEXT, LocalAutomationContext,
+};
 
 async fn notice(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -19,6 +23,43 @@ async fn notice(
     })
     .await
     .expect("expected exact-source relay notification")
+}
+
+async fn restored_home(routes: &RemoteRoutes, control: &LocalControl) -> uuid::Uuid {
+    let observer = control.join_only().await.unwrap().unwrap();
+    let instance = observer.hello().instance_id;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !routes
+            .retained_local_home()
+            .await
+            .is_some_and(|home| home.native_instance() == instance)
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Home reacquired the replacement without explicit startup");
+    let context = observer
+        .call(RequestAddress::Host, LOCAL_AUTOMATION_CONTEXT, Map::new())
+        .await
+        .unwrap();
+    let context: LocalAutomationContext = serde_json::from_value(context).unwrap();
+    assert_eq!(context.active_connections, 1);
+    instance
+}
+
+async fn stop_externally(control: &LocalControl, process: &mut Child) {
+    assert_eq!(
+        control.stop(None).await.unwrap(),
+        Some(StopOutcome::Stopping)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), process.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -91,6 +132,14 @@ async fn exercise(binary: PathBuf) {
     .unwrap();
     let route = routes
         .open_local_project("main", host, first.clone())
+        .await
+        .unwrap();
+    let active = ActiveProjectState::new();
+    routes
+        .set_prepared_mcp_context(&active, "main", true, &route.root_key(), None, None)
+        .unwrap();
+    routes
+        .retain_local_home(JoinOnly, &active, |_| {})
         .await
         .unwrap();
     let writer = routes
@@ -209,17 +258,7 @@ async fn exercise(binary: PathBuf) {
 
     // Stopped means join-only probes cannot restart the server. Keep the
     // original route, retry and readback without a launch or selection.
-    assert_eq!(
-        control.stop(None).await.unwrap(),
-        Some(StopOutcome::Stopping)
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(8), process.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    stop_externally(&control, &mut process).await;
     notice(&mut notices, "runtime:connection", Some("runtimeStopped")).await;
     assert!(route.retry_connection().await.is_err());
     assert!(route.call("read_page", read.clone(), None).await.is_err());
@@ -228,6 +267,25 @@ async fn exercise(binary: PathBuf) {
         route.connection_status(&first.to_string_lossy()).unwrap()["phase"],
         "runtimeStopped"
     );
+    assert!(routes.retained_local_home().await.is_none());
+
+    // Both independent subscriptions recover when the new server already
+    // serves A. No explicit project Retry, open or launch by Desktop.
+    let mut process = installed.spawn();
+    notice(&mut notices, "runtime:connection", Some("restarted")).await;
+    notice(&mut notices, "runtime:refresh", None).await;
+    let restarted = restored_home(&routes, &control).await;
+    assert_ne!(restarted, instance);
+    assert_eq!(
+        route.connect(None).await.unwrap().hello().instance_id,
+        restarted
+    );
+    assert_eq!(
+        call(&route, "read_page", read.clone()).await["body"],
+        "After loss\n"
+    );
+    stop_externally(&control, &mut process).await;
+    notice(&mut notices, "runtime:connection", Some("runtimeStopped")).await;
 
     // A different explicitly opened copy cannot authorize the original
     // project's refresh/readback. Start the new instance with only copy B.
@@ -239,6 +297,7 @@ async fn exercise(binary: PathBuf) {
         Some("projectUnavailable"),
     )
     .await;
+    assert_ne!(restored_home(&routes, &control).await, restarted);
     assert!(matches!(
         route.retry_connection().await,
         Err(RuntimeError::AddressDenied)
@@ -320,6 +379,7 @@ async fn exercise(binary: PathBuf) {
         1
     );
     relay.abort();
+    routes.detach_local_home().await;
     admitted.close();
     retargeted.close();
     process.kill().await.unwrap();

@@ -30,6 +30,7 @@ use super::{
 #[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) enum LocalHostIntent<'a> {
     JoinOnly,
+    RejoinAfterLoss(&'a ChannelClient),
     /// The actual installed source is selected by the ordinary install owner.
     ExplicitInstalledStart,
     /// The caller supplies the pinned executable of the isolated bundle.
@@ -272,6 +273,11 @@ impl RemoteRoutes {
         let channel = match intent {
             LocalHostIntent::JoinOnly => control
                 .join_only()
+                .await
+                .map_err(control_error)?
+                .ok_or(RuntimeError::RuntimeUnavailable)?,
+            LocalHostIntent::RejoinAfterLoss(previous) => control
+                .rejoin_after_loss(previous)
                 .await
                 .map_err(control_error)?
                 .ok_or(RuntimeError::RuntimeUnavailable)?,
@@ -742,7 +748,9 @@ impl LocalHostRoute {
 pub(super) fn control_error(error: ControlError) -> RuntimeError {
     match error {
         ControlError::Channel(error) => external_channel_open_error(error),
-        ControlError::UnknownOwner | ControlError::Identity(_) => RuntimeError::AddressDenied,
+        ControlError::UnknownOwner | ControlError::MachineChanged | ControlError::Identity(_) => {
+            RuntimeError::AddressDenied
+        }
         ControlError::Transport(svode_runtime::local::LocalError::WrongPeer) => {
             RuntimeError::AddressDenied
         }

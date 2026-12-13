@@ -183,18 +183,9 @@ impl RemoteRoutes {
     async fn admit_local_home(
         &self,
         intent: LocalHostIntent<'_>,
-        previous: Option<&LocalHostRoute>,
     ) -> Result<Arc<LocalHostRoute>, RuntimeError> {
         let host = self.local_host(intent).await?;
         let hello = host.channel.hello();
-        // LocalControl verified this operational instance. Keep the original
-        // installation and caller even if the device's identity file changed.
-        if let Some(previous) = previous {
-            let old = previous.channel.hello();
-            if hello.machine.id != old.machine.id || hello.caller != old.caller {
-                return Err(RuntimeError::AddressDenied);
-            }
-        }
         // Subscribe before the first invalidation/read, including after a
         // restart, using only the new instance's advertised capabilities.
         host.set_catalogue_interest(true).await?;
@@ -232,7 +223,7 @@ impl RemoteRoutes {
             }
             // Never block detach or explicit Retry on a stalled handshake.
             let joined = routes
-                .admit_local_home(LocalHostIntent::JoinOnly, Some(previous))
+                .admit_local_home(LocalHostIntent::RejoinAfterLoss(&previous.channel))
                 .await;
             let mut slot = routes.local_home.lock().await;
             let home = slot.as_mut()?;
@@ -278,7 +269,7 @@ impl RemoteRoutes {
             return Ok(());
         }
         drop(home.take());
-        let host = self.admit_local_home(intent, None).await?;
+        let host = self.admit_local_home(intent).await?;
         if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeUnavailable);
         }

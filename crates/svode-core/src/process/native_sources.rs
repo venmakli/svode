@@ -139,6 +139,13 @@ impl NativeProcessObservation {
         observe_same_account_process(self.pid()).as_ref() == Some(self)
     }
 
+    /// Sample exit across a blocking check of an already observed peer.
+    /// A failed identity check is not an exit. This says nothing about the
+    /// peer's descendants, ownership leases, or permission to start work.
+    pub fn exit_probe(&self) -> impl Fn() -> bool + '_ {
+        native::exit_probe(&self.0)
+    }
+
     pub fn is_direct_child_of(&self, parent: &Self) -> bool {
         native::direct_parent(&self.0, &parent.0)
             && parent.is_current()

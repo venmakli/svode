@@ -189,6 +189,32 @@ impl NativeServer {
             lifecycle,
         )
     }
+
+    async fn prepared(
+        config: &Path,
+    ) -> (
+        LocalListener,
+        Arc<RuntimeHost>,
+        Arc<ProjectRuntime>,
+        Lifecycle,
+    ) {
+        let host = Arc::new(RuntimeHost::open(config).unwrap());
+        let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+            panic!("native fixture election")
+        };
+        let (projects, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+            host.clone(),
+            listener.owner().clone(),
+            guarantees(),
+        )
+        .unwrap();
+        let report = projects
+            .recover_complete_startup(&RepositoryAccessState::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(report.state, StartupRecoveryState::Clean, "{report:?}");
+        (*listener, host, Arc::new(projects), lifecycle)
+    }
 }
 
 #[tokio::test]
@@ -253,21 +279,7 @@ async fn native_desktop_active_context_follows_retained_home_and_exact_window_li
             .await
             .unwrap();
         previous.close_all().await;
-        let host = Arc::new(RuntimeHost::open(&config).unwrap());
-        let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
-            panic!("native fixture election")
-        };
-        let (projects, lifecycle) = ProjectRuntime::prepared_startup_recovery(
-            host.clone(),
-            listener.owner().clone(),
-            guarantees(),
-        )
-        .unwrap();
-        let report = projects
-            .recover_complete_startup(&RepositoryAccessState::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(report.state, StartupRecoveryState::Clean, "{report:?}");
+        let (listener, host, projects, lifecycle) = NativeServer::prepared(&config).await;
         for root in [&first_root, &second_root] {
             let claim = listener.owner().claim_project(root).unwrap();
             projects
@@ -282,9 +294,8 @@ async fn native_desktop_active_context_follows_retained_home_and_exact_window_li
                 .await
                 .is_ok()
         );
-        let projects = Arc::new(projects);
         let server = NativeServer::serve(
-            *listener,
+            listener,
             host.clone(),
             lifecycle.clone(),
             Some(projects.clone()),
@@ -523,6 +534,66 @@ async fn native_desktop_active_context_follows_retained_home_and_exact_window_li
         assert!(!unselected.join(".svode/index.db").exists());
         assert!(!unselected.join(".svode/routines.db").exists());
         assert!(lifecycle.status().work.is_empty());
+
+        // A replacement may have the same registered projects but serve
+        // none of them. Only Home may recover without a new project channel.
+        let selected = admitted_window(&routes, &host, "main", "first", &first_root).await;
+        active.focus_window("main");
+        routes
+            .set_prepared_mcp_context(&active, "main", true, &path(&first_root), None, None)
+            .unwrap();
+        routes.publish_prepared_mcp_context(&active).await.unwrap();
+        assert_active(&projects, &first_root, None).await;
+        drop(server);
+        projects.close_all(&NoEffects).await;
+        drop((host, projects, lifecycle));
+        while server_lease_held(&config).await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+        let (listener, host, projects, lifecycle) = NativeServer::prepared(&config).await;
+        let owner = listener.owner().clone();
+        let server = NativeServer::serve(
+            listener,
+            host.clone(),
+            lifecycle.clone(),
+            Some(projects.clone()),
+        );
+        while !routes
+            .retained_local_home()
+            .await
+            .is_some_and(|home| home.native_instance() == host.identity().instance_id)
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(new_home.native_instance(), host.identity().instance_id);
+        assert_eq!(
+            lifecycle
+                .local_automation_context(&host)
+                .unwrap()
+                .active_connections,
+            1
+        );
+        assert!(active.refresh_prepared_route("main", &selected));
+        routes.publish_prepared_mcp_context(&active).await.unwrap();
+        assert_clear(&projects).await;
+        assert!(projects.project_for_path(&first_root).is_none());
+
+        // Even a new server-side admission alone cannot publish the old
+        // window. Its connection must be re-established to this instance.
+        let claim = owner.claim_project(&first_root).unwrap();
+        projects
+            .open_claimed_project(&NoEffects, &first_root, claim)
+            .await
+            .unwrap();
+        assert!(active.refresh_prepared_route("main", &selected));
+        routes.publish_prepared_mcp_context(&active).await.unwrap();
+        assert_clear(&projects).await;
+        selected.state.lock().await.client = Some(Arc::new(
+            routes.join_local_channel().await.unwrap().unwrap(),
+        ));
+        assert!(active.refresh_prepared_route("main", &selected));
+        routes.publish_prepared_mcp_context(&active).await.unwrap();
+        assert_active(&projects, &first_root, None).await;
         routes.detach_local_home().await;
         drop(routes);
         projects.close_all(&NoEffects).await;
@@ -694,17 +765,21 @@ fn existing_active_window_focus_and_fallback_remain_unchanged() {
 }
 
 #[tokio::test]
-async fn native_home_recovery_rejects_replaced_installation_or_caller() {
+async fn native_recovery_rejects_replaced_installation_or_caller() {
     tokio::time::timeout(Duration::from_secs(15), async {
         for field in ["machineId", "deviceId"] {
             let fixture = tempfile::Builder::new()
                 .prefix("sv-home-")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let config = fixture.path().canonicalize().unwrap().join("config");
+            let base = fixture.path().canonicalize().unwrap();
+            let config = base.join("config");
+            let root = base.join("project");
             create_config_dir(&config).unwrap();
-            let (server, _, _) = NativeServer::home_only(&config).await;
+            scaffold::scaffold(&root, "Project", "", "", scaffold::Storage::Own).unwrap();
+            let (server, host, _) = NativeServer::home_only(&config).await;
             let routes = RemoteRoutes::client_only(config.clone());
+            let project = admitted_window(&routes, &host, "main", "project", &root).await;
             routes
                 .retain_local_home(
                     local::LocalHostIntent::JoinOnly,
@@ -713,7 +788,9 @@ async fn native_home_recovery_rejects_replaced_installation_or_caller() {
                 )
                 .await
                 .unwrap();
+            let previous = project.state.lock().await.client.clone().unwrap();
             drop(server);
+            previous.closed().await;
             while server_lease_held(&config).await.unwrap() {
                 tokio::task::yield_now().await;
             }
@@ -729,6 +806,25 @@ async fn native_home_recovery_rejects_replaced_installation_or_caller() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(next.accepted(), 1);
+            assert!(matches!(
+                project.connect(None).await,
+                Err(RuntimeError::AddressDenied)
+            ));
+            assert_eq!(
+                project
+                    .state
+                    .lock()
+                    .await
+                    .reconnect
+                    .failure()
+                    .unwrap()
+                    .phase,
+                if field == "machineId" {
+                    ConnectionPhase::MachineChanged
+                } else {
+                    ConnectionPhase::Rejected
+                },
+            );
             assert_eq!(
                 lifecycle
                     .local_automation_context(&host)

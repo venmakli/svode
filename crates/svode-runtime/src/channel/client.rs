@@ -47,6 +47,8 @@ struct Pending {
 pub struct ChannelClient {
     hello: ServerHello,
     owner_profile: Option<ParticipantProfile>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) installed_peer: Option<Box<crate::local::control::InstalledPeer>>,
     link: Arc<Link>,
     pending: Arc<Mutex<Pending>>,
     events: Arc<SignalQueue>,
@@ -178,6 +180,8 @@ impl ChannelClient {
         Self {
             hello,
             owner_profile,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            installed_peer: None,
             link,
             pending,
             events,
