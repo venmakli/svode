@@ -81,6 +81,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 gtk = "0.18"
 
 [dev-dependencies]
+svode-core = { path = "../../../crates/svode-core", features = ["test-support"] }
 svode-runtime = { path = "../../../crates/svode-runtime", features = ["test-support"] }
 svode-testkit = { path = "../../../crates/svode-testkit" }
 tauri = { version = "2.12.5", features = ["test"] }

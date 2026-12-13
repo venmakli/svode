@@ -454,11 +454,8 @@ fn canonicalize_accessible_path(path: &str) -> Result<PathBuf, AppError> {
         .map_err(|err| AppError::PathNotAccessible(format!("{path}: {err}")))
 }
 
-fn spawn(mut command: Command, label: &str) -> Result<(), AppError> {
-    svode_core::variables::strip_secret_environment(&mut command);
-    command
-        .spawn()
-        .map(|_| ())
+fn spawn(command: Command, label: &str) -> Result<(), AppError> {
+    external_apps::spawn_opener(command)
         .map_err(|err| AppError::General(format!("Failed to open {label}: {err}")))
 }
 
@@ -715,8 +712,7 @@ fn open_vscode(path: &Path) -> Result<(), AppError> {
     let mut command = Command::new(&candidate.path);
     command.arg(path);
     crate::process::hide_window(&mut command);
-    svode_core::variables::strip_secret_environment(&mut command);
-    command.spawn().map(|_| ()).map_err(|err| {
+    external_apps::spawn_opener(command).map_err(|err| {
         AppError::General(format!(
             "Failed to open VS Code using {}: {err}. Tried: {}. {}",
             candidate.path.display(),
@@ -846,6 +842,69 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opener_reaps_immediate_and_delayed_exits_without_blocking_the_caller() {
+        use std::{
+            io::{self, BufRead, Write},
+            sync::mpsc,
+            time::Duration,
+        };
+        use svode_core::process::probes;
+
+        let (gate, mut release) = io::pipe().unwrap();
+        let (output, writer) = io::pipe().unwrap();
+        let mut delayed = Command::new("/bin/sh");
+        delayed
+            .env_clear()
+            .env("SVODE_SECRET_OPENER", "must-not-leak")
+            .args([
+                "-c",
+                r#"echo $$; test -z "$SVODE_SECRET_OPENER" && read go && echo done"#,
+            ])
+            .stdin(gate)
+            .stdout(writer);
+
+        // A synchronous Tauri command need not have an entered Tokio runtime.
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(spawn(delayed, "Files"));
+        });
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let mut lines = io::BufReader::new(output).lines();
+        let delayed_pid = lines.next().unwrap().unwrap().parse().unwrap();
+
+        let (output, writer) = io::pipe().unwrap();
+        let mut immediate = Command::new("/bin/sh");
+        immediate
+            .env_clear()
+            .args(["-c", "echo $$; exit 17"])
+            .stdout(writer);
+        spawn(immediate, "Files").expect("launch success is independent of exit status");
+        let pid = io::read_to_string(output).unwrap().trim().parse().unwrap();
+        assert!(probes::ends(pid).await, "immediate exit left a zombie");
+
+        assert!(probes::exists(delayed_pid));
+        writeln!(release, "go").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "done");
+        assert!(
+            probes::ends(delayed_pid).await,
+            "delayed exit left a zombie"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opener_reports_spawn_failure_immediately() {
+        let temp = tempdir().unwrap();
+        let missing = Command::new(temp.path().join("missing-opener"));
+        let error = spawn(missing, "Files").unwrap_err();
+        assert!(error.to_string().contains("Failed to open Files:"));
+    }
 
     #[test]
     fn artifact_target_requires_canonical_file_inside_canonical_owner_root() {

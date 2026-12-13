@@ -5,11 +5,10 @@
 //! never exposed through MCP/CLI. The frontend receives an opaque application
 //! id and a ready image, never an executable path.
 
-#[cfg(not(target_os = "windows"))]
-use std::process::Command;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use serde::Serialize;
@@ -131,6 +130,27 @@ fn open_file_in_app(file: &Path, app_id: &str) -> Result<(), ExternalOpenError> 
     launch_offered_app(&offered, Path::new(&system_path::user_facing_path(file)))
 }
 
+/// Spawn while the caller still holds its source proof. The external app can
+/// outlive Desktop, so only reap its exit, never wait on the caller or kill it.
+pub(crate) fn spawn_opener(mut command: Command) -> std::io::Result<()> {
+    svode_core::variables::strip_secret_environment(&mut command);
+    #[cfg(unix)]
+    {
+        // Local file commands can also run outside a Tokio worker.
+        let runtime = tauri::async_runtime::handle();
+        let _guard = runtime.inner().enter();
+        let mut child = tokio::process::Command::from(command).spawn()?;
+        runtime.spawn(async move {
+            if let Err(error) = child.wait().await {
+                tracing::warn!(%error, "failed to reap external opener");
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    command.spawn().map(drop)
+}
+
 /// Shows `file` selected in the file manager; where selection is unsupported,
 /// opens its folder.
 pub(crate) fn reveal_file(file: &Path) -> std::io::Result<()> {
@@ -138,7 +158,7 @@ pub(crate) fn reveal_file(file: &Path) -> std::io::Result<()> {
     {
         let mut command = Command::new("open");
         command.arg("-R").arg(file);
-        return command.spawn().map(|_| ());
+        return spawn_opener(command);
     }
 
     #[cfg(target_os = "windows")]
@@ -161,7 +181,7 @@ pub(crate) fn reveal_file(file: &Path) -> std::io::Result<()> {
         })?;
         let mut command = Command::new("xdg-open");
         command.arg(parent);
-        return command.spawn().map(|_| ());
+        return spawn_opener(command);
     }
 
     #[allow(unreachable_code)]
@@ -204,13 +224,9 @@ fn offered_apps(_file: &Path) -> Vec<OfferedApp> {
 
 #[cfg(target_os = "macos")]
 fn launch_offered_app(app: &OfferedApp, file: &Path) -> Result<(), ExternalOpenError> {
-    Command::new("open")
-        .arg("-a")
-        .arg(&app.location)
-        .arg(file)
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| ExternalOpenError::Launch)
+    let mut command = Command::new("open");
+    command.arg("-a").arg(&app.location).arg(file);
+    spawn_opener(command).map_err(|_| ExternalOpenError::Launch)
 }
 
 #[cfg(target_os = "windows")]
