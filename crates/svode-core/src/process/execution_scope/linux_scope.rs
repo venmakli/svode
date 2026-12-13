@@ -12,7 +12,7 @@ pub(super) fn unit_name(id: Uuid) -> String {
     format!("svode-execution-{}.scope", id.simple())
 }
 
-fn parse_scope(text: &str, unit: &str) -> io::Result<LinuxScopeObservation> {
+fn parse_scope(text: &str, unit: &str) -> io::Result<Option<LinuxScopeObservation>> {
     let invalid = || io::Error::other("unverified execution scope");
     let mut properties = std::collections::BTreeMap::new();
     for line in text.lines() {
@@ -23,12 +23,22 @@ fn parse_scope(text: &str, unit: &str) -> io::Result<LinuxScopeObservation> {
     }
     let exact = |key, expected| properties.get(key).copied() == Some(expected);
     if !exact("Id", unit)
-        || !exact("ActiveState", "active")
-        || !exact("SubState", "running")
         || !exact("KillMode", "control-group")
         || !exact("SendSIGKILL", "yes")
         || !exact("Delegate", "no")
     {
+        return Err(invalid());
+    }
+    // A successful show can race collection of a transient unit. This
+    // response permits another kernel observation, never admission or stop.
+    if exact("ActiveState", "inactive")
+        && exact("SubState", "dead")
+        && exact("InvocationID", "")
+        && exact("ControlGroup", "")
+    {
+        return Ok(None);
+    }
+    if !exact("ActiveState", "active") || !exact("SubState", "running") {
         return Err(invalid());
     }
     let invocation = properties.get("InvocationID").ok_or_else(invalid)?;
@@ -49,11 +59,11 @@ fn parse_scope(text: &str, unit: &str) -> io::Result<LinuxScopeObservation> {
     {
         return Err(invalid());
     }
-    Ok(LinuxScopeObservation {
+    Ok(Some(LinuxScopeObservation {
         unit: unit.into(),
         invocation: (*invocation).into(),
         control_group: (*control_group).into(),
-    })
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -81,7 +91,7 @@ mod native {
         }
     }
 
-    async fn query(unit: &str) -> io::Result<LinuxScopeObservation> {
+    async fn query(unit: &str) -> io::Result<Option<LinuxScopeObservation>> {
         let output = timeout(
             Duration::from_secs(2),
             Command::new("/usr/bin/systemctl")
@@ -169,7 +179,7 @@ mod native {
             })
         }
 
-        fn empty(&self) -> bool {
+        fn empty(&self, scope: &LinuxScopeObservation) -> bool {
             if self
                 .directory
                 .metadata()
@@ -180,17 +190,25 @@ mod native {
                 return true;
             }
             let mut bytes = [0u8; 4096];
-            self.events
-                .read_at(&mut bytes, 0)
-                .ok()
-                .and_then(|count| std::str::from_utf8(&bytes[..count]).ok())
-                .is_some_and(|current| {
+            match self.events.read_at(&mut bytes, 0) {
+                Ok(count) => std::str::from_utf8(&bytes[..count]).is_ok_and(|current| {
                     current
                         .lines()
                         .filter(|line| line.starts_with("populated "))
                         .collect::<Vec<_>>()
                         == ["populated 0"]
-                })
+                }),
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {
+                    // kernfs can retain a nonzero link count after rmdir.
+                    // Require both revoked events and the kernel's unlink
+                    // marker on the pinned directory at its exact old path.
+                    let mut deleted = Self::path(scope).into_os_string();
+                    deleted.push(" (deleted)");
+                    std::fs::read_link(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+                        .is_ok_and(|target| target.as_os_str() == deleted)
+                }
+                Err(_) => false,
+            }
         }
     }
 
@@ -205,10 +223,12 @@ mod native {
         let unit = unit_name(id);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(scope) = query(&unit).await
+            if let Ok(Some(scope)) = query(&unit).await
                 && root_in_scope(root, &scope).unwrap_or(false)
                 && let Ok(handle) = LinuxScopeHandle::open(&scope)
-                && query(&unit).await.is_ok_and(|current| current == scope)
+                && query(&unit)
+                    .await
+                    .is_ok_and(|current| current.as_ref() == Some(&scope))
                 && root_in_scope(root, &scope).unwrap_or(false)
                 && handle.matches(&scope)
             {
@@ -232,7 +252,7 @@ mod native {
         };
         query(&scope.unit)
             .await
-            .is_ok_and(|current| current == *scope)
+            .is_ok_and(|current| current.as_ref() == Some(scope))
             && root_in_scope(root, scope).unwrap_or(false)
             && tree
                 .linux_scope
@@ -244,17 +264,22 @@ mod native {
         scope: &LinuxScopeObservation,
         handle: &LinuxScopeHandle,
     ) -> bool {
-        if handle.empty() {
+        if handle.empty(scope) {
             return true;
         }
-        // The scope is still populated. Stop only its exact invocation.
-        // A missing/changed live manager or failed query holds the fence.
-        if !query(&scope.unit)
-            .await
-            .is_ok_and(|current| current == *scope)
-            || !handle.matches(scope)
-        {
-            return false;
+        // The last process may have exited during show. Only the pinned
+        // cgroup proves that, even if systemd has already collected the unit.
+        match query(&scope.unit).await {
+            Ok(Some(current)) if current == *scope => {
+                if !handle.matches(scope) {
+                    return handle.empty(scope);
+                }
+            }
+            Ok(None) => return handle.empty(scope),
+            _ => return false,
+        }
+        if handle.empty(scope) {
+            return true;
         }
         let stopped = timeout(
             Duration::from_secs(5),
@@ -272,13 +297,59 @@ mod native {
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if handle.empty() {
+            if handle.empty(scope) {
                 return true;
             }
             if Instant::now() >= deadline {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::process::execution_scope::{ExecutionScopeKind, ExecutionScopePlan};
+        use std::ffi::OsStr;
+
+        #[tokio::test]
+        #[ignore = "requires an ordinary native Linux account and live systemd user manager"]
+        async fn collected_scope_proves_cessation_only_for_the_original_directory() {
+            let prepared = ExecutionScopePlan::new()
+                .command(OsStr::new("/bin/true"), &[])
+                .prepare()
+                .await
+                .unwrap();
+            let witness = prepared.witness().clone();
+            let ExecutionScopeKind::LinuxSystemd(scope) = &witness.observation().kind else {
+                panic!("expected a systemd scope");
+            };
+            let handle = LinuxScopeHandle::open(scope).unwrap();
+            assert!(!handle.empty(scope));
+            let mut tree = prepared.activate().await.unwrap();
+            timeout(Duration::from_secs(5), tree.root_exit())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while LinuxScopeHandle::path(scope).try_exists().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(handle.empty(scope));
+            let mismatched = LinuxScopeHandle {
+                directory: File::open("/sys/fs/cgroup").unwrap(),
+                events: handle.events.try_clone().unwrap(),
+            };
+            assert!(
+                !mismatched.empty(scope),
+                "revoked events alone are not proof"
+            );
+            assert!(witness.confirmed_cessation().is_none());
+            assert!(tree.wait().await.unwrap().success());
+            assert!(witness.confirmed_cessation().is_some());
         }
     }
 }
@@ -293,12 +364,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_complete_collected_unit_response_distinguishes_exit_from_query_error() {
+        let unit = unit_name(Uuid::new_v4());
+        let dead = format!(
+            "Id={unit}\nInvocationID=\nControlGroup=\nActiveState=inactive\nSubState=dead\nKillMode=control-group\nSendSIGKILL=yes\nDelegate=no\n"
+        );
+        assert_eq!(parse_scope(&dead, &unit).unwrap(), None);
+        for invalid in [
+            dead.replace(&unit, "other.scope"),
+            dead.replace("InvocationID=\n", ""),
+            dead.replace("ControlGroup=", "ControlGroup=/other"),
+            dead.replace("SubState=dead", "SubState=running"),
+            dead.replace("ActiveState=inactive", "ActiveState=failed"),
+        ] {
+            assert!(parse_scope(&invalid, &unit).is_err());
+        }
+    }
+
+    #[test]
     fn scope_observation_requires_the_exact_live_manager_invocation_and_properties() {
         let unit = unit_name(Uuid::new_v4());
         let good = format!(
             "Id={unit}\nInvocationID=1234567890abcdef1234567890abcdef\nControlGroup=/user.slice/user-1000.slice/{unit}\nActiveState=active\nSubState=running\nKillMode=control-group\nSendSIGKILL=yes\nDelegate=no\n"
         );
-        let scope = parse_scope(&good, &unit).unwrap();
+        let scope = parse_scope(&good, &unit).unwrap().unwrap();
         assert_eq!(scope.unit, unit);
         for changed in [
             good.replace("ActiveState=active", "ActiveState=inactive"),
@@ -317,6 +406,6 @@ mod tests {
             "1234567890abcdef1234567890abcdef",
             "1234567890abcdef1234567890abcdee",
         );
-        assert_ne!(parse_scope(&changed, &unit).unwrap(), scope);
+        assert_ne!(parse_scope(&changed, &unit).unwrap().unwrap(), scope);
     }
 }
