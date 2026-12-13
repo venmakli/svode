@@ -93,6 +93,13 @@ pub async fn prepare_installed_first_open(
     let directory = if mode.legacy() {
         OwnedAppConfigDirectory::open(config)?
     } else {
+        #[cfg(target_os = "linux")]
+        {
+            // Only a positively absent config and data scope permits the
+            // Linux fresh-process policy, before even parent creation.
+            verify_native_absence(config)?;
+            installed.require_no_known_live_source()?;
+        }
         // Native parent directories may have been absent on a clean
         // installation. Create only that known parent before exclusively
         // creating the final product leaf; an existing leaf is refusal.

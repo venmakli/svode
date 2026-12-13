@@ -173,10 +173,12 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
     // A different live harmless process is still outside the exact scope.
     // Other unclassifiable own-account processes may conservatively refuse
     // this sampled negative observation; no assertion of global absence.
-    assert!(matches!(
-        observe_known_live_sources(&current, std::slice::from_ref(&active)),
-        Ok(_) | Err(NativeSourceProcessError::GenerationUnverified)
-    ));
+    match observe_known_live_sources(&current, std::slice::from_ref(&active)) {
+        Ok(_) | Err(NativeSourceProcessError::GenerationUnverified) => {}
+        #[cfg(target_os = "linux")]
+        Err(NativeSourceProcessError::ExecutableAccessDenied) => {}
+        result => panic!("unexpected source observation: {result:?}"),
+    }
     assert!(unrelated.still_live());
 }
 

@@ -14,6 +14,12 @@ pub enum NativeSourceProcessError {
     CurrentImageUnverified,
     #[error("Another process from a supported installation source is live")]
     KnownLiveSource,
+    /// The account scan was complete and the only unresolved observations
+    /// were repeatable procfs denials for stable, live same-account processes.
+    /// This is still a refusal, never evidence of a retired source.
+    #[cfg(target_os = "linux")]
+    #[error("The kernel denied access to an executable during installation process observation")]
+    ExecutableAccessDenied,
     #[error("An observed installation process generation cannot be verified")]
     GenerationUnverified,
 }

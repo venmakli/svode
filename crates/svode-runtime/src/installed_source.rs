@@ -9,7 +9,8 @@ use std::{process::Stdio, time::Duration};
 
 use svode_core::process::native_sources::{
     CurrentNativeSource, NativeExecutableSource, NativeProcessObservation,
-    observe_current_native_source, observe_same_account_process,
+    NativeSourceProcessError, NoObservedLiveSource, observe_current_native_source,
+    observe_same_account_process,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::{io::AsyncReadExt, process::Command};
@@ -162,7 +163,28 @@ pub(crate) struct InstalledFirstOpen {
     payload: PathBuf,
     image: String,
     config: PathBuf,
-    target_parent: Option<(NativeProcessObservation, NativeExecutableSource)>,
+    scan: FirstOpenScan,
+}
+
+/// Bound to the held installation lease for this invocation only. The
+/// controlled transition never accepts an unreadable process image.
+enum FirstOpenScan {
+    Strict,
+    Fresh(Option<(NativeProcessObservation, NativeExecutableSource)>),
+}
+
+impl FirstOpenScan {
+    fn check(
+        &self,
+        observation: Result<NoObservedLiveSource, NativeSourceProcessError>,
+    ) -> Result<(), NativeSourceProcessError> {
+        match (self, observation) {
+            (_, Ok(_)) => Ok(()),
+            #[cfg(target_os = "linux")]
+            (Self::Fresh(_), Err(NativeSourceProcessError::ExecutableAccessDenied)) => Ok(()),
+            (_, Err(error)) => Err(error),
+        }
+    }
 }
 
 impl InstalledFirstOpen {
@@ -207,7 +229,7 @@ impl InstalledFirstOpen {
             return Err(InstalledSourceError::UnverifiedPackage.into());
         }
         let lease = layout.acquire_first_open_lease(current.path(), &binaries, &image)?;
-        let target_parent = if fresh {
+        let scan = if fresh {
             // Only this actual direct caller can be the target client.
             // A stale loaded image at its old path is not an exemption.
             let source = NativeExecutableSource::observe(&binaries.join(DESKTOP_EXECUTABLE))
@@ -226,13 +248,14 @@ impl InstalledFirstOpen {
                     observe_same_account_process(pid).zip(observe_same_account_process(ppid))
                 })
             };
-            observed
+            let parent = observed
                 .filter(|(child, parent)| {
                     child.is_direct_child_of(parent) && source.matches_loaded(parent)
                 })
-                .map(|(_, parent)| (parent, source))
+                .map(|(_, parent)| (parent, source));
+            FirstOpenScan::Fresh(parent)
         } else {
-            None
+            FirstOpenScan::Strict
         };
         let proof = Self {
             layout,
@@ -243,8 +266,14 @@ impl InstalledFirstOpen {
             payload,
             image,
             config,
-            target_parent,
+            scan,
         };
+        // On Linux the fresh caller first verifies absence of both native
+        // scopes, then scans under this same lease before creating anything.
+        #[cfg(target_os = "linux")]
+        if fresh {
+            return Ok(proof);
+        }
         proof.require_no_known_live_source()?;
         Ok(proof)
     }
@@ -291,7 +320,7 @@ impl InstalledFirstOpen {
             &self.layout,
             &self.binaries,
             self.current.path(),
-            self.target_parent.as_ref(),
+            &self.scan,
         )?;
         self.recheck()
     }
@@ -301,7 +330,7 @@ fn require_no_known_live_source(
     layout: &svode_install::Layout,
     binaries: &Path,
     current: &Path,
-    target_parent: Option<&(NativeProcessObservation, NativeExecutableSource)>,
+    scan: &FirstOpenScan,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use svode_core::process::native_sources::{
         observe_known_live_sources, observe_known_live_sources_with_target_parent,
@@ -364,11 +393,12 @@ fn require_no_known_live_source(
         .iter()
         .flat_map(|bin| names.iter().map(move |name| bin.join(name)))
         .collect();
-    if let Some((parent, source)) = target_parent {
-        observe_known_live_sources_with_target_parent(current, &locations, parent, source)?;
+    let observation = if let FirstOpenScan::Fresh(Some((parent, source))) = scan {
+        observe_known_live_sources_with_target_parent(current, &locations, parent, source)
     } else {
-        observe_known_live_sources(current, &locations)?;
-    }
+        observe_known_live_sources(current, &locations)
+    };
+    scan.check(observation)?;
     Ok(())
 }
 
@@ -394,7 +424,7 @@ pub(crate) async fn prepare_controlled_generation(
         &layout,
         &source.binaries,
         source.installation.current.path(),
-        None,
+        &FirstOpenScan::Strict,
     )?;
     source.installation.require_current()?;
     source.prepare(&layout, true)?;
@@ -403,7 +433,7 @@ pub(crate) async fn prepare_controlled_generation(
         &layout,
         &source.binaries,
         source.installation.current.path(),
-        None,
+        &FirstOpenScan::Strict,
     )?;
     svode_install::select_installed_server(&layout)?;
     Ok(())
@@ -506,6 +536,29 @@ async fn native_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_fresh_linux_first_open_tolerates_isolated_executable_denial() {
+        use NativeSourceProcessError::*;
+        let fresh = FirstOpenScan::Fresh(None);
+        let strict = FirstOpenScan::Strict;
+        assert_eq!(fresh.check(Err(ExecutableAccessDenied)), Ok(()));
+        assert_eq!(
+            strict.check(Err(ExecutableAccessDenied)),
+            Err(ExecutableAccessDenied)
+        );
+        for error in [
+            GenerationUnverified,
+            CurrentImageUnverified,
+            KnownLiveSource,
+            UnverifiedScope,
+            UnsupportedPlatform,
+        ] {
+            assert_eq!(fresh.check(Err(error)), Err(error));
+            assert_eq!(strict.check(Err(error)), Err(error));
+        }
+    }
 
     #[tokio::test]
     async fn actual_development_binary_cannot_authorize_desktop_image_preparation() {

@@ -157,9 +157,50 @@ pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
 }
 
 pub(super) fn loaded_path(pid: libc::pid_t) -> Presence<LoadedPath> {
-    let path = match std::fs::read_link(proc_file(pid, "exe")) {
-        Ok(path) => path,
-        Err(_) => return Presence::Unknown,
+    decode_executable(std::fs::read_link(proc_file(pid, "exe")))
+}
+
+/// Only classify a denial on the *first* readlink. A later unreadable
+/// path after any successful observation is still a generation race.
+pub(super) fn probe_path(before: Generation) -> Result<Presence<LoadedPath>, Occupant> {
+    sample_executable(
+        before,
+        || std::fs::read_link(proc_file(before.pid, "exe")),
+        || generation(before.pid),
+    )
+}
+
+fn sample_executable(
+    before: Generation,
+    mut read: impl FnMut() -> std::io::Result<PathBuf>,
+    mut recheck: impl FnMut() -> Presence<Generation>,
+) -> Result<Presence<LoadedPath>, Occupant> {
+    let denied = |result: &std::io::Result<PathBuf>| matches!(result, Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)));
+    let first = read();
+    if !denied(&first) {
+        return Ok(decode_executable(first));
+    }
+    // The survey already established the effective account. A changed
+    // UID, reused PID, readable second sample or missing evidence cannot
+    // inherit an exception for an unreadable executable.
+    match recheck() {
+        Presence::Gone => return Err(Occupant::AbsentOrUnrelated),
+        Presence::Present(now) if same_generation(&before, &now) && now.dead => {
+            return Err(Occupant::AbsentOrUnrelated);
+        }
+        Presence::Present(now) if now == before && !before.dead => {}
+        _ => return Err(Occupant::Unverified),
+    }
+    if denied(&read()) && matches!(recheck(), Presence::Present(now) if now == before) {
+        Err(Occupant::ExecutableAccessDenied)
+    } else {
+        Err(Occupant::Unverified)
+    }
+}
+
+fn decode_executable(result: std::io::Result<PathBuf>) -> Presence<LoadedPath> {
+    let Ok(path) = result else {
+        return Presence::Unknown;
     };
     let bytes = path.as_os_str().as_bytes();
     let (path, deleted) = if let Some(actual) = bytes.strip_suffix(b" (deleted)") {
@@ -247,6 +288,88 @@ pub(super) fn working_directory(pid: libc::pid_t) -> Option<NativeWorkingDirecto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_exe_denial_requires_two_kernel_denials_for_one_live_generation() {
+        let process = Generation {
+            pid: 44,
+            uid: 501,
+            start: (1234, 0),
+            dead: false,
+        };
+        let denied = || Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        let stable = || Presence::Present(process);
+        for errno in [libc::EACCES, libc::EPERM] {
+            let mut reads = 0;
+            let mut rechecks = 0;
+            let result = sample_executable(
+                process,
+                || {
+                    reads += 1;
+                    Err(std::io::Error::from_raw_os_error(errno))
+                },
+                || {
+                    rechecks += 1;
+                    stable()
+                },
+            );
+            assert!(matches!(result, Err(Occupant::ExecutableAccessDenied)));
+            assert_eq!((reads, rechecks), (2, 2));
+        }
+        for errno in [libc::EIO, libc::ENOENT, libc::ESRCH] {
+            let error = || Err(std::io::Error::from_raw_os_error(errno));
+            assert!(matches!(
+                sample_executable(process, error, stable),
+                Ok(Presence::Unknown)
+            ));
+        }
+        assert!(matches!(
+            sample_executable(
+                process,
+                || Err(std::io::ErrorKind::PermissionDenied.into()),
+                stable
+            ),
+            Ok(Presence::Unknown)
+        ));
+        let path = PathBuf::from("/usr/bin/svode-desktop");
+        for second in [
+            Ok(path.clone()),
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+        ] {
+            let mut reads = [denied(), second].into_iter();
+            assert!(matches!(
+                sample_executable(process, || reads.next().unwrap(), stable),
+                Err(Occupant::Unverified)
+            ));
+        }
+        assert!(matches!(
+            sample_executable(process, || Ok(path.clone()), stable),
+            Ok(Presence::Present(loaded)) if loaded.path == path
+        ));
+        for changed in [
+            Generation {
+                uid: 502,
+                ..process
+            },
+            Generation {
+                start: (1240, 0),
+                ..process
+            },
+            Generation { pid: 45, ..process },
+        ] {
+            for samples in [[changed, process], [process, changed]] {
+                let mut samples = samples.into_iter().map(Presence::Present);
+                assert!(matches!(
+                    sample_executable(process, denied, || samples.next().unwrap()),
+                    Err(Occupant::Unverified)
+                ));
+            }
+        }
+        assert!(matches!(
+            sample_executable(process, denied, || Presence::Unknown),
+            Err(Occupant::Unverified)
+        ));
+    }
 
     #[test]
     fn exact_native_argv_parser_refuses_extra_truncated_and_nonexact_cmdline() {

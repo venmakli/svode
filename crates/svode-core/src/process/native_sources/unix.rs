@@ -168,6 +168,8 @@ impl<'a> ExpectedArgv<'a> {
 #[derive(Debug, PartialEq, Eq)]
 enum Occupant {
     AbsentOrUnrelated,
+    #[cfg(target_os = "linux")]
+    ExecutableAccessDenied,
     Relevant {
         generation: Generation,
         image: ImageMatch,
@@ -193,7 +195,14 @@ fn probe(pid: libc::pid_t, uid: libc::uid_t, locations: &HashSet<&Path>) -> Occu
         Presence::Gone | Presence::Present(_) => return Occupant::AbsentOrUnrelated,
         Presence::Unknown => return Occupant::Unverified,
     };
-    let loaded = match platform::loaded_path(pid) {
+    #[cfg(target_os = "linux")]
+    let path = match platform::probe_path(before) {
+        Ok(path) => path,
+        Err(occupant) => return occupant,
+    };
+    #[cfg(target_os = "macos")]
+    let path = platform::loaded_path(pid);
+    let loaded = match path {
         Presence::Present(path) => path,
         Presence::Gone | Presence::Unknown => {
             // An unclassifiable same-account live process might occupy
@@ -476,7 +485,7 @@ pub(super) fn observe(
         return Err(GenerationUnverified);
     }
 
-    let mut uncertain = list.uncertain;
+    let mut refusal = list.uncertain.then_some(GenerationUnverified);
     for other in list.pids {
         if other == pid {
             continue; // exact self verified above and again below
@@ -489,6 +498,12 @@ pub(super) fn observe(
         }
         match probe(other, uid, &locations) {
             Occupant::AbsentOrUnrelated => {}
+            #[cfg(target_os = "linux")]
+            Occupant::ExecutableAccessDenied => {
+                // Never hide an incomplete account list or a previous
+                // inconclusive observation. Keep looking for a known source.
+                refusal.get_or_insert(ExecutableAccessDenied);
+            }
             Occupant::Relevant {
                 image: ImageMatch::Current | ImageMatch::Stale,
                 ..
@@ -497,14 +512,17 @@ pub(super) fn observe(
                 image: ImageMatch::Unknown,
                 ..
             }
-            | Occupant::Unverified => uncertain = true,
+            | Occupant::Unverified => refusal = Some(GenerationUnverified),
         }
     }
     if verify_current(pid, uid, current_source, &current)? != self_generation {
         return Err(CurrentImageUnverified);
     }
-    if uncertain || !verify_parent() {
+    if !verify_parent() {
         return Err(GenerationUnverified);
+    }
+    if let Some(error) = refusal {
+        return Err(error);
     }
     Ok(NoObservedLiveSource { _private: () })
 }
