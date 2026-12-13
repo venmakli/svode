@@ -4,7 +4,7 @@ use std::process::Command;
 use tokio::net::UnixStream;
 
 const FIXTURE_CASE: &str = "SVODE_NATIVE_PTY_PEER_FIXTURE_CASE";
-const SHELL_READY: &str = "SVODE_NATIVE_PTY_PEER_SHELL_READY";
+pub(super) const SHELL_READY: &str = "SVODE_NATIVE_PTY_PEER_SHELL_READY";
 const SHELL_RELEASE: &str = "SVODE_NATIVE_PTY_PEER_SHELL_RELEASE";
 
 /// Actual clean login shell, isolated from the user's startup scripts. The
@@ -36,7 +36,7 @@ fi
     .unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
-        .args(["--exact", test_path, "--ignored", "--nocapture"])
+        .args(["--exact", test_path, "--include-ignored", "--nocapture"])
         .env(FIXTURE_CASE, case)
         .env("HOME", home.path())
         .env("SHELL", "/bin/bash")

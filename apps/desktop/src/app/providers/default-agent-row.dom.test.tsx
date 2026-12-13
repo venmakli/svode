@@ -40,9 +40,11 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
   })) as unknown as typeof window.matchMedia;
   const spaceState: {
     activeRootPath: string | null;
+    rootSpaces: { path: string }[];
     spaces: { path: string }[];
   } = {
     activeRootPath: "/project",
+    rootSpaces: [],
     spaces: [],
   };
   const space = await import("@/features/space");
@@ -140,6 +142,7 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
       case "agent_runtime_set_setting":
       case "agent_runtime_unsubscribe":
       case "agent_runtime_release_draft":
+      case "plugin:app|set_app_theme":
         return null;
     }
     if (command.startsWith("plugin:event|")) return 1;

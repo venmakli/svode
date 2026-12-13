@@ -4941,20 +4941,22 @@ async fn a_check_ends_the_agent_it_started_with_its_descendants() {
 async fn a_failed_initialize_ends_the_agent_with_its_descendants() {
     let dir = tempfile::tempdir().unwrap();
     let pids = dir.path().join("pids");
-    let runtime = AgentRuntime::new(RuntimeConfig {
-        request_timeout: Duration::from_millis(200),
-        ..RuntimeConfig::default()
-    });
-    let hung = AcpLaunch {
-        args: vec![
-            "-c".into(),
-            "sleep 600 & echo \"$$ $!\" > \"$SVODE_TREE\"; cat > /dev/null".into(),
-        ],
+    // Fail only after the child has started and the fixture has recorded
+    // both pids. A short timeout can kill the shell before its first write.
+    let script = r#"sleep 600 & echo "$$ $!" > "$SVODE_TREE"
+IFS= read -r line || exit 1
+id=${line#'{"id":'}; id=${id%%,*}
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refused initialize"}}\n' "$id"
+wait"#;
+    let refusing = AcpLaunch {
+        args: vec!["-c".into(), script.into()],
         ..tree_agent(&pids)
     };
-    let error = runtime.acquire(hung).await.unwrap_err();
+    let runtime = AgentRuntime::default();
+    let error = runtime.acquire(refusing).await.unwrap_err();
     assert!(
-        matches!(error, AgentRuntimeError::Initialize { .. }),
+        matches!(&error, AgentRuntimeError::Initialize { message, .. }
+            if message.contains("fixture refused initialize")),
         "{error:?}"
     );
     assert_tree_ended(tree_pids(&pids).await).await;

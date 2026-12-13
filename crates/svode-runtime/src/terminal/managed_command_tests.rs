@@ -299,6 +299,16 @@ fn generated_command_native_exact_one_pre_delivery_callback_and_weak_owner() {
 
 #[test]
 fn generated_command_native_refuses_unselected_or_reattached_shells() {
+    // The ordinary input below is for a live shell. Login scripts may
+    // otherwise consume it before that shell accepts interactive input.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let case = "generated_command_native_refuses_unselected_or_reattached_shells";
+        let module = module_path!().split_once("::").unwrap().1;
+        if !native::in_clean_fixture_shell_for(case, &format!("{module}::{case}"), false) {
+            return;
+        }
+    }
     let fixture = Fixture::new();
     let spawn = fixture.spawn_request("generic");
     let panel = fixture
@@ -336,6 +346,11 @@ fn generated_command_native_refuses_unselected_or_reattached_shells() {
     );
     // Ordinary input still reaches the generic shell without minting any
     // generated producer.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    wait_for(
+        Path::new(&std::env::var_os(native::SHELL_READY).unwrap()),
+        "ready",
+    );
     let marker = fixture.marker("generic-ordinary");
     fixture
         .manager
