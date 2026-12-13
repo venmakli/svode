@@ -1222,6 +1222,7 @@ impl ProtectedTopology<'_> {
                     claim,
                     Some((&self.anchor, &|| {})),
                     true,
+                    None,
                 )
                 .await?
             {

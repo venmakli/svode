@@ -4013,3 +4013,537 @@ async fn actual_prepared_alias_unmapped_nested_source_never_adopts_parent_and_di
         f.placement.projects().sessions().close(&nested).await;
     }
 }
+
+fn config_repair_git(root: &Path, args: &[&str], code: i32) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+#[tokio::test]
+async fn protected_config_repair_finishes_last_conflict_without_push() {
+    Box::pin(protected_config_repair_fixture(false)).await;
+}
+
+#[tokio::test]
+async fn protected_config_repair_leaves_sibling_conflict_and_reopens_exact_source() {
+    Box::pin(protected_config_repair_fixture(true)).await;
+}
+
+async fn protected_config_repair_fixture(sibling_conflict: bool) {
+    use std::os::unix::fs::MetadataExt;
+    use svode_core::routines::store_state::RoutineStoreState;
+    use svode_runtime::git::config_repair::CONFIG_PATH;
+    use svode_runtime::project_open::{
+        LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE, LOCAL_SELECT_OPERATION,
+        SNAPSHOT_OPERATION,
+    };
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::add(&f.config, "neighbor", f.replacement.to_str().unwrap()).unwrap();
+    let previous = RoutineStoreState::new();
+    for root in [&f.project, &f.replacement] {
+        previous
+            .get_or_create(&IndexKey::Root(root.clone()), root)
+            .await
+            .unwrap();
+    }
+    previous.close_all().await;
+    let db = fs::metadata(database_path(&f.project)).unwrap();
+    let neighbor_db = fs::metadata(database_path(&f.replacement)).unwrap();
+    let neighbor_config = fs::read(f.replacement.join(CONFIG_PATH)).unwrap();
+
+    let root = &f.project;
+    let git = |args: &[&str]| config_repair_git(root, args, 0);
+    git(&["init", "-qb", "main"]);
+    git(&["config", "user.name", "Protected repair fixture"]);
+    git(&["config", "user.email", "repair@example.invalid"]);
+    let mut config = svode_core::space_config::read(root).unwrap();
+    let config_file = root.join(CONFIG_PATH);
+    let sibling = root.join("sibling.md");
+    fs::write(&sibling, b"base\n").unwrap();
+    git(&["add", "--", CONFIG_PATH, "sibling.md"]);
+    git(&["commit", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    // A real local remote makes an accidental push observable without
+    // granting the repair any network credentials.
+    let remote = f.project.parent().unwrap().join("remote");
+    fs::create_dir(&remote).unwrap();
+    config_repair_git(&remote, &["init", "--bare", "-qb", "main"], 0);
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&["push", "-u", "origin", "main"]);
+
+    git(&["switch", "-qc", "incoming"]);
+    config.name = "Incoming".into();
+    svode_core::space_config::write(root, &config).unwrap();
+    if sibling_conflict {
+        fs::write(&sibling, b"theirs\n").unwrap();
+    }
+    git(&["commit", "-qam", "incoming"]);
+    let incoming = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    config.name = "Mine".into();
+    svode_core::space_config::write(root, &config).unwrap();
+    if sibling_conflict {
+        fs::write(&sibling, b"ours\n").unwrap();
+    }
+    git(&["commit", "-qam", "ours"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    config_repair_git(root, &["merge", "incoming"], 1);
+    let markers = fs::read(&config_file).unwrap();
+    let sibling_before = fs::read(&sibling).unwrap();
+    let stages = git(&["ls-files", "-u"]);
+    assert_eq!(git(&["rev-parse", "MERGE_HEAD"]), incoming);
+    let report = Box::pin(f.placement.recover_prepared_startup())
+        .await
+        .unwrap();
+    assert!(report.prior.is_some(), "{report:?}");
+    assert!(!f.placement.projects().startup_allows_path(root));
+    assert!(f.placement.projects().startup_allows_path(&f.replacement));
+    assert!(!root.join(".svode/index.db").exists());
+
+    let (client, server) = protected_topology_client(&f).await;
+    let address = f.host.local_project_address("unopened".into());
+    let neighbor = f.host.local_project_address("neighbor".into());
+    let neighbor_params = object(json!({"address":neighbor}));
+    let neighbor_snapshot = client
+        .call(
+            RequestAddress::Host,
+            SNAPSHOT_OPERATION,
+            neighbor_params.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(neighbor_snapshot["id"], neighbor.project_id);
+    assert_eq!(neighbor_snapshot["path"], json!(f.replacement));
+    assert_eq!(neighbor_snapshot["status"], "ready");
+    let saved = registry::resolve_id(&f.config, "unopened").unwrap();
+    let params = |action: Value| {
+        object(json!({
+            "address": address, "expectedPath": saved.path,
+            "expectedCanonical": root, "action": action,
+        }))
+    };
+    let select = |record_open| {
+        object(json!({
+            "address": address, "expectedPath": saved.path, "recordOpen": record_open,
+        }))
+    };
+    let chosen = client
+        .call_keyed(
+            RequestAddress::Host,
+            LOCAL_SELECT_OPERATION,
+            select(true),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chosen["outcome"], "config_unreadable", "{chosen:?}");
+    assert_eq!(chosen["project"]["configUnreadable"]["kind"], "conflict");
+    let stamp = registry::resolve_id(&f.config, "unopened")
+        .unwrap()
+        .last_opened;
+    assert!(!f.placement.serves(root));
+    assert!(
+        f.placement
+            .admit_runtime_work(root, "background_index")
+            .is_err()
+    );
+    assert!(
+        f.placement
+            .projects()
+            .claimed_project_for_path(root)
+            .is_none()
+    );
+    let ordinary_git = RequestAddress::Space {
+        project: address.clone(),
+        space_id: None,
+    };
+    assert!(
+        client
+            .call(
+                ordinary_git.clone(),
+                "git_status",
+                object(json!({"remoteCounts":false})),
+            )
+            .await
+            .is_err()
+    );
+
+    let status = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"status"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        status["files"],
+        json!([{"path":CONFIG_PATH,"state":"conflict"}])
+    );
+    let kinds = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"conflict_kinds"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kinds, json!([{"path":CONFIG_PATH,"kind":"text"}]));
+    let proof = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"native_path"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof["path"], json!(config_file));
+    let conflict = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"conflict_file"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict["path"], CONFIG_PATH);
+    let choices = vec!["ours"; conflict["places"]["places"].as_array().unwrap().len()];
+    assert!(!choices.is_empty());
+    let resolve = |version: &str| {
+        params(
+            json!({"kind":"resolve","resolution":{"type":"places","version":version,"choices":choices}}),
+        )
+    };
+    let stale = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_RESOLVE,
+            resolve("stale-version"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale["type"], "unresolved", "{stale:?}");
+    // Copying the marker bytes to another file cannot replay the version
+    // observed for the original native file.
+    let moved = root.join(".svode/fixture-original.json");
+    fs::rename(&config_file, &moved).unwrap();
+    fs::write(&config_file, &markers).unwrap();
+    let moved_result = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_RESOLVE,
+            resolve(conflict["version"].as_str().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved_result["type"], "unresolved", "{moved_result:?}");
+    assert_eq!(fs::read(&config_file).unwrap(), markers);
+    fs::remove_file(&config_file).unwrap();
+    for hard_link in [false, true] {
+        if hard_link {
+            fs::hard_link(&moved, &config_file).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&moved, &config_file).unwrap();
+        }
+        assert!(
+            client
+                .call(
+                    RequestAddress::Host,
+                    LOCAL_CONFIG_REPAIR_READ,
+                    params(json!({"kind":"native_path"}))
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call(
+                    RequestAddress::Host,
+                    LOCAL_CONFIG_REPAIR_RESOLVE,
+                    params(json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}}))
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&moved).unwrap(), markers);
+        fs::remove_file(&config_file).unwrap();
+    }
+    fs::rename(moved, &config_file).unwrap();
+    let observed = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"conflict_file"})),
+        )
+        .await
+        .unwrap();
+    let resolution = resolve(observed["version"].as_str().unwrap());
+
+    // Host dispatch does not convey repository authority to another
+    // registered root or to a different resolution action.
+    let mut wrong = resolution.clone();
+    wrong.insert("expectedCanonical".into(), json!(f.replacement));
+    assert!(
+        client
+            .call(RequestAddress::Host, LOCAL_CONFIG_REPAIR_RESOLVE, wrong)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                RequestAddress::Host,
+                LOCAL_CONFIG_REPAIR_RESOLVE,
+                params(json!({"kind":"resolve","resolution":{"type":"delete"}}))
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                RequestAddress::Host,
+                LOCAL_CONFIG_REPAIR_READ,
+                resolution.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&config_file).unwrap(), markers);
+    assert_eq!(git(&["ls-files", "-u"]), stages);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+
+    let result = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_RESOLVE,
+            resolution.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["repairStatus"]["hasConflicts"], false, "{result:?}");
+    assert_eq!(result["repairStatus"]["files"], json!([]));
+    assert_eq!(svode_core::space_config::read(root).unwrap().name, "Mine");
+    assert_eq!(fs::read(&sibling).unwrap(), sibling_before);
+    if sibling_conflict {
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["rev-parse", "MERGE_HEAD"]), incoming);
+        assert_eq!(
+            git(&["ls-files", "-u", "--", "sibling.md"]),
+            stages
+                .lines()
+                .filter(|line| line.ends_with("sibling.md"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(!git(&["ls-files", "-u"]).contains(CONFIG_PATH));
+    } else {
+        assert_eq!(result["type"], "resolved");
+        assert!(git(&["ls-files", "-u"]).is_empty());
+        assert_eq!(
+            git(&["show", "-s", "--format=%P", "HEAD"]),
+            format!("{head} {incoming}")
+        );
+    }
+    let landed = git(&["rev-parse", "HEAD"]);
+    assert_eq!(config_repair_git(&remote, &["rev-parse", "main"], 0), base);
+    assert!(
+        client
+            .call(
+                RequestAddress::Host,
+                LOCAL_CONFIG_REPAIR_RESOLVE,
+                resolution
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), landed);
+    assert!(f.placement.projects().startup_allows_path(root));
+    assert!(!f.placement.serves(root));
+    let opened = client
+        .call_keyed(
+            RequestAddress::Host,
+            LOCAL_SELECT_OPERATION,
+            select(false),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["outcome"], "opened");
+    let normal_status = client
+        .call(
+            ordinary_git,
+            "git_status",
+            object(json!({"remoteCounts":false})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal_status["hasConflicts"], sibling_conflict);
+    let snapshot = client
+        .call(
+            RequestAddress::Host,
+            SNAPSHOT_OPERATION,
+            object(json!({"address":address})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot["name"], "Mine");
+    assert_eq!(snapshot["path"], saved.path);
+    assert!(snapshot.get("configUnreadable").is_none());
+    assert_eq!(
+        registry::resolve_id(&f.config, "unopened")
+            .unwrap()
+            .last_opened,
+        stamp
+    );
+    assert_eq!(fs::metadata(database_path(root)).unwrap().ino(), db.ino());
+    assert_eq!(
+        fs::metadata(database_path(&f.replacement)).unwrap().ino(),
+        neighbor_db.ino()
+    );
+    assert_eq!(
+        fs::read(f.replacement.join(CONFIG_PATH)).unwrap(),
+        neighbor_config
+    );
+    let neighbor_after = client
+        .call(RequestAddress::Host, SNAPSHOT_OPERATION, neighbor_params)
+        .await
+        .unwrap();
+    for field in ["id", "path", "status"] {
+        assert_eq!(neighbor_after[field], neighbor_snapshot[field], "{field}");
+    }
+    assert!(f.placement.projects().startup_allows_path(&f.replacement));
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn protected_config_repair_rejects_marker_lookalikes_and_missing_history() {
+    use svode_core::routines::store_state::RoutineStoreState;
+    use svode_runtime::git::config_repair::CONFIG_PATH;
+    use svode_runtime::project_open::{LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE};
+
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let root = &f.project;
+    let original = fs::read(root.join(CONFIG_PATH)).unwrap();
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(root.clone()), root)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    let git = |args: &[&str]| config_repair_git(root, args, 0);
+    git(&["init", "-qb", "main"]);
+    git(&["config", "user.name", "Protected repair fixture"]);
+    git(&["config", "user.email", "repair@example.invalid"]);
+    git(&["add", "--", CONFIG_PATH]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "incoming"]);
+    let mut incoming = svode_core::space_config::read(root).unwrap();
+    incoming.name = "Incoming".into();
+    svode_core::space_config::write(root, &incoming).unwrap();
+    git(&["commit", "-qam", "incoming"]);
+    git(&["switch", "-q", "main"]);
+    incoming.name = "Mine".into();
+    svode_core::space_config::write(root, &incoming).unwrap();
+    git(&["commit", "-qam", "ours"]);
+    let ours = fs::read(root.join(CONFIG_PATH)).unwrap();
+
+    let pretend =
+        b"<<<<<<< HEAD\n{\"name\":\"Mine\"}\n=======\n{\"name\":\"Incoming\"}\n>>>>>>> incoming\n";
+    fs::write(root.join(CONFIG_PATH), pretend).unwrap();
+    assert!(matches!(
+        svode_core::space_config::read(root),
+        Err(svode_core::space_config::SpaceConfigError::Unreadable(
+            svode_core::space_config::Unreadable::Conflict
+        ))
+    ));
+    assert!(
+        Box::pin(f.placement.recover_prepared_startup())
+            .await
+            .unwrap()
+            .prior
+            .is_some()
+    );
+    let saved = registry::resolve_id(&f.config, "unopened").unwrap();
+    let address = f.host.local_project_address(saved.id);
+    let params = |action: Value| {
+        object(json!({
+            "address": address, "expectedPath": saved.path, "expectedCanonical": root, "action": action,
+        }))
+    };
+    let (client, server) = protected_topology_client(&f).await;
+    for bytes in [pretend.as_slice(), b"{".as_slice()] {
+        fs::write(root.join(CONFIG_PATH), bytes).unwrap();
+        for action in ["status", "conflict_kinds", "conflict_file", "native_path"] {
+            assert!(
+                client
+                    .call(
+                        RequestAddress::Host,
+                        LOCAL_CONFIG_REPAIR_READ,
+                        params(json!({"kind":action}))
+                    )
+                    .await
+                    .is_err(),
+                "{action}"
+            );
+        }
+        assert!(
+            client
+                .call(
+                    RequestAddress::Host,
+                    LOCAL_CONFIG_REPAIR_RESOLVE,
+                    params(json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}}))
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(root.join(CONFIG_PATH)).unwrap(), bytes);
+        assert!(git(&["ls-files", "-u"]).is_empty());
+    }
+    fs::write(root.join(CONFIG_PATH), ours).unwrap();
+    config_repair_git(root, &["merge", "incoming"], 1);
+    let stages = git(&["ls-files", "-u"]);
+    let conflict = fs::read(root.join(CONFIG_PATH)).unwrap();
+    assert_ne!(conflict, original);
+    assert!(!stages.is_empty());
+    fs::remove_file(database_path(root)).unwrap();
+    assert!(
+        client
+            .call(
+                RequestAddress::Host,
+                LOCAL_CONFIG_REPAIR_READ,
+                params(json!({"kind":"status"}))
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                RequestAddress::Host,
+                LOCAL_CONFIG_REPAIR_RESOLVE,
+                params(json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}}))
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(root.join(CONFIG_PATH)).unwrap(), conflict);
+    assert_eq!(git(&["ls-files", "-u"]), stages);
+    assert!(!database_path(root).exists());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}

@@ -1437,6 +1437,12 @@ impl DatabaseIncarnation {
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl DatabaseIncarnation {
+    /// Identify an existing verified recovery store without opening or creating it.
+    pub fn existing_recovery_store(space_dir: &Path) -> Option<Self> {
+        observe_database_file(space_dir)
+            .filter(|identity| identity.matches_existing_recovery_store(space_dir))
+    }
+
     /// Reobserve the exact existing source without opening a competing SQLite
     /// descriptor or creating/recovering storage. This is not a row or
     /// settlement proof; it only preserves a prepared startup cut's source.

@@ -847,6 +847,154 @@ pub async fn resolve(
     path: &str,
     resolution: &FileResolution,
 ) -> Result<SyncResult, GitError> {
+    resolve_checked(cli, repo, path, resolution, None).await
+}
+
+pub(super) const CONFIG_PATH: &str = ".svode/config.json";
+
+/// Bind the visible conflict choices to the exact worktree file, stages
+/// and merge incarnation. A repeated marker string is not a new grant.
+pub(super) async fn config_repair_version(
+    cli: &GitCli,
+    repo: &Path,
+    content_version: &str,
+) -> Result<String, GitError> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let conflict = conflicted(cli, repo, CONFIG_PATH).await?;
+    let merge = super::merge_work::merge_key(cli, repo)
+        .await?
+        .ok_or_else(|| not_in_conflict(CONFIG_PATH))?;
+    let file = repo.join(CONFIG_PATH);
+    let mut source = DefaultHasher::new();
+    merge.hash(&mut source);
+    same_file::Handle::from_path(&file)?.hash(&mut source);
+    file.symlink_metadata()?.created().ok().hash(&mut source);
+    for stage in [&conflict.base, &conflict.ours, &conflict.theirs] {
+        stage
+            .as_ref()
+            .map(|stage| (&stage.mode, &stage.oid))
+            .hash(&mut source);
+    }
+    Ok(format!("{content_version}-{:016x}", source.finish()))
+}
+
+pub(super) async fn config_repair_conflict(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
+    if super::access::resolve_repository(cli, repo).await? != repo {
+        return Err(GitError::PathNotAccessible(repo.display().to_string()));
+    }
+    let conflict = conflicted(cli, repo, CONFIG_PATH).await?;
+    validate_config_conflict(cli, repo, &conflict).await?;
+    if super::branch::operation_in_progress(cli, repo).await? != Some(GitOperation::Merge)
+        || !ordinary_config_file(&open_config_file(&repo.join(CONFIG_PATH), false)?)?
+        || !matches!(
+            crate::space_config::read(repo),
+            Err(crate::space_config::SpaceConfigError::Unreadable(
+                crate::space_config::Unreadable::Conflict
+            ))
+        )
+    {
+        return Err(not_in_conflict(CONFIG_PATH));
+    }
+    Ok(())
+}
+
+async fn validate_config_conflict(
+    cli: &GitCli,
+    repo: &Path,
+    conflict: &ConflictedPath,
+) -> Result<(), GitError> {
+    let file = repo.join(CONFIG_PATH);
+    if !conflict
+        .ours
+        .as_ref()
+        .is_some_and(|stage| stage.is_regular_file())
+        || !conflict
+            .theirs
+            .as_ref()
+            .is_some_and(|stage| stage.is_regular_file())
+        || !conflict_kind::unresolved(cli, repo)
+            .await?
+            .iter()
+            .any(|kind| {
+                kind.path == CONFIG_PATH
+                    && kind.also.is_empty()
+                    && matches!(kind.kind, ConflictKind::Text | ConflictKind::AddAdd)
+            })
+        || conflict_kind::is_binary(cli, repo, conflict).await?
+        || !file
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        || file.canonicalize().ok().as_ref() != Some(&file)
+    {
+        return Err(GitError::Conflict(
+            "Configuration repair requires both text versions of the same regular file".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_config_file(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+fn ordinary_config_file(file: &std::fs::File) -> Result<bool, std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file() && metadata.nlink() == 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut metadata = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the live file handle and initialized output match the API.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut metadata) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(metadata.dwFileAttributes
+            & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == 0
+            && metadata.nNumberOfLinks == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+pub(super) struct ProtectedConfigResolution<'a> {
+    pub(super) review_version: &'a str,
+    pub(super) source_current: &'a (dyn Fn(&same_file::Handle) -> bool + Sync),
+    pub(super) resolved_contents: &'a mut Option<Vec<u8>>,
+}
+
+pub(super) async fn resolve_checked(
+    cli: &GitCli,
+    repo: &Path,
+    path: &str,
+    resolution: &FileResolution,
+    protected: Option<ProtectedConfigResolution<'_>>,
+) -> Result<SyncResult, GitError> {
     // Another operation gives its index stages other sides.
     if let Some(operation) = super::branch::operation_in_progress(cli, repo)
         .await?
@@ -868,55 +1016,29 @@ pub async fn resolve(
             finding,
         })
     };
+    let mut repair_version = None;
     let resolution = if let FileResolution::ConfigRepair {
         expected_version,
         resolution,
     } = resolution
     {
-        if path != ".svode/config.json"
+        if path != CONFIG_PATH
             || !matches!(
                 resolution.as_ref(),
                 FileResolution::Places { .. } | FileResolution::Side { .. }
             )
-            || !conflict
-                .ours
-                .as_ref()
-                .is_some_and(|stage| stage.is_regular_file())
-            || !conflict
-                .theirs
-                .as_ref()
-                .is_some_and(|stage| stage.is_regular_file())
         {
-            return Err(GitError::Conflict(
-                "Configuration repair requires both versions of the same file".into(),
-            ));
+            return Err(not_in_conflict(CONFIG_PATH));
         }
-        let exact = conflict_kind::unresolved(cli, repo)
-            .await?
-            .into_iter()
-            .any(|kind| {
-                kind.path == path
-                    && kind.also.is_empty()
-                    && matches!(kind.kind, ConflictKind::Text | ConflictKind::AddAdd)
-            });
+        validate_config_conflict(cli, repo, &conflict).await?;
         let file = repo.join(&path);
-        if !exact
-            || conflict_kind::is_binary(cli, repo, &conflict).await?
-            || !file
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_file())
-            || file.canonicalize().ok().as_ref() != Some(&file)
-        {
-            return Err(GitError::Conflict(
-                "Configuration repair cannot rename, replace or remove another file".into(),
-            ));
-        }
         let Some(content) = read_working(&file)? else {
             return unresolved(ResolutionFinding::Changed);
         };
         if version_of(&content) != *expected_version {
             return unresolved(ResolutionFinding::Changed);
         }
+        repair_version = Some(expected_version);
         resolution.as_ref()
     } else {
         resolution
@@ -1012,10 +1134,40 @@ pub async fn resolve(
         return unresolved(finding);
     }
     let file = repo.join(&path);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(protected) = &protected {
+        use std::io::{Read, Seek, Write};
+
+        // Use the descriptor which was checked for the write. Opening a
+        // replacement or alias here has no write effect before validation.
+        config_repair_conflict(cli, repo).await?;
+        super::merge_work::verify_merge(cli, repo).await?;
+        let working = repair_version.ok_or_else(|| not_in_conflict(CONFIG_PATH))?;
+        let observed_version = config_repair_version(cli, repo, working).await?;
+        let mut target = open_config_file(&file, true)?;
+        let identity = same_file::Handle::from_file(target.try_clone()?)?;
+        if observed_version != protected.review_version
+            || !ordinary_config_file(&target)?
+            || !(protected.source_current)(&identity)
+        {
+            return unresolved(ResolutionFinding::Changed);
+        }
+        let mut content = Vec::new();
+        target.read_to_end(&mut content)?;
+        if &version_of(&content) != working {
+            return unresolved(ResolutionFinding::Changed);
+        }
+        target.rewind()?;
+        target.write_all(&result)?;
+        target.set_len(result.len() as u64)?;
+        if same_file::Handle::from_path(&file)? != identity {
+            return Err(GitError::PathNotAccessible(file.display().to_string()));
+        }
+    } else {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&file, &result)?;
     }
-    std::fs::write(&file, &result)?;
     super::merge_work::record_paths(repo, vec![file.clone()]);
     let out = cli
         .exec_with_input(
@@ -1032,6 +1184,11 @@ pub async fn resolve(
             &out.stderr,
             false,
         ));
+    }
+    if let Some(protected) = protected {
+        let outcome = super::sync::continue_local_merge(cli, repo).await?;
+        *protected.resolved_contents = Some(result);
+        return Ok(outcome);
     }
     super::sync::continue_merge(cli, repo, &target, Vec::new()).await
 }

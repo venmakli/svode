@@ -226,6 +226,19 @@ impl RegistrationCut {
             })
     }
 
+    pub(super) fn after_config_repair(&self, previous: &Self, target: &Registration) -> bool {
+        !self.partial()
+            && self.available == previous.available
+            && !previous.trees.contains_key(&target.id)
+            && self.trees.contains_key(&target.id)
+            && self.trees.len() == previous.trees.len() + 1
+            && previous
+                .trees
+                .iter()
+                .all(|(id, tree)| self.trees.get(id) == Some(tree))
+            && self.distinct(target)
+    }
+
     pub(super) fn affects(&self, marker: &RoutineDiscoveryMarker, entry: &Registration) -> bool {
         StartupGate::matches_prior(marker, entry)
             || self
@@ -365,7 +378,7 @@ impl StartupGate {
         Ok(cut)
     }
 
-    fn allows_config_fallback(
+    pub(super) fn allows_config_fallback(
         &self,
         inventory: &Inventory,
         registration: &Registration,

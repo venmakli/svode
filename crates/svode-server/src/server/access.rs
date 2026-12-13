@@ -327,12 +327,12 @@ impl ProjectAccess {
         expected_canonical: PathBuf,
         action: svode_runtime::git::config_repair::ConfigRepairAction,
         host: &(
-             impl svode_runtime::git::GitOperations
+             impl svode_runtime::git::operations_host::GitOperationHost
              + svode_runtime::git::GitWorkingTreeOperations
              + svode_runtime::git::GitInspectionStatsOperations
          ),
     ) -> std::result::Result<serde_json::Value, RuntimeError> {
-        use svode_runtime::git::config_repair;
+        use svode_runtime::git::{GitOperations, config_repair};
         let _gate = self.provisioning.lock().await;
         let runtime = self.placement.identity();
         let _startup = try_lock_startup(runtime.config_dir())
@@ -352,9 +352,30 @@ impl ProjectAccess {
         if self.placement.serves(&root) {
             return Err(RuntimeError::AddressDenied);
         }
-        let (_preparing, _lease) = self.prepare_path(&root)?;
         let claim =
             self.claim_registered_project(&root, &expected_path, Some(&address.project_id))?;
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(repair) = self
+            .placement
+            .projects()
+            .begin_protected_config_repair(&address, &expected_path, &root, claim.clone())
+            .await?
+        {
+            let cli = self
+                .placement
+                .git_runtime()
+                .require_cli()
+                .map_err(AppError::from)?;
+            if svode_core::git::access::resolve_repository(&cli, &root)
+                .await
+                .map_err(AppError::from)?
+                != root
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
+            return config_repair::execute(host, &root, action, Some(repair)).await;
+        }
+        let (_preparing, _lease) = self.prepare_path(&root)?;
         if !self.placement.projects().startup_allows_config_repair(
             &address.project_id,
             &root,
@@ -391,7 +412,14 @@ impl ProjectAccess {
         {
             return Err(RuntimeError::AddressDenied);
         }
-        config_repair::execute(host, &root, action).await
+        config_repair::execute(
+            host,
+            &root,
+            action,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            None,
+        )
+        .await
     }
 
     /// Preparation and retirement enter the same short path fence. Accept

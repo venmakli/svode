@@ -13,8 +13,8 @@ use super::{
     versions::turns,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-struct MergeKey {
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct MergeKey {
     head: String,
     incoming: Vec<u8>,
     file_identity: same_file::Handle,
@@ -22,7 +22,10 @@ struct MergeKey {
     created: Option<std::time::SystemTime>,
 }
 
-async fn merge_key(cli: &GitCli, repo: &Path) -> Result<Option<Arc<MergeKey>>, GitError> {
+pub(super) async fn merge_key(
+    cli: &GitCli,
+    repo: &Path,
+) -> Result<Option<Arc<MergeKey>>, GitError> {
     let path = cli
         .exec(
             repo,

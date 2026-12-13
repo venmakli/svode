@@ -34,8 +34,10 @@ use super::{Claims, ProjectClaim, ProjectRuntime};
 
 mod active_projection;
 mod availability;
+mod config_repair;
 pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
 use availability::RegistrationCut;
+pub use config_repair::ProtectedConfigRepair;
 mod current_dispatch;
 pub use current_dispatch::{
     AcceptedCurrentRoutineExecution, CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest,
@@ -963,6 +965,7 @@ impl StartupGate {
             claim,
             None,
             true,
+            None,
         )
         .await
     }
@@ -977,6 +980,7 @@ impl StartupGate {
         claim: crate::local::ProjectLeaseWitness,
         complete_cut: Option<(&RoutineDiscoveryCut, &(dyn Fn() + Sync))>,
         permit_clean: bool,
+        repaired_source: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<bool, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
         let registration = &target.registration;
@@ -1043,8 +1047,17 @@ impl StartupGate {
                 let clean = permit_clean
                     && !blocked
                     && !prior.iter().any(|marker| target.affected_by(marker));
+                if repaired_source.is_some_and(|current| !clean || !current()) {
+                    return Ok(false);
+                }
                 inventory.prior = prior;
-                inventory.anchor = Some(before.clone());
+                if repaired_source.is_some() {
+                    // Preserve the published incarnation handle held by
+                    // independently admitted projects and short sessions.
+                    inventory.registrations = Some(registrations.clone());
+                } else {
+                    inventory.anchor = Some(before.clone());
+                }
                 // The complete driver withholds ordinary admission until
                 // the final global readback, not a partial successful source.
                 if complete_cut.is_none() {

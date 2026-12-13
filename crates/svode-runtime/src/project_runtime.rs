@@ -45,8 +45,8 @@ pub use startup::{
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
     PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
-    ProtectedTopology, StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport,
-    StartupRecoveryState,
+    ProtectedConfigRepair, ProtectedTopology, StartupRecoveryMarker, StartupRecoveryProject,
+    StartupRecoveryReport, StartupRecoveryState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};

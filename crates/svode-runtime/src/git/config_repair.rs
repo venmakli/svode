@@ -3,7 +3,7 @@
 //! not a project admission, repository browser or general Git authority.
 use super::{
     GitInspectionStatsOperations, GitOperations, GitWorkingTreeOperations, InspectionScope,
-    InspectionScopeKind,
+    InspectionScopeKind, operations_host::GitOperationHost,
 };
 use crate::{RuntimeError, error::AppError};
 use serde::{Deserialize, Serialize};
@@ -53,24 +53,43 @@ fn scope() -> InspectionScope {
     }
 }
 
+fn repair_status(mut status: svode_core::git::ops::GitStatus) -> svode_core::git::ops::GitStatus {
+    status
+        .files
+        .retain(|file| file.path == CONFIG_PATH && file.state == "conflict");
+    status.total_files = status.files.len();
+    status.omitted_files = 0;
+    status.has_conflicts = !status.files.is_empty();
+    status.has_staged = false;
+    status.has_unstaged = status.has_conflicts;
+    status
+}
+
 pub async fn execute(
-    host: &(impl GitOperations + GitWorkingTreeOperations + GitInspectionStatsOperations),
+    host: &(impl GitOperationHost + GitWorkingTreeOperations + GitInspectionStatsOperations),
     root: &Path,
     action: ConfigRepairAction,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] protected: Option<
+        crate::project_runtime::ProtectedConfigRepair<'_>,
+    >,
 ) -> Result<Value, RuntimeError> {
     let path = svode_core::system_path::user_facing_path(root);
-    match action {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(repair) = &protected {
+        svode_core::git::flow::inspect_config_repair(host.git_service().runtime(), root)
+            .await
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        if !repair.current() {
+            return Err(RuntimeError::AddressDenied);
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let is_protected = protected.is_some();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let is_protected = false;
+    let value = match action {
         ConfigRepairAction::Status => {
-            let mut status = host.git_status(path, Some(false)).await?;
-            status
-                .files
-                .retain(|file| file.path == CONFIG_PATH && file.state == "conflict");
-            status.total_files = status.files.len();
-            status.omitted_files = 0;
-            status.has_conflicts = !status.files.is_empty();
-            status.has_staged = false;
-            status.has_unstaged = status.has_conflicts;
-            encode(status)
+            encode(repair_status(host.git_status(path, Some(false)).await?))
         }
         ConfigRepairAction::ConflictKinds => {
             let mut kinds = host.git_conflict_kinds(path).await?;
@@ -84,7 +103,15 @@ pub async fn execute(
             )?)
         }
         ConfigRepairAction::ConflictFile => {
-            encode(host.git_conflict_file(path, CONFIG_PATH.into()).await?)
+            if is_protected {
+                encode(
+                    svode_core::git::flow::read_config_repair(host.git_service().runtime(), root)
+                        .await
+                        .map_err(AppError::from)?,
+                )
+            } else {
+                encode(host.git_conflict_file(path, CONFIG_PATH.into()).await?)
+            }
         }
         ConfigRepairAction::WorkingItem { generation } => encode(
             host.git_working_tree_item(path, CONFIG_PATH.into(), generation, Some(scope()))
@@ -112,6 +139,12 @@ pub async fn execute(
             }
             let expected_version = match &resolution {
                 FileResolution::Places { version, .. } => version.clone(),
+                FileResolution::Side { .. } if is_protected => {
+                    svode_core::git::flow::read_config_repair(host.git_service().runtime(), root)
+                        .await
+                        .map_err(AppError::from)?
+                        .version
+                }
                 FileResolution::Side { .. } => {
                     host.git_conflict_file(path.clone(), CONFIG_PATH.into())
                         .await?
@@ -119,30 +152,59 @@ pub async fn execute(
                 }
                 _ => return Err(RuntimeError::AddressDenied),
             };
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if let Some(repair) = protected {
+                let (report, resolved_contents) = svode_core::git::flow::repair_config(
+                    host.git_service().runtime(),
+                    root,
+                    resolution,
+                    &expected_version,
+                    &|file| repair.file_current(file),
+                )
+                .await
+                .map_err(|error| RuntimeError::operation("git", error))?;
+                let mut value = encode(report)?;
+                if let Some(resolved_contents) = resolved_contents {
+                    let status = repair_status(host.git_status(path, Some(false)).await?);
+                    if status.has_conflicts {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    repair.finish(&resolved_contents).await?;
+                    value["repairStatus"] = encode(status)?;
+                }
+                return project_report(value);
+            }
             let resolution = FileResolution::ConfigRepair {
                 expected_version,
                 resolution: Box::new(resolution),
             };
             let report = host
                 .git_resolve_conflict_file(path, CONFIG_PATH.into(), resolution)
-                .await
-                .map_err(|error| RuntimeError::operation("git", error))?;
-            let mut value = encode(report)?;
-            // Keep the existing typed result/CAS finding, but this one-file
-            // repair does not publish the rest of a stopped merge's paths.
-            let fields = value.as_object_mut().ok_or(RuntimeError::AddressDenied)?;
-            for name in ["files", "kinds", "merged", "service", "renumbered"] {
-                if let Some(items) = fields.get_mut(name).and_then(Value::as_array_mut) {
-                    items.retain(|item| {
-                        item.as_str() == Some(CONFIG_PATH) || item["path"] == CONFIG_PATH
-                    });
-                }
-            }
-            fields.remove("parent");
-            fields.remove("remoteStatus");
-            Ok(value)
+                .await;
+            return project_report(encode(
+                report.map_err(|error| RuntimeError::operation("git", error))?,
+            )?);
+        }
+    }?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if protected.is_some_and(|repair| !repair.current()) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    Ok(value)
+}
+
+fn project_report(mut value: Value) -> Result<Value, RuntimeError> {
+    // Keep the existing typed result/CAS finding, but this one-file
+    // repair does not publish the rest of a stopped merge's paths.
+    let fields = value.as_object_mut().ok_or(RuntimeError::AddressDenied)?;
+    for name in ["files", "kinds", "merged", "service", "renumbered"] {
+        if let Some(items) = fields.get_mut(name).and_then(Value::as_array_mut) {
+            items.retain(|item| item.as_str() == Some(CONFIG_PATH) || item["path"] == CONFIG_PATH);
         }
     }
+    fields.remove("parent");
+    fields.remove("remoteStatus");
+    Ok(value)
 }
 
 pub fn exact_file(root: &Path) -> Result<(), AppError> {

@@ -1215,38 +1215,9 @@ pub(crate) async fn continue_merge(
     target: &str,
     merged: Vec<String>,
 ) -> Result<SyncResult, GitError> {
-    if !conflict_files(cli, space_dir).await?.is_empty() {
-        return merge_conflict(cli, space_dir, merged).await;
+    if let Some(stopped) = finish_merge(cli, space_dir, merged.clone()).await? {
+        return Ok(stopped);
     }
-    let merge_head = cli
-        .exec(space_dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .await?;
-    if merge_head.exit_code != 0 {
-        // Conflicted files without a merge leave ordinary changes for an ordinary save.
-        return Ok(SyncResult::Resolved);
-    }
-
-    // The index holds the merge result and the resolved paths only.
-    super::merge_work::verify_merge(cli, space_dir).await?;
-    let trace = HookTrace::new();
-    let author = super::version_context::commit_author(space_dir, &[]).await?;
-    let mut env = trace.env(&[]);
-    if let Some(author) = &author {
-        author.append_env(&mut env);
-    }
-    let commit_out = cli
-        .exec_with_env(space_dir, &["commit", "--no-edit"], &env)
-        .await?;
-    if commit_out.exit_code != 0 {
-        return Err(super::ops::sync_failure(
-            space_dir,
-            GitStage::Commit,
-            &commit_out.stderr,
-            trace.hook_failed(),
-        ));
-    }
-
-    super::merge_work::capture_landed_head(cli, space_dir).await?;
     // An ordinary local branch merge is finished once its commit lands.
     // No remote is a normal local outcome, not a failed publication. A
     // configured remote (including a non-origin one) still follows the
@@ -1287,6 +1258,56 @@ pub(crate) async fn continue_merge(
         renumbered: Vec::new(),
         unsent: None,
     })
+}
+
+/// Complete an admitted configuration repair without a transport operation.
+pub(super) async fn continue_local_merge(
+    cli: &GitCli,
+    repo: &Path,
+) -> Result<SyncResult, GitError> {
+    Ok(finish_merge(cli, repo, Vec::new())
+        .await?
+        .unwrap_or(SyncResult::Resolved))
+}
+
+async fn finish_merge(
+    cli: &GitCli,
+    space_dir: &Path,
+    merged: Vec<String>,
+) -> Result<Option<SyncResult>, GitError> {
+    if !conflict_files(cli, space_dir).await?.is_empty() {
+        return Ok(Some(merge_conflict(cli, space_dir, merged).await?));
+    }
+    let merge_head = cli
+        .exec(space_dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .await?;
+    if merge_head.exit_code != 0 {
+        // Conflicted files without a merge leave ordinary changes for an ordinary save.
+        return Ok(Some(SyncResult::Resolved));
+    }
+
+    // The index holds the merge result and the resolved paths only.
+    super::merge_work::verify_merge(cli, space_dir).await?;
+    let trace = HookTrace::new();
+    let author = super::version_context::commit_author(space_dir, &[]).await?;
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
+    let commit_out = cli
+        .exec_with_env(space_dir, &["commit", "--no-edit"], &env)
+        .await?;
+    if commit_out.exit_code != 0 {
+        return Err(super::ops::sync_failure(
+            space_dir,
+            GitStage::Commit,
+            &commit_out.stderr,
+            trace.hook_failed(),
+        ));
+    }
+
+    super::merge_work::capture_landed_head(cli, space_dir).await?;
+    Ok(None)
 }
 
 /// Refuse to resolve `conflicts` by the absence of conflict markers when

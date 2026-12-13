@@ -334,6 +334,7 @@ impl StartupGate {
                 claim,
                 Some((anchor, &mark_unknown)),
                 project.failed_markers.is_empty(),
+                None,
             )
             .await;
         if global_unknown.load(Ordering::SeqCst) {

@@ -9,6 +9,7 @@ pub(super) struct RepairOpening {
     token: uuid::Uuid,
     epoch: u64,
     host: Arc<local::LocalHostRoute>,
+    resolved_status: Mutex<Option<Value>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -56,7 +57,12 @@ impl RemoteRoutes {
             .get_mut(window)
             .filter(|current| current.generation == selection.generation)
             .ok_or(RuntimeError::AddressDenied)?;
-        current.repair = Some(Arc::new(RepairOpening { token, epoch, host }));
+        current.repair = Some(Arc::new(RepairOpening {
+            token,
+            epoch,
+            host,
+            resolved_status: Mutex::new(None),
+        }));
         Ok(token)
     }
 
@@ -83,15 +89,23 @@ impl RemoteRoutes {
             return Err(RuntimeError::RuntimeUnavailable);
         }
         let writes = action.writes();
-        let result = repair
-            .host
-            .config_repair(
-                &selection.address,
-                &selection.project.path,
-                &selection.canonical,
-                action,
-            )
-            .await;
+        let resolved = repair.resolved_status.lock().unwrap().clone();
+        let mut result = match (resolved, &action) {
+            (Some(status), ConfigRepairAction::Status) => Ok(status),
+            (Some(_), ConfigRepairAction::ConflictKinds) => Ok(Value::Array(Vec::new())),
+            (Some(_), _) => Err(RuntimeError::AddressDenied),
+            (None, _) => {
+                repair
+                    .host
+                    .config_repair(
+                        &selection.address,
+                        &selection.project.path,
+                        &selection.canonical,
+                        action,
+                    )
+                    .await
+            }
+        };
         let current = self
             .local_degraded
             .lock()
@@ -110,6 +124,15 @@ impl RemoteRoutes {
             } else {
                 RuntimeError::AddressDenied
             });
+        }
+        // A protected repair carries the final one-file status from the
+        // server's exact readback. The transient opening cannot regain Git
+        // authority merely to display the completed resolution.
+        if writes
+            && let Ok(Value::Object(fields)) = &mut result
+            && let Some(status) = fields.remove("repairStatus")
+        {
+            *repair.resolved_status.lock().unwrap() = Some(status);
         }
         result
     }

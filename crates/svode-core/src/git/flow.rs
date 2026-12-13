@@ -314,6 +314,107 @@ pub async fn resolve_file(
     .await
 }
 
+/// Inspect the repairable configuration conflict under the repository lock.
+pub async fn inspect_config_repair(runtime: &GitRuntime, root: &Path) -> Result<(), GitError> {
+    let cli = runtime.require_cli()?;
+    let lock = runtime.get_lock(root).await;
+    let _guard = lock.lock().await;
+    super::conflict_file::config_repair_conflict(&cli, root).await
+}
+
+/// The same conflict view with a version bound to its protected source.
+pub async fn read_config_repair(
+    runtime: &GitRuntime,
+    root: &Path,
+) -> Result<super::conflict_file::ConflictFile, GitError> {
+    use super::conflict_file::{self, CONFIG_PATH};
+    let cli = runtime.require_cli()?;
+    let lock = runtime.get_lock(root).await;
+    let _guard = lock.lock().await;
+    conflict_file::config_repair_conflict(&cli, root).await?;
+    let mut file = conflict_file::read(&cli, root, CONFIG_PATH).await?;
+    file.version = conflict_file::config_repair_version(&cli, root, &file.version).await?;
+    Ok(file)
+}
+
+/// Resolve only the registered configuration, using the ordinary merge writer
+/// and author. The caller keeps its repair claim through the source readback.
+pub async fn repair_config(
+    runtime: &GitRuntime,
+    root: &Path,
+    resolution: super::conflict_file::FileResolution,
+    review_version: &str,
+    source_current: &(dyn Fn(&same_file::Handle) -> bool + Sync),
+) -> Result<(SyncResult, Option<Vec<u8>>), GitError> {
+    let cli = runtime.require_cli()?;
+    let lock = runtime.get_lock(root).await;
+    let _guard = lock.lock().await;
+    if !source_current(&same_file::Handle::from_path(
+        root.join(super::conflict_file::CONFIG_PATH),
+    )?) {
+        return Err(GitError::PathNotAccessible(root.display().to_string()));
+    }
+    use super::conflict_file::{
+        self, CONFIG_PATH, FileResolution, ProtectedConfigResolution, ResolutionFinding,
+    };
+
+    conflict_file::config_repair_conflict(&cli, root).await?;
+    let current = conflict_file::read(&cli, root, CONFIG_PATH).await?;
+    if conflict_file::config_repair_version(&cli, root, &current.version).await? != review_version {
+        return Ok((
+            SyncResult::Unresolved {
+                path: CONFIG_PATH.into(),
+                finding: ResolutionFinding::Changed,
+            },
+            None,
+        ));
+    }
+    let resolution = match resolution {
+        FileResolution::Places { choices, .. } => FileResolution::Places {
+            version: current.version.clone(),
+            choices,
+        },
+        FileResolution::Side { .. } => resolution,
+        _ => return Err(GitError::PathNotAccessible(root.display().to_string())),
+    };
+    let resolution = FileResolution::ConfigRepair {
+        expected_version: current.version,
+        resolution: Box::new(resolution),
+    };
+    let mut resolved_contents = None;
+    let repair = async {
+        runtime
+            .merges
+            .run(
+                runtime,
+                &cli,
+                root,
+                super::merge_work::MergeAction::Resolve,
+                Box::pin(super::conflict_file::resolve_checked(
+                    &cli,
+                    root,
+                    super::conflict_file::CONFIG_PATH,
+                    &resolution,
+                    Some(ProtectedConfigResolution {
+                        review_version,
+                        source_current,
+                        resolved_contents: &mut resolved_contents,
+                    }),
+                )),
+            )
+            .await
+    };
+    let child = if super::version_context::VersionWork::current().is_none() {
+        runtime
+            .version_work(super::version_context::AuthorSource::GitConfig)
+            .scope(repair)
+            .await?
+    } else {
+        repair.await?
+    };
+    Ok((child, resolved_contents))
+}
+
 /// Continues a sync merge with the paths the user resolved (relative to `repo`).
 pub async fn resolve(
     runtime: &Arc<GitRuntime>,

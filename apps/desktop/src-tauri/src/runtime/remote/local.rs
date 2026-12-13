@@ -86,6 +86,8 @@ pub(super) struct DegradedRecheck {
     pub(super) address: ProjectAddress,
     pub(super) path: PathBuf,
     generation: uuid::Uuid,
+    instance: uuid::Uuid,
+    canonical: PathBuf,
 }
 
 impl DegradedRecheck {
@@ -93,6 +95,8 @@ impl DegradedRecheck {
         self.address == selection.address
             && self.path == Path::new(&selection.project.path)
             && self.generation == selection.generation
+            && self.instance == selection.instance
+            && self.canonical == selection.canonical
     }
 }
 
@@ -102,6 +106,8 @@ impl DegradedSelection {
             address: self.address.clone(),
             path: PathBuf::from(&self.project.path),
             generation: self.generation,
+            instance: self.instance,
+            canonical: self.canonical.clone(),
         }
     }
 
@@ -516,15 +522,18 @@ impl RemoteRoutes {
                         {
                             return Err(RuntimeError::AddressDenied);
                         }
+                        if recheck.as_ref().is_some_and(|expected| expected.instance != host.native_instance()) {
+                            return Err(RuntimeError::RuntimeRestarted);
+                        }
                         let snapshot = host.registered_snapshot(&address).await?;
                         if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready {
                             return Err(RuntimeError::AddressDenied);
                         }
                         let path = PathBuf::from(&snapshot.path);
-                        if recheck.is_some_and(|expected| expected.path != path) {
+                        if recheck.as_ref().is_some_and(|expected| expected.path != path) {
                             return Err(RuntimeError::AddressDenied);
                         }
-                        (path, Some((address, record_open)))
+                        (path, Some((address, record_open, recheck)))
                     }
                 };
             if !path.is_absolute() {
@@ -541,14 +550,21 @@ impl RemoteRoutes {
             // its own missing/invalid-folder error instead of synthesizing one.
             let request_path = canonical.as_ref().unwrap_or(&path);
             let mut snapshot = None;
-            let address = if let Some((address, record_open)) = selection {
+            let address = if let Some((address, record_open, recheck)) = selection {
+                if recheck.as_ref().is_some_and(|expected| canonical.as_ref() != Some(&expected.canonical)) {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 match host.select_registered(&address, &path, record_open).await? {
                     LocalSelectionOutcome::Opened { address: opened } if opened == address => {
                         // Preparation can import existing submodules and
                         // explicit open stamps the registry. Deliver the
                         // post-open projection, still fenced to the chosen path.
                         let current = host.registered_snapshot(&opened).await?;
-                        if current.status != svode_core::index::resolver::SpaceStatus::Ready || Path::new(&current.path) != path {
+                        if current.status != svode_core::index::resolver::SpaceStatus::Ready
+                            || current.config_unreadable.is_some()
+                            || current.id != address.project_id
+                            || Path::new(&current.path) != path
+                        {
                             return Err(RuntimeError::AddressDenied);
                         }
                         snapshot = Some(Box::new(current));
