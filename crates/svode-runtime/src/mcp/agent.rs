@@ -340,7 +340,8 @@ pub async fn call_short_topology(
             ));
         }
         ShortTopology::Idle(runtime, owner, _publication) => {
-            return short_create(host, target, name, args, runtime, owner)
+            // Keep the entire startup proof out of the caller's stdio future.
+            return Box::pin(short_create(host, target, name, args, runtime, owner))
                 .await
                 .map(TopologyResult::Direct);
         }
