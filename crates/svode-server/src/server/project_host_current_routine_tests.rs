@@ -4362,6 +4362,8 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         // A detached admitting caller must not hide stale source/actor
         // detection: each changed fact still forbids the original prompt.
         drop((client, server, caller));
+        let db = database_path(&f.project);
+        let parked = f.config.join("old-routines.db");
         let pool = f
             .placement
             .projects()
@@ -4407,10 +4409,7 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
                     0
                 );
             }
-            "db" => {
-                let db = database_path(&f.project);
-                fs::rename(&db, f.config.join("old-routines.db")).unwrap();
-            }
+            "db" => fs::rename(&db, &parked).unwrap(),
             "origin" => {
                 let bound = f
                     .config
@@ -4439,6 +4438,18 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         assert_eq!(refusal.record().routine_run_id, record.routine_run_id);
         assert!(!program.with_extension("prompted").exists(), "{changed}");
         assert!(!turns::holds(&f.project), "{changed}");
+        if matches!(changed, "db" | "origin") {
+            if changed == "db" {
+                assert!(!db.try_exists().unwrap());
+            }
+            assert!(refusal.settle_no_send_refusal().await.is_err());
+            if changed == "db" {
+                // Neither refusal may recreate the store. Restore the original
+                // inode before readback, which can open a fresh pool connection.
+                assert!(!db.try_exists().unwrap());
+                fs::rename(&parked, &db).unwrap();
+            }
+        }
         let bound = read_run_by_id(&pool, &record.routine_run_id)
             .await
             .unwrap()
@@ -4448,7 +4459,6 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         assert!(bound.scope_cessation_at.is_none());
         if matches!(changed, "db" | "origin") {
             assert!(bound.terminal_status.is_none(), "{changed}");
-            assert!(refusal.settle_no_send_refusal().await.is_err());
         } else {
             assert_eq!(
                 bound.terminal_status,
