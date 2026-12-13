@@ -8,7 +8,6 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(any(unix, test, feature = "test-support"))]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

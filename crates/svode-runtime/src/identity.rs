@@ -67,7 +67,7 @@ impl RuntimeHost {
         Ok(Self::with_identity(config_dir, identity))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn open_preserving_binding(config_dir: &Path) -> Result<Self, IdentityError> {
         let identity = RuntimeIdentity::load_preserving_binding(config_dir)?;
         Ok(Self::with_identity(config_dir, identity))

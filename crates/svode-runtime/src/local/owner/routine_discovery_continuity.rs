@@ -299,7 +299,6 @@ impl Namespace {
         self.publish_anchor(expected_anchor, entries)
     }
 
-    #[cfg(any(unix, test, feature = "test-support"))]
     pub(super) fn initialize_fresh(&self) -> Result<AnchorObservation, RoutineDiscoveryError> {
         // Only an initial authorized namespace operation (or its isolated
         // fixture) can call the initializer. Never adopt prior markers;

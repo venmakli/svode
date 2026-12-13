@@ -1527,7 +1527,7 @@ impl StartedLocalRoutineExecution {
 
     #[cfg(all(
         feature = "test-support",
-        any(target_os = "macos", target_os = "linux")
+        any(target_os = "macos", target_os = "linux", windows)
     ))]
     pub(crate) fn observe_link_wait_for_test(&mut self, notify: Arc<tokio::sync::Notify>) {
         assert!(matches!(self.turn, LocalRoutineTurn::Ready));
