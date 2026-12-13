@@ -474,6 +474,7 @@ if (!isolatedProcess) {
     const viewPatches: unknown[] = [];
     const hook = await renderHook(({ schema, onSchemaChange }) => {
       const props: Partial<TableViewProps> = {
+        query: viewQuery,
         name: "Table",
         view: { name: "Table", type: "table" } as CollectionView,
         schema,

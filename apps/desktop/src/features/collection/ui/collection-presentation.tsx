@@ -120,15 +120,6 @@ function SchemaBackedCollectionPresentation({
   onCreatePage,
 }: SchemaBackedCollectionPresentationProps) {
   if (isNewerView(schema, view)) return <NewerViewNotice />;
-  // Do not query the saved shared view before learning whether the
-  // participant has an overlay. Keep the surrounding toolbar and tabs.
-  if (query.personalStatus === "loading") {
-    return (
-      <div className="px-6 py-3 text-sm text-muted-foreground" role="status">
-        {m.view_query_personal_loading()}
-      </div>
-    );
-  }
   const commonProps = {
     readOnly,
     name: view.name,
@@ -157,6 +148,7 @@ function SchemaBackedCollectionPresentation({
   const renderers: Record<ViewType, () => ReactNode> = {
     table: () => (
       <TableView
+        key={view.name}
         {...commonProps}
         query={query}
         onOpenRelationTarget={onOpenRelationTarget}
@@ -207,12 +199,21 @@ function SchemaBackedCollectionPresentation({
   };
   return (
     <>
+      {query.personalStatus === "loading" && (
+        <div className="px-6 py-3 text-sm text-muted-foreground" role="status">
+          {m.view_query_personal_loading()}
+        </div>
+      )}
       {query.personalStatus === "unavailable" && (
         <div className="px-6 py-2 text-sm text-muted-foreground" role="status">
           {m.view_query_personal_unavailable()}
         </div>
       )}
-      {renderers[descriptor.layout.kind]()}
+      {/* Keep the table composer through a path handoff, but wait for the
+          participant's filters before querying rows at the new path. */}
+      {(query.personalStatus !== "loading" ||
+        (previousCollectionPath && descriptor.layout.kind === "table")) &&
+        renderers[descriptor.layout.kind]()}
     </>
   );
 }

@@ -90,6 +90,7 @@ export function TableView(props: TableViewProps) {
     }),
   );
 
+  if (runtime.awaitingQuery) return null;
   if (runtime.loading) {
     return <LoadingTable fields={runtime.visibleFields} schema={schema} />;
   }

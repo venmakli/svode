@@ -8,6 +8,7 @@ import {
 } from "../lib/page-field-save-queue";
 import { publishPageFilenameWarnings } from "../lib/filename-warning";
 import type { Page } from "../model/types";
+import { trackPageTitleSave } from "./page-title-outcome-store";
 import { publishPageTitleOutcome } from "./page-navigation-actions";
 import {
   pageFieldSavePolicy,
@@ -222,13 +223,16 @@ export function usePageFieldSave({
               if (field === "title")
                 finishTreeMutation =
                   getSpaceTreeSyncSnapshot().beginTreePathMutation(spacePath);
-              return updatePageField({
+              const save = updatePageField({
                 spacePath,
                 filePath: requestPath,
                 field,
                 value,
                 projectPath: projectPath ?? null,
               });
+              if (field === "title")
+                trackPageTitleSave(spacePath, requestPath, save);
+              return save;
             },
           );
           if (field === "title") {

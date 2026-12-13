@@ -26,6 +26,7 @@ import { showNestedForView } from "../../lib/view-options";
 import * as m from "@/paraglide/messages.js";
 
 export function useTableItems({
+  awaitingQuery,
   collectionPath,
   previousCollectionPath = null,
   filters,
@@ -35,6 +36,7 @@ export function useTableItems({
   sort,
   spacePath,
 }: {
+  awaitingQuery: boolean;
   collectionPath: string;
   previousCollectionPath?: string | null;
   filters: QueryFilter[];
@@ -72,6 +74,7 @@ export function useTableItems({
   const queryArgs = useStableViewQueryArgs(filters, sort);
 
   const loadItems = useCallback(async () => {
+    if (awaitingQuery) return;
     const request = requestRef.current + 1;
     requestRef.current = request;
     const requestTarget = targetKey;
@@ -195,6 +198,7 @@ export function useTableItems({
         setLoading(false);
     }
   }, [
+    awaitingQuery,
     collectionPath,
     includeNested,
     previousCollectionPath,

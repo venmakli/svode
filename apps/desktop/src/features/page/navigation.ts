@@ -13,3 +13,4 @@ export {
   useRetargetPage,
 } from "./hooks/use-page-navigation";
 export { followReportedContentRelocation } from "./model/own-path-change";
+export { pendingPageTitlePath } from "./hooks/page-title-outcome-store";

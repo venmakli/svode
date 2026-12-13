@@ -76,7 +76,8 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
   const { ThemeProvider } = await import("@/components/ui/theme-provider");
   const { createCollectionDirectoryOwner } =
     await import("@/features/scope-surfaces");
-  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
+  const { emitNativeTestEvent: emit } =
+    await import("@/platform/native/testing");
 
   const SPACE = "/space";
   const schema = {
@@ -100,7 +101,12 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
   };
 
   // DF-130 fixture: `tasks` with a two-way `Owner` relation to `people`.
-  function fixture(options: { facts?: (path: string) => unknown } = {}) {
+  function fixture(
+    options: {
+      handle?: (command: string, args: Record<string, unknown>) => unknown;
+      facts?: (path: string) => unknown;
+    } = {},
+  ) {
     const files = new Map<string, ReturnType<typeof page>>([
       ["tasks/README.md", page("tasks/README.md", "tasks", {})],
       [
@@ -123,6 +129,8 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
     mockNativeIpc(
       (command, rawArgs) => {
         const args = (rawArgs ?? {}) as Record<string, unknown>;
+        const handled = options.handle?.(command, args);
+        if (handled !== undefined) return handled;
         switch (command) {
           case "repository_access_get":
             return {
@@ -248,6 +256,154 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
     };
   }
 
+  function titleProps(title: HTMLInputElement) {
+    return (
+      title as unknown as Record<
+        string,
+        { onChange(event: unknown): void; onBlur(): void }
+      >
+    )[Object.keys(title).find((key) => key.startsWith("__reactProps"))!]!;
+  }
+
+  test("a server title rename keeps the first item composer focused and waits for the new personal sort", async () => {
+    const dom = new JSDOM("<!doctype html><div id=app></div>", {
+      pretendToBeVisual: true,
+      url: "http://localhost/",
+    });
+    const restore = installDomGlobals(dom);
+    const { ActiveSpaceContent } = await import("./active-space-content");
+    const { getSpaceSnapshot } = await import("@/features/space");
+    const { SpaceFileWatcher } = await import("@/features/space/app-shell");
+    const { getActiveContentPath, openScopeOwner, closeActiveContent } =
+      await import("@/features/artifact");
+    const save = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const overlay = Promise.withResolvers<void>();
+    const sort = [{ field: "created", desc: true }];
+    const queries: unknown[] = [];
+    const report = async (from: string, to: string) => {
+      await emit("content:relocation", { space: SPACE, phase: "started" });
+      started.resolve();
+      await save.promise;
+      await emit("content:relocation", {
+        space: SPACE,
+        phase: "finished",
+        relocations: [{ from, to, converted: false }],
+      });
+      files.delete(from);
+      const next = page(to, "Project", {});
+      files.set(to, next);
+      return next;
+    };
+    const files = fixture({
+      facts: (path) => ({
+        identity: "collectionDirectory",
+        ownerPath: path.split("/")[0],
+        contentPath: path,
+        hasApp: false,
+      }),
+      handle: (command, args) => {
+        switch (command) {
+          case "open_project":
+            return {
+              kind: "opened",
+              config: { name: "Root", icon: "" },
+              project: {
+                id: "root",
+                path: SPACE,
+                status: "ready",
+                name: "Root",
+              },
+            };
+          case "list_projects":
+          case "list_spaces":
+          case "list_tree_children":
+            return [];
+          case "update_page_field":
+            return report(
+              String(args.filePath),
+              String(args.value) + "/README.md",
+            );
+          case "personal_view_read":
+            return args.collectionPath === "Project"
+              ? overlay.promise.then(() => ({
+                  owner: "participant",
+                  state: { sort },
+                }))
+              : { owner: "participant", state: null };
+          case "query_collection_items":
+            if (args.collectionPath === "Project") queries.push(args.sort);
+            return [];
+        }
+      },
+    });
+    await getSpaceSnapshot().openRoot("root");
+    openScopeOwner({
+      kind: "collection",
+      path: "tasks/README.md",
+      spaceId: "root",
+    });
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const doc = dom.window.document;
+    try {
+      await act(async () => {
+        root = render(
+          dom,
+          <>
+            <SpaceFileWatcher />
+            <ActiveSpaceContent />
+          </>,
+        );
+        await settle();
+      });
+
+      const title = Array.from(
+        doc.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((el) => el.value === "tasks")!;
+
+      await act(async () => {
+        title.focus();
+        titleProps(title).onChange({ target: { value: "Project" } });
+      });
+      await act(async () => {
+        titleProps(title).onBlur();
+        await started.promise;
+      });
+
+      const button = Array.from(doc.querySelectorAll("button")).find((el) =>
+        el.textContent?.includes("Create first item"),
+      )!;
+      await act(async () => {
+        button.click();
+      });
+      const input = doc.querySelector("tfoot input");
+      expect(Boolean(input)).toBe(true);
+      await act(async () => {
+        save.resolve();
+        await settle();
+      });
+
+      expect(getActiveContentPath()).toBe("Project/README.md");
+      expect(queries).toEqual([]);
+      await act(async () => {
+        overlay.resolve();
+        await settle();
+      });
+      expect(queries).toEqual([sort]);
+      expect(Boolean(doc.querySelector("tfoot input"))).toBe(true);
+      expect(doc.querySelector("tfoot input") === doc.activeElement).toBe(true);
+    } finally {
+      save.resolve();
+      overlay.resolve();
+      await act(async () => root?.unmount());
+      closeActiveContent();
+      clearNativeMocks();
+      restore();
+      dom.window.close();
+    }
+  });
+
   test("E130-1: rename title from Peek keeps the parent Collection and the Peek on the new path", async () => {
     const dom = new JSDOM("<!doctype html><div id=app></div>", {
       pretendToBeVisual: true,
@@ -297,19 +453,12 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
       expect(Boolean(title)).toBe(true);
       // Portal events do not reach React under this JSDOM setup; drive the
       // title field through its React handlers (TitleZone commits on blur).
-      const titleProps = () =>
-        (
-          title as unknown as Record<
-            string,
-            { onChange(event: unknown): void; onBlur(): void }
-          >
-        )[Object.keys(title).find((key) => key.startsWith("__reactProps"))!]!;
       await act(async () => {
         title.focus();
-        titleProps().onChange({ target: { value: "Item234" } });
+        titleProps(title).onChange({ target: { value: "Item234" } });
       });
       await act(async () => {
-        titleProps().onBlur();
+        titleProps(title).onBlur();
         await settle(20);
       });
       await act(async () => {

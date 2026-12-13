@@ -1,8 +1,9 @@
 import {
   getActiveContentPath,
+  getActiveContentSelection,
   getActiveContentSpaceId,
 } from "@/features/artifact";
-import { openPage } from "@/features/page/navigation";
+import { pendingPageTitlePath, openPage } from "@/features/page/navigation";
 import {
   clearEditorFileUnsaved,
   suppressEditorFileEvents,
@@ -20,11 +21,17 @@ export function createFileTreeEditorSync(
   spaceId: string,
   spacePath: string,
 ): FileTreeEditorSync {
+  const initialSelection = getActiveContentSelection().selection;
   const initialActiveContentPath = getActiveContentPath();
   const initialActiveContentPathSpaceId = getActiveContentSpaceId();
 
+  const initialTitlePath = initialActiveContentPath
+    ? pendingPageTitlePath(spacePath, initialActiveContentPath)
+    : undefined;
+
   const isInitialPage = (path: string) =>
-    initialActiveContentPathSpaceId === spaceId && initialActiveContentPath === path;
+    initialActiveContentPathSpaceId === spaceId &&
+    initialActiveContentPath === path;
 
   return {
     suppressPaths: (paths) => {
@@ -45,13 +52,25 @@ export function createFileTreeEditorSync(
       if (
         initialActiveContentPathSpaceId !== spaceId ||
         !initialActiveContentPath ||
-        getActiveContentPath() !== initialActiveContentPath
+        getActiveContentSelection().selection !== initialSelection
       )
         return;
       const toPath = relocate(initialActiveContentPath);
       if (!toPath) return;
-      clearEditorFileUnsaved(spacePath, initialActiveContentPath);
-      openPage(toPath, spaceId);
+      // A server echo of this window's title save must leave the session
+      // to its title handoff. External moves still open the reported Page.
+      const titlePath =
+        initialTitlePath ??
+        pendingPageTitlePath(spacePath, initialActiveContentPath);
+      const reopen = () => {
+        if (getActiveContentSelection().selection !== initialSelection) return;
+        clearEditorFileUnsaved(spacePath, initialActiveContentPath);
+        openPage(toPath, spaceId);
+      };
+      if (!titlePath) return reopen();
+      void titlePath.then((destination) => {
+        if (destination !== toPath) reopen();
+      });
     },
   };
 }

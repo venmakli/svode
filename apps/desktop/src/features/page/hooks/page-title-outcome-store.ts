@@ -44,3 +44,29 @@ export const usePageTitleOutcomeStore = create<PageTitleOutcomeState>(
       })),
   }),
 );
+
+// A title save can report its move before it returns the canonical Page.
+// Match only the actual in-flight write for this source, never an old outcome.
+const savingTitles = new Map<string, Promise<string | null>>();
+
+export function trackPageTitleSave(
+  scopePath: string,
+  path: string,
+  save: Promise<Page>,
+) {
+  const key = pageTitleOutcomeSourceKey(scopePath, path);
+  // The field saver still handles errors on the original promise. A failed
+  // save cannot claim a move reported by another writer.
+  const destination = save.then(
+    (page) => page.path,
+    () => null,
+  );
+  savingTitles.set(key, destination);
+  void destination.then(() => {
+    if (savingTitles.get(key) === destination) savingTitles.delete(key);
+  });
+}
+
+export function pendingPageTitlePath(scopePath: string, path: string) {
+  return savingTitles.get(pageTitleOutcomeSourceKey(scopePath, path));
+}

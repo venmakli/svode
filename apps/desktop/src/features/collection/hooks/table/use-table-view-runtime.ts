@@ -24,6 +24,7 @@ import { useTableItemActions } from "./use-table-item-actions";
 
 export function useTableViewRuntime({
   name,
+  query,
   view,
   schema,
   collectionPath,
@@ -40,6 +41,7 @@ export function useTableViewRuntime({
   onUpdateView,
   onCreatePage,
 }: TableViewProps) {
+  const awaitingQuery = query.personalStatus === "loading";
   const spaceName = useSpaceNames();
   const [editing, setEditing] = useState<TableEditingCell | null>(null);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -71,6 +73,7 @@ export function useTableViewRuntime({
     error,
     loadItems,
   } = useTableItems({
+    awaitingQuery,
     collectionPath,
     previousCollectionPath,
     filters,
@@ -140,8 +143,8 @@ export function useTableViewRuntime({
   }, [hasActorColumn, loadActors]);
 
   useEffect(() => {
-    if (composerOpen) footerInputRef.current?.focus();
-  }, [composerOpen]);
+    if (composerOpen && !awaitingQuery) footerInputRef.current?.focus();
+  }, [composerOpen, awaitingQuery]);
 
   useEffect(() => {
     if (createFocusSignal <= 0) return;
@@ -250,6 +253,7 @@ export function useTableViewRuntime({
 
   return {
     actors,
+    awaitingQuery,
     cancelComposer,
     columnSizing,
     commitField,

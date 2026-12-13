@@ -284,6 +284,8 @@ async function environment(opening: Opening, readme: boolean) {
         await turn();
       });
     },
+    holdOtherMutation: () =>
+      useSpaceStore.getState().beginTreePathMutation(spacePath),
     /** An agent moves `from` to `to` through Svode MCP. */
     agentMove: async (from: string, to: string) => {
       await act(async () => {
@@ -310,6 +312,23 @@ async function environment(opening: Opening, readme: boolean) {
     },
   };
 }
+
+test("a direct external Collection move does not wait for unrelated mutations", async () => {
+  const opening = { owner: "collection", path: "tasks/README.md" } as const;
+  const env = await environment(opening, true);
+  const release = env.holdOtherMutation();
+  try {
+    await env.render(node("docs", "folder"));
+    await env.agentMove("tasks", "archive/tasks");
+    expect(env.opened()).toEqual({
+      selection: "archive/tasks/README.md",
+      readme: "archive/tasks/README.md",
+    });
+  } finally {
+    release();
+    await env.cleanup();
+  }
+});
 
 const operations = {
   "renaming the folder above": {
