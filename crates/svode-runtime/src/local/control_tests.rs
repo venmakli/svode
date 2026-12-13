@@ -11,7 +11,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use svode_install::{Layout, PAYLOAD, RUNTIME_BINARIES, RuntimeKind, RuntimeRecord, SERVER_BINARY};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CHILD_CONFIG: &str = "SVODE_TEST_EXIT_PEER";
 
@@ -54,12 +54,20 @@ async fn installed_peer_child() {
     };
     let home = serve().await;
     let external = serve().await;
-    external.await.unwrap();
+    lifecycle.until_shutdown().await;
     assert!(lifecycle.status().stopping);
-    home.abort();
+    for channel in [home, external] {
+        channel.abort();
+        if let Err(error) = channel.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
+    }
     // Keep the old endpoint reachable until the reconnecting client has
     // sampled the native peer. Never complete its handshake.
     let (mut probe, _) = listener.accept().await.unwrap();
+    // On macOS accept_owner skips probes that are already disconnected
+    // when it checks peer credentials. Acknowledge acceptance before exit.
+    probe.write_all(b"+").await.unwrap();
     assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
 }
 
@@ -145,18 +153,27 @@ async fn lose_peer(
         control.rejoin_after_loss(&admitted).await,
         Err(ControlError::UnknownOwner)
     ));
-    let external = LocalControl::new(&control.config, "stop");
+    let external = LocalControl::new(&control.config, "stop")
+        .join_only()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        external.stop(None).await.unwrap(),
-        Some(StopOutcome::Stopping)
+        request_stop(&external, None).await.unwrap(),
+        StopOutcome::Stopping
     );
+    // Keep the command connection alive through Home loss. Shutdown is
+    // driven by the flushed stop reply, independent of client teardown.
     admitted.closed().await;
-    let probe = connect(&control.config).await.unwrap();
+    drop(external);
+    let mut probe = connect(&control.config).await.unwrap();
     // SAFETY: geteuid has no pointer arguments.
     let observed =
         super::super::unix::observe_native_peer(&probe, unsafe { libc::geteuid() }).unwrap();
     assert_eq!(observed.pid() as u32, child.id().unwrap());
     assert!(!observed.exit_probe()());
+    assert_eq!(probe.read_u8().await.unwrap(), b'+');
+    probe.shutdown().await.unwrap();
     drop(probe);
     assert!(child.wait().await.unwrap().success());
     assert!(!server_lease_held(&control.config).await.unwrap());
@@ -172,7 +189,11 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
     let root = fixture.path().canonicalize().unwrap();
     let layout = install(&root);
     let control = LocalControl::installed(root.join("config"), "home");
-    timeout(Duration::from_secs(30), async {
+    // Both generations must start a real copy of this test binary. Slow
+    // executable validation on the first launch must not consume the next
+    // peer's time to bind, authenticate and report its own exit.
+    const PER_GENERATION: Duration = Duration::from_secs(30);
+    let (first, executable, hidden) = timeout(PER_GENERATION, async {
         let (first, observed) = lose_peer(&control, &layout, None).await;
         let check = || control.check_image(&layout, &observed, None, Some(&first));
         assert!(matches!(
@@ -210,8 +231,13 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
         fs::rename(&sibling, &hidden).unwrap();
         assert!(matches!(check().await, Err(ControlError::Installation(_))));
         fs::rename(&hidden, &sibling).unwrap();
+        (first, executable, hidden)
+    })
+    .await
+    .expect("first installed peer and exit evidence");
+    timeout(PER_GENERATION, async {
         let (second, other) = lose_peer(&control, &layout, Some(&first)).await;
-        assert_ne!(second.hello().instance_id, instance);
+        assert_ne!(second.hello().instance_id, first.hello().instance_id);
         // Same installation, executable and account, different generation.
         assert!(matches!(
             control
@@ -238,5 +264,5 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
         assert!(connect_existing(&control.config).await.unwrap().is_none());
     })
     .await
-    .expect("bounded installed peer recovery");
+    .expect("replacement installed peer and exit evidence");
 }
