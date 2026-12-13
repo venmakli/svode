@@ -136,7 +136,18 @@ impl ProjectRuntime {
         &self,
         root: &Path,
     ) -> Result<Option<ProtectedTopology<'_>>, crate::error::AppError> {
+        self.begin_protected_topology_for(root, None).await
+    }
+
+    pub(crate) async fn begin_protected_topology_for(
+        &self,
+        root: &Path,
+        ephemeral: Option<&PreparedLocalMcpClaim>,
+    ) -> Result<Option<ProtectedTopology<'_>>, crate::error::AppError> {
         let Some(gate) = &self.startup else {
+            if ephemeral.is_some() {
+                return Err(denied(unverified()));
+            }
             return Ok(None);
         };
         // Use the same per-project-before-complete-scan lock order as
@@ -173,18 +184,24 @@ impl ProjectRuntime {
         {
             return Err(denied(unverified()));
         }
-        // Topology is not a handover from a short or another root claim.
+        // A short Space creator keeps its exact existing physical claim.
+        // No other topology change can take over a short or foreign root.
+        if let Some(claim) = ephemeral {
+            if registration.is_some() || !claim.is_ephemeral() || root != claim.owner_project() {
+                return Err(denied(unverified()));
+            }
+            self.recheck_local_mcp_claim(claim).map_err(denied)?;
+        }
         if self.claims.lock().unwrap().iter().any(|(path, claim)| {
             (path.starts_with(&root) || root.starts_with(path))
                 && !(path == &root
                     && registration.as_ref() == claim.startup_registration.as_ref()
-                    && registration.is_some())
+                    && (registration.is_some() || ephemeral.is_some()))
         }) {
             return Err(denied(unverified()));
         }
-        // Stop existing short readers before changing an already registered
-        // source. The same session owner guarantees no competing short pool.
-        if registration.is_some() && !self.sessions.close_at(&root).await {
+        // Stop existing short readers before changing their ready sources.
+        if (registration.is_some() || ephemeral.is_some()) && !self.sessions.close_at(&root).await {
             return Err(denied(unverified()));
         }
         let change = ProtectedTopology {
@@ -206,15 +223,22 @@ impl ProjectRuntime {
         };
         change.check_before().map_err(denied)?;
         {
-            let existing = change
-                .registration
-                .as_ref()
-                .and_then(|entry| gate.recovery_claim(entry));
+            // Git authorizes preparation only for the exact generation
+            // retained here. The normal Drop clears that witness as soon
+            // as this transaction finishes, also on a failed creation.
+            let existing = if let Some(claim) = ephemeral {
+                self.recheck_local_mcp_claim(claim).map_err(denied)?;
+                Some(claim.lease_generation())
+            } else {
+                change
+                    .registration
+                    .as_ref()
+                    .and_then(|entry| gate.recovery_claim(entry))
+                    .map(|lease| lease.observe_generation())
+            };
             let mut inventory = gate.inventory.lock().unwrap();
             inventory.changing = Some(change.root.clone());
-            if let Some(lease) = existing {
-                inventory.preparation = Some((change.root.clone(), lease.observe_generation()));
-            }
+            inventory.preparation = existing.map(|generation| (change.root.clone(), generation));
         }
         // A current marked writer and this scan compete under the actual
         // anchor read. Recheck after closing new Work admission.
@@ -224,6 +248,19 @@ impl ProjectRuntime {
 }
 
 impl ProtectedTopology<'_> {
+    pub(crate) fn finish_ephemeral_space(
+        mut self,
+        claim: &PreparedLocalMcpClaim,
+        created: &svode_core::project::space::SpaceCreated,
+    ) -> Result<(), crate::error::AppError> {
+        self.check_before().map_err(denied)?;
+        claim
+            .verify_created_space(&created.id, &created.path, &created.created_directory)
+            .map_err(denied)?;
+        self.finished = true;
+        Ok(())
+    }
+
     fn check_before(&self) -> Result<(), RoutineDiscoveryError> {
         if !self.gate.topology_current() || self.gate.registrations()? != self.registrations {
             return Err(unverified());

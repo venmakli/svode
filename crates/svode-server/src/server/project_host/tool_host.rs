@@ -25,6 +25,7 @@ use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths, resolve_con
 use svode_runtime::project_runtime::{
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,
     CurrentRoutinePreflightError, ManagedAgentOrigin, PreparedCurrentManualDispatch,
+    PreparedLocalMcpClaim,
 };
 use svode_runtime::project_sessions::{
     AdmittedLocalMcpRequest, AdmittedShortSource, ProtectedSessionError,
@@ -155,6 +156,7 @@ enum ToolAuthority<'a> {
         access: &'a ProjectAccess,
         target: Option<&'a ActiveProjectContext>,
         origin: Option<&'a ManagedAgentOrigin>,
+        external: Option<&'a PreparedLocalMcpClaim>,
         work: &'a VersionWork,
     },
 }
@@ -327,18 +329,22 @@ impl ProjectPlacement {
     async fn call_prepared_provisioning_tool(
         &self,
         access: &ProjectAccess,
-        target: Option<&ActiveProjectContext>,
+        external: Option<&PreparedLocalMcpClaim>,
         origin: Option<&ManagedAgentOrigin>,
         work: &VersionWork,
         name: &str,
         args: Value,
     ) -> ToolCallResult {
+        let target = origin
+            .map(ManagedAgentOrigin::target)
+            .or_else(|| external.map(PreparedLocalMcpClaim::target));
         let host = ServerToolHost {
             placement: self,
             authority: ToolAuthority::Provisioning {
                 access,
                 target,
                 origin,
+                external,
                 work,
             },
             runtime: MutationRuntime {
@@ -449,14 +455,16 @@ impl ServerToolHost<'_> {
             }
             ToolAuthority::Provisioning {
                 origin: None,
-                target,
+                external,
                 ..
             } => {
-                if let Some(target) = target {
+                if let Some(claim) = external {
+                    // The topology transaction already holds this project's
+                    // lifecycle and scan locks. Recheck the retained claim
+                    // without acquiring them again or selecting a new one.
                     self.placement
                         .projects()
-                        .prepare_local_mcp_claim(target)
-                        .await
+                        .recheck_local_mcp_claim(claim)
                         .map_err(|error| {
                             ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
                         })?;
@@ -763,6 +771,7 @@ impl ToolHost for ServerToolHost<'_> {
         self.recheck().await?;
         let ToolAuthority::Provisioning {
             target: Some(target),
+            external,
             ..
         } = self.authority
         else {
@@ -782,6 +791,7 @@ impl ToolHost for ServerToolHost<'_> {
             self.placement.git_runtime(),
             self.placement.autocommit(),
             request,
+            external.filter(|claim| claim.is_ephemeral()),
             self.recheck(),
         )
         .await
@@ -1353,38 +1363,58 @@ impl ProjectPlacement {
                             svode_core::git::version_context::AuthorSource::GitConfig,
                         ),
                     };
+                    let unavailable = |error: &dyn std::fmt::Display| RuntimeError::Operation {
+                        code: "RUNTIME_UNAVAILABLE".into(),
+                        evidence: json!({"message":error.to_string()}),
+                    };
                     if provisioning_or_guidance(&name) {
                         // The existing topology owner uses the same work
                         // fence and does not hold a blocking short session.
-                        let address = if name == "create_project" {
-                            Some(svode_runtime::channel::RequestAddress::Host)
-                        } else if name == "create_space" {
-                            origin
-                                .as_ref()
-                                .map(|origin| svode_runtime::channel::RequestAddress::Project {
-                                    project: origin.project().clone(),
-                                })
-                                .or(Some(svode_runtime::channel::RequestAddress::Host))
-                        } else {
-                            None
-                        };
-                        let admitted = address
-                            .map(|address| {
+                        use svode_runtime::channel::RequestAddress;
+                        use svode_runtime::lifecycle::Work;
+                        let external = match (&origin, &target) {
+                            (None, Some(target)) => Some(Arc::new(
                                 owner
-                                    .0
-                                    .lifecycle
-                                    .admit(svode_runtime::lifecycle::Work::Operation {
-                                        operation: name.clone(),
-                                        address,
-                                    })
-                            })
-                            .transpose()?;
+                                    .projects()
+                                    .prepare_local_mcp_claim(target)
+                                    .await
+                                    .map_err(|error| unavailable(&error))?,
+                            )),
+                            _ => None,
+                        };
+                        let lifecycle = &owner.0.lifecycle;
+                        let admitted = match (name.as_str(), &origin) {
+                            ("create_project", _) => Some(lifecycle.admit(Work::Operation {
+                                operation: name.clone(),
+                                address: RequestAddress::Host,
+                            })?),
+                            ("create_space", Some(origin)) => {
+                                Some(lifecycle.admit(Work::Operation {
+                                    operation: name.clone(),
+                                    address: RequestAddress::Project {
+                                        project: origin.project().clone(),
+                                    },
+                                })?)
+                            }
+                            ("create_space", None) => Some(
+                                lifecycle
+                                    .admit_local_mcp_space_creation(
+                                        owner.projects(),
+                                        external.clone().ok_or(RuntimeError::AddressDenied)?,
+                                    )
+                                    .map_err(|error| match error {
+                                        ProtectedSessionError::Work(error) => error,
+                                        error => unavailable(&error),
+                                    })?,
+                            ),
+                            _ => None,
+                        };
                         let task = tokio::spawn(async move {
                             let _admitted = admitted;
                             owner
                                 .call_prepared_provisioning_tool(
                                     &access,
-                                    target.as_ref(),
+                                    external.as_deref(),
                                     origin.as_ref(),
                                     &work,
                                     &name,
@@ -1399,10 +1429,6 @@ impl ProjectPlacement {
                             .map_err(|_| RuntimeError::OperationOutcomeUnknown);
                     }
                     let target = target.as_ref().ok_or(RuntimeError::AddressDenied)?;
-                    let unavailable = |error: &dyn std::fmt::Display| RuntimeError::Operation {
-                        code: "RUNTIME_UNAVAILABLE".into(),
-                        evidence: json!({"message":error.to_string()}),
-                    };
                     let claim = owner
                         .projects()
                         .prepare_local_mcp_claim(target)

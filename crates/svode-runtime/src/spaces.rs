@@ -89,6 +89,9 @@ pub async fn create_space<E>(
     runtime: &GitRuntime,
     autocommit: &svode_core::git::autocommit::AutocommitService,
     request: space_create::SpaceCreate,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] ephemeral: Option<
+        &crate::project_runtime::PreparedLocalMcpClaim,
+    >,
     check_origin: impl std::future::Future<Output = Result<(), E>> + Send,
 ) -> Result<space_create::SpaceCreated, E>
 where
@@ -101,7 +104,7 @@ where
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let topology = host
         .project_runtime()
-        .begin_protected_topology(&parent)
+        .begin_protected_topology_for(&parent, ephemeral)
         .await?;
     // The managed caller may have expired while short readers drained.
     // The same topology owner then refuses before the core creator writes.
@@ -109,6 +112,10 @@ where
     let created = space_create::create(runtime, git, request).await?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(mut change) = topology {
+        if let Some(claim) = ephemeral {
+            change.finish_ephemeral_space(claim, &created)?;
+            return Ok(created);
+        }
         change.created_space(
             &created.id,
             &created.path,
@@ -190,6 +197,8 @@ impl<T: SpaceHost> SpaceOperations for T {
                 icon: Some(icon),
                 description: None,
             },
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            None,
             async { Ok(()) },
         )
         .await?;

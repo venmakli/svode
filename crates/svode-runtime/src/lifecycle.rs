@@ -30,7 +30,9 @@ use crate::error::AppError;
 use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use crate::project_runtime::CurrentRoutineExecutionCustody;
+use crate::project_runtime::{
+    CurrentRoutineExecutionCustody, PreparedLocalMcpClaim, ProjectRuntime,
+};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, ProtectedSessionError};
 use crate::registry::{
@@ -180,6 +182,22 @@ struct State {
     stopping: bool,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+enum LocalMcpSource {
+    Data(Arc<PreparedLocalMcpRequest>),
+    SpaceCreation(Arc<PreparedLocalMcpClaim>),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl LocalMcpSource {
+    fn protects_retirement(&self, path: &Path) -> bool {
+        match self {
+            Self::Data(request) => request.protects_retirement(path),
+            Self::SpaceCreation(claim) => claim.protects_retirement(path),
+        }
+    }
+}
+
 struct WorkEntry {
     work: Work,
     protection: Option<RetainedRoutineWork>,
@@ -201,7 +219,7 @@ struct WorkEntry {
     // One actual ordinary Operation, with a private source hold. In
     // particular an unregistered target is never serialized as an address.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    local_mcp: Option<Arc<PreparedLocalMcpRequest>>,
+    local_mcp: Option<LocalMcpSource>,
     // A pre-row marked attempt may be retained with no durable operation
     // row yet. Keep its exact accepted key on this original Work, not in
     // a second replay map. An own no-effect clearance removes the entry.
@@ -909,9 +927,61 @@ impl Lifecycle {
             .filter(|gate| admission.matches_gate(gate))
             .ok_or_else(fenced)?;
         let project = admission.recheck()?;
-        let request = admission.request();
+        self.record_local_mcp_work(
+            &mut state,
+            startup,
+            project,
+            LocalMcpSource::Data(admission.request().clone()),
+        )
+    }
+
+    /// Space creation must drain the short cache, so hold just its original
+    /// physical claim under the same Stop and retirement fence.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub fn admit_local_mcp_space_creation(
+        &self,
+        runtime: &ProjectRuntime,
+        claim: Arc<PreparedLocalMcpClaim>,
+    ) -> Result<WorkLease, ProtectedSessionError> {
+        let mut state = self.0.state.lock().unwrap();
+        let startup = self
+            .0
+            .startup
+            .as_ref()
+            .filter(|gate| runtime.is_exact_startup_gate(gate))
+            .ok_or(ProtectedSessionError::Unavailable)?;
+        runtime.recheck_local_mcp_claim(&claim)?;
+        if svode_core::system_path::user_facing_path(claim.owner_project())
+            != claim.target().project_path
+        {
+            return Err(ProtectedSessionError::Work(RuntimeError::AddressDenied));
+        }
+        let project = claim.registered_address()?;
+        if project.is_none() != claim.is_ephemeral() {
+            return Err(ProtectedSessionError::Unavailable);
+        }
+        self.record_local_mcp_work(
+            &mut state,
+            startup,
+            project,
+            LocalMcpSource::SpaceCreation(claim),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn record_local_mcp_work(
+        &self,
+        state: &mut State,
+        startup: &crate::project_runtime::StartupGate,
+        project: Option<ProjectAddress>,
+        source: LocalMcpSource,
+    ) -> Result<WorkLease, ProtectedSessionError> {
         let work = Work::Operation {
-            operation: LOCAL_MCP_WORK_OPERATION.into(),
+            operation: match source {
+                LocalMcpSource::Data(_) => LOCAL_MCP_WORK_OPERATION,
+                LocalMcpSource::SpaceCreation(_) => "create_space",
+            }
+            .into(),
             // The unregistered case is solely a redacted status projection,
             // not an address accepted by generic Host admission.
             address: project.as_ref().map_or(RequestAddress::Host, |project| {
@@ -921,34 +991,24 @@ impl Lifecycle {
             }),
         };
         if project.is_some() && !startup.allows_work(&work, project.as_ref(), None) {
-            return Err(fenced());
+            return Err(ProtectedSessionError::Work(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            )));
         }
         if state
             .retiring
             .values()
-            .any(|path| request.protects_retirement(path))
+            .any(|path| source.protects_retirement(path))
         {
             return Err(ProtectedSessionError::Work(RuntimeError::AddressDenied));
         }
         let id = state
             .admit(project.as_ref())
             .map_err(ProtectedSessionError::Work)?;
-        state.record_work(
-            id,
-            project,
-            WorkEntry {
-                work,
-                protection: None,
-                exclusive_turn: None,
-                routine_prompt: None,
-                routine_custody: None,
-                #[cfg(unix)]
-                terminal_capture: None,
-                local_mcp: Some(request.clone()),
-                manual_operation: None,
-                automatic_operation: None,
-            },
-        );
+        let mut entry = WorkEntry::ordinary(work);
+        entry.local_mcp = Some(source);
+        state.record_work(id, project, entry);
         Ok(WorkLease {
             owner: self.clone(),
             id,
@@ -974,7 +1034,7 @@ impl Lifecycle {
         state.work_projects.get(&lease.id) == project.as_ref()
             && state.work.get(&lease.id).is_some_and(|entry| {
                 entry.protection.is_none()
-                    && entry.local_mcp.as_ref().is_some_and(|actual| Arc::ptr_eq(actual, request))
+                    && matches!(&entry.local_mcp, Some(LocalMcpSource::Data(actual)) if Arc::ptr_eq(actual, request))
                     && matches!(&entry.work,
                         Work::Operation { operation, address } if operation == LOCAL_MCP_WORK_OPERATION &&
                             match (address, &project) {

@@ -794,10 +794,45 @@ fn init_tool_repository(root: &Path) {
     }
 }
 
-#[tokio::test]
-async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
+async fn external_agent_client(
+    f: &RecoveryClaimFixture,
+    listener: &mut local::AgentListener,
+    project: Option<&Path>,
+    cwd: &Path,
+) -> (ChannelClient, tokio::task::JoinHandle<()>) {
     use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
+    let config = f.config.clone();
+    let explicit = project.map(svode_core::system_path::user_facing_path);
+    let cwd = svode_core::system_path::user_facing_path(cwd);
+    let connecting = tokio::spawn(async move {
+        connect_agent_with_context(
+            &config,
+            Placement::Standalone,
+            "contextual-fixture",
+            AgentHelloContext {
+                managed_token: None,
+                project_path: explicit,
+                caller_cwd: Some(cwd),
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let accepted = listener.accept().await.unwrap();
+    let placement = f.placement.clone();
+    let access = f.access.clone();
+    let server = tokio::spawn(async move {
+        placement
+            .serve_contextual_prepared_agent(accepted, access)
+            .await
+            .unwrap()
+    });
+    (connecting.await.unwrap(), server)
+}
+
+#[tokio::test]
+async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     assert_eq!(
         f.placement.recover_prepared_startup().await.unwrap().prior,
@@ -815,33 +850,8 @@ async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
         .bind_prepared_agent_listener(&f.lifecycle)
         .await
         .unwrap();
-    let config = f.config.clone();
-    let explicit = f.replacement.to_string_lossy().into_owned();
-    let cwd = f.project.to_string_lossy().into_owned();
-    let connecting = tokio::spawn(async move {
-        connect_agent_with_context(
-            &config,
-            Placement::Standalone,
-            "contextual-fixture",
-            AgentHelloContext {
-                managed_token: None,
-                project_path: Some(explicit),
-                caller_cwd: Some(cwd),
-            },
-        )
-        .await
-        .unwrap()
-    });
-    let accepted = listener.accept().await.unwrap();
-    let placement = f.placement.clone();
-    let access = f.access.clone();
-    let server = tokio::spawn(async move {
-        placement
-            .serve_contextual_prepared_agent(accepted, access)
-            .await
-            .unwrap()
-    });
-    let client = connecting.await.unwrap();
+    let (client, server) =
+        external_agent_client(&f, &mut listener, Some(&f.replacement), &f.project).await;
     let catalogue = client.agent_catalogue().await.unwrap();
     let read = catalogue
         .iter()
@@ -862,6 +872,284 @@ async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
     assert!(!f.placement.serves(&f.replacement));
     assert!(registry::find_by_path(&f.config, &f.replacement).is_err());
     assert!(!f.replacement.join(".svode/index.db").exists());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+async fn external_tool(
+    client: &ChannelClient,
+    name: &str,
+    args: Value,
+) -> Result<Value, ChannelError> {
+    let catalogue = client.agent_catalogue().await?;
+    let tool = catalogue
+        .iter()
+        .find(|tool| tool.definition["name"] == name)
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        client.call(tool.address.clone(), name, object(args)),
+    )
+    .await
+    .expect("topology must not reacquire its own scan lock")
+}
+
+#[tokio::test]
+async fn contextual_external_mcp_create_project_preserves_session_and_host_scope() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let mut listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    for (target, folder) in [(None, "initial"), (Some(f.project.as_path()), "elsewhere")] {
+        let (client, server) = external_agent_client(&f, &mut listener, target, &f.config).await;
+        let new = f.project.with_file_name(folder);
+        let project = external_tool(&client, "create_project", json!({"path":new}))
+            .await
+            .unwrap();
+        assert_eq!(
+            project["structuredContent"]["session"]["project"],
+            json!(target),
+            "{project:?}"
+        );
+        assert!(database_path(&new).is_file());
+        assert!(registry::find_by_path(&f.config, &new).is_ok());
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn contextual_external_mcp_provisions_only_the_verified_project() {
+    use svode_core::routines::store_state::RoutineStoreState;
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    init_tool_repository(&f.project);
+    let previous = RoutineStoreState::new();
+    previous
+        .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    previous.close_all().await;
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let mut listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    // Explicit canonical alias wins over another valid project in cwd.
+    let (client, server) =
+        external_agent_client(&f, &mut listener, Some(&f.alias), &f.replacement).await;
+    let args = json!({"name":"Child","folder":"child"});
+    let elsewhere = f.project.with_file_name("new-project");
+    for address in [
+        RequestAddress::Host,
+        RequestAddress::Project {
+            project: f.host.local_project_address("unopened".into()),
+        },
+        RequestAddress::Project {
+            project: f.host.local_project_address("unknown".into()),
+        },
+    ] {
+        assert!(matches!(
+            client
+                .call(address, "create_space", object(args.clone()))
+                .await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+    }
+    assert!(!f.project.join("child").exists());
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    let created = external_tool(&client, "create_space", args.clone())
+        .await
+        .unwrap();
+    let space = &created["structuredContent"]["space"];
+    assert_eq!(space["folder"], "child", "{created:?}");
+    let child = f.project.join("child");
+    assert!(database_path(&child).is_file());
+    assert!(!f.replacement.join("child").exists());
+    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    let project = external_tool(&client, "create_project", json!({"path":elsewhere}))
+        .await
+        .unwrap();
+    assert_eq!(
+        project["structuredContent"]["session"]["project"],
+        json!(f.project),
+        "{project:?}"
+    );
+    assert!(database_path(&elsewhere).is_file());
+    assert!(registry::find_by_path(&f.config, &elsewhere).is_ok());
+    let list = external_tool(&client, "list_spaces", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        list["structuredContent"]["spaces"][1]["id"], space["id"],
+        "{list:?}"
+    );
+    assert!(space["id"].is_string());
+
+    // A child addressed as a standalone root cannot change the parent
+    // registration or create a new source beneath the child.
+    let (alias, alias_server) =
+        external_agent_client(&f, &mut listener, Some(&child), &child).await;
+    let denied = external_tool(&alias, "create_space", args.clone()).await;
+    assert!(
+        matches!(
+            denied,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ),
+        "{denied:?}"
+    );
+    assert!(!child.join("child").exists());
+    alias.close().await.unwrap();
+    alias_server.await.unwrap();
+
+    // The original connection is still targeted, but its registered
+    // physical source no longer agrees with the protected inventory.
+    std::fs::remove_file(&f.alias).unwrap();
+    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
+    let denied = external_tool(
+        &client,
+        "create_space",
+        json!({"name":"Late","folder":"late"}),
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(ChannelError::Operation(RuntimeError::Operation { ref code, .. })) if code == "RUNTIME_UNAVAILABLE"),
+        "{denied:?}"
+    );
+    assert!(!f.project.join("late").exists());
+    assert!(!f.replacement.join("late").exists());
+    assert!(f.lifecycle.status().work.is_empty());
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn contextual_external_mcp_space_outside_home_keeps_short_ownership() {
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    registry::remove(&f.config, "unopened").unwrap();
+    init_tool_repository(&f.replacement);
+    assert_eq!(
+        f.placement.recover_prepared_startup().await.unwrap().state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let mut listener = f
+        .placement
+        .projects()
+        .bind_prepared_agent_listener(&f.lifecycle)
+        .await
+        .unwrap();
+    let (client, server) = external_agent_client(&f, &mut listener, None, &f.replacement).await;
+    let before = fs::read(registry::file(&f.config)).unwrap();
+    // Prime the real short cache. The creator must drain it rather than
+    // retaining a read lease while waiting for exclusive topology access.
+    let list = external_tool(&client, "list_spaces", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        list["structuredContent"]["spaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let created = external_tool(
+        &client,
+        "create_space",
+        json!({"name":"Child","folder":"child"}),
+    )
+    .await
+    .unwrap();
+    let id = &created["structuredContent"]["space"]["id"];
+    assert!(id.is_string(), "{created:?}");
+    let list = external_tool(&client, "list_spaces", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        list["structuredContent"]["spaces"][1]["id"], *id,
+        "{list:?}"
+    );
+    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(!database_path(&f.replacement).exists());
+    assert!(!database_path(&f.replacement.join("child")).exists());
+    assert!(
+        f.placement
+            .projects()
+            .claimed_project_for_path(&f.replacement)
+            .is_none()
+    );
+    assert_ne!(
+        f.placement
+            .git_runtime()
+            .require_cli()
+            .unwrap()
+            .exec_redacted(&f.replacement, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    assert!(f.lifecycle.status().work.is_empty());
+
+    // Keep an actual short reader alive until the creator has been
+    // admitted. Another valid directory at that same path must not
+    // receive the write after the original reader drains.
+    let reader = admitted_tool_request(&f, &f.replacement, None).await;
+    let moved = f.replacement.with_file_name("original");
+    let replace = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !f.lifecycle.status().work.iter().any(|entry| matches!(&entry.work,
+                Work::Operation { operation, address: RequestAddress::Host } if operation == "create_space"))
+            {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(!f.lifecycle.stop_if_idle());
+        fs::rename(&f.replacement, &moved).unwrap();
+        scaffold::scaffold(&f.replacement, "Different", "", "", scaffold::Storage::Own).unwrap();
+        drop(reader);
+    };
+    let (denied, ()) = tokio::join!(
+        external_tool(
+            &client,
+            "create_space",
+            json!({"name":"Wrong","folder":"wrong"})
+        ),
+        replace,
+    );
+    assert!(
+        matches!(&denied, Ok(value) if value["isError"] == true),
+        "{denied:?}"
+    );
+    assert!(!f.replacement.join("wrong").exists());
+    assert!(!moved.join("wrong").exists());
+    f.placement
+        .projects()
+        .sessions()
+        .close(&f.replacement)
+        .await;
+    assert!(!f.placement.projects().owns_project(&f.replacement));
+    assert!(f.lifecycle.stop_if_idle());
+    let stopped = external_tool(
+        &client,
+        "create_space",
+        json!({"name":"Late","folder":"late"}),
+    )
+    .await;
+    assert!(stopped.is_err(), "{stopped:?}");
+    assert!(!f.replacement.join("late").exists());
     client.close().await.unwrap();
     server.await.unwrap();
 }

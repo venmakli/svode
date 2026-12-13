@@ -179,6 +179,45 @@ impl PreparedLocalMcpClaim {
         self.ephemeral.is_some()
     }
 
+    pub(super) fn lease_generation(&self) -> crate::local::ProjectLeaseWitness {
+        self.lease.observe_generation()
+    }
+
+    /// An unregistered root has no inventory row or startup store to
+    /// publish. Prove that only the exact newly created directory joined
+    /// the original source tree before releasing the short physical claim.
+    pub(super) fn verify_created_space(
+        &self,
+        id: &str,
+        dir: &Path,
+        identity: &same_file::Handle,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let gate = self.gate.upgrade().ok_or_else(unverified)?;
+        let mut after = gate.snapshot_local_mcp_candidate(self.target())?;
+        gate.verify_local_mcp_lease(&after, &self.lease)?;
+        if !self.is_ephemeral()
+            || after.registered_owner().is_some()
+            || same_file::Handle::from_path(dir)? != *identity
+            || !after.candidate.sources.iter().any(|source| {
+                source.id.as_deref() == Some(id)
+                    && system_path::user_facing_path(&source.path)
+                        == system_path::user_facing_path(dir)
+            })
+        {
+            return Err(unverified());
+        }
+        after
+            .candidate
+            .sources
+            .retain(|source| source.id.as_deref() != Some(id));
+        after.candidate.registrations.retain(|space| space.id != id);
+        if !self.snapshot.same(&after) {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
     /// Resolve the original active target to the one physical ready source
     /// of the already selected owner. An explicit child alias never opens
     /// a second root store; a child outside the owner's ready tree has no
