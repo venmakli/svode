@@ -447,6 +447,7 @@ pub fn uninstall_standalone(
     layout: &Layout,
     before_removal: impl FnOnce(&Layout),
 ) -> Result<StandaloneRemoval, InstallError> {
+    layout.check_not_project()?;
     #[cfg(windows)]
     let mut transaction = layout.installation_lock()?;
     #[cfg(not(windows))]
@@ -546,6 +547,14 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
                 "The prepared runtime executable is incomplete or changed",
             )));
         }
+        if runtime.desktop_removed() {
+            // A live lease outlasts the mutable package. Only after it has
+            // settled may a launcher diagnose removal or change owners.
+            return layout
+                .try_idle_installation()
+                .map(|idle| idle.is_none())
+                .map_err(|error| Unavailable::from_error(&error));
+        }
         Ok(runtime.runs(name))
     };
     let active = layout.active();
@@ -610,7 +619,9 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
 
 /// The active desktop runtime whose app is still installed.
 pub(crate) fn active_desktop(layout: &Layout) -> Option<Runtime> {
-    layout
-        .active()
-        .filter(|runtime| runtime.record.kind == RuntimeKind::Desktop && runtime.runs("svode"))
+    layout.active().filter(|runtime| {
+        runtime.record.kind == RuntimeKind::Desktop
+            && !runtime.desktop_removed()
+            && runtime.runs("svode")
+    })
 }

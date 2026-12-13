@@ -42,6 +42,22 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// A copied image remains runnable after its Desktop package is gone.
+    /// Only complete removal, not a transient unreadable or partial update,
+    /// allows the idle launcher to fall back to a checked standalone.
+    pub(crate) fn desktop_removed(&self) -> bool {
+        self.record.kind == RuntimeKind::Desktop
+            && self.image_sha256.is_some()
+            && self.record.binaries.as_ref().is_some_and(|origin| {
+                crate::RUNTIME_BINARIES.into_iter().all(|name| {
+                    #[cfg(windows)]
+                    let name = exe_name(name);
+                    fs::symlink_metadata(origin.join(name))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+    }
+
     pub fn binary(&self, name: &str) -> PathBuf {
         #[cfg(unix)]
         {
@@ -308,6 +324,8 @@ impl Layout {
         };
         let id = format!("{kind}-{}-{}", record.version, unique());
         let staging = runtimes.join(format!("{STAGING}{id}"));
+        create_dir(&runtimes)?;
+        fs::create_dir(&staging).map_err(|error| InstallError::io(&staging, error))?;
         let built = (|| {
             create_dir(&staging.join("bin"))?;
             fill(&staging)?;
@@ -381,9 +399,52 @@ impl Layout {
         open_root_directory(&self.root)
     }
 
-    /// Removes runtime directories that neither link points to, including
-    /// staging left by an interrupted step. A process started from a removed
-    /// runtime keeps running.
+    /// Remove only generations produced by create_runtime. In particular
+    /// a ".staging-" prefix or a copied manifest alone proves no ownership.
+    fn owns_generation(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let stage = name.strip_prefix(STAGING);
+        let Some((kind, rest)) = stage.unwrap_or(name).split_once('-') else {
+            return false;
+        };
+        let kind = match kind {
+            "desktop" => RuntimeKind::Desktop,
+            "standalone" => RuntimeKind::Standalone,
+            _ => return false,
+        };
+        let Some((version, unique)) = rest.rsplit_once('-') else {
+            return false;
+        };
+        if semver::Version::parse(version).is_err()
+            || !(17..=24).contains(&unique.len())
+            || !unique.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return false;
+        }
+        let recorded = match self.read_runtime(path.to_owned()) {
+            // A stale immutable digest can mean user files appeared inside
+            // the variable payload tree. Use the same image check as admission.
+            Some(runtime)
+                if runtime.record.kind == kind
+                    && runtime.record.version == version
+                    && runtime.verify_image().is_ok() =>
+            {
+                true
+            }
+            None if stage.is_some()
+                && fs::symlink_metadata(path.join(RECORD))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                false
+            }
+            _ => return false,
+        };
+        known_generation_contents(path, recorded).unwrap_or(false)
+    }
+
+    /// Keep the active, standby, pending and rollback directories pinned.
     pub(crate) fn collect_garbage(&self) -> Result<(), InstallError> {
         let runtimes = self.root.join(RUNTIMES);
         let Ok(entries) = fs::read_dir(&runtimes) else {
@@ -397,9 +458,32 @@ impl Layout {
         keep.extend(self.pending_directories()?);
         for entry in entries.flatten() {
             let path = entry.path();
-            if !keep.contains(&path) {
-                fs::remove_dir_all(&path).map_err(|error| InstallError::io(&path, error))?;
+            if keep.contains(&path)
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || !self.owns_generation(&path)
+            {
+                continue;
             }
+            // Windows can keep a running executable mapped while its
+            // successor finishes booting. A partial removal must still
+            // look like a known incomplete stage, not a corrupt generation.
+            #[cfg(windows)]
+            let path = if !entry.file_name().to_string_lossy().starts_with(STAGING) {
+                let stage =
+                    runtimes.join(format!("{STAGING}{}", entry.file_name().to_string_lossy()));
+                if !fs::symlink_metadata(&stage)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    || fs::rename(&path, &stage).is_err()
+                {
+                    // Retry at the next collection after the old image
+                    // exits. Never replace another, possibly foreign stage.
+                    continue;
+                }
+                stage
+            } else {
+                path
+            };
+            fs::remove_dir_all(&path).map_err(|error| InstallError::io(&path, error))?;
         }
         Ok(())
     }
@@ -413,15 +497,56 @@ impl Layout {
         }
         remove_file(&self.root.join(CURRENT))?;
         remove_file(&self.root.join(STANDALONE))?;
-        let runtimes = self.root.join(RUNTIMES);
-        if runtimes.exists() {
-            fs::remove_dir_all(&runtimes).map_err(|error| InstallError::io(&runtimes, error))?;
-        }
-        for dir in [self.root.join("bin"), self.root.clone()] {
+        self.collect_garbage()?;
+        for dir in [
+            self.root.join(RUNTIMES),
+            self.root.join("bin"),
+            self.root.clone(),
+        ] {
             let _ = fs::remove_dir(dir);
         }
         Ok(())
     }
+}
+
+// An earlier interrupted stage may have only a subset of the binaries.
+// Without its matching record, never infer ownership of arbitrary payload
+// files. Unexpected siblings at any fixed layout boundary are retained.
+fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some(RECORD) if recorded && kind.is_file() => {}
+            Some("bin") if kind.is_dir() => {
+                for binary in fs::read_dir(entry.path())? {
+                    let binary = binary?;
+                    let kind = binary.file_type()?;
+                    let name = binary.file_name();
+                    #[cfg(unix)]
+                    let known = name == LEGACY_SERVER_BINARY
+                        || crate::RUNTIME_BINARIES.iter().any(|file| name == *file);
+                    #[cfg(windows)]
+                    let known = crate::RUNTIME_BINARIES
+                        .iter()
+                        .any(|file| name == exe_name(file).as_str());
+                    if !known || !(kind.is_file() || kind.is_symlink()) {
+                        return Ok(false);
+                    }
+                }
+            }
+            Some("plugins") if recorded && kind.is_dir() => {
+                for plugin in fs::read_dir(entry.path())? {
+                    let plugin = plugin?;
+                    if plugin.path() != path.join(PAYLOAD) || !plugin.file_type()?.is_dir() {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Fills a generation in `dir`: linked binaries for the legacy Desktop

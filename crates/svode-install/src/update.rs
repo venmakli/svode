@@ -1039,15 +1039,41 @@ impl Layout {
     }
 
     pub(crate) fn promote_standalone(&self, name: &str) -> Result<(), InstallError> {
-        if let Some(pending) = self.read_pending()? {
-            self.recover_restart(pending)?;
-        }
+        self.guard_standby_change()?;
         let standby = self
             .standalone()
-            .filter(|runtime| runtime.runs(name))
+            .filter(|runtime| {
+                runtime.record.kind == RuntimeKind::Standalone
+                    && runtime.record.binaries.is_none()
+                    && runtime.runs(name)
+            })
             .ok_or_else(update_changed)?;
+        // A pre-bridge standalone cannot replace a Client Only owner.
+        // Retain the linked Desktop's pre-cutover launcher compatibility.
+        if self
+            .active()
+            .is_some_and(|active| active.image_sha256.is_some())
+        {
+            if runtime_id(&standby)?.starts_with("desktop-")
+                || (crate::BUNDLE_HAS_SSH_BRIDGE && !standby.record.ssh_bridge)
+                || !crate::RUNTIME_BINARIES.into_iter().all(|name| {
+                    let path = if name == crate::SERVER_BINARY {
+                        standby.server_binary()
+                    } else {
+                        standby.binary(name)
+                    };
+                    layout::is_owned_executable(&path)
+                })
+            {
+                return Err(update_changed());
+            }
+            parse_version(&standby.record.version)?;
+            validate_publication_candidate(&standby)?;
+        }
         self.activate(&standby)?;
-        self.remove_pending()
+        self.remove_pending()?;
+        let _ = self.collect_garbage();
+        Ok(())
     }
 
     pub(crate) fn guard_standby_change(&self) -> Result<(), InstallError> {

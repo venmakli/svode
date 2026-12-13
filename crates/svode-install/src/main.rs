@@ -2,7 +2,7 @@
 //! it runs that binary of the active runtime; under its own name it is the
 //! standalone installer the install script calls from an unpacked archive.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn main() {
     let mut args = std::env::args_os();
     let program = args
@@ -10,25 +10,81 @@ fn main() {
         .map(std::path::PathBuf::from)
         .and_then(|path| path.file_name()?.to_str().map(str::to_string))
         .unwrap_or_default();
-    if svode_install::LAUNCHERS.contains(&program.as_str()) {
-        unix::launch(&program, args);
+    #[cfg(windows)]
+    let program = program.to_ascii_lowercase();
+    #[cfg(windows)]
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    #[cfg(unix)]
+    let program = program.as_str();
+    if svode_install::LAUNCHERS.contains(&program) {
+        launch(program, args);
     }
     let args = args
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
+    #[cfg(unix)]
     std::process::exit(unix::installer(&args));
+    #[cfg(windows)]
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("svode-launcher {}", svode_install::VERSION);
+    } else {
+        eprintln!("svode-launcher: standalone installation is supported on macOS and Linux only");
+        std::process::exit(1);
+    }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn main() {
     eprintln!("svode-launcher: the stable location is supported on macOS and Linux only");
     std::process::exit(1);
 }
 
+/// Run the selected generation, preserving native arguments and MCP stdio.
+/// On Windows the launcher waits for the child in place of Unix exec.
+#[cfg(any(unix, windows))]
+fn launch(name: &str, args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    use svode_install::{Layout, Unavailable, diagnostic, resolve_launch};
+
+    let unavailable = match Layout::user() {
+        Err(error) => Unavailable::from_error(&error),
+        Ok(layout) => match resolve_launch(&layout, name) {
+            Err(unavailable) => unavailable,
+            Ok(binary) => {
+                let mut command = std::process::Command::new(&binary);
+                command.args(args);
+                #[cfg(unix)]
+                let error = command.exec();
+                #[cfg(windows)]
+                let error = match command.status() {
+                    Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                    Err(error) => error,
+                };
+                Unavailable::start_failed(&binary, &error)
+            }
+        },
+    };
+    if name == "svode-mcp" {
+        diagnostic::serve(&unavailable);
+        std::process::exit(0);
+    }
+    if let Some(reason) = unavailable.reason {
+        eprintln!(
+            "{name}: error[{reason}]: {}\n  hint: {}",
+            unavailable.message, unavailable.hint
+        );
+    } else {
+        eprintln!(
+            "{name}: {}\n  hint: {}",
+            unavailable.message, unavailable.hint
+        );
+    }
+    std::process::exit(69);
+}
+
 #[cfg(unix)]
 mod unix {
-    use std::ffi::OsString;
-    use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -36,41 +92,9 @@ mod unix {
     use svode_install::shell_path::{self, PathEntry, Shell};
     use svode_install::{
         InstallError, Layout, RuntimeKind, RuntimeRecord, StandaloneInstall, StandaloneRemoval,
-        Unavailable, VERSION, diagnostic, install_delivered, install_delivered_with_consent,
-        install_standalone, resolve_launch, uninstall_standalone,
+        VERSION, install_delivered, install_delivered_with_consent, install_standalone,
+        resolve_launch, uninstall_standalone,
     };
-
-    /// Runs `name` of the active runtime with `args`. When that is not
-    /// possible, `svode` reports why and exits 69 (EX_UNAVAILABLE), and
-    /// `svode-mcp` serves the reason as an MCP server.
-    pub fn launch(name: &str, args: impl Iterator<Item = OsString>) -> ! {
-        let unavailable = match Layout::user() {
-            Err(error) => Unavailable::from_error(&error),
-            Ok(layout) => match resolve_launch(&layout, name) {
-                Err(unavailable) => unavailable,
-                Ok(binary) => {
-                    let error = Command::new(&binary).args(args).exec();
-                    Unavailable::start_failed(&binary, &error)
-                }
-            },
-        };
-        if name == "svode-mcp" {
-            diagnostic::serve(&unavailable);
-            std::process::exit(0);
-        }
-        if let Some(reason) = unavailable.reason {
-            eprintln!(
-                "{name}: error[{reason}]: {}\n  hint: {}",
-                unavailable.message, unavailable.hint
-            );
-        } else {
-            eprintln!(
-                "{name}: {}\n  hint: {}",
-                unavailable.message, unavailable.hint
-            );
-        }
-        std::process::exit(69);
-    }
 
     const USAGE: &str = "Usage:
   svode-launcher install     Install or update the standalone Svode runtime this

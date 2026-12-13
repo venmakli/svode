@@ -44,10 +44,8 @@ function record(directory, triple) {
         throw new Error(`missing real Desktop runtime binary: ${path}`);
       }
       const sha256 = createHash("sha256").update(bytes).digest("hex");
-      // LFS has its own crate version, and the pre-cutover Windows launcher
-      // still has no supported stable-installation commands (including version).
-      // Their exact bytes are checked without claiming those commands work.
-      if (versioned.includes(name) && !(windows && name === "svode-launcher")) {
+      // LFS has its own crate version. Check its exact bytes only.
+      if (versioned.includes(name)) {
         const output = execFileSync(path, ["--version"], {
           encoding: "utf8",
           timeout: 30000,

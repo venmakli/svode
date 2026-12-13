@@ -113,38 +113,41 @@ impl Installed {
     }
 
     #[cfg(windows)]
-    pub(super) fn restart(self, id: &str) -> Result<()> {
+    pub(super) fn restart(self, id: &str, release_owner: impl FnOnce()) -> Result<()> {
+        use svode_install::host_inspection::HostInstallation;
+
         let lease = self
             .lease
             .ok_or("The retiring runtime has released its installation")?;
-        let (transaction, handoff_lease, executable) = match self.layout.publish_restart(id, lease)
-        {
+        let publication = self.layout.publish_restart(id, lease);
+        // Unlike exec, spawning leaves this process alive during election.
+        // Retain the pipe and owner through publication, then release them
+        // before either the replacement or the rollback tries to bind.
+        release_owner();
+        let (transaction, handoff_lease, executable) = match publication {
             Ok(published) => published,
             Err(error) => return Restart::restore(&self.layout, id, &error),
         };
+        // The child's first ingress check takes a nonblocking shared lock.
+        // Keep only the serving lease until it finishes or proves it exited.
+        drop(transaction);
         let mut command = restart_command(&executable);
         command.env(RESTART_ENV, id);
         let mut child = match spawn_detached(&mut command) {
             Ok(child) => child,
             Err(error) => {
-                drop((transaction, handoff_lease));
+                drop(handoff_lease);
                 return Restart::restore(&self.layout, id, &*error);
             }
         };
-        // Release the exclusive installation transaction so the child can
-        // enroll and finish_restart, while keeping our shared RuntimeLease held
-        // so no competing writer mistakes startup for an abandoned restart.
-        drop(transaction);
         let deadline = std::time::Instant::now() + super::START_TIMEOUT;
         loop {
-            if let Ok(status) = self.layout.install_status()
-                && status
-                    .pending
-                    .as_ref()
-                    .is_none_or(|pending| pending.id != id || !pending.restarting)
+            // Read-only inspection refuses Retiring and Booting without
+            // acquiring the exclusive transaction or attempting recovery.
+            if let Ok(HostInstallation::Installed { pending, .. }) =
+                self.layout.inspect_installation()
             {
-                let failed = status
-                    .pending
+                let failed = pending
                     .as_ref()
                     .is_some_and(|pending| pending.id == id && pending.error.is_some());
                 drop(handoff_lease);
@@ -155,13 +158,13 @@ impl Installed {
                 };
             }
             if let Some(exit) = child.try_wait()? {
-                drop(handoff_lease);
                 let still_restarting = self
                     .layout
                     .install_status()
                     .ok()
                     .and_then(|status| status.pending)
                     .is_some_and(|pending| pending.id == id && pending.restarting);
+                drop(handoff_lease);
                 if still_restarting {
                     let error = std::io::Error::other(format!(
                         "Replacement runtime exited during startup: {exit}"

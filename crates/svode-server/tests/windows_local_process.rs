@@ -174,6 +174,140 @@ async fn ready(control: &LocalControl) -> ChannelClient {
     .expect("standalone server reaches its private Interface")
 }
 
+/// Run only in a disposable, freshly created account. Both the server and
+/// LocalControl resolve the real known folder and the effective token.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an empty disposable Windows profile and the native companion binaries"]
+async fn installed_windows_update_transfers_the_private_interface_after_confirmed_stop() {
+    use svode_install::{
+        DesktopRuntime, Layout, Ownership, RUNTIME_BINARIES, SERVER_BINARY, VERSION,
+        effective_home, prepare_immutable_desktop_first_open, prepare_immutable_desktop_ownership,
+        select_installed_server,
+    };
+
+    let home = effective_home().unwrap();
+    assert_eq!(
+        PathBuf::from(std::env::var_os("SVODE_TEST_EMPTY_INSTALL_HOME").unwrap()),
+        home
+    );
+    let layout = Layout::user().unwrap();
+    assert_eq!(layout.root(), home.join(".svode"));
+    let config = device::installed_config_dir(&home).unwrap();
+    assert_eq!(config, device::config_dir().unwrap());
+    assert_eq!(config, device::data_dir().unwrap());
+    assert!(config.starts_with(&home));
+    for path in [&config, layout.root(), &home.join(".svode-locks")] {
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    make_project(&project, "Installed Desktop");
+    let binaries = fixture.path().join("bin");
+    let payload = fixture.path().join(svode_install::PAYLOAD);
+    fs::create_dir(&binaries).unwrap();
+    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+    let manifest = payload.join(".claude-plugin/plugin.json");
+    let server = server_binary();
+    for name in RUNTIME_BINARIES {
+        let file = format!("{name}.exe");
+        let source = if name == SERVER_BINARY {
+            server.clone()
+        } else {
+            server.with_file_name(&file)
+        };
+        fs::copy(source, binaries.join(file)).unwrap();
+    }
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: VERSION,
+    };
+    fs::write(&manifest, br#"{"name":"svode","revision":1}"#).unwrap();
+    let digest = desktop.immutable_image_sha256().unwrap();
+    prepare_immutable_desktop_first_open(&layout, &desktop, &digest).unwrap();
+    let active = select_installed_server(&layout).unwrap();
+    let mut first = Command::new(&active)
+        .arg("--installed-on-demand")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let control = LocalControl::installed(config, "windows-installed-update");
+    let client = ready(&control).await;
+    let instance = client.hello().instance_id;
+    let machine = client.hello().machine.id;
+    let address = open(&client, &project).await.unwrap();
+    let empty = status(&client).await.unwrap();
+    assert!(empty.work.is_empty());
+    let _terminal = spawn_terminal(&client, &address).await;
+    let live = status(&client).await.unwrap();
+    assert_eq!(live.work.len(), 1);
+    drop(client);
+
+    // Replace bytes in place at the same version. Neither detaching the
+    // Desktop nor replaying an older inventory may stop the accepted work.
+    fs::write(&manifest, br#"{"name":"svode","revision":2}"#).unwrap();
+    let replacement = desktop.immutable_image_sha256().unwrap();
+    assert_ne!(replacement, digest);
+    assert!(matches!(
+        prepare_immutable_desktop_ownership(&layout, &desktop, &replacement).unwrap(),
+        Ownership::Pending { .. }
+    ));
+    let candidate = layout.install_status().unwrap().pending.unwrap().id;
+    layout
+        .confirm_update(&candidate, empty.confirmation)
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while layout
+            .install_status()
+            .unwrap()
+            .pending
+            .unwrap()
+            .confirmation_queued
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("server rejects stale update confirmation");
+    assert_eq!(select_installed_server(&layout).unwrap(), active);
+    let retained = ready(&control).await;
+    assert_eq!(retained.hello().instance_id, instance);
+    let current = status(&retained).await.unwrap();
+    assert_eq!(current.work, live.work);
+    layout
+        .confirm_update(&candidate, current.confirmation)
+        .unwrap();
+    drop(retained);
+
+    let exit = timeout(Duration::from_secs(60), first.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.success(), "installed handoff failed: {exit}");
+    let updated = ready(&control).await;
+    assert_ne!(updated.hello().instance_id, instance);
+    assert_eq!(updated.hello().machine.id, machine);
+    assert!(status(&updated).await.unwrap().work.is_empty());
+    assert_eq!(open(&updated, &project).await.unwrap(), address);
+    assert_eq!(
+        page(&updated, &address).await.unwrap()["body"],
+        "Installed Desktop"
+    );
+    let installed = layout.install_status().unwrap();
+    assert_eq!(installed.active_id, Some(candidate));
+    assert!(installed.pending.is_none());
+    assert_ne!(select_installed_server(&layout).unwrap(), active);
+    assert!(matches!(
+        request_stop(&updated, None).await.unwrap(),
+        StopOutcome::Stopping
+    ));
+}
+
 async fn elect_two(installation: &Installation, control: &LocalControl) -> (Child, ChannelClient) {
     let mut a = installation.command().spawn().unwrap();
     let mut b = installation.command().spawn().unwrap();

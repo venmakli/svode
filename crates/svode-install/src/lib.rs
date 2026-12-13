@@ -27,7 +27,7 @@
 pub mod archive;
 #[cfg(unix)]
 mod descriptor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod diagnostic;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod directory_scan;

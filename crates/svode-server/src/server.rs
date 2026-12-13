@@ -1018,10 +1018,14 @@ async fn serve(
     lifecycle.drain_observations().await;
     let _ = stop_scheduler.send(());
     if !scheduler_done {
-        scheduler.await;
+        scheduler.as_mut().await;
     }
+    drop(scheduler);
     placement.shutdown().await;
     if let (Some(installed), Some(id)) = (installed, replacement) {
+        #[cfg(windows)]
+        return installed.restart(&id, move || drop((listener, access, placement)));
+        #[cfg(unix)]
         return installed.restart(&id);
     }
     result

@@ -212,6 +212,28 @@ fn runtime_dirs(layout: &Layout) -> usize {
         .count()
 }
 
+// Like the actual server, observe the nonblocking installation lock again
+// if the previous holder has not released it yet. On Linux a concurrent
+// fork can retain an otherwise dropped descriptor until exec.
+fn reserve_idle_restart(layout: &Layout) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(id) = layout.reserve_restart(|_| true, || false).unwrap() {
+            return id;
+        }
+        let pending = layout.install_status().unwrap().pending.unwrap();
+        assert!(
+            pending.error.is_none() && !pending.restarting,
+            "{pending:?}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reservation remained contended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_installations() {
     let machine = Machine::new();
@@ -629,7 +651,7 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
     );
     fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
 
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
     assert!(matches!(
         machine.inspect_host().installation,
@@ -697,6 +719,21 @@ fn a_pending_update_is_inspectable_and_failed_startup_restores_the_active_bundle
     assert_eq!(saved.active.unwrap().version, "1.1.0");
     let pending = saved.pending.unwrap();
     assert_eq!(pending.candidate.version, "1.2.0");
+    // Busy installer: the server must defer an idle reservation without
+    // crossing its admission fence or modifying the pending update.
+    let held = fs::File::open(&machine.home).unwrap();
+    held.lock().unwrap();
+    assert!(
+        layout
+            .reserve_restart(|_| panic!("busy installer"), || false)
+            .unwrap()
+            .is_none()
+    );
+    held.unlock().unwrap();
+    assert_eq!(
+        layout.install_status().unwrap().pending.as_ref(),
+        Some(&pending)
+    );
     assert_eq!(machine.svode(), "svode A --version\n");
     assert_eq!(payload_marker(&layout), "A");
     assert!(
@@ -1171,6 +1208,14 @@ fn a_home_that_is_a_svode_project_is_refused() {
     .unwrap_err();
     assert_eq!(error.code, "STABLE_LOCATION_IS_PROJECT");
     assert!(!machine.home.join(".svode/bin").exists());
+    let layout = machine.layout();
+    let binary = layout.launcher("svode");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, "project file").unwrap();
+    let error =
+        uninstall_standalone(&layout, |_| panic!("never disconnect a project")).unwrap_err();
+    assert_eq!(error.code, "STABLE_LOCATION_IS_PROJECT");
+    assert_eq!(fs::read_to_string(binary).unwrap(), "project file");
 }
 
 /// Replaces `svode` of an unpacked archive with a script that logs its
@@ -1471,7 +1516,7 @@ fn migration_keeps_live_legacy_bundle_untouched_and_rolls_back_to_its_name() {
     assert!(!layout.apply_idle_update().unwrap());
     assert_eq!(machine.inspect_portable(), machine.inspect_host());
 
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, launched) = layout.publish_restart(&id, lease).unwrap();
     let active = layout.active().unwrap();
     assert_eq!(launched, active.binary(SERVER_BINARY));
@@ -1575,7 +1620,7 @@ fn a_legacy_pending_candidate_can_be_published_by_the_new_installer() {
     )
     .unwrap();
     assert_eq!(machine.inspect_host(), machine.inspect_portable());
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, executable) = layout.publish_restart(&id, lease).unwrap();
     assert_eq!(executable, candidate.join(LEGACY_SERVER_BINARY));
     drop((transaction, handoff));
@@ -1819,7 +1864,7 @@ fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_ima
     // A subsequent package replacement cannot mutate either copied image.
     let (c_bin, _) = machine.desktop("C");
     replace_package_at_same_path(&bin, &c_bin);
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     assert_eq!(id, pending.id);
     let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
     drop(transaction);
@@ -1862,7 +1907,7 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
         svode_testkit::write_executable(b_bin.join("svode-launcher"), launcher_b).unwrap();
         replace_package_at_same_path(&bin, &b_bin);
         prepare_image(&layout, &bin, &payload).unwrap();
-        let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+        let id = reserve_idle_restart(&layout);
         let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
         drop(transaction);
         assert_eq!(fs::read(layout.launcher("svode")).unwrap(), launcher_b);
@@ -2025,7 +2070,7 @@ fn immutable_desktop_never_retires_for_changed_staged_image_or_publishes_changed
         if after_reservation {
             // The payload is still structurally present but its verified
             // bytes changed after the admission fence was reserved.
-            let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+            let id = reserve_idle_restart(&layout);
             fs::write(
                 candidate
                     .join(svode_install::PAYLOAD)
@@ -2079,7 +2124,7 @@ fn immutable_desktop_rejects_substituted_active_executable_and_cannot_prove_corr
     let (b_bin, _) = machine.desktop("B");
     replace_package_at_same_path(&bin, &b_bin);
     prepare_image(&layout, &bin, &payload).unwrap();
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
     drop(transaction);
 
@@ -2122,7 +2167,7 @@ fn immutable_desktop_can_stage_over_a_copied_standalone_without_needing_legacy_m
         prepare_image(&layout, &bin, &payload).unwrap(),
         Ownership::Pending { .. }
     ));
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
     drop(transaction);
     assert_eq!(layout.active().unwrap().record.kind, RuntimeKind::Desktop);
@@ -2143,6 +2188,175 @@ fn immutable_desktop_can_stage_over_a_copied_standalone_without_needing_legacy_m
 }
 
 #[test]
+fn immutable_desktop_removal_preserves_accepted_work_then_promotes_exact_standby() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+    let standby = layout.active().unwrap();
+    let (bin, payload) = machine.desktop("D");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let desktop = layout.active().unwrap();
+    fs::remove_file(bin.join("svode")).unwrap();
+    assert_eq!(machine.svode(), "svode D --version\n");
+    assert_eq!(layout.active().unwrap().dir, desktop.dir);
+    let binary = desktop.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&binary, None).unwrap() else {
+        panic!("live Desktop");
+    };
+    fs::remove_dir_all(machine.home.join("Applications")).unwrap();
+    assert_eq!(machine.svode(), "svode D --version\n");
+    assert_eq!(layout.active().unwrap().dir, desktop.dir);
+    drop(lease);
+    assert_eq!(machine.svode(), "svode A --version\n");
+    assert_eq!(layout.active().unwrap().dir, standby.dir);
+    assert_eq!(layout.standalone().unwrap().dir, standby.dir);
+    assert_eq!(payload_marker(&layout), "A");
+    assert!(!desktop.dir.exists());
+    let (bin, payload) = machine.desktop("E");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    assert_eq!(machine.svode(), "svode E --version\n");
+    assert_eq!(layout.standalone().unwrap().dir, standby.dir);
+}
+
+#[test]
+fn immutable_desktop_removal_without_usable_standby_refuses_launch() {
+    for mode in [
+        "absent",
+        "incomplete",
+        "broken",
+        "linked",
+        "foreign",
+        "legacy",
+    ] {
+        let machine = Machine::new();
+        let layout = machine.layout();
+        if mode != "absent" {
+            install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+        }
+        let (bin, payload) = machine.desktop("D");
+        prepare_image(&layout, &bin, &payload).unwrap();
+        let desktop = layout.active().unwrap();
+        fs::remove_dir_all(machine.home.join("Applications")).unwrap();
+        if let Some(standby) = layout.standalone() {
+            match mode {
+                "incomplete" => fs::remove_file(standby.binary("svode-lfs")).unwrap(),
+                "broken" => {
+                    svode_testkit::write_executable(standby.server_binary(), "#!/bin/sh\nexit 1\n")
+                        .unwrap();
+                }
+                "linked" => {
+                    let path = standby.binary("svode");
+                    fs::remove_file(&path).unwrap();
+                    symlink("/bin/echo", &path).unwrap();
+                }
+                "foreign" => {
+                    fs::remove_file(layout.root().join("standalone")).unwrap();
+                    symlink(
+                        fs::read_link(layout.root().join("current")).unwrap(),
+                        layout.root().join("standalone"),
+                    )
+                    .unwrap();
+                }
+                "legacy" => {
+                    let mut record = standby.record;
+                    record.ssh_bridge = false;
+                    fs::write(
+                        standby.dir.join("runtime.json"),
+                        serde_json::to_vec(&record).unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let output = machine
+            .command(&layout.launcher("svode"))
+            .arg("--version")
+            .run();
+        assert_eq!(output.status.code(), Some(69), "{mode}: {output:?}");
+        assert_eq!(layout.active().unwrap().dir, desktop.dir);
+    }
+}
+
+#[test]
+fn ordinary_gc_preserves_unexpected_project_inside_retired_immutable_payload() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let old = layout.active().unwrap();
+    let executable = old.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("live Desktop");
+    };
+    let (next, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &next);
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let id = reserve_idle_restart(&layout);
+    let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    let project = old.dir.join(svode_install::PAYLOAD).join("My project");
+    fs::create_dir_all(project.join(".svode")).unwrap();
+    fs::write(project.join(".svode/config.json"), "{}").unwrap();
+    let notes = project.join("Notes.md");
+    fs::write(&notes, "local edits").unwrap();
+    layout.finish_restart(&id).unwrap();
+    drop(handoff);
+    assert_eq!(machine.svode(), "svode B --version\n");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "local edits");
+    fs::remove_dir_all(machine.home.join("Applications")).unwrap();
+    uninstall_standalone(&layout, |_| {}).unwrap();
+    assert_eq!(fs::read_to_string(notes).unwrap(), "local edits");
+    assert!(project.join(".svode/config.json").is_file());
+}
+
+#[test]
+fn ordinary_gc_and_uninstall_only_remove_installer_owned_generations() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+    let previous = layout.active().unwrap();
+    let root = layout.root().join("runtimes");
+    let interrupted = root.join(".staging-desktop-1.0.0-1234567890abcdef123");
+    fs::create_dir_all(interrupted.join("bin")).unwrap();
+    let files = [
+        "notes",
+        ".staging-my-data",
+        "desktop-1.0.0-foreign",
+        "standalone-1.0.0-1234567890abcdef123",
+    ]
+    .map(|name| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::copy(previous.dir.join("runtime.json"), dir.join("runtime.json")).unwrap();
+        let file = dir.join("keep.txt");
+        fs::write(&file, "user file").unwrap();
+        file
+    });
+    let unknown = [
+        ".staging-desktop-1.0.0-1234567890abcdef124/notes",
+        ".staging-standalone-1.0.0-1234567890abcdef125/bin/keep.txt",
+        ".staging-desktop-1.0.0-1234567890abcdef126/plugins/svode/keep.txt",
+    ]
+    .map(|name| {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "user file").unwrap();
+        file
+    });
+    install_standalone(&layout, &machine.archive("B"), "1.1.0").unwrap();
+    assert!(!previous.dir.exists());
+    assert!(!interrupted.exists());
+    assert!(files.iter().chain(&unknown).all(|file| file.is_file()));
+    assert_eq!(machine.svode(), "svode B --version\n");
+    uninstall_standalone(&layout, |_| {}).unwrap();
+    assert!(layout.active().is_none() && layout.standalone().is_none());
+    for file in files.into_iter().chain(unknown) {
+        assert_eq!(fs::read_to_string(file).unwrap(), "user file");
+    }
+}
+
+#[test]
 fn immutable_desktop_repreparation_recovers_abandoned_damaged_candidate_before_staging() {
     let machine = Machine::new();
     let layout = machine.layout();
@@ -2158,7 +2372,7 @@ fn immutable_desktop_repreparation_recovers_abandoned_damaged_candidate_before_s
     let (b_bin, _) = machine.desktop("B");
     replace_package_at_same_path(&bin, &b_bin);
     prepare_image(&layout, &bin, &payload).unwrap();
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
     drop(transaction);
     drop(handoff);
@@ -2187,7 +2401,7 @@ fn legacy_completion_classifier_preserves_ordinary_pending_and_incomplete_stage_
     assert!(!String::from_utf8_lossy(&bytes).contains("legacyLineageSha256"));
     let orphan = layout
         .root()
-        .join("runtimes/.staging-ordinary-interruption");
+        .join("runtimes/.staging-standalone-1.0.0-1234567890abcdef123");
     fs::create_dir(&orphan).unwrap();
     assert!(layout.guard_ordinary_pending().is_ok());
     let executable = a.server_binary().canonicalize().unwrap();
@@ -2200,7 +2414,7 @@ fn legacy_completion_classifier_preserves_ordinary_pending_and_incomplete_stage_
     ));
     assert!(layout.guard_ordinary_pending().is_ok());
     assert!(!orphan.exists()); // ordinary GC still works
-    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let id = reserve_idle_restart(&layout);
     let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
     drop(transaction);
     drop(handoff);

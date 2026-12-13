@@ -6,26 +6,33 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use svode_install::{
     DesktopRuntime, Layout, OwnedAppConfigDirectory, Ownership, PAYLOAD, RUNTIME_BINARIES,
     RuntimeKind, SERVER_BINARY, ServingBundle, StandaloneInstall, StandaloneRemoval,
     install_standalone, prepare_immutable_desktop_first_open, prepare_immutable_desktop_ownership,
-    select_installed_server, uninstall_standalone,
+    resolve_launch, select_installed_server, uninstall_standalone,
 };
 use tempfile::TempDir;
 
 fn write_bundle(dir: &Path, marker: &str) -> (PathBuf, PathBuf) {
-    let binaries = dir.join("source-bin");
+    let binaries = dir.join("bin");
     let payload = dir.join(PAYLOAD);
     fs::create_dir_all(&binaries).unwrap();
     fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
-    // Copy the current test binary as a real runnable PE image so `--version`
-    // validation or binary inspection works when exercised natively on Windows,
-    // and append the marker to payload so content digests differ per version.
+    // libtest accepts --list but not --version. The ordinary launcher is
+    // versioned, so it can also stand in for the server version probe.
     let self_exe = std::env::current_exe().unwrap();
+    let launcher = std::env::var_os("SVODE_TEST_LAUNCHER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_svode-launcher")));
     for name in RUNTIME_BINARIES {
-        fs::copy(&self_exe, binaries.join(format!("{name}.exe"))).unwrap();
+        let source = match name {
+            SERVER_BINARY | svode_install::LAUNCHER_BINARY => &launcher,
+            _ => &self_exe,
+        };
+        fs::copy(source, binaries.join(format!("{name}.exe"))).unwrap();
     }
     fs::write(
         payload.join(".claude-plugin/plugin.json"),
@@ -58,6 +65,18 @@ fn windows_private_file_lock_blocks_competing_removal_and_protects_live_lease() 
 
     let selected1 = select_installed_server(&layout).unwrap();
     assert!(selected1.starts_with(root.join("runtimes")));
+    for name in svode_install::LAUNCHERS {
+        let output = Command::new(layout.launcher(name))
+            .env("USERPROFILE", temp.path())
+            .arg("--list")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("windows_private_file_lock_blocks_competing_removal")
+        );
+    }
 
     // Acquire a serving RuntimeLease (shared LockFileEx on private runtime.lock).
     let lease = match layout.serving_bundle(&selected1, None).unwrap() {
@@ -74,7 +93,8 @@ fn windows_private_file_lock_blocks_competing_removal_and_protects_live_lease() 
 
     // Replacing the source with new bytes under a held lease stages a pending
     // generation without switching current or mutating the active generation.
-    let (bin2, payload2) = write_bundle(&temp.path().join("v2"), "v2");
+    let (bin2, payload2) = write_bundle(&temp.path().join("v1"), "v2");
+    assert_eq!(bin1, bin2);
     let desktop2 = DesktopRuntime {
         binaries: &bin2,
         payload: &payload2,
@@ -125,25 +145,94 @@ fn windows_private_file_lock_blocks_competing_removal_and_protects_live_lease() 
 }
 
 #[test]
+fn windows_failed_or_interrupted_restart_restores_exact_image_and_offline_standby() {
+    for interrupted in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let layout = Layout::at(temp.path().canonicalize().unwrap().join(".svode"));
+        let standalone = temp.path().join("standalone");
+        write_bundle(&standalone, "standalone");
+        install_standalone(&layout, &standalone, svode_install::VERSION).unwrap();
+        let standby = layout.standalone().unwrap();
+        let origin = temp.path().join("Desktop");
+        let (binaries, payload) = write_bundle(&origin, "first");
+        let desktop = DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: svode_install::VERSION,
+        };
+        let first = desktop.immutable_image_sha256().unwrap();
+        prepare_immutable_desktop_ownership(&layout, &desktop, &first).unwrap();
+        let old = select_installed_server(&layout).unwrap();
+        let ServingBundle::Installed(lease) = layout.serving_bundle(&old, None).unwrap() else {
+            panic!("expected installed generation");
+        };
+        write_bundle(&origin, "second");
+        let second = desktop.immutable_image_sha256().unwrap();
+        assert_ne!(first, second);
+        assert!(matches!(
+            prepare_immutable_desktop_ownership(&layout, &desktop, &second).unwrap(),
+            Ownership::Pending { .. }
+        ));
+        let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+        let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+        drop(transaction);
+        assert_ne!(select_installed_server(&layout).unwrap(), old);
+        assert!(layout.install_status().unwrap().pending.unwrap().restarting);
+        drop(handoff);
+        if !interrupted {
+            layout.cancel_restart(&id, "fixture failed").unwrap();
+        }
+        assert!(
+            layout
+                .install_status()
+                .unwrap()
+                .pending
+                .unwrap()
+                .error
+                .is_some()
+        );
+        assert_eq!(select_installed_server(&layout).unwrap(), old);
+        assert_eq!(layout.standalone().unwrap().dir, standby.dir);
+        let ServingBundle::Installed(lease) = layout.serving_bundle(&old, None).unwrap() else {
+            panic!("expected restored generation");
+        };
+        fs::remove_dir_all(&origin).unwrap();
+        let current = layout.active().unwrap();
+        assert_eq!(
+            resolve_launch(&layout, "svode").unwrap(),
+            current.binary("svode")
+        );
+        drop(lease);
+        let collision = layout.root().join("runtimes").join(format!(
+            ".staging-{}",
+            current.dir.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir(&collision).unwrap();
+        let user_file = collision.join("keep.txt");
+        fs::write(&user_file, "retained").unwrap();
+        assert_eq!(
+            resolve_launch(&layout, "svode").unwrap(),
+            standby.binary("svode")
+        );
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "retained");
+        assert!(current.dir.exists());
+        fs::remove_dir_all(collision).unwrap();
+        write_bundle(&origin, "first");
+        prepare_immutable_desktop_ownership(&layout, &desktop, &first).unwrap();
+        assert_eq!(layout.active().unwrap().record.kind, RuntimeKind::Desktop);
+        assert!(!current.dir.exists());
+        assert_eq!(layout.standalone().unwrap().dir, standby.dir);
+    }
+}
+
+#[test]
 fn windows_ordinary_removal_refuses_busy_and_cleans_root_when_idle() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().canonicalize().unwrap().join(".svode");
     let layout = Layout::at(&root);
 
     let source = temp.path().join("standalone");
-    let bin = source.join("bin");
-    let payload = source.join(PAYLOAD);
-    fs::create_dir_all(&bin).unwrap();
-    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
-    let self_exe = std::env::current_exe().unwrap();
-    for name in RUNTIME_BINARIES {
-        fs::copy(&self_exe, bin.join(format!("{name}.exe"))).unwrap();
-    }
-    fs::write(
-        payload.join(".claude-plugin/plugin.json"),
-        serde_json::json!({"name": "svode", "version": svode_install::VERSION}).to_string(),
-    )
-    .unwrap();
+    write_bundle(&source, "standalone");
 
     let installed = install_standalone(&layout, &source, svode_install::VERSION).unwrap();
     assert!(matches!(
