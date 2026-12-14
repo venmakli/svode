@@ -151,6 +151,7 @@ pub(crate) struct InstalledPeer {
     source: NativeExecutableSource,
 }
 
+#[derive(Clone, Copy)]
 enum Join<'a> {
     Existing,
     Recovery(&'a ChannelClient),
@@ -159,6 +160,16 @@ enum Join<'a> {
         pid: u32,
         deadline: Instant,
     },
+}
+
+#[cfg(any(windows, test))]
+impl Join<'_> {
+    fn startup_deadline(self, peer_pid: u32) -> Option<Instant> {
+        match self {
+            Self::Spawned { pid, deadline } if pid == peer_pid => Some(deadline),
+            _ => None,
+        }
+    }
 }
 
 // The Windows pipe can be listening while registration still holds the
@@ -175,13 +186,13 @@ async fn check_initial_image<T, F>(
 where
     F: Future<Output = Result<T, ControlError>> + Send,
 {
-    let Join::Spawned { pid, deadline } = intent else {
+    let Some(deadline) = intent.startup_deadline(peer_pid) else {
         return check().await;
     };
     loop {
         match check().await {
             Err(ControlError::Installation(error))
-                if pid == peer_pid && error.code == "INSTALL_UPDATE_IN_PROGRESS" =>
+                if error.code == "INSTALL_UPDATE_IN_PROGRESS" =>
             {
                 let retry = Instant::now() + Duration::from_millis(30);
                 if retry >= deadline {
@@ -195,6 +206,25 @@ where
             result => return result,
         }
     }
+}
+
+#[cfg(any(windows, test))]
+async fn connect_interface(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    hello: ClientHello,
+    intent: Join<'_>,
+    installed_pid: Option<u32>,
+) -> Result<ChannelClient, ControlError> {
+    // The elected child binds its pipe before startup recovery, but cannot
+    // answer Hello until recovery finishes. Keep this one checked pipe and
+    // spend only the remaining launch budget. Never retry a handshake.
+    let deadline = installed_pid
+        .and_then(|pid| intent.startup_deadline(pid))
+        .unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT);
+    if Instant::now() >= deadline {
+        return Err(ControlError::OwnerUnavailable);
+    }
+    Ok(tokio::time::timeout_at(deadline, ChannelClient::connect(io, hello)).await??)
 }
 
 impl LocalControl {
@@ -334,6 +364,15 @@ impl LocalControl {
             None
         };
 
+        #[cfg(windows)]
+        let mut client = connect_interface(
+            io,
+            self.hello(),
+            intent,
+            installed.as_ref().map(|(_, peer, _)| peer.pid()),
+        )
+        .await?;
+        #[cfg(not(windows))]
         let mut client =
             timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
         self.verify(&client).await?;
@@ -703,6 +742,71 @@ mod tests {
             let previous = control.start_or_join_installed().await?;
             control.rejoin_after_loss(&previous).await
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_waits_for_one_delayed_welcome_only_from_its_installed_child() {
+        use crate::ChannelRegistry;
+        use crate::channel::{ChannelResources, serve_channel};
+        use crate::identity::RuntimeHost;
+        use std::sync::Arc;
+        use tokio::io::duplex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+        let control = LocalControl::installed(dir.path(), "test");
+        let (io, server) = duplex(8192);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let intent = Join::Spawned { pid: 7, deadline };
+        // One already connected pipe. Registration used part of the budget,
+        // then startup recovery delays the first accept beyond three seconds.
+        sleep(Duration::from_secs(6)).await;
+        let serving = async {
+            sleep(Duration::from_secs(4)).await;
+            serve_channel(
+                server,
+                &host,
+                &host.embedded_connection(),
+                &ChannelRegistry::new([]),
+                "child",
+                |_, _, _| false,
+                ChannelResources::default(),
+            )
+            .await
+        };
+        let client = tokio::select! {
+            result = connect_interface(io, control.hello(), intent, Some(7)) => result.unwrap(),
+            result = serving => panic!("server stopped during handshake: {result:?}"),
+        };
+        assert_eq!(client.hello().instance_id, host.identity().instance_id);
+
+        // A silent child gets only what remains, never a fresh timeout.
+        // Concurrent owners and normal joins keep their own short limit.
+        let remaining = deadline - Instant::now();
+        let ordinary = Duration::from_secs(3);
+        let fresh = Join::Spawned {
+            pid: 7,
+            deadline: Instant::now() + Duration::from_secs(12),
+        };
+        for (intent, pid, limit) in [
+            (intent, Some(7), remaining),
+            (fresh, Some(8), ordinary),
+            (fresh, None, ordinary),
+            (Join::Existing, Some(7), ordinary),
+            (Join::Recovery(&client), Some(7), ordinary),
+        ] {
+            let (io, _silent) = duplex(8192);
+            let start = Instant::now();
+            let result = timeout(
+                Duration::from_secs(5),
+                connect_interface(io, control.hello(), intent, pid),
+            )
+            .await
+            .expect("handshake exceeded its budget");
+            assert!(matches!(result, Err(ControlError::Timeout(_))));
+            let elapsed = Instant::now() - start;
+            assert!(elapsed >= limit && elapsed <= limit + Duration::from_millis(1));
+        }
     }
 
     fn contention() -> ControlError {
