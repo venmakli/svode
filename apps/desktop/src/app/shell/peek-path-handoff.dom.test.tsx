@@ -625,6 +625,175 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
     }
   }, 30_000);
 
+  test("a converted Collection Peek keeps the first draft while its new title and owner settle", async () => {
+    const dom = new JSDOM("<!doctype html><div id=app></div>", {
+      pretendToBeVisual: true,
+      url: "http://localhost/",
+    });
+    const restore = installDomGlobals(dom);
+    const original = "tasks/Before.md";
+    const before = "tasks/Before";
+    const after = "tasks/After";
+    const from = `${before}/README.md`;
+    const to = `${after}/README.md`;
+    const renamed = page(to, "After", {});
+    const old = page(from, "Before", {});
+    const saveStarted = Promise.withResolvers<void>();
+    const finishSave = Promise.withResolvers<void>();
+    const finishFacts = Promise.withResolvers<void>();
+    const lateReadStarted = Promise.withResolvers<void>();
+    const finishLateRead = Promise.withResolvers<typeof schema>();
+    let originalReads = 0;
+    let destinationRequested = false;
+    let holdLateRead = false;
+    const collectionFacts = (path: string) => ({
+      identity: "collectionDirectory",
+      ownerPath: path === from ? before : after,
+      contentPath: path,
+      hasApp: false,
+    });
+    const files = fixture({
+      facts(path) {
+        if (path === from) return collectionFacts(path);
+        if (path !== to) return null;
+        destinationRequested = true;
+        return finishFacts.promise.then(() => collectionFacts(path));
+      },
+      handle(command, args) {
+        if (command === "update_page_field" && args.field === "title") {
+          expect(args.filePath).toBe(from);
+          expect(args.value).toBe("After");
+          saveStarted.resolve();
+          return finishSave.promise.then(() => {
+            files.delete(from);
+            files.set(to, renamed);
+            return renamed;
+          });
+        }
+        if (command === "query_collection_items") return [];
+        if (
+          command === "get_collection_schema" &&
+          args.collectionPath === before
+        )
+          originalReads++;
+        if (
+          command === "get_collection_schema" &&
+          args.collectionPath === after &&
+          holdLateRead
+        ) {
+          lateReadStarted.resolve();
+          return finishLateRead.promise;
+        }
+        if (command === "personal_view_read") return { owner: "client" };
+      },
+    });
+    files.set(original, page(original, "Before", {}));
+    const doc = dom.window.document;
+    let root: ReturnType<typeof createRoot> | null = null;
+    try {
+      await act(async () => {
+        root = render(
+          dom,
+          <CompactScopePeek
+            path={original}
+            spaceId="space-1"
+            spacePath={SPACE}
+            projectPath={SPACE}
+            sessionKey="converted-peek"
+            onExpand={() => {}}
+            onClose={() => {}}
+            registerNavigationGuard={() => () => {}}
+            dismiss={() => {}}
+          />,
+        );
+        await settle(20);
+      });
+      const peek = doc.getElementById("app")!;
+      expect(
+        peek.querySelector(`textarea[data-editor="${original}"]`),
+      ).not.toBeNull();
+      files.delete(original);
+      files.set(from, old);
+      await act(async () => {
+        convert(from);
+        await settle(30);
+      });
+      const title = Array.from(
+        peek.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((input) => input.value === "Before")!;
+      const pages = Array.from(peek.querySelectorAll("button")).find(
+        (button) => button.textContent === "Pages",
+      )!;
+      await act(async () => {
+        pages.dispatchEvent(
+          new dom.window.MouseEvent("mousedown", { bubbles: true, button: 0 }),
+        );
+        await settle(30);
+      });
+      const firstItem = Array.from(peek.querySelectorAll("button")).find(
+        (button) => button.textContent?.includes("Create first item"),
+      )!;
+      await act(async () => {
+        title.focus();
+        titleProps(title).onChange({ target: { value: "After" } });
+      });
+      await act(async () => {
+        titleProps(title).onBlur();
+        await saveStarted.promise;
+      });
+      await act(async () => firstItem.click());
+      const input = peek.querySelector<HTMLInputElement>("tfoot input")!;
+      expect(input === doc.activeElement).toBe(true);
+      await act(async () =>
+        titleProps(input).onChange({ target: { value: "Draft item" } }),
+      );
+      const expectDraft = () => {
+        expect(peek.querySelector("tfoot input") === input).toBe(true);
+        expect(doc.activeElement === input).toBe(true);
+        expect(input.value).toBe("Draft item");
+      };
+      expectDraft();
+      await act(async () => {
+        finishSave.resolve();
+        await settle(20);
+      });
+      expect(destinationRequested).toBe(true);
+      expectDraft();
+      expect(originalReads).toBe(1);
+      await act(async () => {
+        finishFacts.resolve();
+        await settle(20);
+      });
+      expectDraft();
+
+      // Deliver the normal file notifications only after the Peek adopted
+      // the new path. Keep the resulting schema read pending across a commit.
+      holdLateRead = true;
+      await act(async () => {
+        await emit("file:changed", { path: to, space: SPACE });
+        await emit("file:changed", {
+          path: `${after}/schema.yaml`,
+          space: SPACE,
+        });
+        await lateReadStarted.promise;
+      });
+      expectDraft();
+      await act(async () => {
+        finishLateRead.resolve(schema);
+        await settle(20);
+      });
+      expectDraft();
+    } finally {
+      finishSave.resolve();
+      finishFacts.resolve();
+      finishLateRead.resolve(schema);
+      await act(async () => root?.unmount());
+      clearNativeMocks();
+      restore();
+      dom.window.close();
+    }
+  }, 30_000);
+
   test("a conversion inside a Peek hands its new path to the host once while the owner of that path is unresolved", async () => {
     const dom = new JSDOM("<!doctype html><div id=app></div>", {
       pretendToBeVisual: true,

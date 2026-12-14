@@ -35,6 +35,7 @@ test("collection schema state rejects late loads and setters from a previous tar
   );
   const restoreGlobals = installDomGlobals(dom);
   const root = createRoot(dom.window.document.getElementById("app")!);
+  let staleRefresh: (() => Promise<void>) | undefined;
   let staleSetter:
     | Dispatch<SetStateAction<CollectionSchema | null>>
     | undefined;
@@ -44,6 +45,9 @@ test("collection schema state rejects late loads and setters from a previous tar
       root.render(
         <Harness
           collectionPath="tasks-a"
+          captureRefresh={(refresh) => {
+            staleRefresh = refresh;
+          }}
           captureSetter={(setter) => {
             staleSetter = setter;
           }}
@@ -56,6 +60,11 @@ test("collection schema state rejects late loads and setters from a previous tar
       root.render(<Harness collectionPath="tasks-b" />);
     });
     expect(requests[1]?.collectionPath).toBe("tasks-b");
+
+    await act(async () => {
+      void staleRefresh?.();
+    });
+    expect(requests).toHaveLength(2);
 
     await act(async () => {
       requests[1]!.resolve({

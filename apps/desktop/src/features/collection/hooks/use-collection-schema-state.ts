@@ -46,26 +46,20 @@ export function useCollectionSchemaState({
     loadGenerationRef.current += 1;
   }
 
-  const adoptsPreviousTarget =
-    previousTargetKey !== null && state.targetKey === previousTargetKey;
-  const visibleState =
-    state.targetKey === targetKey
-      ? state
-      : adoptsPreviousTarget
-        ? {
-            ...state,
-            targetKey,
-            loading: false,
-            schemaError: null,
-            runtimeUnavailable: false,
-          }
-        : {
-            targetKey,
-            schema: null,
-            loading: true,
-            schemaError: null,
-            runtimeUnavailable: false,
-          };
+  // A conversion or rename may publish the next handoff while the Peek
+  // still shows this owner. Only a change of target starts a new load.
+  let visibleState = state;
+  if (state.targetKey !== targetKey) {
+    const adopting = previousTargetKey === state.targetKey;
+    visibleState = {
+      targetKey,
+      schema: adopting ? state.schema : null,
+      loading: !adopting || state.loading,
+      schemaError: null,
+      runtimeUnavailable: false,
+    };
+    setState(visibleState);
+  }
 
   const setSchema = useCallback<
     Dispatch<SetStateAction<CollectionSchema | null>>
@@ -74,15 +68,10 @@ export function useCollectionSchemaState({
       const requestTarget = targetKey;
       setState((current) => {
         if (activeTargetRef.current !== requestTarget) return current;
-        const currentSchema =
-          current.targetKey === requestTarget ||
-          (previousTargetKey !== null &&
-            current.targetKey === previousTargetKey)
-            ? current.schema
-            : null;
+        if (current.targetKey !== requestTarget) return current;
         const schema =
           typeof nextValue === "function"
-            ? nextValue(currentSchema)
+            ? nextValue(current.schema)
             : nextValue;
         return {
           targetKey: requestTarget,
@@ -93,82 +82,56 @@ export function useCollectionSchemaState({
         };
       });
     },
-    [previousTargetKey, targetKey],
+    [targetKey],
   );
 
-  const reload = useCallback(
-    async (options?: { background?: boolean }) => {
-      const background = Boolean(options?.background);
-      const requestTarget = targetKey;
-      const requestGeneration = ++loadGenerationRef.current;
-      setState((current) => {
-        const retargeting =
-          previousTargetKey !== null && current.targetKey === previousTargetKey;
-        return {
-          targetKey: requestTarget,
-          schema:
-            current.targetKey === requestTarget || retargeting
-              ? current.schema
-              : null,
-          loading:
-            (background && current.targetKey === requestTarget) || retargeting
-              ? current.loading
-              : true,
-          schemaError:
-            background && current.targetKey === requestTarget
-              ? current.schemaError
-              : null,
-          runtimeUnavailable:
-            background &&
-            current.targetKey === requestTarget &&
-            current.runtimeUnavailable,
-        };
+  const reload = useCallback(async () => {
+    const requestTarget = targetKey;
+    if (activeTargetRef.current !== requestTarget) return;
+    const requestGeneration = ++loadGenerationRef.current;
+    try {
+      const nextSchema = await getCollectionSchema({
+        spacePath,
+        collectionPath,
       });
-      try {
-        const nextSchema = await getCollectionSchema({
-          spacePath,
-          collectionPath,
+      if (
+        activeTargetRef.current === requestTarget &&
+        loadGenerationRef.current === requestGeneration
+      ) {
+        setState({
+          targetKey: requestTarget,
+          schema: normalizeSchema(nextSchema),
+          loading: false,
+          schemaError: null,
+          runtimeUnavailable: false,
         });
-        if (
-          activeTargetRef.current === requestTarget &&
-          loadGenerationRef.current === requestGeneration
-        ) {
-          setState({
-            targetKey: requestTarget,
-            schema: normalizeSchema(nextSchema),
-            loading: false,
-            schemaError: null,
-            runtimeUnavailable: false,
-          });
-        }
-      } catch (error) {
-        console.error("Failed to load collection:", error);
-        if (
-          activeTargetRef.current === requestTarget &&
-          loadGenerationRef.current === requestGeneration
-        ) {
-          setState((current) => ({
-            targetKey: requestTarget,
-            schema: current.targetKey === requestTarget ? current.schema : null,
-            loading: false,
-            schemaError:
-              error instanceof RemoteRuntimeActionError ||
-              error instanceof RuntimeCapabilityUnavailableError
-                ? error.message
-                : String(error),
-            runtimeUnavailable:
-              error instanceof RemoteRuntimeActionError ||
-              error instanceof RuntimeCapabilityUnavailableError,
-          }));
-        }
       }
-    },
-    [collectionPath, previousTargetKey, spacePath, targetKey],
-  );
+    } catch (error) {
+      console.error("Failed to load collection:", error);
+      if (
+        activeTargetRef.current === requestTarget &&
+        loadGenerationRef.current === requestGeneration
+      ) {
+        setState((current) => ({
+          targetKey: requestTarget,
+          schema: current.targetKey === requestTarget ? current.schema : null,
+          loading: false,
+          schemaError:
+            error instanceof RemoteRuntimeActionError ||
+            error instanceof RuntimeCapabilityUnavailableError
+              ? error.message
+              : String(error),
+          runtimeUnavailable:
+            error instanceof RemoteRuntimeActionError ||
+            error instanceof RuntimeCapabilityUnavailableError,
+        }));
+      }
+    }
+  }, [collectionPath, spacePath, targetKey]);
 
   useEffect(() => {
-    void reload({ background: previousTargetKey !== null });
-  }, [previousTargetKey, reload]);
+    void reload();
+  }, [reload]);
 
   return {
     schema: visibleState.schema,
@@ -176,6 +139,6 @@ export function useCollectionSchemaState({
     loading: visibleState.loading,
     schemaError: visibleState.schemaError,
     runtimeUnavailable: visibleState.runtimeUnavailable,
-    refreshSchema: useCallback(() => reload({ background: true }), [reload]),
+    refreshSchema: reload,
   };
 }
