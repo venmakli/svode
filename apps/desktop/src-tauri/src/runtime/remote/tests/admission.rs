@@ -17,6 +17,16 @@ async fn serve(
     capabilities: &[Capability],
     expected: &[&str],
 ) {
+    let mut channel = accept_requests(listener, host, capabilities, expected).await;
+    assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+}
+
+async fn accept_requests(
+    listener: &LocalListener,
+    host: &RuntimeHost,
+    capabilities: &[Capability],
+    expected: &[&str],
+) -> LocalChannel {
     let (mut channel, _) = listener.accept().await.unwrap();
     let Some(Frame::Json(hello)) = read_frame(&mut channel).await.unwrap() else {
         panic!()
@@ -54,7 +64,156 @@ async fn serve(
         )
         .await;
     }
-    assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+    channel
+}
+
+#[tokio::test]
+async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
+    let dir = tempfile::Builder::new()
+        .prefix("sv-routine-owner-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+        panic!()
+    };
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = host.local_project_address("local-project-id".into());
+    let route = Arc::new(RemoteProject::local(
+        root.clone(),
+        root.clone(),
+        project.clone(),
+        Arc::new(LocalControl::new(dir.path(), "test")),
+        None,
+    ));
+    let design = root.join("Design");
+    let other = root.join("Other");
+    for path in [&design, &other] {
+        fs::create_dir(path).unwrap();
+    }
+    let root_id = project.project_id.as_str();
+    // Call the real project route. A child can itself be issued the literal
+    // "root" as its ID. Its Space address must remain distinct from the root.
+    let requests = [
+        ("routines_dispatch_manual", &root, root_id, None),
+        ("routines_read_history", &root, root_id, None),
+        ("routines_read_history", &root, "root", None),
+        ("routines_read_history", &design, "design", Some("design")),
+        ("routines_get_automatic_consent", &root, root_id, None),
+        ("routines_set_automatic_consent", &root, root_id, None),
+        (
+            "routines_get_automatic_consent",
+            &other,
+            "root",
+            Some("root"),
+        ),
+        (
+            "routines_set_automatic_consent",
+            &other,
+            "root",
+            Some("root"),
+        ),
+    ];
+    let peer = async {
+        let mut channel = accept_requests(
+            &listener,
+            &host,
+            &[
+                Capability::ProjectDetails,
+                Capability::Pages,
+                Capability::Routines,
+            ],
+            &["interest", "list_spaces"],
+        )
+        .await;
+        for (operation, _, _, child) in requests {
+            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(request["operation"], operation);
+            let address = RequestAddress::Space {
+                project: project.clone(),
+                space_id: child.map(str::to_owned),
+            };
+            assert_eq!(request["address"], json!(address));
+            let params = &request["params"];
+            assert_eq!(params["spaceId"], child.unwrap_or("root"));
+            assert!(params.get("projectPath").is_none() && params.get("spacePath").is_none());
+            if operation == "routines_dispatch_manual" {
+                assert!(request["key"]["key"].is_string());
+                assert_eq!(params["routineId"], "routine:abc");
+                assert_eq!(params["expectedFingerprint"], "same-definition");
+                assert_eq!(params["ownerPath"], ".");
+                assert_eq!(params["ownerKind"], "registered_space");
+            } else {
+                assert_eq!(params["ownerPath"], "Tasks");
+                assert_eq!(params["ownerKind"], "collection_directory");
+                if operation == "routines_set_automatic_consent" {
+                    assert_eq!(params["enabled"], true);
+                }
+            }
+            send(
+                &mut channel,
+                json!({
+                    "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
+                    "outcome":{"status":"ok", "value":null}
+                }),
+            )
+            .await;
+        }
+        assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+    };
+    let window = async {
+        let mut run = json!({
+            "projectPath":root, "spacePath":root, "spaceId":root_id,
+            "ownerPath":".", "ownerKind":"registered_space", "routineId":"routine:abc",
+            "expectedFingerprint":"same-definition"
+        });
+        for (operation, path, id, _) in requests {
+            let mut input = json!({
+                "projectPath":root, "spacePath":path, "spaceId":id,
+                "ownerPath":"Tasks", "ownerKind":"collection_directory"
+            });
+            match operation {
+                "routines_dispatch_manual" => input = run.clone(),
+                "routines_read_history" => {
+                    input["routineId"] = json!("routine:abc");
+                    input["limit"] = json!(10);
+                }
+                "routines_set_automatic_consent" => input["enabled"] = json!(true),
+                _ => {}
+            }
+            route.call(operation, input, None).await.unwrap();
+            if operation == "routines_dispatch_manual" {
+                // Initial connection hydrates the list of issued child paths.
+                let mut spaces = route.spaces.lock().unwrap();
+                spaces.insert("design".into(), design.to_str().unwrap().into());
+                spaces.insert("root".into(), other.to_str().unwrap().into());
+            }
+        }
+        for (path, id) in [
+            (&root, "different-project"),
+            (&root, "design"),
+            (&design, "root"),
+            (&design, root_id),
+        ] {
+            run["spacePath"] = json!(path);
+            run["spaceId"] = json!(id);
+            assert!(matches!(
+                route
+                    .call("routines_dispatch_manual", run.clone(), None)
+                    .await,
+                Err(RuntimeError::AddressDenied)
+            ));
+        }
+        route.close();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, window);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

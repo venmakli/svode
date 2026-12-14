@@ -1657,6 +1657,20 @@ impl RemoteProject {
                 };
                 *id = json!(space_id.as_deref().unwrap_or("root"));
             }
+        } else if declaration.capability == Capability::Routines
+            && let Some(id) = params.get_mut("spaceId")
+        {
+            // Local SpaceInfo names the root by project ID. Execution and
+            // history share the scheduler's "root" owner, including Collections.
+            let RequestAddress::Space { project, space_id } = &target else {
+                return Err(RuntimeError::AddressDenied);
+            };
+            let issued = id.as_str().ok_or(RuntimeError::AddressDenied)?;
+            match space_id {
+                None if issued == project.project_id || issued == "root" => *id = json!("root"),
+                Some(child) if issued == child => {}
+                _ => return Err(RuntimeError::AddressDenied),
+            }
         }
         let standalone_space = (operation == "agent_actors_get"
             && params
