@@ -162,6 +162,34 @@ pub(super) async fn full_reindex_for_target_with_source<E: GitDateExecutor>(
     skip_top_level: &[String],
     source: Option<&dyn CurrentShortSourceGuard>,
 ) -> Result<bool, IndexError> {
+    for _ in 0..super::reconcile::RECONCILE_ATTEMPTS {
+        if let Some(complete) = rebuild_once(
+            executor,
+            pool,
+            project_dir,
+            space_dir,
+            skip_top_level,
+            source,
+        )
+        .await?
+        {
+            return Ok(complete);
+        }
+    }
+    Err(IndexError::Index(
+        "source manifest kept changing during rebuild".into(),
+    ))
+}
+
+/// None means a concurrent writer advanced the index during collection.
+async fn rebuild_once<E: GitDateExecutor>(
+    executor: Option<&E>,
+    pool: &SqlitePool,
+    project_dir: &Path,
+    space_dir: &Path,
+    skip_top_level: &[String],
+    source: Option<&dyn CurrentShortSourceGuard>,
+) -> Result<Option<bool>, IndexError> {
     // The guarded caller derives these paths from its single owner key.
     // Ordinary callers have no such additional request-specific scope.
     let recheck = async || -> Result<(), IndexError> {
@@ -174,6 +202,7 @@ pub(super) async fn full_reindex_for_target_with_source<E: GitDateExecutor>(
         Ok(())
     };
     recheck().await?;
+    let generation = super::manifest::read_generation(pool).await?;
     tracing::debug!("full reindex of space: {}", space_dir.display());
 
     // ── Phase 1: filesystem walk + parse, no locks held ──────────────────
@@ -341,8 +370,14 @@ pub(super) async fn full_reindex_for_target_with_source<E: GitDateExecutor>(
 
     // ── Phase 2: short pure-SQL transaction ──────────────────────────────
     recheck().await?;
-    let mut tx = pool.begin().await?;
+    // Reserve the writer before SQLite loads the pages FTS triggers. A
+    // deferred snapshot cannot always wait for a competing writer to finish.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
+    if super::manifest::read_generation(&mut *tx).await? != generation {
+        tx.rollback().await?;
+        return Ok(None);
+    }
 
     sqlx::query("DELETE FROM pages").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM assets").execute(&mut *tx).await?;
@@ -378,7 +413,9 @@ pub(super) async fn full_reindex_for_target_with_source<E: GitDateExecutor>(
         assets.len(),
         assets_skipped
     );
-    Ok(pages_skipped + assets_skipped + knowledge_failures + scan_failure_count == 0)
+    Ok(Some(
+        pages_skipped + assets_skipped + knowledge_failures + scan_failure_count == 0,
+    ))
 }
 
 /// Insert a pre-built asset row. Pure SQL — no FS access.
@@ -413,6 +450,41 @@ mod tests {
     use super::*;
     use crate::page::dates::SystemGitDateExecutor;
     use crate::routines::store_state::RoutineStoreState;
+
+    #[tokio::test]
+    async fn rebuild_waits_for_a_concurrent_index_writer_on_a_fresh_pool() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::page::test_support::scaffold_space(root, "Concurrent");
+        let path = root.join(".svode/index.db");
+        let watcher = crate::index::open_prepared_pool(&path).await.unwrap();
+        full_reindex(None::<&SystemGitDateExecutor>, &watcher, root, &[])
+            .await
+            .unwrap();
+        let cli = crate::index::open_prepared_pool(&path).await.unwrap();
+        fs::write(root.join("schema.yaml"), "columns: []\nviews: []\n").unwrap();
+        fs::write(root.join("item.md"), "# After").unwrap();
+        let mut writer = watcher.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("DELETE FROM pages")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let rebuild = full_reindex(None::<&SystemGitDateExecutor>, &cli, root, &[]);
+        let (result, ()) = tokio::join!(rebuild, async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            writer.rollback().await.unwrap();
+        });
+        result.unwrap();
+        let items: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pages WHERE file_path = 'item.md' AND in_collection = 1",
+        )
+        .fetch_one(&watcher)
+        .await
+        .unwrap();
+        assert_eq!(items, 1);
+        cli.close().await;
+        watcher.close().await;
+    }
 
     #[tokio::test]
     async fn headless_rebuild_keeps_hidden_members_and_operational_store() {

@@ -315,9 +315,34 @@ class RuntimeSignals {
   }
 
   watchReady(space: string): Promise<void> | undefined {
-    // A watch failure already has its own error handling. The Space's
-    // last-known source can still be read if watching is unavailable.
-    return this.watchUpdates.get(space)?.catch(() => {});
+    // A watch may have joined while the Space was being prepared. Each
+    // queued change removes itself before settling if it is still last.
+    // Failures belong to the caller; a snapshot gets its own admission.
+    const ready = this.watchUpdates.get(space)?.catch(() => {});
+    return isRemoteCopyKey(space)
+      ? ready
+      : ready?.then(() => this.watchReady(space));
+  }
+
+  trackPreparation(
+    project: string,
+    space: string,
+    preparation: Promise<void>,
+  ): void {
+    // The operation is already in flight. Its topology fence covers the
+    // whole project. The window watches its root and ready children, even
+    // when a navigation does not add a new watch. Passive observers of
+    // unrelated sources do not participate.
+    const targets = new Set([project, space]);
+    if (this.watching.has(project)) {
+      for (const watched of this.watching) {
+        if (!isRemoteCopyKey(watched)) targets.add(watched);
+      }
+    }
+    const settled = preparation.catch(() => {});
+    for (const target of targets) {
+      void this.queueInterestUpdate(this.watchUpdates, target, () => settled);
+    }
   }
 
   watchSpace(space: string, watch: boolean): Promise<void> {
@@ -392,6 +417,14 @@ function runtimeSignals(): RuntimeSignals {
 /** Join interest registered by the active Space lifecycle before a snapshot. */
 export function spaceWatchReady(space: string): Promise<void> | undefined {
   return clients.get(globalThis.window)?.watchReady(space);
+}
+
+export function trackSpacePreparation(
+  project: string,
+  space: string,
+  preparation: Promise<void>,
+) {
+  runtimeSignals().trackPreparation(project, space, preparation);
 }
 
 export function updateSpaceWatch(space: string, watch: boolean): Promise<void> {

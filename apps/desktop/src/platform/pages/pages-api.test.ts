@@ -16,6 +16,11 @@ test("Page adapters send requests through the runtime and preserve legacy failur
     value: dom.window,
   });
   const calls: Array<{ command: string; args: unknown }> = [];
+  const fenced = {
+    class: "operation",
+    code: "routine_startup_recovery_fenced",
+    evidence: null,
+  };
   const stale = { kind: "source_stale", path: "Page.md", message: "Reload" };
   mockNativeIpc(
     (command, args) => {
@@ -56,6 +61,7 @@ test("Page adapters send requests through the runtime and preserve legacy failur
         case "write_page_body":
           throw { class: "operation", code: "source_stale", evidence: stale };
         case "read_page":
+          if (request.params.path === "README.md") throw fenced;
           throw {
             class: "operation",
             code: "file_not_found",
@@ -110,6 +116,12 @@ test("Page adapters send requests through the runtime and preserve legacy failur
       targetDocPath: "/project/space/Target.md",
     });
     expect(calls[3]?.args).toMatchObject({ sourceVersion: "v1" });
+    const refusal = await readPage("/project/space", "README.md").catch(
+      (error: unknown) => error,
+    );
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as Error).cause).toEqual(fenced);
+    expect((refusal as Error).message.length).toBeGreaterThan(0);
   } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {

@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 
 pub use crate::index::inventory::MAX_INDEXED_MARKDOWN_BYTES;
 
+/// Bound inventory refresh when other writers keep publishing changes.
+pub(super) const RECONCILE_ATTEMPTS: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     Applied,
@@ -54,11 +57,12 @@ pub(super) async fn reconcile_pool_with_source<E: GitDateExecutor>(
         let lock = state.reindex_lock(key).await;
         let _guard = lock.lock().await;
         check_short_source(source, key, &dir).await?;
-        if read_generation(&pool).await? != Some(start_generation) {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        check_short_source(source, key, &dir).await?;
+        if read_generation(&mut *tx).await? != Some(start_generation) {
+            tx.rollback().await?;
             return Ok(ReconcileOutcome::Retry);
         }
-        let mut tx = pool.begin().await?;
-        check_short_source(source, key, &dir).await?;
         sqlx::query("UPDATE knowledge_manifest SET failure_count = ? WHERE singleton = 1")
             .bind(inventory.scan_failure_count as i64)
             .execute(&mut *tx)
@@ -197,8 +201,14 @@ pub(super) async fn reconcile_pool_with_source<E: GitDateExecutor>(
     }
 
     check_short_source(source, key, &dir).await?;
-    let mut tx = pool.begin().await?;
+    // The local reindex lock cannot serialize a watcher in another process.
+    // Compare the inventory with the generation under the actual write lock.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     check_short_source(source, key, &dir).await?;
+    if read_generation(&mut *tx).await? != Some(start_generation) {
+        tx.rollback().await?;
+        return Ok(ReconcileOutcome::Retry);
+    }
     let mut knowledge_changed = false;
     for path in &deleted_paths {
         sqlx::query("DELETE FROM pages WHERE file_path = ?")
@@ -296,4 +306,91 @@ pub fn records_changed_for_kind(
                 .get(path)
                 .is_some_and(|previous| previous.equivalent(record))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::dates::{GitDateOutput, SystemGitDateExecutor};
+
+    // A watcher in another process does not share the in-memory reindex lock.
+    // Publish its change during date resolution, after the inventory was read.
+    struct ConcurrentWriter(sqlx::SqlitePool);
+
+    impl GitDateExecutor for ConcurrentWriter {
+        async fn exec(&self, dir: &std::path::Path, _: &[&str]) -> Option<GitDateOutput> {
+            let late = dir.join("late.md");
+            if late.exists() {
+                return None;
+            }
+            std::fs::write(late, "# Concurrent change").unwrap();
+            sqlx::query("UPDATE knowledge_manifest SET generation = generation + 1")
+                .execute(&self.0)
+                .await
+                .unwrap();
+            None
+        }
+
+        fn command_line_cost(&self, _: &[&str]) -> usize {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_recollects_the_inventory_if_a_concurrent_writer_advanced_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::page::test_support::scaffold_space(root, "Concurrent");
+        let path = root.join(".svode/index.db");
+        let pool = crate::index::open_prepared_pool(&path).await.unwrap();
+        crate::index::reindex::full_reindex(None::<&SystemGitDateExecutor>, &pool, root, &[])
+            .await
+            .unwrap();
+        let writer = ConcurrentWriter(crate::index::open_prepared_pool(&path).await.unwrap());
+        crate::index::reindex::full_reindex(Some(&writer), &pool, root, &[])
+            .await
+            .unwrap();
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pages WHERE file_path = 'late.md'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        writer.0.close().await;
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rechecks_generation_at_publication_after_an_external_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::page::test_support::scaffold_space(root, "Concurrent");
+        let state = IndexRuntimeState::default();
+        let key = IndexKey::Root(root.to_path_buf());
+        let pool = state.get_or_create(&key).await.unwrap();
+        crate::index::reindex::full_reindex(None::<&SystemGitDateExecutor>, &pool, root, &[])
+            .await
+            .unwrap();
+        let other = crate::index::open_prepared_pool(&root.join(".svode/index.db"))
+            .await
+            .unwrap();
+        let writer = ConcurrentWriter(other);
+        std::fs::write(root.join("next.md"), "# Next").unwrap();
+        let result = reconcile_pool(Some(&writer), &state, &key).await.unwrap();
+        assert_eq!(result, ReconcileOutcome::Retry);
+        let count = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pages WHERE file_path = 'next.md'")
+                .fetch_one(&pool)
+        };
+        assert_eq!(count().await.unwrap(), 0);
+        assert_eq!(
+            reconcile_pool(None::<&SystemGitDateExecutor>, &state, &key)
+                .await
+                .unwrap(),
+            ReconcileOutcome::Applied
+        );
+        assert_eq!(count().await.unwrap(), 1);
+        writer.0.close().await;
+        state.close_key(&key).await;
+    }
 }

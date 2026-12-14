@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::manifest::SourceManifestRecord;
 use super::model::{IndexedPage, KnowledgeArtifact};
-use super::reconcile::{ReconcileOutcome, reconcile_pool_with_source};
+use super::reconcile::{RECONCILE_ATTEMPTS, ReconcileOutcome, reconcile_pool_with_source};
 use super::state::IndexRuntimeState;
 use super::{CurrentShortSourceGuard, IndexError, IndexKey, check_short_source};
 use crate::page::dates::GitDateExecutor;
@@ -398,10 +398,6 @@ impl<'a> IndexUpdateState<'a> {
     }
 }
 
-/// Manifest checks of one reconciliation before it gives up on a source set
-/// that keeps changing.
-const RECONCILE_ATTEMPTS: usize = 3;
-
 struct ActiveFlagGuard(Arc<AtomicBool>);
 
 impl Drop for ActiveFlagGuard {
@@ -413,6 +409,107 @@ impl Drop for ActiveFlagGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_targeted_publication_leaves_the_new_item_and_baseline_intact() {
+        use crate::index::inventory::{MarkdownProjection, markdown_source_record};
+        use crate::index::page_projection::build_page_with_dates;
+        use crate::page::dates::SystemGitDateExecutor;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::page::test_support::scaffold_space(root, "Concurrent");
+        std::fs::write(root.join("schema.yaml"), "columns: []\nviews: []\n").unwrap();
+        let path = root.join("item.md");
+        std::fs::write(&path, "---\ntitle: Old\n---\n").unwrap();
+        let projection = MarkdownProjection::Discoverable;
+        let old_page = build_page_with_dates(root, &path, None, projection).unwrap();
+        let old_record = markdown_source_record(root, &path, projection).unwrap();
+        std::fs::write(&path, "---\ntitle: New\n---\n").unwrap();
+        let key = IndexKey::Root(root.to_path_buf());
+        let index = IndexRuntimeState::default();
+        let stores = Arc::new(RoutineStoreState::new());
+        let updates = IndexUpdateState::new(stores.clone());
+        updates
+            .repair_space(&index, &key, None::<&SystemGitDateExecutor>)
+            .await
+            .unwrap();
+        let pool = index.get_or_create(&key).await.unwrap();
+        let routines = updates.routines_pool(&index, &key).await.unwrap();
+
+        for (page, record) in [(Some(&old_page), Some(&old_record)), (None, None)] {
+            let result = apply_targeted_change(
+                &pool,
+                &routines,
+                &key,
+                root,
+                "item.md",
+                page,
+                record,
+                None,
+                false,
+                &CollectionEventOrigin::managed(),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(IndexUpdateError::Index(IndexError::Index(_)))
+            ));
+            let title = sqlx::query_scalar::<_, String>(
+                "SELECT title FROM pages WHERE file_path = 'item.md'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(title, "New");
+            let mut tx = routines.begin().await.unwrap();
+            let snapshot = observation::read_snapshot(&mut tx, "item.md")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.title, "New");
+            tx.commit().await.unwrap();
+        }
+        stores.close_key(&key).await;
+        index.close_key(&key).await;
+    }
+
+    #[tokio::test]
+    async fn targeted_update_waits_for_a_concurrent_routine_baseline_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let key = IndexKey::Root(root.to_path_buf());
+        let index = IndexRuntimeState::default();
+        let stores = Arc::new(RoutineStoreState::new());
+        let updates = IndexUpdateState::new(stores.clone());
+        let index_pool = index.get_or_create(&key).await.unwrap();
+        let routines = updates.routines_pool(&index, &key).await.unwrap();
+        let mut writer = routines.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("DELETE FROM routine_observation_baseline")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let origin = CollectionEventOrigin::managed();
+        let publication = apply_targeted_change(
+            &index_pool,
+            &routines,
+            &key,
+            root,
+            "Tasks/README.md",
+            None,
+            None,
+            None,
+            false,
+            &origin,
+        );
+        let (result, ()) = tokio::join!(publication, async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            writer.commit().await.unwrap();
+        });
+        result.unwrap();
+        stores.close_key(&key).await;
+        index.close_key(&key).await;
+    }
 
     #[tokio::test]
     async fn projection_uses_the_same_open_index_and_operational_store() {
@@ -603,18 +700,40 @@ async fn apply_targeted_change_inner(
     origin: &CollectionEventOrigin,
     short_store: Option<&CurrentShortRoutineStore<'_>>,
 ) -> Result<(), IndexUpdateError> {
+    // Both SQLite writers can wait for a different process to publish a
+    // more recent source. A stale event or removal must not win that wait.
+    let recheck_source = || -> Result<(), IndexError> {
+        let path = space_dir.join(normalize_rel(normalized)?);
+        let current = current_markdown_projection(space_dir, &path)?
+            .map(|projection| {
+                super::inventory::markdown_source_record(space_dir, &path, projection)
+            })
+            .transpose()?;
+        match (source_record, current) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(actual))
+                if expected.fingerprint == actual.fingerprint
+                    && expected.size_bytes == actual.size_bytes
+                    && expected.modified_ns == actual.modified_ns =>
+            {
+                Ok(())
+            }
+            _ => Err(IndexError::Index(format!(
+                "source changed during targeted publication: {normalized}"
+            ))),
+        }
+    };
     let current = page
         .map(|page| observation::snapshot_from_item(space_dir, page))
         .transpose()?
         .flatten();
-    let mut routines_transaction = if short_store.is_some() {
-        routines_pool.begin_with("BEGIN IMMEDIATE").await?
-    } else {
-        routines_pool.begin().await?
-    };
+    // Read the baseline only after acquiring the writer. Upgrading a read
+    // snapshot can fail immediately when the watcher is replacing it.
+    let mut routines_transaction = routines_pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(store) = short_store {
         store.recheck().await?;
     }
+    recheck_source()?;
     let previous = observation::read_snapshot(&mut routines_transaction, &normalized).await?;
     let collection_path = current
         .as_ref()
@@ -655,14 +774,11 @@ async fn apply_targeted_change_inner(
     }
     routines_transaction.commit().await?;
 
-    let mut transaction = if short_store.is_some() {
-        index_pool.begin_with("BEGIN IMMEDIATE").await?
-    } else {
-        index_pool.begin().await?
-    };
+    let mut transaction = index_pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(store) = short_store {
         store.recheck().await?;
     }
+    recheck_source()?;
     let mut knowledge_changed = false;
     if let Some(page) = page {
         super::rows::upsert_page(&mut *transaction, page).await?;
@@ -1024,29 +1140,7 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
             short_store,
         ))
     };
-    if !abs.exists() {
-        return remove().await;
-    }
-
-    let metadata = std::fs::symlink_metadata(&abs).map_err(IndexError::from)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return remove().await;
-    }
-
-    ensure_inside_space(&dir, &abs)?;
-
-    let is_md = abs
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("md"))
-        .unwrap_or(false);
-    if !is_md {
-        tracing::debug!("non-md file in update_page, removing any stale row: {normalized}");
-        return remove().await;
-    }
-
-    let policy = crate::content_tree::policy::TreeIgnorePolicy::from_space_root(&dir);
-    let Some(projection) = super::inventory::markdown_projection(&dir, &abs, &policy)? else {
+    let Some(projection) = current_markdown_projection(&dir, &abs)? else {
         return remove().await;
     };
     let source_record = super::inventory::markdown_source_record(&dir, &abs, projection)?;
@@ -1058,7 +1152,7 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
             &dir,
             &normalized,
             None,
-            Some(projection),
+            Some(source_record),
             false,
             &origin,
             short_store,
@@ -1090,12 +1184,42 @@ pub async fn update_path_with_origin<E: GitDateExecutor>(
         &dir,
         &normalized,
         Some(&page),
-        Some(projection),
+        Some(source_record),
         frontmatter_valid,
         &origin,
         short_store,
     ))
     .await
+}
+
+fn current_markdown_projection(
+    dir: &Path,
+    abs: &Path,
+) -> Result<Option<super::inventory::MarkdownProjection>, IndexError> {
+    let metadata = match std::fs::symlink_metadata(abs) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    ensure_inside_space(dir, abs)?;
+    if !abs
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Ok(None);
+    }
+    let policy = crate::content_tree::policy::TreeIgnorePolicy::from_space_root(dir);
+    super::inventory::markdown_projection(dir, abs, &policy)
 }
 
 /// Apply one source change with its manifest record and folded Collection
@@ -1111,14 +1235,30 @@ pub async fn apply_targeted_source_change(
     current_frontmatter_diff_safe: bool,
     origin: &CollectionEventOrigin,
 ) -> Result<(), IndexUpdateError> {
+    let normalized = normalize_rel(rel_path)?;
+    let source_path = space_dir.join(&normalized);
+    let source_record = if let Some(projection) = source_projection
+        && source_path.is_file()
+        && source_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        Some(super::inventory::markdown_source_record(
+            space_dir,
+            &source_path,
+            projection,
+        )?)
+    } else {
+        None
+    };
     Box::pin(apply_targeted_source_change_inner(
         index_pool,
         routines_pool,
         index_key,
         space_dir,
-        rel_path,
+        &normalized,
         page,
-        source_projection,
+        source_record,
         current_frontmatter_diff_safe,
         origin,
         None,
@@ -1131,9 +1271,9 @@ async fn apply_targeted_source_change_inner(
     routines_pool: &SqlitePool,
     index_key: &IndexKey,
     space_dir: &Path,
-    rel_path: &str,
+    normalized: &str,
     page: Option<&IndexedPage>,
-    source_projection: Option<super::inventory::MarkdownProjection>,
+    mut source_record: Option<SourceManifestRecord>,
     current_frontmatter_diff_safe: bool,
     origin: &CollectionEventOrigin,
     short_store: Option<&CurrentShortRoutineStore<'_>>,
@@ -1141,34 +1281,17 @@ async fn apply_targeted_source_change_inner(
     if let Some(store) = short_store {
         store.recheck().await?;
     }
-    let normalized = normalize_rel(rel_path)?;
-    let source_path = space_dir.join(&normalized);
-    let mut source_record = if let Some(projection) = source_projection
-        && source_path.is_file()
-        && source_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-    {
-        Some(super::inventory::markdown_source_record(
-            space_dir,
-            &source_path,
-            projection,
-        )?)
-    } else {
-        None
-    };
     if let (Some(record), Some(page)) = (source_record.as_mut(), page) {
         record.diagnostic_code = page.source_diagnostic.clone();
     }
     let folded_collection =
-        super::knowledge_artifact::folded_collection_artifact(space_dir, &normalized);
+        super::knowledge_artifact::folded_collection_artifact(space_dir, normalized);
     apply_targeted_change_inner(
         index_pool,
         routines_pool,
         index_key,
         space_dir,
-        &normalized,
+        normalized,
         page,
         source_record.as_ref(),
         folded_collection.as_ref(),

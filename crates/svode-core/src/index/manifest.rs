@@ -86,10 +86,12 @@ pub async fn reconcile_source_record(
     Ok(true)
 }
 
-pub async fn read_generation(pool: &SqlitePool) -> Result<Option<i64>, IndexError> {
+pub async fn read_generation<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+) -> Result<Option<i64>, IndexError> {
     Ok(
         sqlx::query_scalar("SELECT generation FROM knowledge_manifest WHERE singleton = 1")
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?,
     )
 }

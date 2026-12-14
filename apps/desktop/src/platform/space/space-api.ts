@@ -2,11 +2,15 @@ import {
   listenFileSignal,
   listenScopedSignal,
   listenSpaceWatchSignal,
+  trackSpacePreparation,
   updateSpaceWatch,
 } from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  isHostOwnedProject,
+  isRemoteCopyKey,
+} from "@/platform/runtime/copy-address";
 import {
   invokeRuntime,
   openRuntimeStream,
@@ -259,10 +263,14 @@ export function ensureSpaceScaffold(
   projectPath: string,
   spacePath: string,
 ): Promise<void> {
-  return invokeRuntime<void>("ensure_space_scaffold", {
+  const preparation = invokeRuntime<void>("ensure_space_scaffold", {
     projectPath,
     spacePath,
   });
+  if (isHostOwnedProject(projectPath) && !isRemoteCopyKey(projectPath)) {
+    trackSpacePreparation(projectPath, spacePath, preparation);
+  }
+  return preparation;
 }
 
 export function countLocalFiles(input: SpacePoolInputDto): Promise<number> {

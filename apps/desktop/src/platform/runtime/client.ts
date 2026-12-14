@@ -411,6 +411,16 @@ async function invokeRuntimeRequest<T>(
                     : m.runtime_error_connection_unavailable();
             throw new LocalHomeConnectionError(message, { cause: error });
           }
+          if (
+            "code" in error &&
+            error.code === "routine_startup_recovery_fenced" &&
+            "evidence" in error &&
+            error.evidence === null
+          ) {
+            throw new Error(m.runtime_error_project_not_ready(), {
+              cause: error,
+            });
+          }
           if ("evidence" in error) throw error.evidence;
           break;
         case "runtime_unavailable":

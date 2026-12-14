@@ -698,6 +698,7 @@
   "runtime_creation_check_refused": "Runtime отклонил создание страницы.",
   "page_save_reason_disconnected": "Нет связи с runtime проекта.",
   "runtime_error_connection_unavailable": "Не удалось подключиться к runtime проекта.",
+  "runtime_error_project_not_ready": "Svode не удалось проверить состояние проекта. Повторите попытку чуть позже.",
   "runtime_error_restarted": "Runtime проекта перезапустился. Проверьте текущее состояние и повторите действие.",
   "runtime_error_outcome_unknown": "Результат неизвестен. Проверьте текущее состояние, прежде чем повторять действие.",
   "project_open_runtime_missing_capabilities": "Не удалось открыть проект. Его runtime не поддерживает обязательные операции с проектом или страницами.",
