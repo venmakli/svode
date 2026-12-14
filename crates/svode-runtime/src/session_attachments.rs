@@ -26,6 +26,7 @@ use crate::{
     },
     channel::ByteStream,
     error::AppError,
+    locked_file::LockedFile,
     registry::operations,
 };
 
@@ -127,7 +128,7 @@ struct Record {
     phase: Phase,
 }
 struct Live {
-    _lock: fs::File,
+    _lock: LockedFile,
     consumer: String,
     cancel: watch::Sender<bool>,
     receiving: HashSet<usize>,
@@ -199,7 +200,7 @@ impl SessionAttachments {
     fn record(&self, attempt: Uuid) -> PathBuf {
         self.dir(attempt).join("manifest.json")
     }
-    fn attempt_lock(&self, attempt: Uuid) -> Result<Option<fs::File>, RuntimeError> {
+    fn attempt_lock(&self, attempt: Uuid) -> Result<Option<LockedFile>, RuntimeError> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -208,7 +209,7 @@ impl SessionAttachments {
             .open(self.dir(attempt).join(".lock"))
             .map_err(disk_error)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(LockedFile::new(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(disk_error(error)),
         }
@@ -1395,6 +1396,12 @@ mod tests {
         let active = Uuid::new_v4();
         let pending = prepare(&one, active);
         receive(&one, &pending.upload_tokens[0], b"abc");
+        // On Unix a forked child can keep the same open file description.
+        #[cfg(unix)]
+        let inherited_attempt = one.0.active.lock().unwrap()[&active]
+            ._lock
+            .try_clone()
+            .unwrap();
         assert!(matches!(
             two.check("project", active).unwrap(),
             SendOutcome::Pending
@@ -1418,13 +1425,19 @@ mod tests {
         fs::create_dir(one.dir(malformed)).unwrap();
         fs::write(one.record(malformed), b"invalid").unwrap();
         assert!(two.check("project", malformed).is_err());
-        drop(one); // simulated process loss: OS attempt lock releases.
+        drop(one);
         two.recover_interrupted();
-        assert!(matches!(
-            two.check("project", active).unwrap(),
-            SendOutcome::NotSent { .. }
-        ));
+        let outcome = two.check("project", active).unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                SendOutcome::NotSent { reason } if reason == "attachment_transfer_interrupted"
+            ),
+            "expected the abandoned attempt to be recovered, got {outcome:?}"
+        );
         assert!(!two.file(active, 0, "a.txt").exists());
+        #[cfg(unix)]
+        drop(inherited_attempt);
     }
 
     #[test]

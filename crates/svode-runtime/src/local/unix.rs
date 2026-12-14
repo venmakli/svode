@@ -15,9 +15,10 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::Connection;
 use crate::identity::RuntimeHost;
+use crate::locked_file::LockedFile;
 use svode_core::process::native_sources::{NativeProcessObservation, observe_same_account_process};
 
-use super::owner::{self, LockedFile};
+use super::owner;
 use super::{
     CONNECT_TIMEOUT, LocalError, LocalOwner, Placement, RETRY_INTERVAL, agent_endpoint,
     try_exclusive,

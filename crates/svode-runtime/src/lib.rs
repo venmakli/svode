@@ -25,6 +25,7 @@ pub mod installed_source;
 pub mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local;
+mod locked_file;
 pub mod mcp;
 pub mod navigation;
 pub mod navigation_expansion;

@@ -59,11 +59,11 @@ use svode_core::{
 };
 use uuid::Uuid;
 
-use super::{Folder, LocalOwner, LockedFile, StateDir, lock_ownership_transaction};
+use super::{Folder, LocalOwner, StateDir, lock_ownership_transaction};
 #[cfg(any(unix, windows))]
 use super::{ProjectLease, instance_alive_locked, try_exclusive};
 use crate::{
-    identity::RuntimeHost, local::LocalError,
+    identity::RuntimeHost, local::LocalError, locked_file::LockedFile,
     routine_execution::boot_witness::RoutineBootRecoveryError,
 };
 #[cfg(any(unix, windows))]

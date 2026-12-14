@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::identity::RuntimeHost;
+use crate::{identity::RuntimeHost, locked_file::LockedFile};
 
 use super::platform::{Folder, StateDir};
 use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
@@ -31,42 +30,6 @@ mod bootstrap;
 pub use bootstrap::{
     FirstOpenMode, prepare_controlled_installed_generation, prepare_installed_first_open,
 };
-
-/// An acquired OS lock, including temporary inspection/transaction locks.
-/// On Unix a child between fork and exec can inherit the file description.
-/// Explicitly unlock instead of depending on closing the parent descriptor.
-pub(super) struct LockedFile {
-    file: File,
-    locked: bool,
-}
-
-impl LockedFile {
-    pub(super) fn new(file: File) -> Self {
-        Self { file, locked: true }
-    }
-
-    pub(super) fn release(mut self) -> Result<(), std::io::Error> {
-        self.file.unlock()?;
-        self.locked = false;
-        Ok(())
-    }
-}
-
-impl Deref for LockedFile {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.file
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        if self.locked {
-            let _ = self.file.unlock();
-        }
-    }
-}
 
 /// One instance's exclusive project claims. Multiple consumers in this
 /// instance hold the same lease until the last active consumer leaves.
