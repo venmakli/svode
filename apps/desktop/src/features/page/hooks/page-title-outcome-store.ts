@@ -70,3 +70,20 @@ export function trackPageTitleSave(
 export function pendingPageTitlePath(scopePath: string, path: string) {
   return savingTitles.get(pageTitleOutcomeSourceKey(scopePath, path));
 }
+
+// A successful title move can precede the owner render. Observe only moves
+// since this consumer acquired the source, so a reused path starts fresh.
+export function capturePageTitlePath(scopePath: string, path: string) {
+  const key = pageTitleOutcomeSourceKey(scopePath, path);
+  const current = () =>
+    usePageTitleOutcomeStore.getState().titleOutcomeBySourceKey[key];
+  const initial = current();
+  return () => {
+    const outcome = current();
+    return (
+      !outcome ||
+      outcome === initial ||
+      pageTitleOutcomeSourceKey(scopePath, outcome.page.path) === key
+    );
+  };
+}

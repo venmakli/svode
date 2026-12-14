@@ -143,7 +143,7 @@ export function useTableViewRuntime({
   }, [hasActorColumn, loadActors]);
 
   useEffect(() => {
-    if (composerOpen && !awaitingQuery) footerInputRef.current?.focus();
+    if (composerOpen) footerInputRef.current?.focus();
   }, [composerOpen, awaitingQuery]);
 
   useEffect(() => {

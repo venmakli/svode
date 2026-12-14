@@ -26,9 +26,10 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
   let convert: (path: string) => void = () => {};
   let mounts = 0;
   const record = () => {};
+  const errors: unknown[] = [];
   mock.module("sonner", () => ({
     toast: Object.assign(record, {
-      error: record,
+      error: (message: unknown) => errors.push(message),
       info: record,
       success: record,
       warning: record,
@@ -228,12 +229,16 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
 
   function render(dom: JSDOM, children: ReactNode) {
     const root = createRoot(dom.window.document.getElementById("app")!);
-    root.render(
+    root.render(withProviders(children));
+    return root;
+  }
+
+  function withProviders(children: ReactNode) {
+    return (
       <ThemeProvider theme="light" setTheme={() => {}}>
         <TooltipProvider>{children}</TooltipProvider>
-      </ThemeProvider>,
+      </ThemeProvider>
     );
-    return root;
   }
 
   function captureErrors() {
@@ -265,7 +270,13 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
     )[Object.keys(title).find((key) => key.startsWith("__reactProps"))!]!;
   }
 
-  test("a server title rename keeps the first item composer focused and waits for the new personal sort", async () => {
+  for (const timing of ["before rename", "while awaiting personal settings"]) {
+    test(`a server title rename keeps the first item composer focused when clicked ${timing}`, async () => {
+      await checkComposer(timing);
+    });
+  }
+
+  async function checkComposer(timing: string) {
     const dom = new JSDOM("<!doctype html><div id=app></div>", {
       pretendToBeVisual: true,
       url: "http://localhost/",
@@ -330,13 +341,17 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
                   owner: "participant",
                   state: { sort },
                 }))
-              : { owner: "participant", state: null };
+              : {
+                  owner: "participant",
+                  state: { sort: [{ field: "updated", desc: false }] },
+                };
           case "query_collection_items":
             if (args.collectionPath === "Project") queries.push(args.sort);
             return [];
         }
       },
     });
+    files.set("Other/README.md", page("Other/README.md", "Other", {}));
     await getSpaceSnapshot().openRoot("root");
     openScopeOwner({
       kind: "collection",
@@ -374,30 +389,141 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
       const button = Array.from(doc.querySelectorAll("button")).find((el) =>
         el.textContent?.includes("Create first item"),
       )!;
+      const rename = async () => {
+        await act(async () => {
+          save.resolve();
+          await settle();
+        });
+        expect(getActiveContentPath()).toBe("Project/README.md");
+        expect(queries).toEqual([]);
+      };
+      if (timing === "while awaiting personal settings") await rename();
+      expect(button.isConnected).toBe(true);
       await act(async () => {
         button.click();
       });
-      const input = doc.querySelector("tfoot input");
+      const input = doc.querySelector<HTMLInputElement>("tfoot input")!;
       expect(Boolean(input)).toBe(true);
       await act(async () => {
-        save.resolve();
-        await settle();
+        titleProps(input).onChange({ target: { value: "draft" } });
       });
-
-      expect(getActiveContentPath()).toBe("Project/README.md");
-      expect(queries).toEqual([]);
+      if (timing === "before rename") await rename();
+      expect(doc.querySelectorAll("tfoot input")).toHaveLength(1);
+      expect(input === doc.activeElement).toBe(true);
       await act(async () => {
         overlay.resolve();
         await settle();
       });
       expect(queries).toEqual([sort]);
-      expect(Boolean(doc.querySelector("tfoot input"))).toBe(true);
+      expect(input === doc.querySelector("tfoot input")).toBe(true);
       expect(doc.querySelector("tfoot input") === doc.activeElement).toBe(true);
+      expect(input.value).toBe("draft");
+      await act(async () => {
+        openScopeOwner({
+          kind: "collection",
+          path: "Other/README.md",
+          spaceId: "root",
+        });
+        await settle();
+      });
+      expect(getActiveContentPath()).toBe("Other/README.md");
+      expect(doc.querySelector("tfoot input")).toBeNull();
+      expect(doc.body.textContent).toContain("Create first item");
     } finally {
       save.resolve();
       overlay.resolve();
       await act(async () => root?.unmount());
       closeActiveContent();
+      clearNativeMocks();
+      restore();
+      dom.window.close();
+    }
+  }
+
+  test("watcher refresh retires at title publication before the collection owner changes", async () => {
+    const dom = new JSDOM("<!doctype html><div id=app></div>", {
+      pretendToBeVisual: true,
+      url: "http://localhost/",
+    });
+    const restore = installDomGlobals(dom);
+    const { CollectionViewsSurface } =
+      await import("@/features/collection/scope-surface");
+    const { publishPageTitleOutcome } =
+      await import("@/features/page/navigation");
+    const queries: string[] = [];
+    const late = Promise.withResolvers<never>();
+    const from = "Untitled/README.md";
+    const to = "Project/README.md";
+    const moved = { ...page(to, "Project", {}), warnings: [] };
+    fixture({
+      handle(command, args) {
+        if (command !== "query_collection_items") return;
+        queries.push(String(args.collectionPath));
+        if (args.collectionPath === "Project")
+          throw new Error("active read failed");
+        return queries.length === 2 ? late.promise : [];
+      },
+    });
+    const surface = (path: string) => (
+      <CollectionViewsSurface
+        spaceId="root"
+        spacePath={SPACE}
+        projectPath={SPACE}
+        pagePath={path}
+        renderPeek={() => null}
+      />
+    );
+    let root: ReturnType<typeof createRoot> | null = null;
+    const schedule = async () => {
+      // Drive the existing watcher debounce before allowing the owner to render.
+      const timers: Window = window;
+      const original = timers.setTimeout;
+      let flush: (() => void) | undefined;
+      try {
+        timers.setTimeout = (callback, delay, ...args) => {
+          if (delay !== 75 || typeof callback !== "function")
+            return original(callback, delay, ...args);
+          flush = () => callback();
+          return -1;
+        };
+        await act(async () => {
+          await emit("file:changed", { path: from, space: SPACE });
+          await emit("file:deleted", { path: "Untitled", space: SPACE });
+        });
+        expect(flush).toBeDefined();
+        return flush!;
+      } finally {
+        timers.setTimeout = original;
+      }
+    };
+    try {
+      await act(async () => {
+        root = render(dom, surface(from));
+      });
+      expect(queries).toEqual(["Untitled"]);
+      errors.length = 0;
+      await act(async () => {
+        publishPageTitleOutcome("/other", from, moved);
+        publishPageTitleOutcome(SPACE, "Other/README.md", moved);
+      });
+      const external = await schedule();
+      await act(async () => external());
+      expect(queries).toEqual(["Untitled", "Untitled"]);
+      const stale = await schedule();
+      await act(async () => publishPageTitleOutcome(SPACE, from, moved));
+      await act(async () => stale());
+      expect(queries).toEqual(["Untitled", "Untitled"]);
+      await act(async () => late.reject(new Error("old read failed")));
+      expect(errors).toEqual([]);
+      await act(async () => root?.render(withProviders(surface(to))));
+      expect(queries).toEqual(["Untitled", "Untitled", "Project"]);
+      expect(errors).toEqual(["Could not load table."]);
+      // Reusing the old name is a new source, not a retired watcher.
+      await act(async () => root?.render(withProviders(surface(from))));
+      expect(queries).toEqual(["Untitled", "Untitled", "Project", "Untitled"]);
+      expect(errors).toHaveLength(1);
+    } finally {
+      await act(async () => root?.unmount());
       clearNativeMocks();
       restore();
       dom.window.close();

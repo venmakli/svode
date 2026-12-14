@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useStableViewQueryArgs } from "@/features/collection/query/hooks";
 import {
@@ -6,6 +6,7 @@ import {
   type QueryFilter,
   type QuerySort,
 } from "@/features/collection/query/model";
+import { capturePageTitlePath } from "@/features/page/navigation";
 import type { Page } from "@/features/page";
 import { normalizeSchema, type CollectionSchema } from "@/features/properties";
 import {
@@ -22,6 +23,7 @@ import {
   rebaseCollectionPathSet,
   sameStringSet,
 } from "../../lib/item-refresh";
+import { readmePathFor } from "../../lib/utils";
 import { showNestedForView } from "../../lib/view-options";
 import * as m from "@/paraglide/messages.js";
 
@@ -73,11 +75,20 @@ export function useTableItems({
   const requestRef = useRef(0);
   const queryArgs = useStableViewQueryArgs(filters, sort);
 
+  const pathIsCurrent = useMemo(
+    () => capturePageTitlePath(spacePath, readmePathFor(collectionPath)),
+    [spacePath, collectionPath],
+  );
   const loadItems = useCallback(async () => {
-    if (awaitingQuery) return;
+    if (awaitingQuery || !pathIsCurrent() || targetRef.current !== targetKey)
+      return;
     const request = requestRef.current + 1;
     requestRef.current = request;
     const requestTarget = targetKey;
+    const isCurrent = () =>
+      requestRef.current === request &&
+      targetRef.current === requestTarget &&
+      pathIsCurrent();
     const initialLoad = loadedTargetRef.current !== requestTarget;
     const retargeting =
       initialLoad && loadedTargetRef.current === previousTargetKey;
@@ -121,6 +132,7 @@ export function useTableItems({
         }),
         listCollectionInfos(spacePath).catch(() => []),
       ]);
+      if (!isCurrent()) return;
       const collectionPaths = new Set(collections.map((item) => item.path));
       const schemaPairs = await Promise.all(
         collections
@@ -137,6 +149,7 @@ export function useTableItems({
             }
           }),
       );
+      if (!isCurrent()) return;
       const nextNestedSchemas = new Map(
         schemaPairs.filter((item) => item !== null),
       );
@@ -176,8 +189,7 @@ export function useTableItems({
       [...baseItems, ...nestedItemBatches.flat()].forEach((item) => {
         itemsByPath.set(item.path, item);
       });
-      if (requestRef.current !== request || targetRef.current !== requestTarget)
-        return;
+      if (!isCurrent()) return;
       setItems((current) =>
         mergeStableItemsByPath(current, Array.from(itemsByPath.values())),
       );
@@ -188,14 +200,12 @@ export function useTableItems({
       loadedTargetRef.current = requestTarget;
       setError(null);
     } catch (loadError) {
-      if (requestRef.current !== request || targetRef.current !== requestTarget)
-        return;
+      if (!isCurrent()) return;
       console.warn("Failed to load table items:", loadError);
       toast.error(m.table_error_title());
       if (initialLoad && !retargeting) setError(String(loadError));
     } finally {
-      if (requestRef.current === request && targetRef.current === requestTarget)
-        setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [
     awaitingQuery,
@@ -203,6 +213,7 @@ export function useTableItems({
     includeNested,
     previousCollectionPath,
     previousTargetKey,
+    pathIsCurrent,
     projectPath,
     queryArgs,
     spacePath,

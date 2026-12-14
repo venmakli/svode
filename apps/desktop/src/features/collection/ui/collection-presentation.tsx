@@ -197,9 +197,11 @@ function SchemaBackedCollectionPresentation({
       />
     ),
   };
+  const tableHandoff =
+    previousCollectionPath && descriptor.layout.kind === "table";
   return (
     <>
-      {query.personalStatus === "loading" && (
+      {query.personalStatus === "loading" && !tableHandoff && (
         <div className="px-6 py-3 text-sm text-muted-foreground" role="status">
           {m.view_query_personal_loading()}
         </div>
@@ -211,8 +213,7 @@ function SchemaBackedCollectionPresentation({
       )}
       {/* Keep the table composer through a path handoff, but wait for the
           participant's filters before querying rows at the new path. */}
-      {(query.personalStatus !== "loading" ||
-        (previousCollectionPath && descriptor.layout.kind === "table")) &&
+      {(query.personalStatus !== "loading" || tableHandoff) &&
         renderers[descriptor.layout.kind]()}
     </>
   );

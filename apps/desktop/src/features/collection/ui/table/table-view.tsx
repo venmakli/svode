@@ -90,7 +90,18 @@ export function TableView(props: TableViewProps) {
     }),
   );
 
-  if (runtime.awaitingQuery) return null;
+  // Keep the existing empty action in place. Never paint rows from the
+  // previous query while the new participant settings are unresolved.
+  if (
+    runtime.awaitingQuery &&
+    (runtime.loading || runtime.error || runtime.items.length > 0)
+  ) {
+    return (
+      <div className="px-6 py-3 text-sm text-muted-foreground" role="status">
+        {m.view_query_personal_loading()}
+      </div>
+    );
+  }
   if (runtime.loading) {
     return <LoadingTable fields={runtime.visibleFields} schema={schema} />;
   }
