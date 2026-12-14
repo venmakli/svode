@@ -533,19 +533,38 @@ impl RemoteProject {
         value: &mut Value,
         standalone_space: Option<&str>,
     ) -> Result<(), RuntimeError> {
+        // The catalogue presents projectPath without the verbatim prefix,
+        // but canonical owner and reference paths can still carry it. This
+        // is the host's syntax, even when the WebView runs on another OS.
+        fn drive_absolute(path: &str) -> bool {
+            matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        }
+        fn catalogue_path(path: &str) -> &str {
+            path.strip_prefix(r"\\?\")
+                .filter(|rest| drive_absolute(rest))
+                .unwrap_or(path)
+        }
         let host_project = value["projectPath"]
             .as_str()
             .ok_or(RuntimeError::AddressDenied)?
             .to_owned();
-        if self.is_prepared_local()
-            && !standalone_space.map_or_else(
-                || self.is_root(Path::new(&host_project)),
-                |space| self.scope_local_agent_path(&host_project) == space,
-            )
-        {
-            return Err(RuntimeError::AddressDenied);
+        if self.is_prepared_local() {
+            // A selected alias can differ from the canonical drive path.
+            // Check both host spellings against the already admitted route.
+            let admitted = |path: &str| {
+                standalone_space.map_or_else(
+                    || self.is_root(Path::new(path)),
+                    |space| self.scope_local_agent_path(path) == space,
+                )
+            };
+            if !(admitted(&host_project)
+                || drive_absolute(&host_project) && admitted(&format!(r"\\?\{host_project}")))
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
         }
         let scope = |path: &str| {
+            let path = catalogue_path(path);
             if let Some(space) = standalone_space {
                 // The owner is read as an independent catalogue (not inherited).
                 return (path == host_project)
@@ -576,7 +595,8 @@ impl RemoteProject {
                     if let Some(path) = row["path"].as_str() {
                         // Reference paths may already be relative. Keep those
                         // portable paths and scope actual host absolute paths.
-                        if path.starts_with('/') {
+                        let path = catalogue_path(path);
+                        if path.starts_with('/') || drive_absolute(path) {
                             row["path"] = if pointer.ends_with("diagnostics") {
                                 json!(
                                     self.scope_host_artifact(&host_project, path)
@@ -600,7 +620,9 @@ impl RemoteProject {
         {
             let raw = std::mem::take(fingerprints);
             for (path, version) in raw {
-                fingerprints.insert(scope(&path)?, version);
+                if fingerprints.insert(scope(&path)?, version).is_some() {
+                    return Err(RuntimeError::AddressDenied);
+                }
             }
         }
         value["projectPath"] = json!(
@@ -2264,5 +2286,134 @@ fn tolerate_gone_space(result: Result<(), ChannelError>) -> Result<(), RuntimeEr
     match result {
         Ok(()) | Err(ChannelError::Operation(RuntimeError::AddressDenied)) => Ok(()),
         Err(error) => Err(channel_error(error)),
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod actor_projection_tests {
+    use super::*;
+    use svode_runtime::{identity::ProjectAddress, local::control::LocalControl};
+
+    const ROOT: &str = r"C:\projects\Example";
+    const OWNER: &str = r"\\?\C:\projects\Example";
+
+    fn route() -> RemoteProject {
+        RemoteProject::local(
+            ROOT.into(),
+            OWNER.into(),
+            ProjectAddress {
+                machine_id: uuid::Uuid::new_v4(),
+                project_id: "example".into(),
+            },
+            Arc::new(LocalControl::new("unused", "test")),
+            None,
+        )
+    }
+
+    fn catalogue(project: &str, owner: &str) -> Value {
+        json!({
+            "projectPath": project,
+            "resolution": {
+                "actors": [{
+                    "actor": { "id": "test", "name": "Test", "binding": {"participant":true} },
+                    "ownerPath": owner,
+                    "mode": null,
+                    "version": "version"
+                }],
+                "diagnostics": []
+            },
+            "ownerFingerprints": {(owner): "version"},
+            "bindableAgents": []
+        })
+    }
+
+    #[test]
+    fn projects_canonical_actor_owners_and_fingerprints_to_the_same_selected_copy() {
+        let project = route();
+        let child = format!(r"{OWNER}\Notes");
+        let selected = Path::new(ROOT).join("Notes");
+        let mut dto = catalogue(ROOT, &child);
+        dto["ownerFingerprints"][OWNER] = json!("root");
+        project
+            .scope_phase_36e_result("agent_actors_get", &mut dto, None)
+            .unwrap();
+        assert_eq!(dto["projectPath"], ROOT);
+        assert_eq!(dto["resolution"]["actors"][0]["ownerPath"], json!(selected));
+        assert_eq!(
+            dto["ownerFingerprints"],
+            json!({ (ROOT): "root", (selected.to_str().unwrap()): "version" })
+        );
+        assert_eq!(dto["resolution"]["actors"][0]["version"], "version");
+
+        let mut preview = json!({
+            "projectPath": ROOT,
+            "references": [{"ownerPath": &child, "path": format!(r"{child}\.routines\test.md")}],
+            "diagnostics": []
+        });
+        project
+            .scope_phase_36e_result("agent_actors_preview_delete_references", &mut preview, None)
+            .unwrap();
+        assert_eq!(preview["references"][0]["ownerPath"], json!(selected));
+        assert_eq!(
+            preview["references"][0]["path"],
+            json!(Path::new(ROOT).join("Notes/.routines/test.md"))
+        );
+    }
+
+    #[test]
+    fn a_selected_alias_uses_its_verified_canonical_root_without_merging_fingerprints() {
+        let mut project = route();
+        project.root = r"C:\projects\Shortcut".into();
+        let mut dto = catalogue(ROOT, OWNER);
+        project
+            .scope_phase_36e_result("agent_actors_get", &mut dto, None)
+            .unwrap();
+        assert_eq!(dto["projectPath"], project.root_key());
+        assert_eq!(
+            dto["resolution"]["actors"][0]["ownerPath"],
+            project.root_key()
+        );
+        assert_eq!(
+            dto["ownerFingerprints"],
+            json!({ (project.root_key()): "version" })
+        );
+
+        let mut collision = catalogue(ROOT, OWNER);
+        collision["ownerFingerprints"][ROOT] = json!("different");
+        assert!(matches!(
+            project.scope_phase_36e_result("agent_actors_get", &mut collision, None),
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
+
+    #[test]
+    fn standalone_does_not_inherit_the_project_and_foreign_paths_are_rejected() {
+        let project = route();
+        let child = format!(r"{OWNER}\Notes");
+        let selected = format!(r"{ROOT}\Notes");
+        let mut dto = catalogue(&selected, &child);
+        project
+            .scope_phase_36e_result("agent_actors_get", &mut dto, Some(&selected))
+            .unwrap();
+        assert_eq!(
+            dto["ownerFingerprints"],
+            json!({ (selected.as_str()): "version" })
+        );
+        for (root, owner, space) in [
+            (selected.as_str(), OWNER, Some(selected.as_str())),
+            (ROOT, r"\\?\C:\projects\Example-2", None),
+            (ROOT, r"\\?\D:\projects\Example", None),
+            (ROOT, r"\\?\C:\projects\Example\..\Other", None),
+            (r"C:\projects\Other", OWNER, None),
+        ] {
+            assert!(matches!(
+                project.scope_phase_36e_result(
+                    "agent_actors_get",
+                    &mut catalogue(root, owner),
+                    space
+                ),
+                Err(RuntimeError::AddressDenied)
+            ));
+        }
     }
 }
