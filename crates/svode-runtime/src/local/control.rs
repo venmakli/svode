@@ -164,12 +164,17 @@ enum Join<'a> {
 // The Windows pipe can be listening while registration still holds the
 // installation lock. Keep that pipe and its native observation through the
 // wait. The PID only permits waiting, never admission.
+// Each attempt returns an independent future so a spawned join never has
+// to prove Send for a future borrowing the callback across arbitrary lifetimes.
 #[cfg(any(windows, test))]
-async fn check_initial_image<T>(
+async fn check_initial_image<T, F>(
     intent: Join<'_>,
     peer_pid: u32,
-    mut check: impl AsyncFnMut() -> Result<T, ControlError>,
-) -> Result<T, ControlError> {
+    mut check: impl FnMut() -> F + Send,
+) -> Result<T, ControlError>
+where
+    F: Future<Output = Result<T, ControlError>> + Send,
+{
     let Join::Spawned { pid, deadline } = intent else {
         return check().await;
     };
@@ -682,6 +687,23 @@ async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
+
+    #[test]
+    fn installed_join_and_recovery_can_run_in_a_spawned_task() {
+        // Check the same bounds as tokio::spawn without polling the real startup path.
+        fn assert_spawnable<F: Future + Send + 'static>(_: F)
+        where
+            F::Output: Send + 'static,
+        {
+        }
+
+        assert_spawnable(async {
+            let control = LocalControl::installed(PathBuf::new(), "test");
+            let previous = control.start_or_join_installed().await?;
+            control.rejoin_after_loss(&previous).await
+        });
+    }
 
     fn contention() -> ControlError {
         svode_install::InstallError::new("INSTALL_UPDATE_IN_PROGRESS", "busy").into()
@@ -691,8 +713,8 @@ mod tests {
     async fn bootstrap_waits_for_its_servers_first_image_check() {
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut results = [Err(contention()), Err(contention()), Ok(42)].into_iter();
-        let image = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
-            results.next().unwrap()
+        let image = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+            ready(results.next().unwrap())
         })
         .await;
         assert_eq!(image.unwrap(), 42);
@@ -710,8 +732,8 @@ mod tests {
             },
         ] {
             let mut first = Some(contention());
-            let result = check_initial_image(intent, 7, async || {
-                Err::<(), _>(first.take().expect("unexpected retry"))
+            let result = check_initial_image(intent, 7, || {
+                ready(Err::<(), _>(first.take().expect("unexpected retry")))
             })
             .await;
             assert!(
@@ -724,8 +746,8 @@ mod tests {
     async fn bootstrap_preserves_refusals_even_after_contention() {
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut results = [contention(), ControlError::UnknownOwner].into_iter();
-        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
-            Err::<(), _>(results.next().unwrap())
+        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+            ready(Err::<(), _>(results.next().unwrap()))
         })
         .await;
         assert!(matches!(result, Err(ControlError::UnknownOwner)));
@@ -734,8 +756,8 @@ mod tests {
             "INSTALL_IO_ERROR",
             "refused",
         ));
-        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
-            Err::<(), _>(other.take().expect("unexpected retry").into())
+        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+            ready(Err::<(), _>(other.take().expect("unexpected retry").into()))
         })
         .await;
         assert!(
