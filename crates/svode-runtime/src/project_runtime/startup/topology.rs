@@ -287,14 +287,22 @@ impl ProtectedTopology<'_> {
             && claim.is_none_or(|claim| self.runtime.recheck_local_mcp_claim(claim).is_ok())
     }
 
+    // The gate's admission checks read the same anchor under inventory.
+    // Order these reads with them so two observations in this server don't
+    // contend for the exclusive ownership file. A writer or another process
+    // holding that file must still cause an immediate refusal.
+    fn reobserve_markers(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+        let _inventory = self.gate.inventory.lock().unwrap();
+        self.gate
+            .owner
+            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
+    }
+
     fn check_before(&self) -> Result<(), RoutineDiscoveryError> {
         if !self.gate.topology_current() || self.gate.registrations()? != self.registrations {
             return Err(unverified());
         }
-        let markers = self
-            .gate
-            .owner
-            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)?;
+        let markers = self.reobserve_markers()?;
         if self.registration.as_ref().is_some_and(|entry| {
             markers
                 .iter()
@@ -399,11 +407,7 @@ impl ProtectedTopology<'_> {
             return Err(denied(unverified()));
         }
         let physical = LocalOwner::physical_directory_key(&self.root)?;
-        let markers = self
-            .gate
-            .owner
-            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
-            .map_err(denied)?;
+        let markers = self.reobserve_markers().map_err(denied)?;
         if markers.iter().any(|marker| {
             marker.physical_binding().matches_project_key(&physical)
                 || marker.physical_binding().matches_space_key(&physical)
@@ -436,11 +440,7 @@ impl ProtectedTopology<'_> {
         }
         let lease = self.gate.owner.claim_project(&self.root)?;
         let physical = LocalOwner::physical_directory_key(&self.root)?;
-        let markers = self
-            .gate
-            .owner
-            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
-            .map_err(denied)?;
+        let markers = self.reobserve_markers().map_err(denied)?;
         if markers
             .iter()
             .any(|marker| marker.physical_binding().matches_project_key(&physical))
@@ -681,9 +681,7 @@ impl ProtectedTopology<'_> {
                 let identity = same_file::Handle::from_file(child.try_clone()?)?;
                 let physical = LocalOwner::physical_directory_key(&path)?;
                 if self
-                    .gate
-                    .owner
-                    .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
+                    .reobserve_markers()
                     .map_err(denied)?
                     .iter()
                     .any(|marker| {
@@ -769,10 +767,7 @@ impl ProtectedTopology<'_> {
                 return Err(unverified());
             }
             let physical = LocalOwner::physical_directory_key(dir)?;
-            let markers = self
-                .gate
-                .owner
-                .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)?;
+            let markers = self.reobserve_markers()?;
             if markers.iter().any(|marker| {
                 marker.physical_binding().matches_space_key(&physical)
                     || marker.physical_binding().matches_project_key(&physical)
@@ -910,16 +905,10 @@ impl ProtectedTopology<'_> {
             }
             drop(inventory);
             let physical = LocalOwner::physical_directory_key(&dir)?;
-            if self
-                .gate
-                .owner
-                .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)?
-                .iter()
-                .any(|marker| {
-                    marker.physical_binding().matches_space_key(&physical)
-                        || marker.physical_binding().matches_project_key(&physical)
-                })
-            {
+            if self.reobserve_markers()?.iter().any(|marker| {
+                marker.physical_binding().matches_space_key(&physical)
+                    || marker.physical_binding().matches_project_key(&physical)
+            }) {
                 return Err(unverified());
             }
             Ok(())
@@ -972,11 +961,7 @@ impl ProtectedTopology<'_> {
             return Err(denied(unverified()));
         }
         let physical = LocalOwner::physical_directory_key(&path)?;
-        let markers = self
-            .gate
-            .owner
-            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
-            .map_err(denied)?;
+        let markers = self.reobserve_markers().map_err(denied)?;
         if markers.iter().any(|marker| {
             marker.physical_binding().matches_space_key(&physical)
                 || marker.physical_binding().matches_project_key(&physical)
@@ -1189,14 +1174,9 @@ impl ProtectedTopology<'_> {
                         hold.recheck()?;
                         self.check_control()?;
                         if same_file::Handle::from_path(&source.dir)? != *identity
-                            || self
-                                .gate
-                                .owner
-                                .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)?
-                                .iter()
-                                .any(|marker| {
-                                    StartupGate::matches_prior(marker, &hold.target.registration)
-                                })
+                            || self.reobserve_markers()?.iter().any(|marker| {
+                                StartupGate::matches_prior(marker, &hold.target.registration)
+                            })
                         {
                             return Err(unverified());
                         }

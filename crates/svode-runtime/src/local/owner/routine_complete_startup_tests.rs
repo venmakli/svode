@@ -84,6 +84,46 @@ impl GlobalFixture {
 }
 
 #[tokio::test]
+async fn topology_and_current_project_readers_do_not_fence_each_other() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project.clone();
+    let startup = GlobalFixture::restart(fixture).await;
+    startup.runtime.prove_clean_startup().await.unwrap();
+    let path = project.with_file_name("other");
+    let change = startup
+        .runtime
+        .begin_protected_topology(&path)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both checks read the same live anchor. No project, marker, or
+    // registration changes while the independent project remains usable.
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            start.wait();
+            (0..32).all(|_| startup.runtime.startup_allows_path(&project))
+        });
+        start.wait();
+        let current = (0..16).all(|_| change.space_creation_current(None));
+        let admitted = reader.join().unwrap();
+        assert!(current && admitted, "topology={current} reader={admitted}");
+    });
+
+    // A real transaction outside these observations must still fence both.
+    let held = startup.owner.discovery_transaction(&startup.host).unwrap();
+    assert!(!change.space_creation_current(None));
+    assert!(!startup.runtime.startup_allows_path(&project));
+    drop(held);
+    assert!(change.space_creation_current(None));
+    drop(change);
+    assert!(startup.runtime.startup_allows_path(&project));
+    assert!(!path.exists());
+    startup.assert_no_ordinary_open().await;
+}
+
+#[tokio::test]
 async fn idle_topology_never_recovers_old_work_or_reuses_a_replaced_store() {
     let fixture = Fixture::new().await;
     let project = fixture.project.clone();
