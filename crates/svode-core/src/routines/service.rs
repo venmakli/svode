@@ -5,7 +5,7 @@
 //! repository authorization of its runtime and live execution evidence.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1732,7 +1732,22 @@ fn definition_file_fingerprint(path: &Path) -> Result<Option<String>, RoutineSer
 }
 
 fn sync_directory(path: &Path) -> Result<(), RoutineServiceError> {
-    File::open(path)?.sync_all()?;
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        // Windows requires backup semantics to open a directory and write access to flush it.
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let directory = fs::File::open(path)?;
+    directory.sync_all()?;
     Ok(())
 }
 
@@ -2422,6 +2437,7 @@ mod tests {
     fn definition_file_crud_is_owner_local_stable_and_conflict_safe() {
         let temp = tempfile::tempdir().unwrap();
         let owner = project_owner(temp.path());
+        assert!(!owner.routines_dir().exists());
         let mut definition = RoutineDefinition {
             name: Some("Initial title".into()),
             description: None,
@@ -2490,23 +2506,47 @@ mod tests {
                 .starts_with(".routine-")
         }));
 
+        definition.name = Some("Renamed title".into());
+        let content = parser::serialize_definition(&definition, portable_id).unwrap();
+        let directory = owner.routines_dir();
+        let renamed_filename = "Renamed title.md";
         assert_eq!(
-            delete_definition_file_cas(
-                &owner.routines_dir(),
-                &owner.routines_dir().join(&filename),
+            update_definition_file_cas(
+                &directory,
+                &filename,
+                renamed_filename,
                 &second_item.fingerprint,
+                content.as_bytes(),
             )
             .unwrap(),
+            DefinitionUpdateOutcome::Applied {
+                filename: renamed_filename.into(),
+                renamed: true,
+            }
+        );
+        assert!(!directory.join(filename).exists());
+        let renamed_path = directory.join(renamed_filename);
+        let renamed = parser::discover_owner(&owner);
+        assert_eq!(renamed.routines.len(), 1);
+        let renamed_item = &renamed.routines[0];
+        assert_eq!(renamed_item.routine_id, routine_id);
+        assert_eq!(
+            delete_definition_file_cas(&directory, &renamed_path, &second_item.fingerprint)
+                .unwrap(),
+            FileCasOutcome::Stale(Some(renamed_item.fingerprint.clone()))
+        );
+        assert_eq!(fs::read_to_string(&renamed_path).unwrap(), content);
+
+        assert_eq!(
+            delete_definition_file_cas(&directory, &renamed_path, &renamed_item.fingerprint)
+                .unwrap(),
             FileCasOutcome::Applied
         );
+        assert!(!renamed_path.exists());
         assert!(parser::discover_owner(&owner).routines.is_empty());
         assert_eq!(
-            delete_definition_file_cas(
-                &owner.routines_dir(),
-                &owner.routines_dir().join(&filename),
-                &second_item.fingerprint,
-            )
-            .unwrap(),
+            delete_definition_file_cas(&directory, &renamed_path, &renamed_item.fingerprint)
+                .unwrap(),
             FileCasOutcome::Stale(None)
         );
     }
