@@ -151,6 +151,47 @@ pub(crate) struct InstalledPeer {
     source: NativeExecutableSource,
 }
 
+enum Join<'a> {
+    Existing,
+    Recovery(&'a ChannelClient),
+    #[cfg(any(windows, test))]
+    Spawned {
+        pid: u32,
+        deadline: Instant,
+    },
+}
+
+// The Windows pipe can be listening while registration still holds the
+// installation lock. Keep that pipe and its native observation through the
+// wait. The PID only permits waiting, never admission.
+#[cfg(any(windows, test))]
+async fn check_initial_image<T>(
+    intent: Join<'_>,
+    peer_pid: u32,
+    mut check: impl AsyncFnMut() -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    let Join::Spawned { pid, deadline } = intent else {
+        return check().await;
+    };
+    loop {
+        match check().await {
+            Err(ControlError::Installation(error))
+                if pid == peer_pid && error.code == "INSTALL_UPDATE_IN_PROGRESS" =>
+            {
+                let retry = Instant::now() + Duration::from_millis(30);
+                if retry >= deadline {
+                    return Err(error.into());
+                }
+                tokio::time::sleep_until(retry).await;
+                if Instant::now() >= deadline {
+                    return Err(error.into());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 impl LocalControl {
     pub fn new(config: impl Into<PathBuf>, build: impl Into<String>) -> Self {
         Self {
@@ -224,7 +265,7 @@ impl LocalControl {
     /// Read-only admission: never launch, recover an installation or claim
     /// a server/project lease. None means no endpoint and no held server lease.
     pub async fn join_only(&self) -> Result<Option<ChannelClient>, ControlError> {
-        self.join(None).await
+        self.join(Join::Existing).await
     }
 
     /// Only recovery of a previously admitted channel may distinguish the
@@ -236,13 +277,10 @@ impl LocalControl {
         if !previous.is_closed() {
             return Err(ControlError::UnknownOwner);
         }
-        self.join(Some(previous)).await
+        self.join(Join::Recovery(previous)).await
     }
 
-    async fn join(
-        &self,
-        previous: Option<&ChannelClient>,
-    ) -> Result<Option<ChannelClient>, ControlError> {
+    async fn join(&self, intent: Join<'_>) -> Result<Option<ChannelClient>, ControlError> {
         let installed_layout = self
             .installed
             .then(|| self.installed_layout())
@@ -254,7 +292,7 @@ impl LocalControl {
                 Ok(None)
             };
         };
-        self.authenticate(io, installed_layout, previous)
+        self.authenticate(io, installed_layout, intent)
             .await
             .map(Some)
     }
@@ -263,8 +301,12 @@ impl LocalControl {
         &self,
         io: ClientStream,
         layout: Option<svode_install::Layout>,
-        previous: Option<&ChannelClient>,
+        intent: Join<'_>,
     ) -> Result<ChannelClient, ControlError> {
+        let previous = match intent {
+            Join::Recovery(previous) => Some(previous),
+            _ => None,
+        };
         // For an installed Desktop, bind this exact channel's native peer
         // to the current immutable installed generation. The fixture and
         // legacy clients retain their existing local identity handshake.
@@ -277,7 +319,11 @@ impl LocalControl {
             #[cfg(windows)]
             let peer = super::windows::observe_native_server_peer(&io)
                 .ok_or(ControlError::UnknownOwner)?;
-            let source = self.check_image(&layout, &peer, None, previous).await?;
+            let check = || self.check_image(&layout, &peer, None, previous);
+            #[cfg(windows)]
+            let source = check_initial_image(intent, peer.pid(), check).await?;
+            #[cfg(not(windows))]
+            let source = check().await?;
             Some((layout, peer, source))
         } else {
             None
@@ -600,7 +646,11 @@ impl LocalControl {
 
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
-            match self.join_only().await {
+            let intent = match candidate.as_ref().and_then(|child| child.id()) {
+                Some(pid) if self.installed => Join::Spawned { pid, deadline },
+                _ => Join::Existing,
+            };
+            match self.join(intent).await {
                 Ok(Some(client)) => return running(client).await,
                 Ok(None) | Err(ControlError::OwnerUnavailable) => {}
                 Err(error) => return Err(error),
@@ -632,6 +682,66 @@ async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contention() -> ControlError {
+        svode_install::InstallError::new("INSTALL_UPDATE_IN_PROGRESS", "busy").into()
+    }
+
+    #[tokio::test]
+    async fn bootstrap_waits_for_its_servers_first_image_check() {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut results = [Err(contention()), Err(contention()), Ok(42)].into_iter();
+        let image = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
+            results.next().unwrap()
+        })
+        .await;
+        assert_eq!(image.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_does_not_retry_other_peers_ordinary_joins_or_expired_waits() {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        for intent in [
+            Join::Existing,
+            Join::Spawned { pid: 8, deadline },
+            Join::Spawned {
+                pid: 7,
+                deadline: Instant::now(),
+            },
+        ] {
+            let mut first = Some(contention());
+            let result = check_initial_image(intent, 7, async || {
+                Err::<(), _>(first.take().expect("unexpected retry"))
+            })
+            .await;
+            assert!(
+                matches!(result, Err(ControlError::Installation(error)) if error.code == "INSTALL_UPDATE_IN_PROGRESS")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_preserves_refusals_even_after_contention() {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut results = [contention(), ControlError::UnknownOwner].into_iter();
+        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
+            Err::<(), _>(results.next().unwrap())
+        })
+        .await;
+        assert!(matches!(result, Err(ControlError::UnknownOwner)));
+
+        let mut other = Some(svode_install::InstallError::new(
+            "INSTALL_IO_ERROR",
+            "refused",
+        ));
+        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, async || {
+            Err::<(), _>(other.take().expect("unexpected retry").into())
+        })
+        .await;
+        assert!(
+            matches!(result, Err(ControlError::Installation(error)) if error.code == "INSTALL_IO_ERROR")
+        );
+    }
 
     #[test]
     fn mcp_restart_notice_is_local_to_this_launch_and_the_version_actually_activated() {

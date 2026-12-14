@@ -145,7 +145,11 @@ async fn lose_peer(
     // Use the real installed admission with only the native home lookup
     // replaced by the synthetic layout. No production config is opened.
     let admitted = control
-        .authenticate(stream, Some(layout.clone()), previous)
+        .authenticate(
+            stream,
+            Some(layout.clone()),
+            previous.map_or(Join::Existing, Join::Recovery),
+        )
         .await
         .unwrap();
     assert!(admitted.installed_peer.is_some());
