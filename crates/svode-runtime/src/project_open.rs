@@ -308,15 +308,13 @@ async fn local_view_reply(
         return project_reply(()).await;
     }
     let _: ListParameters = decode_parameters(params)?;
-    let view = tokio::task::spawn_blocking(move || {
-        let registry = catalogue_registry(&runtime, Some(&lifecycle))?;
-        Ok::<_, RuntimeError>(LocalLastView {
+    let view = read_catalogue(runtime, Some(lifecycle), |_, _, registry| {
+        Ok(LocalLastView {
             last_view: registry.last_view,
             last_active: registry.last_active,
         })
     })
-    .await
-    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+    .await?;
     project_reply(view).await
 }
 
@@ -431,6 +429,13 @@ pub(crate) fn catalogue_registry(
     runtime: &RuntimeHost,
     lifecycle: Option<&Lifecycle>,
 ) -> Result<ProjectRegistry, RuntimeError> {
+    catalogue_snapshot(runtime, lifecycle)?.ok_or(RuntimeError::AddressDenied)
+}
+
+fn catalogue_snapshot(
+    runtime: &RuntimeHost,
+    lifecycle: Option<&Lifecycle>,
+) -> Result<Option<ProjectRegistry>, RuntimeError> {
     let lifecycle = lifecycle.ok_or(RuntimeError::AddressDenied)?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(gate) = lifecycle.startup_gate() {
@@ -438,10 +443,53 @@ pub(crate) fn catalogue_registry(
             return Err(RuntimeError::AddressDenied);
         }
         return gate
-            .saved_registry()
+            .catalogue_snapshot()
             .map_err(|_| RuntimeError::AddressDenied);
     }
-    Ok(runtime.projects().map_err(AppError::from)?)
+    Ok(Some(runtime.projects().map_err(AppError::from)?))
+}
+
+/// Read-only Home and linked-copy projections use one verified registry.
+/// A clone may hold the topology scan while waiting for the network, so
+/// follow it only when the on-disk addresses have actually diverged.
+async fn read_catalogue<T: Send + 'static>(
+    runtime: Arc<RuntimeHost>,
+    lifecycle: Option<Lifecycle>,
+    project: impl FnOnce(&RuntimeHost, Option<&Lifecycle>, ProjectRegistry) -> Result<T, RuntimeError>
+    + Clone
+    + Send
+    + 'static,
+) -> Result<T, RuntimeError> {
+    let read = || {
+        let runtime = runtime.clone();
+        let lifecycle = lifecycle.clone();
+        let project = project.clone();
+        tokio::task::spawn_blocking(move || {
+            catalogue_snapshot(&runtime, lifecycle.as_ref())?
+                .map(|registry| project(&runtime, lifecycle.as_ref(), registry))
+                .transpose()
+        })
+    };
+    if let Some(value) = read()
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)??
+    {
+        return Ok(value);
+    }
+    // Drop all inventory locks before awaiting the existing topology owner.
+    // Recheck the file, owner and published cut. A failed publication
+    // cannot authorize interim addresses while the caller rolls back.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(gate) = lifecycle.as_ref().and_then(Lifecycle::startup_gate) {
+        let _publication = gate.catalogue_publication().await;
+        if let Some(value) = read()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)??
+        {
+            return Ok(value);
+        }
+    }
+    Err(RuntimeError::AddressDenied)
 }
 
 fn catalogue_rows(
@@ -468,21 +516,19 @@ async fn catalogue_reply(
     match operation {
         CatalogueOperation::LocalList => {
             let _: ListParameters = decode_parameters(params)?;
-            let list = tokio::task::spawn_blocking(move || {
-                let registry = catalogue_registry(&runtime, lifecycle.as_ref())?;
-                catalogue_rows(lifecycle.as_ref(), &registry, &registry.spaces)
+            let list = read_catalogue(runtime, lifecycle, |_, lifecycle, registry| {
+                catalogue_rows(lifecycle, &registry, &registry.spaces)
             })
-            .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            .await?;
             project_reply(list).await
         }
         CatalogueOperation::Addresses => {
             let _: ListParameters = decode_parameters(params)?;
-            let records = tokio::task::spawn_blocking(move || {
+            let records = read_catalogue(runtime, lifecycle, |runtime, _, registry| {
                 // Include unavailable registrations: copy reconciliation
                 // treats an omitted address as confirmed removal.
                 Ok::<_, RuntimeError>(
-                    catalogue_registry(&runtime, lifecycle.as_ref())?
+                    registry
                         .spaces
                         .into_iter()
                         .map(|record| KnownProject {
@@ -492,17 +538,15 @@ async fn catalogue_reply(
                         .collect::<Vec<_>>(),
                 )
             })
-            .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            .await?;
             project_reply(records).await
         }
         CatalogueOperation::Snapshot => {
             let SnapshotParameters { address } = decode_parameters(params)?;
-            let info = tokio::task::spawn_blocking(move || {
-                if address.machine_id != runtime.identity().machine.id {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                let registry = catalogue_registry(&runtime, lifecycle.as_ref())?;
+            if address.machine_id != runtime.identity().machine.id {
+                return Err(RuntimeError::AddressDenied);
+            }
+            let info = read_catalogue(runtime, lifecycle, move |_, lifecycle, registry| {
                 let mut entries = registry
                     .spaces
                     .iter()
@@ -511,12 +555,11 @@ async fn catalogue_reply(
                 if entry.id.is_empty() || entries.next().is_some() {
                     return Err(RuntimeError::AddressDenied);
                 }
-                catalogue_rows(lifecycle.as_ref(), &registry, std::slice::from_ref(entry))?
+                catalogue_rows(lifecycle, &registry, std::slice::from_ref(entry))?
                     .pop()
                     .ok_or(RuntimeError::AddressDenied)
             })
-            .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            .await?;
             project_reply(info).await
         }
     }

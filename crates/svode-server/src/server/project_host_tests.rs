@@ -3301,8 +3301,7 @@ async fn actual_protected_topology_native_existing_folder_refusals_and_rollback(
     server.await.unwrap();
 }
 
-#[tokio::test]
-async fn actual_protected_topology_native_existing_verified_registration_preserves_db() {
+async fn existing_registration_fixture() -> (RecoveryClaimFixture, u64) {
     use std::os::unix::fs::MetadataExt;
     use svode_core::{index::IndexKey, routines::store_state::RoutineStoreState};
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -3320,6 +3319,155 @@ async fn actual_protected_topology_native_existing_verified_registration_preserv
         f.placement.recover_prepared_startup().await.unwrap().state,
         svode_runtime::project_runtime::StartupRecoveryState::Clean
     );
+    (f, inode)
+}
+
+#[tokio::test]
+async fn actual_protected_home_waits_for_its_verified_registration_publication() {
+    use std::os::unix::fs::MetadataExt;
+    use svode_runtime::project_open::{LOCAL_LAST_VIEW_OPERATION, SNAPSHOT_OPERATION};
+    let (f, inode) = existing_registration_fixture().await;
+    let (client, server) = protected_topology_client(&f).await;
+    let projects = f.placement.projects();
+    let mut topology = projects
+        .begin_protected_topology(&f.replacement)
+        .await
+        .unwrap()
+        .unwrap();
+    topology.claim_existing_root().unwrap();
+    let id = registry::register(&f.config, &f.replacement).unwrap();
+    // The registry watcher can already wake Home, but the verified
+    // registration inventory still precedes this ordinary open.
+    {
+        let home = client.call(
+            RequestAddress::Host,
+            LIST_LOCAL_PROJECTS_OPERATION,
+            Map::new(),
+        );
+        let view = client.call(RequestAddress::Host, LOCAL_LAST_VIEW_OPERATION, Map::new());
+        let snapshot = client.call(
+            RequestAddress::Host,
+            SNAPSHOT_OPERATION,
+            object(json!({"address": f.host.local_project_address(id.clone())})),
+        );
+        tokio::pin!(home, view, snapshot);
+        for request in [home.as_mut(), view.as_mut(), snapshot.as_mut()] {
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), request).await {
+                panic!("Home replied before registration was verified: {result:?}");
+            }
+        }
+        topology.finish().await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), &mut home)
+            .await
+            .expect("Home did not follow publication")
+            .unwrap();
+        assert_eq!(reply.as_array().unwrap().len(), 1);
+        assert_eq!(reply[0]["id"], id);
+        assert_eq!(reply[0]["status"], "ready");
+        let view = tokio::time::timeout(Duration::from_secs(5), &mut view)
+            .await
+            .unwrap()
+            .unwrap();
+        let registry = registry::read_existing(&f.config).unwrap();
+        assert_eq!(
+            view,
+            json!({"lastView":registry.last_view, "lastActive":registry.last_active})
+        );
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), &mut snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot, reply[0]);
+    }
+    assert_eq!(
+        fs::metadata(database_path(&f.replacement)).unwrap().ino(),
+        inode
+    );
+    assert!(!f.placement.serves(&f.replacement));
+    // A real external edit has no pending verified publication to follow.
+    registry::remove(&f.config, &id).unwrap();
+    let refused = client
+        .call(
+            RequestAddress::Host,
+            LIST_LOCAL_PROJECTS_OPERATION,
+            Map::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ),
+        "{refused:?}"
+    );
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_home_refuses_failed_publication_and_rechecks_after_rollback() {
+    use svode_runtime::project_open::{LIST_OPERATION, LOCAL_RECHECK_OPERATION};
+    let (f, _) = existing_registration_fixture().await;
+    let (client, server) = protected_topology_client(&f).await;
+    let projects = f.placement.projects();
+    let mut topology = projects
+        .begin_protected_topology(&f.replacement)
+        .await
+        .unwrap()
+        .unwrap();
+    topology.claim_existing_root().unwrap();
+    // An unchanged catalogue remains readable during potentially slow preparation.
+    let read = |name| client.call(RequestAddress::Host, name, Map::new());
+    let unchanged =
+        tokio::time::timeout(Duration::from_secs(5), read(LIST_LOCAL_PROJECTS_OPERATION))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(unchanged, json!([]));
+    let id = registry::register(&f.config, &f.replacement).unwrap();
+    {
+        let addresses = read(LIST_OPERATION);
+        tokio::pin!(addresses);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut addresses)
+                .await
+                .is_err()
+        );
+        // An unrelated external addition invalidates the entire publication.
+        let other = registry::register(&f.config, &f.project).unwrap();
+        assert!(topology.finish().await.is_err());
+        let refused = tokio::time::timeout(Duration::from_secs(5), &mut addresses)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ),
+            "{refused:?}"
+        );
+        registry::remove(&f.config, &id).unwrap();
+        assert!(matches!(
+            read(LIST_LOCAL_PROJECTS_OPERATION).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        registry::remove(&f.config, &other).unwrap();
+    }
+    read(LOCAL_RECHECK_OPERATION).await.unwrap();
+    assert_eq!(
+        read(LIST_LOCAL_PROJECTS_OPERATION).await.unwrap(),
+        json!([])
+    );
+    assert!(!f.placement.serves(&f.replacement));
+    assert!(!f.placement.serves(&f.project));
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_protected_topology_native_existing_verified_registration_preserves_db() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, inode) = existing_registration_fixture().await;
     let (client, server) = protected_topology_client(&f).await;
     let selected = client
         .call_keyed(

@@ -256,20 +256,36 @@ impl StartupGate {
     pub(crate) fn saved_registry(
         &self,
     ) -> Result<registry::ProjectRegistry, RoutineDiscoveryError> {
+        self.catalogue_snapshot()?.ok_or_else(unverified)
+    }
+
+    /// Only a passive catalogue reader may wait for an in-flight publication.
+    /// None is never an empty registry or permission to use unverified paths.
+    pub(crate) fn catalogue_snapshot(
+        &self,
+    ) -> Result<Option<registry::ProjectRegistry>, RoutineDiscoveryError> {
         let current = self.checked_registry()?;
-        if let Some(snapshot) = &self.inventory.lock().unwrap().registrations {
+        let inventory = self.inventory.lock().unwrap();
+        if let Some(snapshot) = &inventory.registrations {
             let addresses = snapshot.addresses();
             if addresses.len() != current.spaces.len()
                 || current.spaces.iter().any(|entry| {
                     addresses.get(entry.id.as_str()).copied() != Some(entry.path.as_str())
                 })
             {
+                if inventory.changing.is_some() {
+                    return Ok(None);
+                }
                 // In particular, never turn an externally edited file
                 // into a deletion signal for linked-copy reconciliation.
                 return Err(unverified());
             }
         }
-        Ok(current)
+        Ok(Some(current))
+    }
+
+    pub(crate) async fn catalogue_publication(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.scan.lock().await
     }
 
     // Read without creating the registry. The elected owner's namespace
