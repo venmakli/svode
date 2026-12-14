@@ -1,4 +1,3 @@
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { PageCreationUnconfirmed } from "@/features/page/page-api";
 import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import {
@@ -431,14 +430,8 @@ export function createSpaceTreeState<T extends SpaceTreeStoreState>(
     )?.id;
   }
   const expansion = createTreeExpansionCoordinator({
-    read: (scope) =>
-      isRemoteCopyKey(scope)
-        ? Promise.resolve([])
-        : spaceActions.getSpaceExpandedPaths(scope),
-    write: (scope, paths) =>
-      isRemoteCopyKey(scope)
-        ? Promise.resolve()
-        : spaceActions.saveSpaceExpandedPaths(scope, paths),
+    read: spaceActions.getSpaceExpandedPaths,
+    write: spaceActions.saveSpaceExpandedPaths,
     project: (scope, paths) =>
       projectExpansionPaths(
         paths,
