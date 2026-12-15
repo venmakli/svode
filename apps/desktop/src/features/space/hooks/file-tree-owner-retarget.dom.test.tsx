@@ -43,13 +43,16 @@ async function environment(
   });
   const restore = installDomGlobals(dom);
   mockNativeIpc(
-    async (command, args) =>
-      handle(command, (args ?? {}) as Record<string, unknown>),
+    async (command, args) => {
+      if (command === "navigation_expanded_paths") return [];
+      return handle(command, (args ?? {}) as Record<string, unknown>);
+    },
     { shouldMockEvents: true },
   );
   const { createRoot } = await import("react-dom/client");
   const artifact = await import("@/features/artifact");
   const { useSpaceStore } = await import("../model/space-store");
+  const previous = useSpaceStore.getState();
   useSpaceStore.setState({
     activeRootId: "root",
     activeRootPath: spacePath,
@@ -65,6 +68,7 @@ async function environment(
     cleanup: async () => {
       await act(async () => root.unmount());
       artifact.closeActiveContent();
+      useSpaceStore.setState(previous, true);
       clearNativeMocks();
       restore();
       dom.window.close();
@@ -320,6 +324,107 @@ test("structural operations over a Space count as finished only after the open c
     });
     await renameFolder(env, "archive/tool", "toolbox");
     expect(shownWhenSettled).toEqual(["archive/tool", "archive/toolbox"]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("an already open project reloads its expanded children on copy return", async () => {
+  const a = 'svode-remote:["first","project"]';
+  const b = 'svode-remote:["second","project"]';
+  const reads: string[] = [];
+  let session = 0;
+  const env = await environment((command, args) => {
+    if (command === "open_project") {
+      const id = String(args.id);
+      return {
+        kind: "opened",
+        copySession: ++session,
+        config: { name: "Project", icon: "" },
+        project: { ...space, id, path: id },
+      };
+    }
+    if (command === "list_spaces") return [];
+    if (command === "list_tree_children") {
+      if (!args.parentPath) {
+        return ["Notes", "Closed"].map((name) => ({
+          ...folder(name),
+          hasChildren: true,
+        }));
+      }
+      reads.push(`${args.space}:${args.parentPath}`);
+      return [folder("Notes/Child")];
+    }
+    throw new Error(`Unexpected request ${command}`);
+  });
+  const { useSpaceStore } = await import("../model/space-store");
+  const { useSidebarTreeExpansionControl } =
+    await import("./use-sidebar-tree-expansion-control");
+  const { useSpaceSidebarHome } = await import("./use-space-sidebar-home");
+  const initial = useSpaceStore.getState();
+  let sidebar: ReturnType<typeof useSpaceSidebarHome>;
+  function Sidebar() {
+    const {
+      activeRootId,
+      clearActiveSpace,
+      ensureTreeLoaded,
+      openSpace,
+      spaces,
+    } = useSpaceStore();
+    const { getScopeCollapseState, setScopeCollapseState } =
+      useSidebarTreeExpansionControl({
+        activeRevealKeysByScopeId: {},
+        activeRootId,
+        spaces,
+      });
+    const home = useSpaceSidebarHome({
+      activeRootId,
+      activeRootRevealKey: null,
+      clearActiveSpace,
+      ensureTreeLoaded,
+      getScopeCollapseState,
+      onActivateContent: () => {},
+      onBeforeNavigation: async () => true,
+      openSpace,
+      setScopeCollapseState,
+    });
+    useEffect(() => {
+      sidebar = home;
+    });
+    return null;
+  }
+  async function visit(id: string) {
+    await act(async () => {
+      expect(await initial.openRoot(id)).toBe("opened");
+    });
+    await act(async () => {
+      await turn();
+    });
+  }
+  try {
+    await act(async () => env.root.render(<Sidebar />));
+    await visit(a);
+    await act(async () => sidebar.handleRootOpenChange(true));
+    await act(async () => {
+      initial.toggleExpanded(a, "Notes");
+      await initial.loadTreeChildren(a, "Notes");
+    });
+    expect(reads).toEqual([`${a}:Notes`]);
+    await visit(b);
+    expect(sidebar!.rootOpen).toBe(false);
+    await act(async () => sidebar.handleRootOpenChange(true));
+    await visit(a);
+    expect(sidebar!.rootOpen).toBe(true);
+    expect(useSpaceStore.getState().expandedPaths[a]).toEqual(["Notes"]);
+    expect(reads).toEqual([`${a}:Notes`, `${a}:Notes`]);
+    expect(useSpaceStore.getState().childrenByParentPath[a]?.Notes).toEqual([
+      folder("Notes/Child"),
+    ]);
+    await act(async () => sidebar.handleRootOpenChange(false));
+    await visit(b);
+    await visit(a);
+    expect(sidebar!.rootOpen).toBe(false);
+    expect(reads).toHaveLength(2);
   } finally {
     await env.cleanup();
   }

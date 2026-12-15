@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import type { ContentRevealRequest } from "@/features/artifact";
 
 interface SpaceScopeRevealInput {
@@ -69,6 +69,12 @@ export function useSpaceScopeCollapse({
       manuallyOpened: scopeState.manuallyOpened,
     });
 
+  // Returning to a project can restore an open scope with a fresh child cache.
+  // The loader is bound to the current scope. Active reveals load their own path.
+  useEffect(() => {
+    if (open && scopeState.manuallyOpened) onOpen?.();
+  }, [open, scopeState.manuallyOpened, onOpen]);
+
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
       if (disabled) return;
@@ -76,9 +82,8 @@ export function useSpaceScopeCollapse({
         manuallyCollapsedRevealKey: nextOpen ? null : activeRevealKey,
         manuallyOpened: nextOpen,
       });
-      if (nextOpen) onOpen?.();
     },
-    [activeRevealKey, disabled, onOpen, onScopeStateChange],
+    [activeRevealKey, disabled, onScopeStateChange],
   );
 
   return {
