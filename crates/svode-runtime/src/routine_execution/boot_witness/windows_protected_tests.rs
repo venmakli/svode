@@ -16,10 +16,11 @@ use svode_core::{
     project::registry,
     routines::{
         model::{
-            RoutineAction, RoutineDefinition, RoutineExecutionOwner, RoutineOwnerDescriptor,
-            RoutineOwnerKind, RoutineRunInitiator, RoutineTrigger,
+            RoutineAction, RoutineDefinition, RoutineExecutionOwner, RoutineManualProjection,
+            RoutineManualRequest, RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunInitiator,
+            RoutineTrigger,
         },
-        operational::{RoutineScopedNoSendReason, RoutineScopedNoSendSettlement},
+        operational::{RoutineScopedNoSendReason, RoutineScopedNoSendSettlement, read_run_by_key},
         storage::database_path,
     },
 };
@@ -127,6 +128,13 @@ impl Fixture {
     }
 
     async fn admit(&self) -> (Box<AdmittedPreparedRoutineExecution<'static>>, WorkLease) {
+        self.admit_with_key(None).await
+    }
+
+    async fn admit_with_key(
+        &self,
+        operation_key: Option<Uuid>,
+    ) -> (Box<AdmittedPreparedRoutineExecution<'static>>, WorkLease) {
         let scope = RoutineBootScope {
             project_id: self.id.clone(),
             owner: RoutineOwnerDescriptor {
@@ -165,7 +173,10 @@ impl Fixture {
                 caller: self.host.identity().owner(),
             },
             runtime: scope.runtime,
-            manual_request: None,
+            manual_request: operation_key.map(|_| RoutineManualRequest {
+                projection: RoutineManualProjection::Interface,
+                expected_fingerprint: None,
+            }),
             boot_witness: None,
             execution_scope_id: None,
             property_owner_boot_witness: None,
@@ -202,7 +213,7 @@ impl Fixture {
                     definition_fingerprint: &fingerprint,
                     definition: &definition,
                     admission: &admission,
-                    operation_key: None,
+                    operation_key,
                     launch_id: Some(&scope.launch_id),
                     accepted_at: Utc::now(),
                 },
@@ -287,13 +298,18 @@ impl Fixture {
         } = self;
         pool.close().await;
         drop((pool, runtime, lifecycle, lease, owner, host));
-        let host = Arc::new(RuntimeHost::open(&config).unwrap());
-        let owner = LocalOwner::elect_for_test(&host).unwrap();
-        let (runtime, lifecycle) =
-            ProjectRuntime::prepared_startup_recovery(host.clone(), owner.clone(), guarantees())
-                .unwrap();
+        let (host, owner, runtime, lifecycle) = reopen_owner(&config);
         (root, project, config, id, host, owner, runtime, lifecycle)
     }
+}
+
+fn reopen_owner(config: &Path) -> (Arc<RuntimeHost>, LocalOwner, ProjectRuntime, Lifecycle) {
+    let host = Arc::new(RuntimeHost::open(config).unwrap());
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    let (runtime, lifecycle) =
+        ProjectRuntime::prepared_startup_recovery(host.clone(), owner.clone(), guarantees())
+            .unwrap();
+    (host, owner, runtime, lifecycle)
 }
 
 #[tokio::test]
@@ -489,9 +505,31 @@ async fn windows_protected_reopen_valid_and_missing_or_corrupt_evidence_refuses(
 async fn windows_protected_synthetic_lower_samples_rechecked_against_exact_old_witness() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let f = Fixture::new().await;
-    let (admitted, work) = f.admit().await;
-    let (start, _, witness) = f.bound_job(admitted).await;
+    let key = Uuid::new_v4();
+    let (admitted, work) = f.admit_with_key(Some(key)).await;
+    let (start, scope, witness) = f.bound_job(admitted).await;
+    // Keep the synthetic prompt receipt in the same row as the native Job.
+    assert_eq!(
+        change_admitted_run(
+            &f.pool,
+            "run",
+            scope.runtime,
+            Utc::now(),
+            RoutineRunChange::FirstPrompt,
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
     let before = read_run_by_id(&f.pool, "run").await.unwrap().unwrap();
+    assert!(before.terminal_status.is_none() && before.first_prompt_at.is_some());
+    assert!(before.has_unreleased_execution_scope());
+    let mut markers = f.owner.routine_discovery_inventory(&f.host).unwrap();
+    assert_eq!(markers.len(), 1);
+    let marker = markers.pop().unwrap();
+    assert!(marker == start.marker);
+    let database = marker.database_incarnation();
+    assert!(database.matches_existing_recovery_store(&f.project));
     let saved = serde_json::to_value(
         before
             .admission
@@ -507,8 +545,10 @@ async fn windows_protected_synthetic_lower_samples_rechecked_against_exact_old_w
         .expect("immutable native Windows uptime");
     assert!(old_ms > 100);
     drop((start, work, witness));
-    let (_root, project, _config, _id, host, owner, runtime, lifecycle) = f.reopen().await;
+    let (_root, project, config, _id, host, owner, runtime, lifecycle) = f.reopen().await;
     let machine = host.identity().machine.id;
+    assert_eq!(machine, scope.runtime.machine_id);
+    assert_ne!(host.identity().instance_id, scope.runtime.instance_id);
     let count = AtomicU64::new(0);
     let changed = || {
         let n = count.fetch_add(1, Ordering::SeqCst);
@@ -531,7 +571,16 @@ async fn windows_protected_synthetic_lower_samples_rechecked_against_exact_old_w
         .await
         .unwrap();
     assert_eq!(read_run_by_id(&pool, "run").await.unwrap().unwrap(), before);
-    assert_eq!(owner.routine_discovery_inventory(&host).unwrap().len(), 1);
+    assert_eq!(
+        read_run_by_key(&pool, &scope.owner, &scope.routine_id, key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&before)
+    );
+    let retained = owner.routine_discovery_inventory(&host).unwrap();
+    assert!(retained.len() == 1 && retained[0] == marker);
+    assert!(database.matches_existing_recovery_store(&project));
     pool.close().await;
 
     // A different fresh value on every recheck is valid only because
@@ -554,9 +603,54 @@ async fn windows_protected_synthetic_lower_samples_rechecked_against_exact_old_w
         .unwrap();
     let after = read_run_by_id(&pool, "run").await.unwrap().unwrap();
     assert_eq!(after.admission, before.admission);
-    assert!(after.terminal_status.is_some());
-    assert!(after.scope_cessation_at.is_some());
+    assert_eq!(after.execution_scope, before.execution_scope);
+    assert_eq!(after.first_prompt_at, before.first_prompt_at);
+    assert_eq!(after.launch_id, before.launch_id);
+    assert_eq!(
+        after.terminal_status,
+        Some(RoutineRunTerminalStatus::Interrupted)
+    );
+    assert_eq!(after.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+    assert!(after.scope_cessation_at.is_some() && !after.has_unreleased_execution_scope());
     assert!(owner.routine_discovery_inventory(&host).unwrap().is_empty());
+    assert!(database.matches_existing_recovery_store(&project));
+    assert!(lifecycle.status().work.is_empty());
+    pool.close().await;
+
+    let previous_instance = host.identity().instance_id;
+    runtime.close_all(&NoEffects).await;
+    drop((runtime, owner, lifecycle, host));
+    let (host, owner, runtime, lifecycle) = reopen_owner(&config);
+    assert_eq!(host.identity().machine.id, machine);
+    assert_ne!(host.identity().instance_id, previous_instance);
+    let report = runtime
+        .recover_complete_startup_with_test_observation(None, &|| {
+            panic!("clean startup must not read another boot witness")
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    assert_eq!(report.prior, Some(vec![]));
+    assert!(owner.routine_discovery_inventory(&host).unwrap().is_empty());
+    assert!(database.matches_existing_recovery_store(&project));
+    let pool = svode_core::routines::storage::reopen_current_pool(&database_path(&project))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_run_by_key(&pool, &scope.owner, &scope.routine_id, key)
+            .await
+            .unwrap(),
+        Some(after)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM routine_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(lifecycle.status().work.is_empty());
+    assert!(!lifecycle.has_pending_work());
 }
 
 #[tokio::test]

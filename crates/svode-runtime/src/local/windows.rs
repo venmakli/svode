@@ -2,6 +2,7 @@
 //! the installation path and account qualify this internal endpoint.
 use std::{
     ffi::c_void,
+    future::Future,
     io,
     mem::{size_of, size_of_val},
     os::windows::{ffi::OsStrExt, io::AsRawHandle},
@@ -12,6 +13,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
@@ -238,15 +240,16 @@ impl Endpoint {
     }
 }
 
+const MAX_PENDING_PEERS: usize = 4;
+
+type PendingPeer =
+    Pin<Box<dyn Future<Output = io::Result<Option<(NamedPipeServer, u8)>>> + Send + Sync>>;
+
 struct PrivateListener {
     endpoint: Endpoint,
     next: NamedPipeServer,
-    pending: Option<PendingPeer>,
-}
-
-struct PendingPeer {
-    pipe: NamedPipeServer,
-    deadline: Instant,
+    // These reads and their deadlines belong to the listener across select cancellation.
+    pending: FuturesUnordered<PendingPeer>,
 }
 
 impl PrivateListener {
@@ -261,44 +264,31 @@ impl PrivateListener {
         Ok(Self {
             endpoint,
             next,
-            pending: None,
+            pending: FuturesUnordered::new(),
         })
     }
 
     async fn accept(&mut self) -> Result<LocalChannel, LocalError> {
         loop {
-            if self.pending.is_none() {
-                self.next.connect().await?;
-                // Keep an instance bound before transferring control to the accepted
-                // connection; first-instance still excludes a competing listener.
-                let new = self.endpoint.server(false)?;
-                self.pending = Some(PendingPeer {
-                    pipe: std::mem::replace(&mut self.next, new),
-                    deadline: Instant::now() + CONNECT_TIMEOUT,
-                });
-            }
-            let pending = self.pending.as_mut().expect("connected pipe");
-            // Windows cannot authenticate the last sender until reading one byte.
-            // Retain the pending peer and its deadline across select! cancellation.
-            // Replay the byte unchanged, without a role marker or R2 authority.
-            let result = timeout_at(pending.deadline, pending.pipe.read_u8()).await;
-            let PendingPeer { pipe, .. } = self.pending.take().expect("connected pipe");
-            let first = match result {
-                Err(_) => continue, // The unauthenticated connection abandoned its hello.
-                Ok(Err(error))
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::NotConnected
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
+            let ready = tokio::select! {
+                biased;
+                Some(ready) = self.pending.next(), if !self.pending.is_empty() => ready?,
+                connected = self.next.connect(), if self.pending.len() < MAX_PENDING_PEERS => {
+                    connected?;
+                    // Bind the spare before releasing the connected instance.
+                    // The original first-instance election still excludes another listener.
+                    let new = self.endpoint.server(false)?;
+                    let pipe = std::mem::replace(&mut self.next, new);
+                    let deadline = Instant::now() + CONNECT_TIMEOUT;
+                    self.pending.push(Box::pin(read_first_byte(pipe, deadline)));
                     continue;
                 }
-                Ok(result) => result?,
             };
+            let Some((pipe, first)) = ready else {
+                continue;
+            };
+            // Authenticate the last sender after reading one byte, then
+            // replay that byte unchanged to the original R2 decoder.
             require_sid(&peer_sid(&pipe)?, &self.endpoint.owner)?;
             return Ok(LocalChannel {
                 pipe,
@@ -307,6 +297,28 @@ impl PrivateListener {
                 _local_interface_acceptance: None,
             });
         }
+    }
+}
+
+async fn read_first_byte(
+    mut pipe: NamedPipeServer,
+    deadline: Instant,
+) -> io::Result<Option<(NamedPipeServer, u8)>> {
+    match timeout_at(deadline, pipe.read_u8()).await {
+        Err(_) => Ok(None),
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(None)
+        }
+        Ok(result) => result.map(|first| Some((pipe, first))),
     }
 }
 
@@ -573,6 +585,7 @@ mod tests {
     async fn serve_interface(
         listener: &mut InterfaceListener,
         host: Arc<RuntimeHost>,
+        build: &'static str,
     ) -> JoinHandle<Result<(), ChannelError>> {
         let (channel, connection) = listener.accept().await.unwrap();
         assert_eq!(connection.projection(), Projection::Interface);
@@ -584,7 +597,7 @@ mod tests {
                 &host,
                 &connection,
                 &ChannelRegistry::new([]),
-                "test",
+                build,
                 |_, _, _| false,
                 ChannelResources::default(),
             )
@@ -614,12 +627,19 @@ mod tests {
         );
 
         let alias = config.join(".");
-        let (first, second, (first_task, second_task)) =
+        let (first, second, (accept_one, accept_two)) =
             tokio::join!(interface_client(&config), interface_client(&alias), async {
-                let first = serve_interface(&mut listener, host.clone()).await;
-                let second = serve_interface(&mut listener, host.clone()).await;
-                (first, second)
+                let one = serve_interface(&mut listener, host.clone(), "test-accept-1").await;
+                let two = serve_interface(&mut listener, host.clone(), "test-accept-2").await;
+                (one, two)
             });
+        // The clients race to connect, so join order does not identify their server tasks.
+        let (first_task, second_task) =
+            match (first.hello().build.as_str(), second.hello().build.as_str()) {
+                ("test-accept-1", "test-accept-2") => (accept_one, accept_two),
+                ("test-accept-2", "test-accept-1") => (accept_two, accept_one),
+                tags => panic!("unexpected Interface acceptance tags: {tags:?}"),
+            };
         for client in [&first, &second] {
             assert_eq!(client.hello().projection, Projection::Interface);
             assert_eq!(client.hello().instance_id, host.identity().instance_id);
@@ -669,7 +689,7 @@ mod tests {
         let mut listener = InterfaceListener::bind(next.clone()).await.unwrap();
         let (client, task) = tokio::join!(
             interface_client(&config),
-            serve_interface(&mut listener, next.clone())
+            serve_interface(&mut listener, next.clone(), "test-replacement")
         );
         assert_eq!(client.hello().instance_id, next.identity().instance_id);
         client.close().await.unwrap();
@@ -693,13 +713,127 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(listener.pending.is_some());
+        assert_eq!(listener.pending.len(), 1);
         client.write_u8(17).await.unwrap();
         let mut accepted = timeout(CONNECT_TIMEOUT, listener.accept())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(accepted.read_u8().await.unwrap(), 17);
+    }
+
+    #[tokio::test]
+    async fn interface_ready_peer_is_accepted_before_another_peers_first_byte() {
+        use std::time::Duration;
+        use tokio::{io::AsyncWriteExt, time::timeout};
+
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::for_interface(root.path()).await.unwrap();
+        let mut listener = PrivateListener::bind(endpoint).unwrap();
+        let mut quiet = connect(root.path()).await.unwrap();
+
+        // Start waiting for A's first byte and cancel only the accept future.
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        let mut ready = connect(root.path()).await.unwrap();
+        ready.write_u8(23).await.unwrap();
+
+        // B can complete native authentication while A is still silent.
+        let mut accepted = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("ready peer waited behind the silent peer")
+            .unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 23);
+
+        quiet.write_u8(17).await.unwrap();
+        let mut accepted = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 17);
+    }
+
+    #[tokio::test]
+    async fn interface_pending_peers_keep_independent_deadlines_across_cancellation() {
+        use std::time::Duration;
+        use tokio::time::{advance, pause, timeout};
+
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::for_interface(root.path()).await.unwrap();
+        let mut listener = PrivateListener::bind(endpoint).unwrap();
+        let a = connect(root.path()).await.unwrap();
+        let observation = Duration::from_millis(100);
+        assert!(timeout(observation, listener.accept()).await.is_err());
+        assert_eq!(listener.pending.len(), 1);
+        let a_deadline_upper = Instant::now() + CONNECT_TIMEOUT;
+
+        sleep(Duration::from_millis(400)).await;
+        let b_deadline_lower = Instant::now() + CONNECT_TIMEOUT;
+        let b = connect(root.path()).await.unwrap();
+        assert!(timeout(observation, listener.accept()).await.is_err());
+        assert_eq!(listener.pending.len(), 2);
+        let b_deadline_upper = Instant::now() + CONNECT_TIMEOUT;
+
+        // Both pipes are connected and remain open. Move the clock past each
+        // original window independently, without waiting on any additional I/O.
+        pause();
+        let after_a = a_deadline_upper + Duration::from_millis(10);
+        assert!(after_a + observation < b_deadline_lower);
+        assert!(Instant::now() < after_a);
+        advance(after_a - Instant::now()).await;
+        assert!(timeout(observation, listener.accept()).await.is_err());
+        assert_eq!(listener.pending.len(), 1);
+
+        let after_b = b_deadline_upper + Duration::from_millis(10);
+        advance(after_b - Instant::now()).await;
+        assert!(timeout(observation, listener.accept()).await.is_err());
+        assert!(listener.pending.is_empty());
+        drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn interface_pending_peer_limit_keeps_one_spare() {
+        use std::time::Duration;
+        use tokio::{io::AsyncWriteExt, time::timeout};
+
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::for_interface(root.path()).await.unwrap();
+        let mut listener = PrivateListener::bind(endpoint).unwrap();
+        let mut clients = Vec::new();
+        let observation = Duration::from_millis(100);
+        for pending in 1..=MAX_PENDING_PEERS {
+            clients.push(connect(root.path()).await.unwrap());
+            assert!(timeout(observation, listener.accept()).await.is_err());
+            assert_eq!(listener.pending.len(), pending);
+        }
+
+        let mut spare = connect(root.path()).await.unwrap();
+        spare.write_u8(23).await.unwrap();
+        assert!(timeout(observation, listener.accept()).await.is_err());
+        assert_eq!(listener.pending.len(), MAX_PENDING_PEERS);
+        assert_eq!(
+            ClientOptions::new()
+                .open(&listener.endpoint.name)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_PIPE_BUSY as i32)
+        );
+
+        clients[0].write_u8(17).await.unwrap();
+        let mut first = timeout(observation, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), 17);
+        let mut second = timeout(observation, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.read_u8().await.unwrap(), 23);
+        assert_eq!(listener.pending.len(), MAX_PENDING_PEERS - 1);
     }
 
     #[tokio::test]
