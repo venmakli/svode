@@ -24,6 +24,7 @@ use svode_core::{
         storage::database_path,
     },
 };
+use uuid::Uuid;
 
 struct NoEffects;
 impl ProjectHost for NoEffects {
