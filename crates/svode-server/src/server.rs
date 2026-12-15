@@ -7,6 +7,8 @@ mod launch;
 mod project_host;
 #[cfg(unix)]
 mod service;
+#[cfg(all(unix, test))]
+mod startup_tests;
 mod update;
 #[cfg(windows)]
 mod windows_service;
@@ -490,11 +492,19 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
 
 #[cfg(unix)]
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
+    join_with_welcome_timeout(config, CONNECT_TIMEOUT).await
+}
+
+#[cfg(unix)]
+async fn join_with_welcome_timeout(
+    config: &Path,
+    welcome_timeout: Duration,
+) -> Result<Option<ChannelClient>> {
     let Some(io) = connect_existing(config).await? else {
         return Ok(None);
     };
 
-    match tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello())).await? {
+    match tokio::time::timeout(welcome_timeout, ChannelClient::connect(io, hello())).await? {
         Ok(client) => Ok(Some(client)),
         Err(ChannelError::Closed) => Ok(None),
         Err(ChannelError::Frame(svode_runtime::framing::FrameError::Io(error)))
@@ -506,6 +516,18 @@ async fn join(config: &Path) -> Result<Option<ChannelClient>> {
             Ok(None)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+async fn join_after_launch(config: &Path) -> Result<ChannelClient> {
+    // The manager confirms exec before protected recovery can answer Hello.
+    // Both launch paths bound this loop and verification by one START_TIMEOUT.
+    loop {
+        if let Some(client) = join_with_welcome_timeout(config, START_TIMEOUT).await? {
+            return Ok(client);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
 
@@ -565,13 +587,9 @@ async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, boo
     )
     .await?;
     let client = tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if let Some(client) = join(config).await? {
-                verify_projects(&client, &runtime, &paths).await?;
-                break Ok::<_, Box<dyn std::error::Error>>(client);
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        let client = join_after_launch(config).await?;
+        verify_projects(&client, &runtime, &paths).await?;
+        Ok::<_, Box<dyn std::error::Error>>(client)
     })
     .await
     .map_err(|_| "The user runtime did not become ready. Check the service logs.")??;

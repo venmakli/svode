@@ -471,17 +471,13 @@ pub(super) async fn launch(
         .await?;
     let config = runtime.config_dir();
     tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if let Some(client) = join(config).await? {
-                verify_projects(&client, runtime, &[]).await?;
-                let running = status(&client).await?;
-                if running.guarantees.mode == RuntimeMode::Permanent && !running.stopping {
-                    return Ok(client);
-                }
-                return Err("A different runtime is already running".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let client = super::join_after_launch(config).await?;
+        verify_projects(&client, runtime, &[]).await?;
+        let running = status(&client).await?;
+        if running.guarantees.mode == RuntimeMode::Permanent && !running.stopping {
+            return Ok(client);
         }
+        Err("A different runtime is already running".into())
     })
     .await
     .map_err(|_| "The service did not become ready. Check the service logs.")?
