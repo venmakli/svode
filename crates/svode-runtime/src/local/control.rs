@@ -32,10 +32,12 @@ use crate::ssh_bridge::wait_for_ready;
 use super::{LocalError, connect, owner::verify_server_instance, server_lease_held};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-// The existing server startup lock permits a concurrent launcher to wait
-// up to 20 seconds, then waits up to 12 seconds for the user manager.
-#[cfg(unix)]
+// Unix waits for the launcher and manager. An installed Windows child may
+// already have bound its pipe while it recovers the saved project inventory.
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(40);
+// Neither endpoint discovery nor an installation lock proves a ready peer.
+#[cfg(any(windows, test))]
+const WINDOWS_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
@@ -158,15 +160,15 @@ enum Join<'a> {
     #[cfg(any(windows, test))]
     Spawned {
         pid: u32,
-        deadline: Instant,
+        started_at: Instant,
     },
 }
 
 #[cfg(any(windows, test))]
 impl Join<'_> {
-    fn startup_deadline(self, peer_pid: u32) -> Option<Instant> {
+    fn startup_deadline(self, peer_pid: u32, budget: Duration) -> Option<Instant> {
         match self {
-            Self::Spawned { pid, deadline } if pid == peer_pid => Some(deadline),
+            Self::Spawned { pid, started_at } if pid == peer_pid => Some(started_at + budget),
             _ => None,
         }
     }
@@ -186,7 +188,7 @@ async fn check_initial_image<T, F>(
 where
     F: Future<Output = Result<T, ControlError>> + Send,
 {
-    let Some(deadline) = intent.startup_deadline(peer_pid) else {
+    let Some(deadline) = intent.startup_deadline(peer_pid, WINDOWS_REGISTRATION_TIMEOUT) else {
         return check().await;
     };
     loop {
@@ -219,7 +221,7 @@ async fn connect_interface(
     // answer Hello until recovery finishes. Keep this one checked pipe and
     // spend only the remaining launch budget. Never retry a handshake.
     let deadline = installed_pid
-        .and_then(|pid| intent.startup_deadline(pid))
+        .and_then(|pid| intent.startup_deadline(pid, BOOTSTRAP_TIMEOUT))
         .unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT);
     if Instant::now() >= deadline {
         return Err(ControlError::OwnerUnavailable);
@@ -688,10 +690,11 @@ impl LocalControl {
             Err(error) => return Err(error),
         };
 
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let started_at = Instant::now();
+        let deadline = started_at + WINDOWS_REGISTRATION_TIMEOUT;
         loop {
             let intent = match candidate.as_ref().and_then(|child| child.id()) {
-                Some(pid) if self.installed => Join::Spawned { pid, deadline },
+                Some(pid) if self.installed => Join::Spawned { pid, started_at },
                 _ => Join::Existing,
             };
             match self.join(intent).await {
@@ -756,13 +759,13 @@ mod tests {
         let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
         let control = LocalControl::installed(dir.path(), "test");
         let (io, server) = duplex(8192);
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let intent = Join::Spawned { pid: 7, deadline };
-        // One already connected pipe. Registration used part of the budget,
-        // then startup recovery delays the first accept beyond three seconds.
+        let started_at = Instant::now();
+        let intent = Join::Spawned { pid: 7, started_at };
+        // The installed child can bind early, then spend more than twelve
+        // seconds on registration and recovery of the saved projects.
         sleep(Duration::from_secs(6)).await;
         let serving = async {
-            sleep(Duration::from_secs(4)).await;
+            sleep(Duration::from_secs(9)).await;
             serve_channel(
                 server,
                 &host,
@@ -782,11 +785,11 @@ mod tests {
 
         // A silent child gets only what remains, never a fresh timeout.
         // Concurrent owners and normal joins keep their own short limit.
-        let remaining = deadline - Instant::now();
+        let remaining = started_at + Duration::from_secs(40) - Instant::now();
         let ordinary = Duration::from_secs(3);
         let fresh = Join::Spawned {
             pid: 7,
-            deadline: Instant::now() + Duration::from_secs(12),
+            started_at: Instant::now(),
         };
         for (intent, pid, limit) in [
             (intent, Some(7), remaining),
@@ -798,7 +801,7 @@ mod tests {
             let (io, _silent) = duplex(8192);
             let start = Instant::now();
             let result = timeout(
-                Duration::from_secs(5),
+                limit + Duration::from_secs(1),
                 connect_interface(io, control.hello(), intent, pid),
             )
             .await
@@ -813,11 +816,23 @@ mod tests {
         svode_install::InstallError::new("INSTALL_UPDATE_IN_PROGRESS", "busy").into()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn slow_inventory_does_not_extend_the_registration_wait() {
+        let started_at = Instant::now();
+        let intent = Join::Spawned { pid: 7, started_at };
+        sleep(Duration::from_secs(11)).await;
+        let result = check_initial_image::<(), _>(intent, 7, || ready(Err(contention()))).await;
+        assert!(matches!(result, Err(ControlError::Installation(_))));
+        let elapsed = Instant::now() - started_at;
+        assert!(elapsed >= Duration::from_millis(11_970));
+        assert!(elapsed <= Duration::from_secs(12));
+    }
+
     #[tokio::test]
     async fn bootstrap_waits_for_its_servers_first_image_check() {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let started_at = Instant::now();
         let mut results = [Err(contention()), Err(contention()), Ok(42)].into_iter();
-        let image = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+        let image = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
             ready(results.next().unwrap())
         })
         .await;
@@ -826,13 +841,13 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_does_not_retry_other_peers_ordinary_joins_or_expired_waits() {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let started_at = Instant::now();
         for intent in [
             Join::Existing,
-            Join::Spawned { pid: 8, deadline },
+            Join::Spawned { pid: 8, started_at },
             Join::Spawned {
                 pid: 7,
-                deadline: Instant::now(),
+                started_at: Instant::now() - WINDOWS_REGISTRATION_TIMEOUT,
             },
         ] {
             let mut first = Some(contention());
@@ -848,9 +863,9 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_preserves_refusals_even_after_contention() {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let started_at = Instant::now();
         let mut results = [contention(), ControlError::UnknownOwner].into_iter();
-        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+        let result = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
             ready(Err::<(), _>(results.next().unwrap()))
         })
         .await;
@@ -860,7 +875,7 @@ mod tests {
             "INSTALL_IO_ERROR",
             "refused",
         ));
-        let result = check_initial_image(Join::Spawned { pid: 7, deadline }, 7, || {
+        let result = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
             ready(Err::<(), _>(other.take().expect("unexpected retry").into()))
         })
         .await;
