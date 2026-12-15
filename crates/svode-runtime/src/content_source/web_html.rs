@@ -893,13 +893,17 @@ mod tests {
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::create_dir_all(&sibling).unwrap();
-        fs::write(root.join("index.html"), "<p>").unwrap();
+        let entry = root.join("index.html");
         let (changed, received) = mpsc::channel();
+        let (accepted, paths) = mpsc::channel();
         let observer = observe_outside(
             root.clone(),
-            root.join("index.html"),
+            entry.clone(),
             false,
-            |_| true,
+            move |path| {
+                let _ = accepted.send(path.to_owned());
+                true
+            },
             move |resource_changed| {
                 if resource_changed.is_some() {
                     let _ = changed.send(());
@@ -907,15 +911,32 @@ mod tests {
             },
         )
         .unwrap();
-        // Let the backend start before the first write.
-        std::thread::sleep(Duration::from_millis(300));
+        let expect_change = |expected: &Path| {
+            let result = received.recv_timeout(Duration::from_secs(5));
+            let observed: Vec<_> = paths.try_iter().collect();
+            assert_eq!(result, Ok(()), "{observed:?}");
+            assert!(
+                !observed.is_empty() && observed.iter().all(|path| path == expected),
+                "expected {expected:?}, observed {observed:?}"
+            );
+        };
+        // FSEvents can deliver a pre-watch creation after watch() returns.
+        // Establish readiness with a real, debounced change to the entry.
+        fs::write(&entry, "<p>").unwrap();
+        expect_change(&entry);
 
         fs::write(root.join(".git/HEAD"), "ref").unwrap();
         fs::write(sibling.join("index.html"), "<p>").unwrap();
-        assert!(received.recv_timeout(Duration::from_millis(1500)).is_err());
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(1500)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "unexpected resources: {:?}",
+            paths.try_iter().collect::<Vec<_>>()
+        );
 
-        fs::write(root.join("data/a.csv"), "1").unwrap();
-        assert!(received.recv_timeout(Duration::from_secs(5)).is_ok());
+        let data = root.join("data/a.csv");
+        fs::write(&data, "1").unwrap();
+        expect_change(&data);
         drop(observer);
     }
 }
