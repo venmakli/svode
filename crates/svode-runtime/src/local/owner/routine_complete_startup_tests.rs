@@ -30,7 +30,11 @@ impl GlobalFixture {
         drop((runtime, lease, owner));
         let retained = after_close(&host);
         drop(host);
-        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        (Self::open(root, &config).await, retained)
+    }
+
+    async fn open(root: tempfile::TempDir, config: &Path) -> Self {
+        let host = Arc::new(RuntimeHost::open(config).unwrap());
         let owner = LocalOwner::elect_for_test(&host).unwrap();
         let (runtime, lifecycle) = ProjectRuntime::prepared_startup_recovery(
             host.clone(),
@@ -46,16 +50,26 @@ impl GlobalFixture {
         )
         .unwrap();
         assert!(runtime.index().project_roots().await.is_empty());
-        (
-            Self {
-                _root: root,
-                host,
-                owner,
-                runtime,
-                lifecycle,
-            },
-            retained,
-        )
+        Self {
+            _root: root,
+            host,
+            owner,
+            runtime,
+            lifecycle,
+        }
+    }
+
+    async fn reopen(self, config: &Path) -> Self {
+        let Self {
+            _root,
+            host,
+            owner,
+            runtime,
+            lifecycle,
+        } = self;
+        runtime.close_all(&NoEffects).await;
+        drop((runtime, owner, lifecycle, host));
+        Self::open(_root, config).await
     }
 
     fn work(&self, id: &str) -> Work {
@@ -324,6 +338,7 @@ async fn complete_startup_native_same_boot_property_recovery_and_unbound_marker_
         relabel(&mut f, "mixed");
         let clean = add_clean(&f, "clean").await;
         let project = f.project.clone();
+        let config = f.config.clone();
         let current = observe_local_boot_session(&f.host).unwrap();
         let mut intents = [
             RoutineDiscoveryIntent::generate(),
@@ -332,44 +347,65 @@ async fn complete_startup_native_same_boot_property_recovery_and_unbound_marker_
         intents.sort_by_key(|intent| intent.id());
         let blocked = &intents[0];
         let eligible = &intents[1];
-        let (blocked_run, eligible_run) = if unbound {
+        let blocked_run = if unbound {
             admit_marker_property(&f, blocked, "unbound").await;
-            admit_marker_acp_with_state(
-                &f,
-                eligible,
-                "eligible",
-                false,
-                true,
-                false,
-                fixture_boot(f.host.identity().machine.id),
-            )
-            .await;
-            ("unbound", "eligible")
+            "unbound"
         } else {
-            // A property witness must be produced on the actual current
-            // boot. The ACP historical fixture supplies a distinct old
-            // boot without pretending the live property producer did.
+            // The property action was admitted on the actual current boot.
             admit_marker_property_with_boot(&f, blocked, "same-boot", Some(current)).await;
-            admit_marker_acp_with_state(
-                &f,
-                eligible,
-                "eligible",
-                false,
-                true,
-                false,
-                fixture_boot(f.host.identity().machine.id),
-            )
-            .await;
-            ("same-boot", "eligible")
+            "same-boot"
         };
-        let before = read_run_by_id(&f.root_pool().await, blocked_run)
+        // The ACP row models a prior boot on this exact installation.
+        let prior_boot = fixture_boot(f.host.identity().machine.id);
+        assert_ne!(prior_boot, current);
+        let eligible_run = "eligible";
+        let (marker, scope, _) =
+            admit_marker_acp_with_state(&f, eligible, eligible_run, false, true, false, prior_boot)
+                .await;
+        let pool = f.root_pool().await;
+        // Seed the durable receipt for one prompt through the existing writer.
+        assert_eq!(
+            change_admitted_run(
+                &pool,
+                eligible_run,
+                scope.runtime,
+                fixture_time() + chrono::Duration::seconds(1),
+                RoutineRunChange::FirstPrompt,
+            )
             .await
-            .unwrap()
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let prior_acp = read_run_by_id(&pool, eligible_run).await.unwrap().unwrap();
+        assert!(prior_acp.terminal_status.is_none());
+        assert!(prior_acp.has_unreleased_execution_scope());
+        assert!(prior_acp.first_prompt_at.is_some());
+        let before = read_run_by_id(&pool, blocked_run).await.unwrap().unwrap();
+        let count_runs = "SELECT COUNT(*) FROM routine_runs";
+        let original_count = sqlx::query_scalar::<_, i64>(count_runs)
+            .fetch_one(&pool)
+            .await
             .unwrap();
+        assert_eq!(original_count, 2);
+        drop(pool);
+
+        let database = marker.database_incarnation();
+        assert_eq!(marker.routine_run_id(), eligible_run);
+        assert!(database.matches_existing_recovery_store(&project));
+        assert!(f.inventory().unwrap().contains(&marker));
         let blocked_path = f.path(blocked);
         let eligible_path = f.path(eligible);
         let bytes = fs::read(&blocked_path).unwrap();
+        let prior_marker_bytes = fs::read(&eligible_path).unwrap();
         let startup = GlobalFixture::restart(f).await;
+        assert_eq!(startup.host.identity().machine.id, scope.runtime.machine_id);
+        assert_ne!(
+            startup.host.identity().instance_id,
+            scope.runtime.instance_id
+        );
+        assert_eq!(observe_local_boot_session(&startup.host).unwrap(), current);
+        assert!(database.matches_existing_recovery_store(&project));
+        assert_eq!(fs::read(&eligible_path).unwrap(), prior_marker_bytes);
         let report = startup
             .runtime
             .recover_complete_startup(&RepositoryAccessState::new(), None)
@@ -415,18 +451,72 @@ async fn complete_startup_native_same_boot_property_recovery_and_unbound_marker_
             drop(startup.lifecycle.admit(startup.work("mixed")).unwrap());
         }
         assert!(!eligible_path.exists());
-        assert!(
-            read_run_by_id(&startup.inspect(&project).await, eligible_run)
-                .await
-                .unwrap()
-                .unwrap()
-                .terminal_status
-                .is_some()
+        assert!(database.matches_existing_recovery_store(&project));
+        let pool = startup.inspect(&project).await;
+        let recovered = read_run_by_id(&pool, eligible_run).await.unwrap().unwrap();
+        assert_eq!(
+            recovered.terminal_status,
+            Some(RoutineRunTerminalStatus::Interrupted)
         );
+        assert_eq!(recovered.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+        assert!(recovered.scope_cessation_at.is_some());
+        assert!(!recovered.has_unreleased_execution_scope());
+        assert_eq!(recovered.launch_id, prior_acp.launch_id);
+        assert_eq!(recovered.created_at, prior_acp.created_at);
+        assert_eq!(recovered.admission, prior_acp.admission);
+        assert_eq!(recovered.execution_scope, prior_acp.execution_scope);
+        assert_eq!(recovered.first_prompt_at, prior_acp.first_prompt_at);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count_runs)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            original_count
+        );
+        drop(pool);
         drop(startup.lifecycle.admit(startup.work("clean")).unwrap());
         assert!(startup.runtime.owns_project(&clean));
         assert_eq!(startup.lifecycle.has_pending_work(), unbound);
         startup.assert_no_ordinary_open().await;
+
+        if !unbound {
+            let previous_instance = startup.host.identity().instance_id;
+            let startup = startup.reopen(&config).await;
+            assert_eq!(startup.host.identity().machine.id, scope.runtime.machine_id);
+            assert_ne!(startup.host.identity().instance_id, previous_instance);
+            let report = startup
+                .runtime
+                .recover_complete_startup_with_test_observation(None, &|| {
+                    panic!("cleared ACP recovery must not read another boot witness")
+                })
+                .await
+                .unwrap();
+            assert_eq!(report.state, StartupRecoveryState::Clean);
+            assert_eq!(report.prior, Some(vec![]));
+            assert!(database.matches_existing_recovery_store(&project));
+            assert!(!eligible_path.exists());
+            let pool = startup.inspect(&project).await;
+            assert_eq!(
+                read_run_by_id(&pool, eligible_run).await.unwrap().unwrap(),
+                recovered
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(count_runs)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap(),
+                original_count
+            );
+            assert!(
+                svode_core::routines::operational::read_recovery_blockers(&pool)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            drop(startup.lifecycle.admit(startup.work("mixed")).unwrap());
+            assert!(!startup.lifecycle.has_pending_work());
+            startup.assert_no_ordinary_open().await;
+        }
     }
 }
 
