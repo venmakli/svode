@@ -875,14 +875,29 @@ async fn serve(
             "common placement enters Interface loop",
         );
     }
-    // A single scheduler runs as another branch of this serving loop.
-    // The original protected dispatch borrows its real owner and is
-    // polled here; no second scheduler/runtime or independent detached
-    // admission task is needed.
     let (stop_scheduler, stopped) = tokio::sync::oneshot::channel();
-    let mut scheduler = Box::pin(placement.run_prepared_scheduler(&access, async {
-        let _ = stopped.await;
-    }));
+    let mut scheduler = Box::pin(async {
+        let stop = async {
+            let _ = stopped.await;
+        };
+        if cfg!(windows) {
+            // A tick can synchronously revalidate every registered path. Windows
+            // has to poll accept to replenish each connected pipe instance, even
+            // before a peer sends Hello. Keep the one scheduler on the same
+            // runtime but off the accept loop and its I/O workers. Dropping
+            // the stop sender also closes intake if serving is cancelled.
+            let placement = placement.clone();
+            let access = access.clone();
+            let executor = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                executor.block_on(Box::pin(placement.run_prepared_scheduler(&access, stop)))
+            })
+            .await
+        } else {
+            placement.run_prepared_scheduler(&access, stop).await;
+            Ok(())
+        }
+    });
     let mut scheduler_done = false;
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
@@ -894,13 +909,16 @@ async fn serve(
 
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
-    let result = loop {
+    let mut result: Result<()> = loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
-            _ = &mut scheduler, if !scheduler_done => {
+            outcome = &mut scheduler, if !scheduler_done => {
                 scheduler_done = true;
+                if let Err(error) = outcome {
+                    break Err(error.into());
+                }
             },
             _ = update_check.tick(), if check_updates => {
                 #[cfg(windows)]
@@ -1053,21 +1071,24 @@ async fn serve(
         }
     };
     drop(agent_listener);
+    // Close scheduler intake before draining clients. On Windows the scheduler
+    // can keep making progress independently of this loop.
+    let _ = stop_scheduler.send(());
     clients.shutdown().await;
     lifecycle.drain_observations().await;
-    let _ = stop_scheduler.send(());
-    if !scheduler_done {
-        scheduler.as_mut().await;
+    if !scheduler_done && let Err(error) = scheduler.as_mut().await {
+        result = Err(error.into());
     }
     drop(scheduler);
     placement.shutdown().await;
+    result?;
     if let (Some(installed), Some(id)) = (installed, replacement) {
         #[cfg(windows)]
         return installed.restart(&id, move || drop((listener, access, placement)));
         #[cfg(unix)]
         return installed.restart(&id);
     }
-    result
+    Ok(())
 }
 
 fn hello() -> ClientHello {
