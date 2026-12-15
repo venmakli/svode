@@ -175,18 +175,30 @@ fn require_sid(actual: &str, expected: &str) -> Result<(), LocalError> {
 struct Endpoint {
     name: String,
     owner: String,
+    pending_limit: usize,
 }
+
+// An installed Interface client opens its pipe before verifying the server
+// image. A Home refresh can start several such checks per project at once.
+// Bound those in-flight reads separately from the Agent endpoint and from
+// admitted clients. Each pipe still gets the original first-byte deadline.
+const MAX_PENDING_INTERFACE_PEERS: usize = 16;
+const MAX_PENDING_AGENT_PEERS: usize = 4;
 
 impl Endpoint {
     async fn for_agent(config: &Path, placement: Placement) -> Result<Self, LocalError> {
-        Self::new(config, agent_endpoint(placement)).await
+        Self::new(config, agent_endpoint(placement), MAX_PENDING_AGENT_PEERS).await
     }
 
     async fn for_interface(config: &Path) -> Result<Self, LocalError> {
-        Self::new(config, "s").await
+        Self::new(config, "s", MAX_PENDING_INTERFACE_PEERS).await
     }
 
-    async fn new(config: &Path, role: &'static str) -> Result<Self, LocalError> {
+    async fn new(
+        config: &Path,
+        role: &'static str,
+        pending_limit: usize,
+    ) -> Result<Self, LocalError> {
         let config = config.to_owned();
         tokio::task::spawn_blocking(move || {
             let config = config.canonicalize()?;
@@ -198,7 +210,11 @@ impl Endpoint {
                 digest.update(unit.to_le_bytes());
             }
             let name = format!(r"\\.\pipe\svode-r2-{role}-{:x}", digest.finalize());
-            Ok(Self { name, owner })
+            Ok(Self {
+                name,
+                owner,
+                pending_limit,
+            })
         })
         .await?
     }
@@ -240,8 +256,6 @@ impl Endpoint {
     }
 }
 
-const MAX_PENDING_PEERS: usize = 4;
-
 type PendingPeer =
     Pin<Box<dyn Future<Output = io::Result<Option<(NamedPipeServer, u8)>>> + Send + Sync>>;
 
@@ -273,7 +287,7 @@ impl PrivateListener {
             let ready = tokio::select! {
                 biased;
                 Some(ready) = self.pending.next(), if !self.pending.is_empty() => ready?,
-                connected = self.next.connect(), if self.pending.len() < MAX_PENDING_PEERS => {
+                connected = self.next.connect(), if self.pending.len() < self.endpoint.pending_limit => {
                     connected?;
                     // Bind the spare before releasing the connected instance.
                     // The original first-instance election still excludes another listener.
@@ -730,25 +744,29 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::for_interface(root.path()).await.unwrap();
         let mut listener = PrivateListener::bind(endpoint).unwrap();
-        let mut quiet = connect(root.path()).await.unwrap();
-
-        // Start waiting for A's first byte and cancel only the accept future.
-        assert!(
-            timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
+        // Two inactive projects can each start three reads before any one
+        // image check completes. A later ready peer must still get through.
+        let mut quiet = Vec::new();
+        for _ in 0..6 {
+            quiet.push(connect(root.path()).await.unwrap());
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(listener.pending.len(), quiet.len());
+        }
         let mut ready = connect(root.path()).await.unwrap();
         ready.write_u8(23).await.unwrap();
 
-        // B can complete native authentication while A is still silent.
+        // The ready peer can authenticate while the earlier peers are silent.
         let mut accepted = timeout(Duration::from_secs(1), listener.accept())
             .await
             .expect("ready peer waited behind the silent peer")
             .unwrap();
         assert_eq!(accepted.read_u8().await.unwrap(), 23);
 
-        quiet.write_u8(17).await.unwrap();
+        quiet[0].write_u8(17).await.unwrap();
         let mut accepted = timeout(Duration::from_secs(1), listener.accept())
             .await
             .unwrap()
@@ -804,7 +822,7 @@ mod tests {
         let mut listener = PrivateListener::bind(endpoint).unwrap();
         let mut clients = Vec::new();
         let observation = Duration::from_millis(100);
-        for pending in 1..=MAX_PENDING_PEERS {
+        for pending in 1..=MAX_PENDING_INTERFACE_PEERS {
             clients.push(connect(root.path()).await.unwrap());
             assert!(timeout(observation, listener.accept()).await.is_err());
             assert_eq!(listener.pending.len(), pending);
@@ -813,7 +831,7 @@ mod tests {
         let mut spare = connect(root.path()).await.unwrap();
         spare.write_u8(23).await.unwrap();
         assert!(timeout(observation, listener.accept()).await.is_err());
-        assert_eq!(listener.pending.len(), MAX_PENDING_PEERS);
+        assert_eq!(listener.pending.len(), MAX_PENDING_INTERFACE_PEERS);
         assert_eq!(
             ClientOptions::new()
                 .open(&listener.endpoint.name)
@@ -833,7 +851,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(second.read_u8().await.unwrap(), 23);
-        assert_eq!(listener.pending.len(), MAX_PENDING_PEERS - 1);
+        assert_eq!(listener.pending.len(), MAX_PENDING_INTERFACE_PEERS - 1);
     }
 
     #[tokio::test]
