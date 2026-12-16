@@ -696,7 +696,7 @@ fn guide_prints_the_shared_guide_and_files_first_rules_without_a_project() {
         value["guide"]
             .as_str()
             .unwrap()
-            .contains("run_routine is served only through the running Svode desktop app")
+            .contains("run_routine is served by the local Svode server")
     );
     let human = svode(&fixture.elsewhere, &["guide"]);
     let text = String::from_utf8(human.stdout).unwrap();

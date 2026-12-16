@@ -1,6 +1,6 @@
 //! Headless MCP stdio sessions served in-process on the shared standalone
-//! host, without the desktop app: `svode-mcp --project` and the automatic
-//! mode when no desktop app answers at session start.
+//! host: `svode-mcp --project` and automatic mode when no local server
+//! holds the lease at session start.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -34,7 +34,7 @@ pub(crate) async fn run(project: &str, space: Option<&str>) -> Result<(), ToolEr
     serve(host, Ok(target), cwd).await
 }
 
-/// Automatic mode without the desktop app: the Project containing the
+/// Standalone automatic mode: the Project containing the
 /// launch directory, with its Space by the cwd rule. Without a usable
 /// Project the session still starts: Project-free tools are served, every
 /// other tool call answers with the reason instead of the server failing,

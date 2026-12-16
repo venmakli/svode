@@ -2667,7 +2667,6 @@ async fn collections_attachments_and_app_metadata_are_project_host_projections()
     ] {
         assert!(client.hello().capabilities.contains(&capability));
     }
-    assert!(!client.hello().capabilities.contains(&Capability::Apps));
     call(&client, target.clone(), "watch_space", json!({})).await;
     for capability in [Capability::Pages, Capability::Attachments] {
         client
@@ -6021,7 +6020,6 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         let first = first.unwrap();
         first.confirm_owner_profile(&ParticipantProfile{name:"App fixture".into(),email:"app@example.test".into()}).await.unwrap();
         assert!(first.hello().capabilities.contains(&Capability::AppProcess));
-        assert!(!first.hello().capabilities.contains(&Capability::Apps));
 
         // Metadata, readback and refusals never start a process.
         assert_eq!(call(&first,a_scope.clone(),"app_manifest_metadata",json!({"spaceId":child_a,"ownerPath":"app"})).await["status"],"metadata");

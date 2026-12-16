@@ -7,25 +7,7 @@ pub mod process;
 use serde::Serialize;
 use svode_core::apps::manifest::{AppManifestDiagnostic, AppRuntimeType};
 
-use crate::Address;
-use crate::error::{AppError, VariablesProblem};
-use crate::registry::operations;
-use control::ProcessControlAction;
-
-operations! {
-    capability Apps;
-    trait AppOperations {
-        // Opening a process App may launch it on the embedded host.
-        Inspect => app_manifest_inspect(project_path: String, space_id: Option<String>,
-          owner_path: String)
-          -> AppManifestInspection, AppError; Project, Create; |p| Address::Project(&p.project_path);
-        // Embedded presentation returns its local viewport; a process-only
-        // host capability never returns an endpoint or browser URL.
-        Control => app_process_control(project_path: String, space_id: Option<String>,
-          owner_path: String, action: ProcessControlAction)
-          -> AppManifestInspection, AppError; Project, Create; |p| Address::Project(&p.project_path);
-    }
-}
+use crate::error::VariablesProblem;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

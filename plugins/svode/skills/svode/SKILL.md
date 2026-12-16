@@ -10,7 +10,7 @@ A Svode project is a Git repository of Markdown and YAML files: its root holds `
 ## Pick the interface
 
 1. **The `svode` CLI first.** With a shell, run `svode`: it finds the project and Space from the current directory, prints one JSON object with `--json` and costs nothing until you call it. If `svode` is not on PATH, run it by its full path `~/.svode/bin/svode`.
-2. **The Svode MCP server `svode`** when you have no shell, when the task is about what is open in the Svode desktop window, to start a Routine or to run a process App: `run_routine`, `get_app_status` and `control_app` work only while the Svode desktop app runs.
+2. **The Svode MCP server `svode`** when you have no shell, when the task is about what is open in the Svode desktop window, to start a Routine or to run a process App: `run_routine`, `get_app_status` and `control_app` require the local Svode server.
 
 Both run the same operations with the same results and codes; finish one change through one of them.
 
@@ -32,7 +32,7 @@ Start a project with `svode project create <path>` and add a Space with `svode s
 ## Apps
 
 - An App is a directory with `app.yaml` that the Svode desktop app opens as a window. When a task touches an App's data or code, find it with `svode app list` and read its description with `svode app show <owner>` (MCP: `list_apps`, `get_app`): it carries the App's README, where its author says how an agent works with it.
-- The state, logs, start, restart and stop of a process App are the MCP tools `get_app_status` and `control_app`, served by the running Svode desktop app for an open Project or its exact retained running App after the window closes. A different App of a closed Project cannot be started this way.
+- The state, logs, start, restart and stop of a process App are the MCP tools `get_app_status` and `control_app`, served by the local Svode server. Status, logs and stop remain available for the exact retained running App after its Project window closes. Start, restart and rerun setup require an open Project.
 - When you create an App, describe in its README how an agent works with it.
 - How an App page follows the light or dark Svode theme is in the guide.
 - A tool with its own agent integration is set up its own way; Svode does not install or register it. The details are in the guide.

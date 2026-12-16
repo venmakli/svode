@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs `svode-mcp` of the active Svode installation through its launcher at
 # the stable location, which keeps its address across versions. Without
-# arguments the server picks the desktop bridge or the project of the
-# launch directory.
+# arguments MCP uses the local Svode server when it holds the lease, or
+# opens a standalone MCP session for the project of the launch directory.
 launcher="$HOME/.svode/bin/svode-mcp"
 if [ -x "$launcher" ]; then
   exec "$launcher" "$@"
