@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use svode_install::host_inspection::HostInstallation;
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
 use svode_runtime::local::control::{ControlError, LocalControl};
@@ -225,6 +226,33 @@ impl RemoteRoutes {
             return Err(RuntimeError::RuntimeUnavailable);
         }
         self.local_control.join_only().await.map_err(control_error)
+    }
+
+    /// Read the installation of a checked local route without starting it or
+    /// recovering an update. A live observation must still name the same owner.
+    pub(crate) async fn inspect_local_installation(
+        &self,
+        channel: Option<&ChannelClient>,
+    ) -> Result<Option<HostInstallation>, RuntimeError> {
+        if !self.local_control.requires_installed_source() {
+            return Ok(None);
+        }
+        let installation = tokio::task::spawn_blocking(|| {
+            let home = svode_install::effective_home()?;
+            svode_install::Layout::at(home.join(".svode")).inspect_installation()
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        if installation.is_some()
+            && let Some(channel) = channel
+        {
+            self.local_control
+                .verify(channel)
+                .await
+                .map_err(control_error)?;
+        }
+        Ok(installation)
     }
 
     /// A short observation join is not a retained Desktop connection. Report

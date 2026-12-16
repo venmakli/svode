@@ -385,6 +385,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert_eq!(stopped.phase, ConnectionPhase::RuntimeStopped);
         assert!(stopped.local_client && !stopped.connected);
         assert!(stopped.version.is_none() && stopped.lifecycle.is_none());
+        assert!(stopped.installation.is_none(), "isolated control does not inspect the installed account");
         assert!(routes.local_git_profile_proposal().await.is_err());
         assert!(read_client_device(&config).is_err());
         assert!(!config_file.exists(), "passive reads cannot initialize an owner");
@@ -443,6 +444,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert!(!available.connected, "an observation is not a retained client");
         assert_eq!(available.version.as_deref(), Some(observer.hello().build.as_str()));
         assert_eq!(available.compatibility, Some(true));
+        assert!(available.installation.is_none());
         let status = available.lifecycle.unwrap();
         assert_eq!(status.instance_id, instance);
         assert_eq!(available.guarantees, Some(status.guarantees));
@@ -489,6 +491,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         let rejected = prepared_local_status(&routes).await;
         assert_eq!(rejected.phase, ConnectionPhase::Rejected);
         assert!(rejected.version.is_none() && rejected.lifecycle.is_none() && !rejected.connected);
+        assert!(rejected.installation.is_none());
         let error = prepared_local_stop(&routes, next_instance, next_status.confirmation.clone()).await.unwrap_err();
         assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_MACHINE_CHANGED");
         fs::write(&config_file, &device_file).unwrap();

@@ -613,31 +613,45 @@ async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
 pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineReport {
     let mut report = MachineReport::blank(ConnectionPhase::RuntimeStopped);
     report.local_client = true;
-    match routes.join_local_channel().await {
-        Ok(Some(channel)) => {
-            if let Err(error) = report.observe(&channel).await {
-                report.phase = if error.code == "SSH_LIFECYCLE_UNAVAILABLE" {
-                    ConnectionPhase::MissingCapability
-                } else {
-                    ConnectionPhase::Reconnecting
-                };
-                report.diagnostic = Some(error.message);
-                report.lifecycle = None;
-                return report;
+    let connection = routes.join_local_channel().await;
+    if let Ok(Some(channel)) = &connection
+        && let Err(error) = report.observe(channel).await
+    {
+        report.phase = if error.code == "SSH_LIFECYCLE_UNAVAILABLE" {
+            ConnectionPhase::MissingCapability
+        } else {
+            ConnectionPhase::Reconnecting
+        };
+        report.diagnostic = Some(error.message);
+        report.lifecycle = None;
+        return report;
+    }
+    let observation = async {
+        let channel = connection?;
+        let installation = routes.inspect_local_installation(channel.as_ref()).await?;
+        Ok::<_, svode_runtime::RuntimeError>((channel, installation))
+    }
+    .await;
+    match observation {
+        Ok((channel, installation)) => {
+            if let Some(channel) = channel {
+                report.connected = routes
+                    .has_local_connection(channel.hello().machine.id, channel.hello().instance_id)
+                    .await;
+            } else if let Some(HostInstallation::Installed { active, .. }) = &installation {
+                report.version = Some(active.version.clone());
             }
-            report.connected = routes
-                .has_local_connection(channel.hello().machine.id, channel.hello().instance_id)
-                .await;
+            report.installation = installation;
         }
-        Ok(None) => {}
         Err(error) => {
+            report = MachineReport::blank(error.clone().into());
+            report.local_client = true;
             if matches!(
                 error,
                 svode_runtime::RuntimeError::IncompatibleRuntime { .. }
             ) {
                 report.compatibility = Some(false);
             }
-            report.phase = error.clone().into();
             report.diagnostic = Some(local_join_failure(error).message);
         }
     }
