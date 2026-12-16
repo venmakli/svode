@@ -1,8 +1,10 @@
 import { pickDirectory } from "@/platform/filesystem/native-file-picker";
 import { projectTargetExists } from "@/platform/filesystem/path-api";
 import type { CloneProgressDto } from "@/platform/git/git-types";
-import { listen } from "@/platform/native/events";
-import { setCurrentAppWindowTitle } from "@/platform/native/window";
+import {
+  listenCurrentAppWindowEvent,
+  setCurrentAppWindowTitle,
+} from "@/platform/native/window";
 import { cloneProject } from "@/platform/space/space-api";
 import type { SpaceInfo } from "@/features/space";
 
@@ -25,7 +27,7 @@ export function cloneRootProject(
 export function listenRootProjectOpenFolderRequest(
   handler: () => void,
 ): Promise<() => void> {
-  return listen("app-menu:open-folder", () => handler());
+  return listenCurrentAppWindowEvent("app-menu:open-folder", handler);
 }
 
 export function setRootProjectLauncherWindowTitle(): Promise<void> {

@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    Window, WindowEvent,
+    AppHandle, Emitter, EventTarget, Manager, Runtime, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window, WindowEvent,
 };
 
 use tauri_plugin_opener::OpenerExt;
@@ -1238,18 +1238,23 @@ fn set_macos_window_title(window: WebviewWindow, title: String) -> Result<(), Ap
 }
 
 fn emit_open_folder_to_focused_window(app: &AppHandle) -> Result<(), AppError> {
-    if let Some(label) = app.state::<AppWindowState>().last_focused_window() {
-        if let Some(window) = app.get_webview_window(&label) {
+    let window = match app
+        .state::<AppWindowState>()
+        .last_focused_window()
+        .and_then(|label| app.get_webview_window(&label))
+    {
+        Some(window) => {
             focus_window(&window)?;
-            return window
-                .emit(EVENT_OPEN_FOLDER, ())
-                .map_err(|error| AppError::General(error.to_string()));
+            window
         }
-    }
+        None => open_home_window(app)?,
+    };
+    emit_open_folder_request(&window)
+}
 
-    let window = open_home_window(app)?;
+fn emit_open_folder_request<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), AppError> {
     window
-        .emit(EVENT_OPEN_FOLDER, ())
+        .emit_to(EventTarget::window(window.label()), EVENT_OPEN_FOLDER, ())
         .map_err(|error| AppError::General(error.to_string()))
 }
 
@@ -1287,6 +1292,34 @@ fn project_window_label(project_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_folder_request_reaches_only_its_window() {
+        use std::sync::mpsc;
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let first = WebviewWindowBuilder::new(&app, "first-project", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let second = WebviewWindowBuilder::new(&app, "second-project", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let (sent, received) = mpsc::channel();
+        let first_sent = sent.clone();
+        first.as_ref().window().listen(EVENT_OPEN_FOLDER, move |_| {
+            first_sent.send("first").unwrap()
+        });
+        second
+            .as_ref()
+            .window()
+            .listen(EVENT_OPEN_FOLDER, move |_| sent.send("second").unwrap());
+
+        emit_open_folder_request(&second).unwrap();
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), ["second"]);
+        emit_open_folder_request(&first).unwrap();
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), ["first"]);
+    }
 
     #[test]
     fn prepared_close_guard_is_window_scoped_and_retarget_fenced() {
