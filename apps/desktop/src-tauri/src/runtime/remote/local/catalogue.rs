@@ -220,13 +220,12 @@ impl RemoteRoutes {
             canonical,
             record.address.clone(),
             host.control,
-            None,
         ));
         if passive {
             route.install_metadata_channel(host.channel).await?;
         } else {
             let mut state = route.state.lock().await;
-            if let Err(error) = route.install_channel(&mut state, host.channel, None).await {
+            if let Err(error) = route.install_channel(&mut state, host.channel).await {
                 // A registered but unserved source remains a read-only
                 // snapshot until the user asks to activate it.
                 return Err(

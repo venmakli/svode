@@ -8,8 +8,6 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_agents::ScopedNoSendRefusal;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use svode_agents::SessionConnectionRootObservation;
 use svode_agents::{
     AcpLaunch, AgentRuntime, AgentRuntimeError, ConnectionLease, LaunchRefused, LaunchValues,
     ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt, SessionTurnWitness,
@@ -771,8 +769,6 @@ pub struct RoutinePromptProducer {
     work_id: u64,
     generation: RoutineProducerGeneration,
     turn: SessionTurnWitness,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    native_root: Option<SessionConnectionRootObservation>,
 }
 
 impl RoutinePromptProducer {
@@ -814,13 +810,6 @@ impl RoutinePromptProducer {
             && self.generation.matches(&other.generation)
             && self.session() == other.session()
             && self.turn_id() == other.turn_id()
-    }
-
-    /// The optional original pre-sample, never a new observation after
-    /// acceptance. It is not by itself current caller evidence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn native_root(&self) -> Option<&SessionConnectionRootObservation> {
-        self.native_root.as_ref()
     }
 
     /// Recheck against the actual existing execution/store and original
@@ -874,33 +863,6 @@ impl RoutinePromptProducer {
             return Err(RoutineBootRecoveryError::TurnUnavailable);
         }
         Ok(())
-    }
-
-    /// Revalidate the original optional sample with its own actual scoped
-    /// connection/turn and verified source/row before and after native
-    /// observation. Even a live scoped root is not cessation evidence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn validate_native_root(
-        &self,
-        execution: &StartedLocalRoutineExecution,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        project_runtime: &ProjectRuntime,
-    ) -> Result<&SessionConnectionRootObservation, RoutineBootRecoveryError> {
-        let root = self
-            .native_root()
-            .ok_or(RoutineBootRecoveryError::WrongScope)?;
-        self.validate(execution, host, owner, lease, project_runtime)
-            .await?;
-        if !root.is_for_turn(&self.turn)
-            || !execution.agents.is_current_session_connection_root(root)
-        {
-            return Err(RoutineBootRecoveryError::WrongScope);
-        }
-        self.validate(execution, host, owner, lease, project_runtime)
-            .await?;
-        Ok(root)
     }
 }
 
@@ -1736,8 +1698,6 @@ impl StartedLocalRoutineExecution {
                         scope_id,
                         work_id: self.accepted.work_id(),
                         generation: accepted,
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        native_root: receipt.native_root().cloned(),
                         turn: receipt.into_turn(),
                     };
                     observe(producer.clone())?;

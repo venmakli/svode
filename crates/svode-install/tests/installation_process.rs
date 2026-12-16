@@ -15,7 +15,7 @@ use serde_json::Value;
 use svode_install::host_inspection::{HostInspection, HostInstallation};
 use svode_install::{
     DesktopRuntime, Layout, Ownership, RuntimeKind, SERVER_BINARY, ServingBundle,
-    StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
+    StandaloneInstall, install_delivered, install_standalone, prepare_immutable_desktop_ownership,
     uninstall_standalone,
 };
 use tempfile::TempDir;
@@ -184,15 +184,59 @@ fn runtime_files(binaries: &Path, payload: &Path, marker: &str) {
 }
 
 fn take_desktop(machine: &Machine, binaries: &Path, payload: &Path) -> Ownership {
-    take_desktop_ownership(
+    let desktop = DesktopRuntime {
+        binaries,
+        payload,
+        version: "0.0.8",
+    };
+    prepare_immutable_desktop_ownership(
         &machine.layout(),
-        &DesktopRuntime {
-            binaries,
-            payload,
-            version: "0.0.8",
-        },
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
     )
     .unwrap()
+}
+
+/// Synthesize a pre-7.6b linked Desktop generation on disk so refusal tests
+/// verify `INSTALL_LEGACY_DESKTOP` without keeping legacy write code in prod.
+fn install_legacy_linked_desktop(machine: &Machine, binaries: &Path, payload: &Path) {
+    let layout = machine.layout();
+    let dir = layout
+        .root()
+        .join("runtimes/desktop-0.0.8-00000000000000001");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in svode_install::RUNTIME_BINARIES {
+        symlink(binaries.join(name), bin.join(name)).unwrap();
+    }
+    symlink(SERVER_BINARY, bin.join(svode_install::LEGACY_SERVER_BINARY)).unwrap();
+    let dst_payload = dir.join(svode_install::PAYLOAD);
+    fs::create_dir_all(dst_payload.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(dst_payload.join("skills/svode")).unwrap();
+    fs::copy(
+        payload.join(".claude-plugin/plugin.json"),
+        dst_payload.join(".claude-plugin/plugin.json"),
+    )
+    .unwrap();
+    fs::copy(
+        payload.join("skills/svode/SKILL.md"),
+        dst_payload.join("skills/svode/SKILL.md"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("runtime.json"),
+        serde_json::to_vec(&svode_install::RuntimeRecord {
+            kind: RuntimeKind::Desktop,
+            version: "0.0.8".into(),
+            binaries: Some(binaries.to_path_buf()),
+            ssh_bridge: true,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let current = layout.root().join("current");
+    let _ = fs::remove_file(&current);
+    symlink("runtimes/desktop-0.0.8-00000000000000001", &current).unwrap();
 }
 
 fn stdout(output: &Output) -> String {
@@ -1009,8 +1053,8 @@ fn standalone_then_desktop_makes_the_desktop_active_and_keeps_the_standalone_run
     let layout = machine.layout();
     assert_eq!(machine.svode(), "svode D --version\n");
     assert_eq!(
-        fs::read_link(layout.active_binary(svode_install::SERVER_BINARY)).unwrap(),
-        binaries.join(svode_install::SERVER_BINARY),
+        fs::read(layout.active_binary(svode_install::SERVER_BINARY)).unwrap(),
+        fs::read(binaries.join(svode_install::SERVER_BINARY)).unwrap(),
     );
     assert_eq!(payload_marker(&layout), "D");
     assert_eq!(
@@ -1061,11 +1105,18 @@ fn the_previous_layout_still_runs_its_launchers_and_desktop_can_refresh_it() {
     assert_eq!(stdout(&mcp), "svode-mcp D --version\n");
     assert_eq!(layout.active().unwrap().dir, old.dir);
 
-    assert!(matches!(
-        take_desktop(&machine, &binaries, &payload),
-        Ownership::Taken { previous: Some(_) }
-    ));
-    assert!(layout.active().unwrap().runs(svode_install::SERVER_BINARY));
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: "0.0.8",
+    };
+    let error = prepare_immutable_desktop_ownership(
+        &layout,
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "INSTALL_IMAGE_CHANGED");
 }
 
 #[test]
@@ -1197,13 +1248,15 @@ fn a_home_that_is_a_svode_project_is_refused() {
         stderr(&output)
     );
     let (binaries, payload) = machine.desktop("D");
-    let error = take_desktop_ownership(
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: "0.0.8",
+    };
+    let error = prepare_immutable_desktop_ownership(
         &machine.layout(),
-        &DesktopRuntime {
-            binaries: &binaries,
-            payload: &payload,
-            version: "0.0.8",
-        },
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
     )
     .unwrap_err();
     assert_eq!(error.code, "STABLE_LOCATION_IS_PROJECT");
@@ -1376,13 +1429,15 @@ fn streamed_install_requires_the_exact_read_only_consent_under_the_installation_
 
     let approved = consent_digest(&installed).unwrap();
     let (binaries, payload) = machine.desktop("new-owner");
-    take_desktop_ownership(
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: svode_install::VERSION,
+    };
+    prepare_immutable_desktop_ownership(
         &machine.layout(),
-        &DesktopRuntime {
-            binaries: &binaries,
-            payload: &payload,
-            version: svode_install::VERSION,
-        },
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
     )
     .unwrap();
     let desktop = machine.inspect_portable();
@@ -1555,15 +1610,14 @@ fn migration_keeps_live_legacy_bundle_untouched_and_rolls_back_to_its_name() {
 }
 
 #[test]
-fn same_version_desktop_takeover_migrates_legacy_links_to_a_new_directory() {
+fn same_version_desktop_takeover_refuses_legacy_linked_generation() {
     use svode_install::LEGACY_SERVER_BINARY;
     let machine = Machine::new();
     let layout = machine.layout();
     let (binaries, payload) = machine.desktop("desktop");
-    take_desktop(&machine, &binaries, &payload);
+    install_legacy_linked_desktop(&machine, &binaries, &payload);
     let old = layout.active().unwrap();
     legacy_only(&old.dir);
-    // A previous Desktop linked the legacy filename in its app bundle.
     let legacy_source = binaries.join(LEGACY_SERVER_BINARY);
     fs::rename(binaries.join(SERVER_BINARY), &legacy_source).unwrap();
     fs::remove_file(old.binary(LEGACY_SERVER_BINARY)).unwrap();
@@ -1573,28 +1627,26 @@ fn same_version_desktop_takeover_migrates_legacy_links_to_a_new_directory() {
     assert!(
         matches!(before.installation, HostInstallation::Installed { active, .. } if active.kind == RuntimeKind::Desktop)
     );
-    // Simulate replacement of the Desktop bundle, including removal of
-    // the previous filename, before take_over runs.
     fs::remove_file(legacy_source).unwrap();
     assert!(!old.runs_server());
     svode_testkit::write_executable(binaries.join(SERVER_BINARY), "#!/bin/sh\necho new-server\n")
         .unwrap();
-    assert!(matches!(
-        take_desktop(&machine, &binaries, &payload),
-        Ownership::Taken { .. }
-    ));
-    let active = layout.active().unwrap();
-    assert_ne!(active.dir, old.dir);
-    assert_eq!(active.record, old.record);
-    assert_server_alias(&active);
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: "0.0.8",
+    };
     assert_eq!(
-        fs::read_link(active.binary(SERVER_BINARY)).unwrap(),
-        binaries.join(SERVER_BINARY)
+        prepare_immutable_desktop_ownership(
+            &layout,
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
+        )
+        .unwrap_err()
+        .code,
+        "INSTALL_LEGACY_DESKTOP"
     );
-    assert_eq!(
-        take_desktop(&machine, &binaries, &payload),
-        Ownership::Unchanged
-    );
+    assert_eq!(layout.active().unwrap().dir, old.dir);
 }
 
 #[test]
@@ -1829,7 +1881,7 @@ fn immutable_desktop_selection_refuses_unknown_or_linked_current_instead_of_fall
     assert!(svode_install::select_installed_server(&layout).is_err());
     assert!(!layout.root().exists());
     let (bin, payload) = machine.desktop("legacy");
-    take_desktop(&machine, &bin, &payload);
+    install_legacy_linked_desktop(&machine, &bin, &payload);
     assert_eq!(
         svode_install::select_installed_server(&layout)
             .unwrap_err()
@@ -2065,9 +2117,9 @@ fn immutable_desktop_rejects_partial_or_linked_package_and_unknown_legacy_previo
     assert!(prepare_image(&layout, &bin, &payload).is_err());
     assert!(layout.active().is_none());
     fs::remove_file(link).unwrap();
-    // The legacy production caller retains its existing linked image;
-    // the prepared path must never advertise it as a pinned predecessor.
-    take_desktop(&machine, &bin, &payload);
+    // A pre-cutover linked Desktop generation on disk must never be
+    // advertised as a pinned predecessor.
+    install_legacy_linked_desktop(&machine, &bin, &payload);
     let legacy = layout.active().unwrap();
     assert!(legacy.server_binary().is_symlink());
     assert_eq!(
@@ -2076,7 +2128,6 @@ fn immutable_desktop_rejects_partial_or_linked_package_and_unknown_legacy_previo
     );
     assert_eq!(layout.active().unwrap().dir, legacy.dir);
     assert!(layout.install_status().unwrap().pending.is_none());
-    assert_eq!(take_desktop(&machine, &bin, &payload), Ownership::Unchanged);
 }
 
 #[test]
@@ -2635,7 +2686,7 @@ fn ordinary_removal_never_cleans_busy_or_migration_and_refuses_new_evidence() {
 fn ordinary_removal_refuses_linked_desktop_that_reappears_during_cleanup() {
     let machine = ordinary_removal_machine();
     let (binaries, payload) = machine.desktop("D");
-    take_desktop(&machine, &binaries, &payload);
+    install_legacy_linked_desktop(&machine, &binaries, &payload);
     let layout = machine.layout();
     let binary = binaries.join("svode");
     let content = fs::read(&binary).unwrap();

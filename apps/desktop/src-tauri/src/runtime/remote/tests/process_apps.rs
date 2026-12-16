@@ -297,6 +297,7 @@ async fn exercise(binary: PathBuf) {
     registry::add(&config, "copy-b", b.to_str().unwrap()).unwrap();
     let owner_a = a.join("notes/app");
     let owner_b = b.join("notes/app");
+    ensure_protected_anchor(&config);
     let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         startup.directory().join("demand.json"),
@@ -356,10 +357,10 @@ async fn exercise(binary: PathBuf) {
     assert!(first.is_prepared_local() && reader.is_prepared_local() && second.is_prepared_local());
     assert_eq!(first.address, reader.address);
     assert_ne!(first.address, second.address);
-    let instance = first.connect(None).await.unwrap().hello().instance_id;
+    let instance = first.connect().await.unwrap().hello().instance_id;
     assert_eq!(
         instance,
-        second.connect(None).await.unwrap().hello().instance_id
+        second.connect().await.unwrap().hello().instance_id
     );
     let a_args = args(&alias, &child_id);
     let reader_args = args(&a, &child_id);
@@ -577,7 +578,7 @@ async fn exercise(binary: PathBuf) {
         .unwrap();
     // Two simultaneous open intents through alias and canonical windows
     // reach one host owner, so setup and the process execute exactly once.
-    let first_client = first.connect(None).await.unwrap();
+    let first_client = first.connect().await.unwrap();
     let key = first_client.operation_key();
     let target = first.project_target();
     let (one, two) = tokio::join!(
@@ -776,10 +777,7 @@ async fn exercise(binary: PathBuf) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        route.connect(None).await.unwrap().hello().instance_id,
-        instance
-    );
+    assert_eq!(route.connect().await.unwrap().hello().instance_id, instance);
     assert_eq!(
         routed(&returned, "main", "app_process_open_host", a_args.clone())
             .await
@@ -802,7 +800,7 @@ async fn exercise(binary: PathBuf) {
     // The accepted open operation survives a lost reply on the same host
     // instance. The recovered result is from its keyed journal, not a replay.
     assert!(
-        matches!(route.connect(None).await.unwrap().operation_outcome(target, "app_process_open_host", key).await.unwrap(),
+        matches!(route.connect().await.unwrap().operation_outcome(target, "app_process_open_host", key).await.unwrap(),
         svode_runtime::channel::OperationOutcome::Completed { value } if value == accepted)
     );
 
@@ -854,18 +852,19 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(lines(&owner_a, "starts.log"), 3);
     stopped(&owner_a).await;
     assert_eq!(lifecycle.status().await.unwrap().unwrap().work.len(), 1);
-    // Exact unreadable local Variables are a typed blocker; restoring them
-    // and explicitly retrying lets the same owner recover.
+    // Corrupting `.svode/local.json` invalidates the space's protected local
+    // authority file as well as Variables; protected startup refuses to launch
+    // until restored, and explicit Retry recovers cleanly afterwards.
     let variable_file = a.join("notes/.svode/local.json");
     let old_variables = fs::read(&variable_file).unwrap();
     fs::write(&variable_file, "{").unwrap();
-    let broken = control(&returned, "main", &a_args, "retry").await;
-    assert_eq!(broken["status"], "blocked");
-    assert_eq!(broken["reason"], "unreadable_app_variables");
-    assert_eq!(broken["variablesProblem"]["owner"]["scope"], "space");
-    assert_eq!(broken["variablesProblem"]["owner"]["id"], child_id);
-    assert!(broken["variablesProblem"]["file"].is_null());
-    process_facts(&broken);
+    let mut retry_params = a_args.clone();
+    retry_params["action"] = json!("retry");
+    assert!(
+        routed(&returned, "main", "app_process_control_host", retry_params)
+            .await
+            .is_err()
+    );
     assert_eq!(lines(&owner_a, "starts.log"), 3);
     fs::write(&variable_file, old_variables).unwrap();
     control(&returned, "main", &a_args, "retry").await;

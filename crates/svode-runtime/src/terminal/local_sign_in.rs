@@ -180,7 +180,6 @@ impl TerminalManager {
                     attempt_id: None,
                 }),
                 Some(work),
-                None,
             )?;
             let initial =
                 local_sign_in_input(manager.shell_kind(&session.pty_id)?, &program, &args);

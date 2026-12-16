@@ -129,11 +129,6 @@ impl NativeProcessObservation {
         self.0.generation.pid
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn process_group(&self) -> libc::pid_t {
-        self.0.group
-    }
-
     /// An exact repeat of the native process, including its relationship.
     pub fn is_current(&self) -> bool {
         observe_same_account_process(self.pid()).as_ref() == Some(self)
@@ -151,15 +146,6 @@ impl NativeProcessObservation {
             && parent.is_current()
             && self.is_current()
             && parent.is_current()
-    }
-
-    /// Re-observe a bounded chain of native parent relations, ending at the
-    /// exact previously observed ancestor (or the same process). Unknown,
-    /// reparented, dead, different-account and reused generations refuse.
-    /// This is sampled evidence, not a process-scope drain or tool authority.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn has_current_ancestor(&self, ancestor: &Self) -> bool {
-        native::recheck_ancestry(self, ancestor)
     }
 }
 
@@ -194,60 +180,10 @@ impl NativeExecutableSource {
         native::observe_executable_source(path)
     }
 
-    /// The image actually loaded by an already observed owned child.
-    /// Unlike direct invocation evidence, this does not select a launch
-    /// source or attest the invocation (a wrapper may be the root).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(super) fn observe_loaded(process: &NativeProcessObservation) -> Option<Self> {
-        native::observe_loaded_executable(process)
-    }
-
     /// Recheck the same live generation and its actual native image against
     /// the originally observed source, not just a pathname on disk.
     pub fn matches_loaded(&self, process: &NativeProcessObservation) -> bool {
         native::matches_loaded(self, process)
-    }
-
-    /// The exact native argv of the current selected image (including its
-    /// canonical absolute program as argv[0]). Never returns observed args
-    /// or environment to a caller. Changed, missing and oversized data
-    /// refuse; this is only sampled process evidence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn matches_current_argv(
-        &self,
-        process: &NativeProcessObservation,
-        args: &[String],
-    ) -> bool {
-        native::matches_invocation(self, process, args, None)
-    }
-
-    /// At the initial capture require the same exact argv/image and the
-    /// actual physical working directory selected before the command write.
-    /// Later cwd changes are not used to infer a different accepted source.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn matches_initial_invocation(
-        &self,
-        process: &NativeProcessObservation,
-        args: &[String],
-        cwd: &NativeWorkingDirectory,
-    ) -> bool {
-        native::matches_invocation(self, process, args, Some(cwd))
-    }
-}
-
-/// Non-persistable physical observation of a canonical selected directory
-/// for the same initial native command, not a ProjectLease or a new hold.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Clone, PartialEq, Eq)]
-pub struct NativeWorkingDirectory {
-    path: PathBuf,
-    identity: native::DirectoryIdentity,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-impl NativeWorkingDirectory {
-    pub fn observe(path: &Path) -> Option<Self> {
-        native::observe_working_directory(path)
     }
 }
 

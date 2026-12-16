@@ -5,17 +5,12 @@ pub(crate) mod operations;
 pub use operations::{
     Operation, TerminalOperations, TerminalPlacement, open_terminal_subscription,
 };
-mod managed_command;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use managed_command::AcceptedTerminalPublication;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) use managed_command::CurrentManagedPty;
-use managed_command::GeneratedResume;
+mod managed_command_host;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use managed_command::PreparedTerminalHost;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(crate) use managed_command::tests::native::{NativeFixture, in_clean_fixture_shell_for};
-pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};
+pub(crate) use managed_command_host::CurrentManagedPty;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use managed_command_host::PreparedTerminalHost;
 mod process_tree;
 mod pty_ready;
 #[cfg(windows)]
@@ -96,29 +91,26 @@ pub struct TerminalErrorEvent {
     pub message: String,
 }
 
-/// The terminal owner's existing single project hold. The embedded host
-/// keeps its prior erased hold; only the standalone ProjectRuntime's typed
-/// hold can support a prepared physical-source observation.
+/// The terminal owner's existing single project hold.
 #[derive(Clone)]
 pub enum TerminalProjectHold {
     Standalone(crate::project_runtime::RetainedTerminalProject),
-    Embedded(TurnHold),
+    Erased(TurnHold),
 }
 
 impl TerminalProjectHold {
     fn into_turn_hold(self) -> TurnHold {
         match self {
             Self::Standalone(hold) => hold.into_turn_hold(),
-            Self::Embedded(hold) => hold,
+            Self::Erased(hold) => hold,
         }
     }
 }
 
-/// Native presentation and optional MCP discovery belong to the placement.
+/// Native presentation callbacks for local output delivery and exit cleanup.
 /// Nothing in this observer owns the process itself.
 #[derive(Clone)]
 pub struct TerminalHost {
-    pub discovery_path: Option<PathBuf>,
     pub deliver: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
     pub finished: Arc<dyn Fn(&str, Option<TurnHold>) + Send + Sync>,
 }
@@ -126,7 +118,6 @@ pub struct TerminalHost {
 impl Default for TerminalHost {
     fn default() -> Self {
         Self {
-            discovery_path: None,
             deliver: Arc::new(|_| {}),
             finished: Arc::new(|_, _| {}),
         }
@@ -329,10 +320,6 @@ struct TerminalProcess {
     session: TerminalSession,
     /// The project the terminal is opened from, given to its shell.
     mcp_project_path: Option<String>,
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "Windows protected PTY owner port pending")
-    )]
     managed_token: Option<String>,
     private_sign_in: bool,
     shell_kind: TerminalShellKind,
@@ -344,7 +331,6 @@ struct TerminalProcess {
     input: TerminalInput,
     _project_claim: Option<TerminalProjectHold>,
     _work: Option<WorkLease>,
-    generated_resume: Option<GeneratedResume>,
 }
 
 /// The result of one write to a terminal, given to whoever queued it.
@@ -495,8 +481,6 @@ pub struct AgentTerminalSpawn {
     pub title: Option<String>,
     pub source: AgentId,
     pub source_session_id: String,
-    /// The native target selected by re-entry; a catalogue source ID can differ.
-    pub(crate) resume_session_id: String,
     pub command: AgentSessionResumeCommand,
     pub cwd: String,
     pub mcp_project_path: Option<String>,
@@ -600,7 +584,6 @@ impl TerminalManager {
                 attempt_id: None,
             }),
             work,
-            None,
         )?;
         self.panel_list(&project)?
             .into_iter()
@@ -746,7 +729,6 @@ impl TerminalManager {
                 attempt_id: Some(attempt_id),
             }),
             work,
-            None,
         )?;
         self.pending_sessions(&project)?
             .into_iter()
@@ -785,8 +767,7 @@ impl TerminalManager {
             None,
             cols,
             rows,
-            project_claim.map(TerminalProjectHold::Embedded),
-            None,
+            project_claim.map(TerminalProjectHold::Erased),
             None,
             None,
         )
@@ -827,7 +808,6 @@ impl TerminalManager {
         project_claim: Option<TerminalProjectHold>,
         panel: Option<PanelOwner>,
         work: Option<WorkLease>,
-        generated_resume: Option<GeneratedResume>,
     ) -> Result<TerminalSession, AppError> {
         let cwd_path = canonical_cwd(&cwd)?;
         let cwd_display = system_path::user_facing_path(&cwd_path);
@@ -873,12 +853,6 @@ impl TerminalManager {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        if let Some(discovery_path) = &host.discovery_path {
-            cmd.env(
-                svode_tools::host::MCP_DISCOVERY_ENV,
-                system_path::user_facing_path(discovery_path),
-            );
-        }
         let mcp_project_path = mcp_project_path.map(|path| system_path::user_facing_path(&path));
         if let Some(path) = &mcp_project_path {
             cmd.env(svode_tools::host::MCP_PROJECT_PATH_ENV, path);
@@ -919,11 +893,6 @@ impl TerminalManager {
             rows: size.rows,
         };
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let generated_resume = generated_resume.map(|mut prepared| {
-            prepared.set_native_shell_program(&shell.program);
-            prepared
-        });
         let process = TerminalProcess {
             session: session.clone(),
             mcp_project_path,
@@ -937,7 +906,6 @@ impl TerminalManager {
             input,
             _project_claim: project_claim.clone(),
             _work: work,
-            generated_resume,
         };
 
         self.sessions
@@ -1036,7 +1004,6 @@ impl TerminalManager {
             title: Some("native bridge fixture".into()),
             source,
             source_session_id: "native-bridge-row".into(),
-            resume_session_id: "native-bridge-resume".into(),
             command: AgentSessionResumeCommand {
                 display: "native fixture".into(),
                 program,
@@ -1049,7 +1016,7 @@ impl TerminalManager {
         let writer = self
             .writers
             .claim(
-                &native_writer_key(&spawn.source, &spawn.resume_session_id),
+                &native_writer_key(&spawn.source, "native-bridge-resume"),
                 Writer::Pty,
                 ExternalLiveness::Free,
                 UnknownLiveness::NotConfirmed,
@@ -1088,14 +1055,6 @@ impl TerminalManager {
             .unwrap_or_else(|| project.root.clone());
         let (_, space_id) =
             resolve_terminal_space(&project.root, &system_path::user_facing_path(&scope))?;
-        let generated_resume = GeneratedResume::prepare(
-            &self.writers,
-            &project,
-            &cwd,
-            space_id.as_deref(),
-            spawn,
-            &writer_claim,
-        );
         let session = self.spawn_with_mcp_context(
             host,
             spawn.cwd.clone(),
@@ -1112,9 +1071,43 @@ impl TerminalManager {
                 attempt_id: None,
             }),
             work,
-            generated_resume,
         )?;
         Ok(session)
+    }
+
+    pub fn start_agent_command(
+        &self,
+        session: TerminalSession,
+        spawn: AgentTerminalSpawn,
+    ) -> Result<(), AppError> {
+        let id = session.pty_id.clone();
+        let data = agent_initial_shell_input(&spawn.command.program, &spawn.command.args);
+        let surface =
+            agent_surface_from_spawn(id.clone(), session.cwd.clone(), spawn, now_rfc3339());
+        let (done, written) = mpsc::sync_channel(1);
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| AppError::General("Terminal state lock poisoned".to_owned()))?;
+            let process = sessions.get(&id).ok_or_else(|| session_not_found(&id))?;
+            let mut surfaces = self
+                .agent_surfaces
+                .lock()
+                .map_err(|_| AppError::General("Terminal state lock poisoned".to_owned()))?;
+            surfaces.insert(id.clone(), surface);
+            process.input.send(
+                &id,
+                data,
+                None,
+                Box::new(move |result| {
+                    let _ = done.send(result);
+                }),
+            )?;
+        }
+        written
+            .recv()
+            .unwrap_or_else(|_| Err(session_not_found(&id)))
     }
 
     pub(crate) fn register_addressed_session(
@@ -1260,24 +1253,10 @@ impl TerminalManager {
         fence: Option<Arc<AtomicBool>>,
         done: impl FnOnce(Result<(), AppError>) + Send + 'static,
     ) -> Result<(), AppError> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
         let process = sessions
-            .get_mut(pty_id)
+            .get(pty_id)
             .ok_or_else(|| session_not_found(pty_id))?;
-        if !data.is_empty()
-            && process
-                .generated_resume
-                .as_ref()
-                .is_some_and(GeneratedResume::is_pending)
-        {
-            process.generated_resume = None;
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if !data.is_empty()
-            && let Some(prepared) = process.generated_resume.as_mut()
-        {
-            prepared.cancel_pending_native_capture();
-        }
         process.input.send(pty_id, data, fence, Box::new(done))
     }
 
@@ -1486,7 +1465,6 @@ impl TerminalManager {
             return;
         };
         for process in sessions.values_mut() {
-            process.generated_resume = None;
             if let Err(error) = process.child.clone_killer().kill() {
                 tracing::warn!(
                     "Failed to signal terminal {}: {error}",
@@ -1655,7 +1633,6 @@ impl TerminalManager {
                         {
                             continue;
                         }
-                        process.generated_resume = None;
                         tracing::info!(
                             pty_id = current.pty_id,
                             from = surface.agent_session_id,
@@ -1670,7 +1647,6 @@ impl TerminalManager {
                         surface.approximate_binding = current.approximate;
                     }
                     None => {
-                        process.generated_resume = None;
                         surfaces.insert(
                             current.pty_id.clone(),
                             agent_surface_from_existing_session(
@@ -1712,11 +1688,6 @@ impl TerminalManager {
         exit_code: Option<i32>,
         reason: &str,
     ) {
-        if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(process) = sessions.get_mut(pty_id)
-        {
-            process.generated_resume = None;
-        }
         let observed_at = now_rfc3339();
         let outcome = AgentTerminalOutcomeEvidence {
             state,
@@ -1823,7 +1794,6 @@ impl TerminalManager {
             input,
             _project_claim: None,
             _work: None,
-            generated_resume: None,
         };
         self.sessions
             .lock()
@@ -2701,7 +2671,6 @@ mod tests {
             title: Some("Test session".to_string()),
             source: AgentAdapterKind::Codex.id(),
             source_session_id: "session".to_string(),
-            resume_session_id: "session".to_string(),
             command: AgentSessionResumeCommand {
                 display: "codex resume session".to_string(),
                 program: "/usr/local/bin/codex".to_string(),
@@ -4080,7 +4049,7 @@ mod panel_tests {
                 a.root.to_str().unwrap().into(),
                 80,
                 24,
-                Some(TerminalProjectHold::Embedded(Arc::new(
+                Some(TerminalProjectHold::Erased(Arc::new(
                     owner.claim_project(&a.root).unwrap(),
                 ))),
                 None,
@@ -4106,7 +4075,7 @@ mod panel_tests {
                 b.root.to_str().unwrap().into(),
                 80,
                 24,
-                Some(TerminalProjectHold::Embedded(Arc::new(
+                Some(TerminalProjectHold::Erased(Arc::new(
                     owner.claim_project(&b.root).unwrap(),
                 ))),
                 None,

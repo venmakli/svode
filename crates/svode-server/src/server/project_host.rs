@@ -89,14 +89,6 @@ struct Repositories {
 }
 
 impl ProjectPlacement {
-    pub(super) fn new(
-        identity: Arc<RuntimeHost>,
-        data: &Path,
-        lifecycle: svode_runtime::lifecycle::Lifecycle,
-    ) -> Self {
-        Self::compose(identity, data, ProjectRuntime::default(), lifecycle)
-    }
-
     /// Prepare the existing server placement with the elected listener's
     /// owner and one matched startup-protected runtime/lifecycle.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -476,7 +468,9 @@ impl ProjectPlacement {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn short_session_services(&self) -> svode_core::runtime::session::SharedProjectSessionServices {
+    pub(super) fn short_session_services(
+        &self,
+    ) -> svode_core::runtime::session::SharedProjectSessionServices {
         svode_core::runtime::session::SharedProjectSessionServices {
             git: self.0.repositories.cli.clone(),
             access: self.0.repositories.access.clone(),
@@ -592,28 +586,6 @@ impl ProjectPlacement {
 
     pub(super) fn terminals(&self) -> &svode_runtime::terminal::TerminalManager {
         &self.0.terminals
-    }
-
-    /// Dormant automatic origin classification against the original
-    /// accepting owners. Neither a refusal nor an observation grants tools.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared evidence; not an Agent route")
-    )]
-    pub(super) async fn classify_automatic_agent_origin<'a>(
-        &self,
-        accepted: &'a svode_runtime::local::AcceptedAgent,
-    ) -> Result<svode_runtime::local::AcceptedNativeCandidate<'a>, svode_runtime::RuntimeError>
-    {
-        self.projects()
-            .classify_automatic_agent_origin(
-                accepted,
-                &self.0.lifecycle,
-                self.agents().runtime(),
-                self.terminals(),
-            )
-            .await
     }
 
     pub(super) fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {

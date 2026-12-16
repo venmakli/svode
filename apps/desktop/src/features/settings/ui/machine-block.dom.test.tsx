@@ -34,7 +34,6 @@ if (process.env.SVODE_LOCAL_MACHINE_BLOCK_DOM !== "1") {
           reads++;
           return {
             localClient: true,
-            embedded: false,
             phase: running ? "connected" : "runtimeStopped",
             connected: running,
             compatibility: running ? true : null,

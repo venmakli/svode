@@ -78,7 +78,7 @@ impl WindowConnectionRequest {
                     | Self::DisconnectProjectConnection { .. }
                     | Self::RecheckProjectConfiguration { .. }
             ) {
-                crate::native_quit::topology_change(app)?
+                Some(crate::native_quit::topology_change(app)?)
             } else {
                 None
             };
@@ -89,7 +89,7 @@ impl WindowConnectionRequest {
             match self {
                 Self::RetryLocalHome => {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                    if routes.is_client_only() && copy_session.is_none() {
+                    if copy_session.is_none() {
                         super::remote::local::windows::ensure_home(app)
                             .await
                             .map_err(super::remote::local::windows::home_failure)?;
@@ -102,15 +102,11 @@ impl WindowConnectionRequest {
                             .map_err(super::remote::local::windows::home_failure)?;
                         return Ok(Value::Null);
                     }
-                    if copy_session.is_none() {
-                        Ok(Value::Null)
-                    } else {
-                        Err(RuntimeError::AddressDenied)
-                    }
+                    Err(RuntimeError::AddressDenied)
                 }
                 Self::RecheckProjectConfiguration { id, explicit } => {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                    if routes.is_client_only() && copy_session.is_none() {
+                    if copy_session.is_none() {
                         return super::remote::local::windows::recheck(app, window, id, explicit)
                             .await;
                     }

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -12,9 +11,8 @@ use tauri::{
 use tauri_plugin_opener::OpenerExt;
 
 use crate::error::AppError;
-use svode_core::project::registry::{self, LastView, ProjectRegistry, RegistryEntry};
+use svode_core::project::registry::LastView;
 use svode_runtime::navigation::NavigationItem;
-use svode_runtime::project_provisioning::read_registered_config;
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 mod linux_webview;
@@ -202,18 +200,6 @@ impl AppWindowState {
         self.lock().window_projects.get(label).cloned()
     }
 
-    /// Resolve only this window's current binding through the existing
-    /// runtime registry, not a project path supplied by a stale renderer.
-    pub(crate) fn bound_content_project(
-        &self,
-        host: &svode_runtime::identity::RuntimeHost,
-        label: &str,
-    ) -> Option<PathBuf> {
-        let id = self.bound_project_id(label)?;
-        let entry = host.resolve_project(&host.local_project_address(id)).ok()?;
-        std::fs::canonicalize(entry.path).ok()
-    }
-
     /// Hold the exact physical artifact binding through a synchronous
     /// session-source delivery, without selecting or opening a project.
     pub(crate) fn with_bound_project<T>(
@@ -224,38 +210,6 @@ impl AppWindowState {
     ) -> Result<T, svode_runtime::RuntimeError> {
         let state = self.lock();
         if state.window_projects.get(label).map(String::as_str) != Some(id) {
-            return Err(svode_runtime::RuntimeError::AddressDenied);
-        }
-        action()
-    }
-
-    pub(crate) fn admits_content_project(
-        &self,
-        host: &svode_runtime::identity::RuntimeHost,
-        label: &str,
-        project: &std::path::Path,
-    ) -> bool {
-        self.bound_content_project(host, label).as_deref() == Some(project)
-    }
-
-    /// Keep the exact window project binding through a synchronous local
-    /// publication. The ordinary binding transition takes this same lock.
-    pub(crate) fn with_content_project<T>(
-        &self,
-        host: &svode_runtime::identity::RuntimeHost,
-        label: &str,
-        project: &std::path::Path,
-        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
-    ) -> Result<T, svode_runtime::RuntimeError> {
-        let state = self.lock();
-        let id = state
-            .window_projects
-            .get(label)
-            .ok_or(svode_runtime::RuntimeError::AddressDenied)?;
-        let entry = host
-            .resolve_project(&host.local_project_address(id.clone()))
-            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
-        if std::fs::canonicalize(entry.path).ok().as_deref() != Some(project) {
             return Err(svode_runtime::RuntimeError::AddressDenied);
         }
         action()
@@ -436,25 +390,18 @@ pub async fn open_project_window(app: AppHandle, project_id: String) -> Result<(
             .and_then(|window| focus_window(&window));
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-    {
-        return open_prepared_project_window(&app, &project_id)
-            .await
-            .map(|_| ());
-    }
-    open_or_focus_project_window(&app, &project_id).map(|_| ())
+    return open_prepared_project_window(&app, &project_id)
+        .await
+        .map(|_| ());
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err(AppError::RuntimeCapabilityUnavailable)
 }
 
 #[tauri::command]
 pub(crate) fn register_window_close_guard(app: AppHandle, window: Window) {
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-        && let Some(attempt) = app
-            .state::<AppWindowState>()
-            .register_close_guard(window.label())
+    if let Some(attempt) = app
+        .state::<AppWindowState>()
+        .register_close_guard(window.label())
     {
         emit_close_guard(&app, window.label(), attempt);
     }
@@ -468,11 +415,8 @@ pub(crate) fn complete_window_close_guard(
     allowed: bool,
 ) -> Result<(), AppError> {
     if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-        && app
-            .state::<AppWindowState>()
-            .complete_close_guard(window.label(), attempt)
+        .state::<AppWindowState>()
+        .complete_close_guard(window.label(), attempt)
     {
         if !allowed {
             crate::native_quit::cancel_close(&app, window.label());
@@ -507,9 +451,6 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
             .unwrap_or(WindowOpenIntent::Home);
     };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
     {
         // Startup is explicit even if this window was reserved for Home.
         let state = app.state::<AppWindowState>();
@@ -574,43 +515,8 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
         refresh_prepared_recent_projects(&app);
         return intent;
     }
-    let state = app.state::<AppWindowState>();
-    if let Some(intent) = state.intent_for_window(window.label()) {
-        return intent;
-    }
-    let intent = match app_config_dir(&app).and_then(|dir| Ok(registry::read(&dir)?)) {
-        Ok(registry) => launch_intent(&registry, |entry| {
-            read_registered_config(Path::new(&entry.path)).is_ok()
-        }),
-        Err(error) => {
-            tracing::warn!("failed to read the last view for the launch: {error}");
-            WindowOpenIntent::Home
-        }
-    };
-    if matches!(intent, WindowOpenIntent::Home) {
-        state.show_home(window.label());
-        remember_last_view(&app);
-    }
-    intent
-}
-
-/// The last view when its project is still listed and available, else Home. A
-/// registry without a known last view launches into the last active project.
-fn launch_intent(
-    registry: &ProjectRegistry,
-    is_available: impl Fn(&RegistryEntry) -> bool,
-) -> WindowOpenIntent {
-    let project_id = match &registry.last_view {
-        Some(LastView::Home) => None,
-        Some(LastView::Project { project_id }) => Some(project_id),
-        Some(LastView::Unknown(_)) | None => registry.last_active.as_ref(),
-    };
-    project_id
-        .and_then(|id| registry.spaces.iter().find(|entry| &entry.id == id))
-        .filter(|entry| is_available(entry))
-        .map_or(WindowOpenIntent::Home, |entry| WindowOpenIntent::Project {
-            project_id: entry.id.clone(),
-        })
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    WindowOpenIntent::Home
 }
 
 #[tauri::command]
@@ -631,9 +537,6 @@ fn remember_last_view(app: &AppHandle) {
         return;
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
     {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -643,11 +546,6 @@ fn remember_last_view(app: &AppHandle) {
                 tracing::warn!(?error, "failed to remember the server's last view");
             }
         });
-        return;
-    }
-    if let Err(error) = app_config_dir(app).and_then(|dir| Ok(registry::set_last_view(&dir, view)?))
-    {
-        tracing::warn!("failed to remember the last view: {error}");
     }
 }
 
@@ -663,11 +561,7 @@ pub async fn send_project_window_request(
 ) -> Result<bool, AppError> {
     let _topology = crate::native_quit::topology_change(&app)?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-        && !crate::runtime::copy_address::is_remote_key(&project_id)
-    {
+    if !crate::runtime::copy_address::is_remote_key(&project_id) {
         crate::runtime::remote::local::windows::verified_window_project(&app, project_id.clone())
             .await
             .map_err(crate::runtime::remote::remote_open_error)?;
@@ -724,7 +618,7 @@ fn build_app_menu(
 
     for (index, item) in default_menu.items()?.into_iter().enumerate() {
         #[cfg(target_os = "macos")]
-        if index == 0 && crate::native_quit::enabled(app) {
+        if index == 0 {
             let submenu = item
                 .as_submenu()
                 .ok_or_else(|| std::io::Error::other("Tao application menu changed"))?;
@@ -770,7 +664,6 @@ fn build_app_menu(
 enum RecentProjectsMode {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Prepared(Vec<RecentProject>),
-    Load,
     Skip,
 }
 
@@ -798,10 +691,6 @@ fn build_file_menu(
 
     let open_recent = Submenu::new(app, "Open Recent", true)?;
     let recent_projects = match recent_projects_mode {
-        RecentProjectsMode::Load => recent_projects(app).unwrap_or_else(|error| {
-            tracing::warn!("failed to read recent projects for app menu: {error}");
-            Vec::new()
-        }),
         RecentProjectsMode::Skip => Vec::new(),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         RecentProjectsMode::Prepared(projects) => projects,
@@ -833,19 +722,13 @@ fn build_file_menu(
     )?)?;
 
     #[cfg(not(target_os = "macos"))]
-    {
-        if crate::native_quit::enabled(app) {
-            file.append(&MenuItem::with_id(
-                app,
-                crate::native_quit::MENU_QUIT,
-                "Quit Svode",
-                true,
-                Some("CmdOrCtrl+Q"),
-            )?)?;
-        } else {
-            file.append(&PredefinedMenuItem::quit(app, Some("Quit Svode"))?)?;
-        }
-    }
+    file.append(&MenuItem::with_id(
+        app,
+        crate::native_quit::MENU_QUIT,
+        "Quit Svode",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?)?;
 
     Ok(file)
 }
@@ -888,30 +771,25 @@ pub(crate) fn refresh_prepared_recent_projects(app: &AppHandle) {
 
 pub fn rebuild_app_menu(app: &AppHandle) -> Result<(), AppError> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
     {
         refresh_prepared_recent_projects(app);
         return Ok(());
     }
-    let menu = build_app_menu(app, RecentProjectsMode::Load)
-        .map_err(|error| AppError::General(error.to_string()))?;
-    app.set_menu(menu)
-        .map(|_| ())
-        .map_err(|error| AppError::General(error.to_string()))
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let menu = build_app_menu(app, RecentProjectsMode::Skip)
+            .map_err(|error| AppError::General(error.to_string()))?;
+        app.set_menu(menu)
+            .map(|_| ())
+            .map_err(|error| AppError::General(error.to_string()))
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn remove_stale_prepared_active_window(app: &AppHandle, label: &str) {
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-    {
-        app.state::<crate::mcp::active::ActiveProjectState>()
-            .remove_window(label);
-        crate::runtime::remote::local::schedule_active_context_publication(app);
-    }
+    app.state::<crate::mcp::active::ActiveProjectState>()
+        .remove_window(label);
+    crate::runtime::remote::local::schedule_active_context_publication(app);
 }
 
 /// How the window stands to the project; a window that closed without its
@@ -923,7 +801,7 @@ pub fn window_binding(app: &AppHandle, window_label: &str, project_id: &str) -> 
         && app.get_webview_window(owner).is_none()
     {
         if let Some(released) = state.release_stale_window(owner) {
-            stop_project_runtime(app, &released);
+            release_remote_project(app, &released);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, owner);
@@ -933,8 +811,8 @@ pub fn window_binding(app: &AppHandle, window_label: &str, project_id: &str) -> 
     binding
 }
 
-/// Binds the project to the window and stops the runtime of the project the
-/// window served before; the caller starts the runtime of a newly bound project.
+/// Binds the project to the window and releases the route of the project the
+/// window served before.
 pub fn bind_window_project(
     app: &AppHandle,
     window_label: &str,
@@ -948,9 +826,7 @@ pub fn bind_window_project(
         crate::native_quit::cancel_close(app, window_label);
         release_window_content(app, window_label);
         if let Some(previous) = previous {
-            app.state::<svode_runtime::terminal::TerminalManager>()
-                .detach_client(window_label);
-            stop_project_runtime(app, previous);
+            release_remote_project(app, previous);
         }
         emit_project_windows_changed(app);
     }
@@ -987,18 +863,6 @@ pub(crate) fn release_window_content(app: &AppHandle, label: &str) {
     app.state::<crate::apps::AppSourceState>()
         .release_webview(label);
     crate::attachments::managed_import::release_consumer(app, label);
-}
-
-/// Stops a project runtime that finished starting after its window had moved
-/// on to another project or closed.
-pub fn stop_runtime_unless_served(app: &AppHandle, project_id: &str) {
-    if app
-        .state::<AppWindowState>()
-        .project_window_label(project_id)
-        .is_none()
-    {
-        stop_project_runtime(app, project_id);
-    }
 }
 
 /// Brings the window of the project forward and hands it the action.
@@ -1062,9 +926,7 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if routes.is_client_only()
-                && let Some(label) = consumer.as_deref()
-            {
+            if let Some(label) = consumer.as_deref() {
                 invalidate_prepared_active_context(app, label);
                 crate::runtime::remote::local::schedule_active_context_publication(app);
             }
@@ -1103,9 +965,6 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
             let project_id = &id[MENU_OPEN_RECENT_PREFIX.len()..];
             if !project_id.is_empty() && project_id != "empty" {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                if app
-                    .state::<crate::runtime::remote::RemoteRoutes>()
-                    .is_client_only()
                 {
                     let app = app.clone();
                     let project_id = project_id.to_owned();
@@ -1114,10 +973,6 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
                             tracing::warn!(%error, "failed to open recent project");
                         }
                     });
-                    return;
-                }
-                if let Err(error) = open_or_focus_project_window(app, project_id) {
-                    tracing::warn!("failed to open recent project window: {error}");
                 }
             }
         }
@@ -1138,11 +993,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             crate::runtime::remote::local::schedule_active_context_publication(app);
             remember_last_view(app);
         }
-        WindowEvent::CloseRequested { api, .. }
-            if app
-                .state::<crate::runtime::remote::RemoteRoutes>()
-                .is_client_only() =>
-        {
+        WindowEvent::CloseRequested { api, .. } => {
             if app.webview_windows().len() <= 1 {
                 api.prevent_close();
                 crate::native_quit::request(app);
@@ -1162,24 +1013,18 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
         WindowEvent::Destroyed => {
             crate::native_quit::invalidate_window(app, &label);
             let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
-            if routes.is_client_only() {
-                routes.detach_window(&label);
-            }
+            routes.detach_window(&label);
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             routes.detach_sign_in_window(&label);
-            app.state::<crate::runtime::remote::RemoteRoutes>()
-                .linked
-                .release_window(app, &label);
+            routes.linked.release_window(app, &label);
             if let Some(attempts) = app.try_state::<crate::ssh::inspection::Attempts>() {
                 attempts.release_webview(&label);
             }
             app.state::<crate::runtime::RuntimeSignals>()
                 .release(&label);
-            app.state::<svode_runtime::terminal::TerminalManager>()
-                .detach_client(&label);
             let (released, had_projects) = window_state.remove_window(&label);
             if let Some(project_id) = released {
-                stop_project_runtime(app, &project_id);
+                release_remote_project(app, &project_id);
             }
             if had_projects {
                 emit_project_windows_changed(app);
@@ -1190,11 +1035,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
             crate::attachments::managed_import::release_consumer(app, &label);
-            crate::agent_runtime::release_webview(app, &label);
             crate::speech::commands::release_webview(app, &label);
-            if !routes.is_client_only() {
-                crate::git::delivery::service(app).release_client(&label);
-            }
             app.state::<crate::apps::AppSourceState>()
                 .release_webview(&label);
         }
@@ -1202,59 +1043,10 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
     }
 }
 
-fn stop_project_runtime(app: &AppHandle, project_id: &str) {
-    if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>()
-        && (routes.release_project(project_id) || routes.is_client_only())
-    {
-        return;
+fn release_remote_project(app: &AppHandle, project_id: &str) {
+    if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
+        routes.release_project(project_id);
     }
-    if crate::runtime::copy_address::is_remote_key(project_id) {
-        return;
-    }
-    let Ok(config_dir) = app_config_dir(app) else {
-        return;
-    };
-    let Ok(Some(project)) = registry::find(&config_dir, project_id) else {
-        return;
-    };
-    let app = app.clone();
-    let project_id = project_id.to_owned();
-    let project_path = PathBuf::from(project.path);
-    tauri::async_runtime::spawn(async move {
-        app.state::<crate::project_runtime::ProjectRuntimeState>()
-            .close_project_if(&app, &project_path, || {
-                if app
-                    .state::<AppWindowState>()
-                    .project_window_label(&project_id)
-                    .is_some()
-                {
-                    return false;
-                }
-                true
-            })
-            .await;
-    });
-}
-
-pub(crate) fn is_project_window_open(app: &AppHandle, project: &Path) -> bool {
-    let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
-    if routes.is_client_only() {
-        return routes.has_local_window(project);
-    }
-    let Ok(config_dir) = app_config_dir(app) else {
-        return false;
-    };
-    let Ok(registry) = registry::read(&config_dir) else {
-        return false;
-    };
-    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let windows = app.state::<AppWindowState>();
-    registry.spaces.into_iter().any(|entry| {
-        std::fs::canonicalize(&entry.path).is_ok_and(|path| path == canonical)
-            && windows
-                .project_window_label(&entry.id)
-                .is_some_and(|label| app.get_webview_window(&label).is_some())
-    })
 }
 
 pub fn handle_single_instance(app: &AppHandle, _args: Vec<String>, _cwd: String) {
@@ -1289,7 +1081,7 @@ async fn open_prepared_project_window(
             return Ok(window);
         }
         if let Some(released) = state.release_stale_window(&label) {
-            stop_project_runtime(app, &released);
+            release_remote_project(app, &released);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         remove_stale_prepared_active_window(app, &label);
@@ -1298,35 +1090,6 @@ async fn open_prepared_project_window(
     state.reserve_project_window(project_id, &label);
     emit_project_windows_changed(app);
     build_window(app, &label, &format!("{} - Svode", snapshot.name))
-}
-
-fn open_or_focus_project_window(
-    app: &AppHandle,
-    project_id: &str,
-) -> Result<WebviewWindow, AppError> {
-    let config_dir = app_config_dir(app)?;
-    let sp_ref = registry::find(&config_dir, project_id)?
-        .ok_or_else(|| AppError::SpaceNotFound(project_id.to_string()))?;
-    let project_path = PathBuf::from(&sp_ref.path);
-    let (cfg, _) = read_registered_config(&project_path)?;
-
-    let state = app.state::<AppWindowState>();
-    if let Some(label) = state.project_window_label(project_id) {
-        if let Some(window) = app.get_webview_window(&label) {
-            focus_window(&window)?;
-            return Ok(window);
-        }
-        if let Some(released) = state.release_stale_window(&label) {
-            stop_project_runtime(app, &released);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        remove_stale_prepared_active_window(app, &label);
-    }
-
-    let label = project_window_label(project_id);
-    state.reserve_project_window(project_id, &label);
-    emit_project_windows_changed(app);
-    build_window(app, &label, &format!("{} - Svode", cfg.name))
 }
 
 /// The first window, declared in `tauri.conf.json` without being created so
@@ -1490,30 +1253,14 @@ fn emit_open_folder_to_focused_window(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|error| AppError::General(error.to_string()))
 }
 
-fn app_config_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
-    app.path()
-        .app_config_dir()
-        .map_err(|error| AppError::General(error.to_string()))
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct RecentProject {
     id: String,
     label: String,
     last_opened: Option<String>,
 }
 
-fn recent_projects(app: &AppHandle) -> Result<Vec<RecentProject>, AppError> {
-    let config_dir = app_config_dir(app)?;
-    let reg = registry::read(&config_dir)?;
-    let mut projects = reg
-        .spaces
-        .iter()
-        .filter_map(|entry| recent_project_from_entry(entry).ok())
-        .collect::<Vec<_>>();
-    sort_recent_projects(&mut projects);
-    Ok(projects)
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn sort_recent_projects(projects: &mut [RecentProject]) {
     projects.sort_by(|a, b| {
         b.last_opened
@@ -1522,18 +1269,7 @@ fn sort_recent_projects(projects: &mut [RecentProject]) {
     });
 }
 
-fn recent_project_from_entry(entry: &RegistryEntry) -> Result<RecentProject, AppError> {
-    let (cfg, _) = read_registered_config(Path::new(&entry.path))?;
-    let label = format!("{} {}", cfg.icon, cfg.name)
-        .trim_start()
-        .to_string();
-    Ok(RecentProject {
-        id: entry.id.clone(),
-        label,
-        last_opened: entry.last_opened.clone(),
-    })
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn project_window_label(project_id: &str) -> String {
     let safe = project_id
         .chars()
@@ -1623,41 +1359,6 @@ mod tests {
 
     fn is_home(state: &AppWindowState, label: &str) -> bool {
         matches!(state.intent_for_window(label), Some(WindowOpenIntent::Home))
-    }
-
-    #[test]
-    fn ordinary_source_admission_and_postflight_follow_current_bound_copy() {
-        let config = tempfile::tempdir().unwrap();
-        let fixture = tempfile::tempdir().unwrap();
-        let a = fixture.path().join("a");
-        let b = fixture.path().join("b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let a = a.canonicalize().unwrap();
-        let b = b.canonicalize().unwrap();
-        svode_core::project::registry::add(config.path(), "project-a", a.to_str().unwrap())
-            .unwrap();
-        svode_core::project::registry::add(config.path(), "project-b", b.to_str().unwrap())
-            .unwrap();
-        let host = svode_runtime::identity::RuntimeHost::open(config.path()).unwrap();
-        let state = AppWindowState::new();
-        state.bind_project("main", "project-a", WindowView::Project);
-        assert!(state.admits_content_project(&host, "main", &a));
-        assert!(!state.admits_content_project(&host, "main", &b));
-        let in_flight_copy = state.bound_content_project(&host, "main").unwrap();
-
-        state.bind_project("main", "project-b", WindowView::Project);
-        assert!(
-            !state.admits_content_project(&host, "main", &a),
-            "late issue"
-        );
-        assert!(
-            !state.admits_content_project(&host, "main", &in_flight_copy),
-            "late delivery"
-        );
-        assert!(state.admits_content_project(&host, "main", &b));
-        state.release_project("project-b");
-        assert!(!state.admits_content_project(&host, "main", &b));
     }
 
     #[test]
@@ -1959,65 +1660,6 @@ mod tests {
         state.focus_window("main");
 
         assert_eq!(state.view_to_remember(), None);
-    }
-
-    fn registry(last_active: Option<&str>, last_view: Option<LastView>) -> ProjectRegistry {
-        ProjectRegistry {
-            spaces: ["project-a", "project-b", "missing"]
-                .into_iter()
-                .map(|id| RegistryEntry::new(id, &format!("/{id}")))
-                .collect(),
-            last_active: last_active.map(str::to_string),
-            last_view,
-            extensions: Default::default(),
-        }
-    }
-
-    fn launch(registry: &ProjectRegistry) -> Option<String> {
-        match launch_intent(registry, |entry| entry.id != "missing") {
-            WindowOpenIntent::Home => None,
-            WindowOpenIntent::Project { project_id } => Some(project_id),
-        }
-    }
-
-    #[test]
-    fn the_launch_opens_the_last_view() {
-        assert_eq!(
-            launch(&registry(Some("project-a"), Some(LastView::Home))),
-            None
-        );
-        assert_eq!(
-            launch(&registry(
-                Some("project-a"),
-                Some(project_view("project-b"))
-            )),
-            Some("project-b".to_string())
-        );
-    }
-
-    #[test]
-    fn a_removed_or_unavailable_last_project_launches_home() {
-        assert_eq!(launch(&registry(None, Some(project_view("removed")))), None);
-        assert_eq!(
-            launch(&registry(Some("project-a"), Some(project_view("missing")))),
-            None
-        );
-    }
-
-    #[test]
-    fn a_registry_without_a_known_last_view_launches_the_last_active_project() {
-        assert_eq!(
-            launch(&registry(Some("project-a"), None)),
-            Some("project-a".to_string())
-        );
-        assert_eq!(
-            launch(&registry(
-                Some("project-b"),
-                Some(LastView::Unknown(serde_json::json!({ "kind": "board" })))
-            )),
-            Some("project-b".to_string())
-        );
-        assert_eq!(launch(&registry(None, None)), None);
     }
 
     #[test]

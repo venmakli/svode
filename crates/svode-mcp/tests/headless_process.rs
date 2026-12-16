@@ -190,9 +190,7 @@ fn spawn_with(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Child {
     Command::new(BIN)
         .args(args)
         .current_dir(cwd)
-        // No desktop discovery can be reached from this process, and its
-        // device-local settings are apart from the user's own.
-        .env("SVODE_MCP_DISCOVERY", cwd.join("no-desktop.json"))
+        // Device-local settings stay isolated from the user's own runtime.
         .env("SVODE_PRODUCT_IDENTIFIER", "app.svode.desktop.test")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove(ROUTINE_CALLER_TOKEN)

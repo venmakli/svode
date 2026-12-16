@@ -140,6 +140,12 @@ async fn exercise(binary: PathBuf) {
         routes.local_host(JoinOnly).await,
         Err(RuntimeError::RuntimeUnavailable)
     ));
+    ensure_protected_anchor(&config);
+    // Hold a synthetic competing claim on `b` before protected startup so
+    // Search/reindex refuses until the claim releases and startup rescans.
+    let identity = Arc::new(RuntimeHost::open(&config).unwrap());
+    let observer = LocalOwner::embedded(&identity).unwrap();
+    let competing = observer.claim_project(&b).unwrap();
     let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         startup.directory().join("demand.json"),
@@ -198,10 +204,11 @@ async fn exercise(binary: PathBuf) {
     };
     let read = |operation, params| detached_call(&routes, operation, params);
 
-    // No hidden operational route is allowed for a registered, unserved root.
+    // While the competing embedded claim is held on `b`, protected startup
+    // denies both operational and metadata admission without creating stores.
     assert!(matches!(
         routes.linked_local_route(&b_record, false, false).await,
-        Err(RuntimeError::RemoteConnectionUnavailable)
+        Err(RuntimeError::AddressDenied)
     ));
     assert!(routes.window("home").is_none());
     assert!(!b.join(".svode/index.db").exists());
@@ -239,9 +246,6 @@ async fn exercise(binary: PathBuf) {
 
     // A metadata-backed cache is still one physical writer. A competing
     // embedded claim cannot be silently bypassed by Search or its repair.
-    let identity = Arc::new(RuntimeHost::open(&config).unwrap());
-    let observer = LocalOwner::embedded(&identity).unwrap();
-    let competing = observer.claim_project(&b).unwrap();
     assert!(
         read("get_knowledge_documents", query(&b, "needlebeta"))
             .await
@@ -255,6 +259,12 @@ async fn exercise(binary: PathBuf) {
     assert!(!b.join(".svode/index.db").exists());
     assert!(!b.join("notes/.svode/index.db").exists());
     drop(competing);
+    host.recheck_projects().await.unwrap();
+    // No hidden operational route is allowed for a registered, unserved root.
+    assert!(matches!(
+        routes.linked_local_route(&b_record, false, false).await,
+        Err(RuntimeError::RemoteConnectionUnavailable)
+    ));
 
     let rows = read("list_spaces", json!({"spacePath":b})).await.unwrap();
     assert_eq!(rows[0]["id"], child);
@@ -331,7 +341,10 @@ async fn exercise(binary: PathBuf) {
     detached.close();
 
     assert!(routes.window("home").is_none());
-    assert!(observer.project_owner(&b).unwrap().is_none());
+    assert!(matches!(
+        observer.project_owner(&b).unwrap(),
+        Some(owner) if owner.placement == svode_runtime::local::Placement::Standalone
+    ));
     assert_no_routine_runs(&b).await;
     assert!(matches!(
         routes.linked_local_route(&b_record, false, false).await,
@@ -451,7 +464,10 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(fs::read(&registry_file).unwrap(), opened_registry);
     assert_eq!(fs::read(b.join(".git/HEAD")).unwrap(), original_head);
     assert_eq!(fs::read(b.join(".git/index")).unwrap(), original_index);
-    assert!(observer.project_owner(&b).unwrap().is_none());
+    assert!(matches!(
+        observer.project_owner(&b).unwrap(),
+        Some(owner) if owner.placement == svode_runtime::local::Placement::Standalone
+    ));
     assert_no_routine_runs(&b).await;
     assert!(matches!(
         routes.linked_local_route(&b_record, false, false).await,

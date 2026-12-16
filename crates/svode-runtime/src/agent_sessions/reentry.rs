@@ -191,7 +191,6 @@ where
         title: Some(session.title.clone()),
         source: session.source.clone(),
         source_session_id: session.source_session_id.clone(),
-        resume_session_id: session.resume_id().to_string(),
         command: command.clone(),
         cwd: cwd.clone(),
         mcp_project_path: Some(system_path::user_facing_path(project)),

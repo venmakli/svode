@@ -9,7 +9,6 @@ import {
 } from "@/components/ui/tooltip";
 import { keepLayerOpenOnEscape } from "@/shared/lib/escape-key";
 import { cn } from "@/shared/lib/utils";
-import { useTerminalEventBridge } from "@/features/terminal/hooks/use-terminal-event-bridge";
 import { useTerminalRootLifecycle } from "@/features/terminal/hooks/use-terminal-root-lifecycle";
 import { useTerminalStore } from "@/features/terminal/hooks/use-terminal-store";
 import { useTerminalTargets } from "@/features/terminal/hooks/use-terminal-targets";
@@ -19,7 +18,6 @@ import { TerminalPane } from "./terminal-pane";
 import * as m from "@/paraglide/messages.js";
 
 export function TerminalPanelHost() {
-  useTerminalEventBridge();
   useTerminalRootLifecycle();
 
   const { side, ratio, toggleSide, resizeHandlers } = useTerminalDrawerLayout();

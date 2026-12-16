@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
-use svode_install::{DesktopRuntime, Layout, take_desktop_ownership};
+use svode_install::{DesktopRuntime, Layout, prepare_immutable_desktop_ownership};
 
 const BIN: &str = env!("CARGO_BIN_EXE_svode-mcp");
 
@@ -20,22 +20,21 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .env("SVODE_PRODUCT_IDENTIFIER", "svode-test")
         .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
         .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
-        .env("SVODE_MCP_DISCOVERY", home.join("absent-discovery.json"))
         .stdin(Stdio::null())
         .output()
         .unwrap()
 }
 
-/// ~/.svode owned by a desktop app whose `svode-mcp` answers the bridge
-/// protocol like the real one.
+/// ~/.svode owned by an immutable desktop runtime whose `svode-mcp` answers
+/// the server Agent bridge protocol like the real one.
 fn install_runtime(home: &Path) {
     let binaries = home.join("Applications/Svode.app/Contents/MacOS");
     let payload = binaries.join("../Resources/plugins/svode");
+    let protocol = svode_runtime::mcp::agent::protocol();
     fs::create_dir_all(&binaries).unwrap();
     for name in svode_install::RUNTIME_BINARIES {
         let path = binaries.join(name);
-        svode_testkit::write_executable(&path, "#!/bin/sh\necho svode-desktop-bridge-v1\n")
-            .unwrap();
+        svode_testkit::write_executable(&path, format!("#!/bin/sh\necho {protocol}\n")).unwrap();
     }
     fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
     fs::create_dir_all(payload.join("skills/svode")).unwrap();
@@ -44,13 +43,15 @@ fn install_runtime(home: &Path) {
         "{\"name\":\"svode\",\"version\":\"0.0.9\"}",
     )
     .unwrap();
-    take_desktop_ownership(
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: "0.0.9",
+    };
+    prepare_immutable_desktop_ownership(
         &Layout::at(home.join(".svode")),
-        &DesktopRuntime {
-            binaries: &binaries,
-            payload: &payload,
-            version: "0.0.9",
-        },
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
     )
     .unwrap();
 }
@@ -104,17 +105,26 @@ fn print_config_and_doctor_use_the_stable_launcher() {
     let printed = run(&home, &["print-config", "--client", "codex"]);
     let printed = String::from_utf8(printed.stdout).unwrap();
     assert!(printed.contains(launcher.to_str().unwrap()), "{printed}");
-    assert!(!printed.contains("SVODE_MCP_MANAGED") && !printed.contains("--app"));
+    assert!(
+        !printed.contains("SVODE_MCP_MANAGED =")
+            && !printed.contains("[mcp_servers.svode.env]")
+            && !printed.contains("--app")
+    );
     let printed = run(&home, &["print-config", "--client", "claude-code"]);
     let printed = String::from_utf8(printed.stdout).unwrap();
     assert!(printed.starts_with("claude mcp add"), "{printed}");
 
     let doctor = run(&home, &["doctor"]);
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["command"], launcher.to_str().unwrap());
     assert_eq!(report["version"], "0.0.9");
-    assert_eq!(report["bridgeProtocol"], "svode-desktop-bridge-v1");
+    assert_eq!(
+        report["bridgeProtocol"],
+        svode_runtime::mcp::agent::protocol()
+    );
+    assert_eq!(report["bridgeCompatible"], true);
+    assert_eq!(report["agent"]["endpointReachable"], false);
+    assert_eq!(report["agent"]["errorCode"], "RUNTIME_UNAVAILABLE");
     assert!(
         report["binaryPath"]
             .as_str()

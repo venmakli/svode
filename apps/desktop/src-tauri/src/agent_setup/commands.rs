@@ -2,12 +2,11 @@
 //! are admitted through the retained local installation in Client Only.
 
 use serde_json::{Value, json};
-use svode_agents::host::AgentSetupHost;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_runtime::RuntimeError;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::stream::Stream;
-use svode_runtime::terminal::{TerminalManager, TerminalResourcePath, local_sign_in};
+use svode_runtime::terminal::{TerminalResourcePath, local_sign_in};
 use tauri::{AppHandle, Manager, Window, ipc::Channel};
 use uuid::Uuid;
 
@@ -47,15 +46,16 @@ pub async fn agent_setup_sign_in(
     let routes = app.state::<RemoteRoutes>();
     if let Some(source) = source {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if routes.is_client_only() {
-            return routes
-                .start_linked_local_sign_in(&app, window.label(), agent, source)
-                .await
-                .map(|session| json!(session))
-                .map_err(renderer_error);
+        return routes
+            .start_linked_local_sign_in(&app, window.label(), agent, source)
+            .await
+            .map(|session| json!(session))
+            .map_err(renderer_error);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = source;
+            return Err(json!(AppError::RuntimeCapabilityUnavailable));
         }
-        let _ = source;
-        return Err(json!(AppError::RuntimeCapabilityUnavailable));
     }
     if routes
         .window(window.label())
@@ -64,23 +64,16 @@ pub async fn agent_setup_sign_in(
         return Err(json!(AppError::RuntimeCapabilityUnavailable));
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if routes.is_client_only() {
-        return routes
-            .start_local_sign_in(window.label(), agent)
-            .await
-            .map(|session| json!(session))
-            .map_err(renderer_error);
-    }
-    // Compatibility owner until the atomic Desktop cutover, not a fallback
-    // from a failed prepared route.
-    let setup = app.state::<AgentSetupHost>();
-    let (cwd, executable, args) = local_sign_in::plan_sign_in(setup.inner(), agent)
+    return routes
+        .start_local_sign_in(window.label(), agent)
         .await
-        .map_err(|error| json!(error))?;
-    app.state::<TerminalManager>()
-        .spawn_command_shell(crate::terminal::delivery(&app), cwd, &executable, &args)
         .map(|session| json!(session))
-        .map_err(|error| json!(error))
+        .map_err(renderer_error);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = agent;
+        Err(json!(AppError::RuntimeCapabilityUnavailable))
+    }
 }
 
 #[tauri::command]

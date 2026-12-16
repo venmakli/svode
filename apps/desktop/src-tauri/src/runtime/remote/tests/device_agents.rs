@@ -33,11 +33,15 @@ fn install_synthetic_mcp_artifacts(home: &Path) {
     let payload = bundle.join("payload");
     fs::create_dir_all(&bundle).unwrap();
     for name in svode_install::RUNTIME_BINARIES {
-        svode_testkit::write_executable(
-            &bundle.join(name),
-            format!("#!/bin/sh\necho '{name} 0.0.11'\n"),
-        )
-        .unwrap();
+        let script = if name == "svode-mcp" {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--bridge-protocol\" ]; then echo '{}'; exit 0; fi\necho '{name} 0.0.11'\n",
+                svode_runtime::mcp::agent::protocol()
+            )
+        } else {
+            format!("#!/bin/sh\necho '{name} 0.0.11'\n")
+        };
+        svode_testkit::write_executable(&bundle.join(name), script).unwrap();
     }
     fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
     fs::create_dir_all(payload.join("skills/svode")).unwrap();
@@ -258,6 +262,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         registry::add(&config,"project",project.to_str().unwrap()).unwrap();
         let routes=RemoteRoutes::client_only(config.clone());
         assert!(matches!(routes.start_local_sign_in("home",AgentAdapterKind::Codex).await,Err(RuntimeError::RuntimeUnavailable)));
+        ensure_protected_anchor(&config);
         let startup=svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({"paths":[],"guarantees":Guarantees{
             mode:RuntimeMode::OnDemand,supervisor:Supervisor::Detached,last_logout:LoginSurvival::Unknown,boot_start:BootStart::NotStarted,condition:HostCondition::NoUserManager,action:OwnerAction::ConfigureSupervisor,
@@ -275,7 +280,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         install_synthetic_mcp_artifacts(&home);
         check_startup_repair(&routes, retained, &home, &config).await;
         let first=routes.open_local_project("root",routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(),project.clone()).await.unwrap();
-        let channel=first.connect(None).await.unwrap();
+        let channel=first.connect().await.unwrap();
         while notifications.try_recv().is_ok() {}
         assert!(channel.hello().capabilities.contains(&Capability::LocalAgentSignIn));
         let setups=host_call(&routes,"agent_setup_list",json!({})).await;
@@ -310,7 +315,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         let status=host_call(&routes,"mcp_get_status",json!({})).await;
         assert!(status["manualConfig"]["command"].as_str().unwrap().starts_with(home.to_str().unwrap()));
         let doctor=host_call(&routes,"mcp_run_doctor",json!({})).await;
-        assert_eq!(doctor["bridgeCompatible"],Value::Null);
+        assert_eq!(doctor["bridgeCompatible"],json!(true));
         let _=host_call(&routes,"mcp_install_client",json!({"client":"kimi-code"})).await;
         let config_file=home.join(".kimi-code/mcp.json");
         assert!(fs::read_to_string(&config_file).unwrap().contains("svode"));
@@ -434,7 +439,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert!(paired.call(RequestAddress::Host,local_sign_in::START,Map::from_iter([("agent".into(),json!("codex"))])).await.is_err());
         let (key, _admitted)=routes.prepare_authenticated_copy(first.address.clone(),paired,Arc::new(||panic!("unexpected reconnection")));
         let external=routes.project_copy(&key).unwrap();
-        external.connect(None).await.unwrap();
+        external.connect().await.unwrap();
         routes.bind("external",external.clone());
         assert!(matches!(routes.start_local_sign_in("external",AgentAdapterKind::Codex).await,Err(RuntimeError::CapabilityUnavailable)));
         assert!(matches!(routes.try_prepared_host_device_agents("external","agent_default_get",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));

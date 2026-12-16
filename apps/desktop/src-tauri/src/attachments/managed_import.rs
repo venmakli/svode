@@ -3,10 +3,7 @@
 use crate::AppError;
 use serde::Deserialize;
 use serde_json::Value;
-use svode_runtime::{
-    RuntimeError,
-    attachment_import::{AttachmentImportHost, AttachmentImportOperations, DeviceImportSource},
-};
+use svode_runtime::{RuntimeError, attachment_import::DeviceImportSource};
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Deserialize)]
@@ -154,13 +151,6 @@ impl DeviceImportAttempts {
     }
 }
 pub(crate) fn release_consumer(app: &AppHandle, consumer: &str) {
-    if !app
-        .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-    {
-        app.state::<svode_runtime::attachment_import::AttachmentImports>()
-            .release_consumer(consumer);
-    }
     app.state::<DeviceImportAttempts>()
         .release_consumer(consumer);
 }
@@ -191,10 +181,6 @@ impl DeviceAttemptGuard {
     pub(crate) fn cancelled(&self) -> bool {
         *self.flag.borrow()
     }
-    async fn wait(&self) {
-        let mut receiver = self.flag.clone();
-        let _ = receiver.wait_for(|cancelled| *cancelled).await;
-    }
 }
 impl Drop for DeviceAttemptGuard {
     fn drop(&mut self) {
@@ -205,46 +191,21 @@ impl Drop for DeviceAttemptGuard {
         );
     }
 }
-struct NativeStageGuard {
-    app: AppHandle,
-    label: String,
-    project: std::path::PathBuf,
-    token: String,
-}
-impl NativeStageGuard {
-    fn cancel(&self) {
-        self.app
-            .state::<svode_runtime::attachment_import::AttachmentImports>()
-            .cancel(&self.label, &self.project, &self.token);
-    }
-}
-impl Drop for NativeStageGuard {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
 
-/// Resolve the captured copy before reading device bytes. None is only the
-/// existing compatibility writer, never a missing prepared client route.
+/// Resolve the captured copy before reading device bytes.
 pub(crate) fn admit_import_route(
     routes: &crate::runtime::remote::RemoteRoutes,
     window: &str,
     project: &str,
     copy_session: Option<u64>,
-) -> Result<Option<std::sync::Arc<crate::runtime::remote::RemoteProject>>, RuntimeError> {
+) -> Result<std::sync::Arc<crate::runtime::remote::RemoteProject>, RuntimeError> {
     if let Some(route) = routes.window(window) {
         if route.root_key() != project || route.copy_session() != copy_session {
             return Err(RuntimeError::AddressDenied);
         }
-        return Ok(Some(route));
+        return Ok(route);
     }
-    if routes.is_client_only() {
-        return Err(RuntimeError::RuntimeUnavailable);
-    }
-    if copy_session.is_some() || crate::runtime::copy_address::is_remote_key(project) {
-        return Err(RuntimeError::AddressDenied);
-    }
-    Ok(None)
+    Err(RuntimeError::RuntimeUnavailable)
 }
 
 impl ManagedImportRequest {
@@ -256,7 +217,7 @@ impl ManagedImportRequest {
         copy_session: Option<u64>,
         epoch: u64,
     ) -> Result<Value, RuntimeError> {
-        use crate::runtime::{LocalRuntime, identity::EmbeddedHost, remote::RemoteRoutes};
+        use crate::runtime::remote::RemoteRoutes;
         let routes = app.state::<RemoteRoutes>();
         let source_current = || {
             app.state::<svode_runtime::content_source::ContentSourceState>()
@@ -278,7 +239,7 @@ impl ManagedImportRequest {
                 operation_id,
             } => {
                 routes
-                    .check_import_outcome(app, label, window, &project_path, key, operation_id)
+                    .check_import_outcome(app, window, &project_path, key, operation_id)
                     .await
             }
             Self::Start { params } => {
@@ -298,141 +259,23 @@ impl ManagedImportRequest {
                         params.operation_id,
                     )?,
                 };
-                if let Some(route) = route {
-                    let source = DeviceImportSource::open(&params.source_path)?;
-                    // Preserve the original accepted result/key even if the
-                    // renderer retired this route during publication.
-                    return route
-                        .import_attachment(
-                            params.space_id,
-                            params.content_path,
-                            params.file_name,
-                            source,
-                            params.operation_id,
-                            &|| {
-                                !source_current()
-                                    || attempt.cancelled()
-                                    || !routes.current(window, &route)
-                            },
-                        )
-                        .await;
-                }
-                let host = app.state::<EmbeddedHost>().get().await?.clone();
-                let local = LocalRuntime::for_import(app, &host, label, window, epoch);
-                let project = std::fs::canonicalize(&params.project_path)
-                    .map_err(|_| RuntimeError::AddressDenied)?;
-                if !local.admits_import_project(&project) {
-                    return Err(RuntimeError::AddressDenied);
-                }
                 let source = DeviceImportSource::open(&params.source_path)?;
-                let name = params.file_name.unwrap_or_else(|| source.info.name.clone());
-                let prepared = local
-                    .attachments_import_prepare(
-                        params.project_path.clone(),
-                        params.space_id.clone(),
-                        params.content_path.clone(),
-                        name,
-                        source.info.size_bytes,
+                // Preserve the original accepted result/key even if the
+                // renderer retired this route during publication.
+                route
+                    .import_attachment(
+                        params.space_id,
+                        params.content_path,
+                        params.file_name,
+                        source,
+                        params.operation_id,
+                        &|| {
+                            !source_current()
+                                || attempt.cancelled()
+                                || !routes.current(window, &route)
+                        },
                     )
-                    .await?;
-                let token = prepared.upload_token;
-                let staged = NativeStageGuard {
-                    app: app.clone(),
-                    label: label.into(),
-                    project: project.clone(),
-                    token: token.clone(),
-                };
-                let received = tokio::select! {
-                    received=local.attachment_imports().receive_native(label,&project,&token,source)=>received,
-                    _=attempt.wait()=>Err(svode_runtime::attachment_import::cancelled_error()),
-                };
-                received?;
-                if attempt.cancelled() {
-                    return Err(svode_runtime::attachment_import::cancelled_error());
-                }
-                if !local.admits_import_project(&project) {
-                    local.attachment_imports().cancel(label, &project, &token);
-                    return Err(RuntimeError::AddressDenied);
-                }
-                // The accepted local job and its result belong to the same
-                // instance outcome owner as the byte channel. The original
-                // window can disappear without abandoning the transaction.
-                let project_id = app
-                    .state::<crate::app_windows::AppWindowState>()
-                    .bound_project_id(window)
-                    .ok_or(RuntimeError::AddressDenied)?;
-                let address = host.local_project_address(project_id);
-                let entry = host
-                    .resolve_project(&address)
-                    .map_err(|_| RuntimeError::AddressDenied)?;
-                if !std::fs::canonicalize(&entry.path).is_ok_and(|path| path == project) {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                let work = host.request_version_work(
-                    local.import_git(),
-                    &host.embedded_connection(),
-                    svode_runtime::Kind::Create,
-                )?;
-                let key = host.embedded_import_key(params.operation_id);
-                let fingerprint=serde_json::json!({
-                    "spaceId":params.space_id,"contentPath":params.content_path,"uploadToken":token,"consumer":label,
-                }).as_object().unwrap().clone();
-                let job_app = app.clone();
-                let job_host = host.clone();
-                let job_label = label.to_owned();
-                let job_window = window.to_owned();
-                let job_token = token.clone();
-                let job_project = project.clone();
-                let outcome =
-                    host.retain_embedded_import(address, label, key, fingerprint, async move {
-                        let local = LocalRuntime::for_import(
-                            &job_app,
-                            &job_host,
-                            &job_label,
-                            &job_window,
-                            epoch,
-                        );
-                        let result = async {
-                            let placement =
-                                job_app.state::<crate::project_runtime::ProjectRuntimeState>();
-                            let _project = placement
-                                .runtime()
-                                .guard_open_project_mutation(&job_project)
-                                .await
-                                .ok_or(RuntimeError::AddressDenied)?;
-                            if !local.admits_import_project(&job_project) {
-                                return Err(RuntimeError::AddressDenied);
-                            }
-                            let result = svode_runtime::identity::scope_version_work(
-                                work,
-                                local.attachments_import_file(
-                                    params.project_path,
-                                    params.space_id,
-                                    params.content_path,
-                                    job_token.clone(),
-                                ),
-                            )
-                            .await?;
-                            serde_json::to_value(result).map_err(|error| {
-                                RuntimeError::ResponseEncoding {
-                                    message: error.to_string(),
-                                }
-                            })
-                        }
-                        .await;
-                        local
-                            .attachment_imports()
-                            .cancel(&job_label, &job_project, &job_token);
-                        result
-                    });
-                tokio::pin!(outcome);
-                tokio::select! {
-                    result=&mut outcome=>result,
-                    _=attempt.wait()=>{
-                        staged.cancel();
-                        outcome.await
-                    }
-                }
+                    .await
             }
         }
     }

@@ -213,9 +213,7 @@ async fn exercise(binary: PathBuf) {
     let other_project = other.to_str().unwrap();
     assert!(Arc::ptr_eq(
         &route,
-        &admit_import_route(&routes, "first", project, None)
-            .unwrap()
-            .unwrap()
+        &admit_import_route(&routes, "first", project, None).unwrap()
     ));
     assert!(matches!(
         admit_import_route(&routes, "first", other_project, None),
@@ -320,7 +318,7 @@ async fn exercise(binary: PathBuf) {
     let updated = route.call("update_page_field", json!({"space":child,"projectPath":alias,"filePath":cover["contentPath"],"field":"cover","value":metadata}), None).await.unwrap();
     assert_eq!(updated["meta"]["cover"], metadata);
     assert!(!actual.join(".assets").exists());
-    let client = route.connect(None).await.unwrap();
+    let client = route.connect().await.unwrap();
     let key = OperationKey {
         instance_id: client.hello().instance_id,
         key: operation,
@@ -425,7 +423,7 @@ async fn exercise(binary: PathBuf) {
 
     // Wait for the prior linked prompt to settle before submitting one
     // explicitly device-staged source through the existing custody owner.
-    let client = reader.connect(None).await.unwrap();
+    let client = reader.connect().await.unwrap();
     let session: SessionKey = serde_json::from_value(plain["session"].clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

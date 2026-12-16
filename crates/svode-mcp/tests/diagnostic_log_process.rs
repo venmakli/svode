@@ -59,7 +59,6 @@ fn session(cwd: &Path, project: &Path, rust_log: Option<&str>) -> (Vec<String>, 
     command
         .args(["--project", project.to_str().unwrap()])
         .current_dir(cwd)
-        .env("SVODE_MCP_DISCOVERY", cwd.join("no-desktop.json"))
         .env("SVODE_PRODUCT_IDENTIFIER", "app.svode.desktop.test")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove(ROUTINE_CALLER_TOKEN)

@@ -1,26 +1,15 @@
 import {
-  controlAppProcess as controlAppProcessDto,
   inspectAppManifest as inspectAppManifestDto,
   listenAppManifestChanges as listenAppManifestChangesDto,
   listenAppProcessChanges as listenAppProcessChangesDto,
   listenAppSourceChanges as listenAppSourceChangesDto,
   listenAppVariablesChanged as listenAppVariablesChangedDto,
-  openAppOwnerDirectory as openAppOwnerDirectoryDto,
-  openAppUrlInBrowser as openAppUrlInBrowserDto,
   revokeAppSource as revokeAppSourceDto,
 } from "@/platform/apps/apps-api";
 import type {
   AppManifestInspection,
   AppOwner,
-  AppProcessControlAction,
 } from "../model/types";
-
-export function controlAppProcess(
-  owner: AppOwner,
-  action: AppProcessControlAction,
-): Promise<AppManifestInspection> {
-  return controlAppProcessDto(owner, action);
-}
 
 export async function inspectAppManifest(
   owner: AppOwner,
@@ -51,14 +40,6 @@ export function listenAppSourceChanges(
 
 export function listenAppVariablesChanged(onChange: () => void) {
   return listenAppVariablesChangedDto(onChange);
-}
-
-export function openAppOwnerDirectory(owner: AppOwner): Promise<void> {
-  return openAppOwnerDirectoryDto(owner);
-}
-
-export function openAppUrlInBrowser(url: string): Promise<void> {
-  return openAppUrlInBrowserDto(url);
 }
 
 export function revokeAppSource(capabilityToken: string): Promise<void> {

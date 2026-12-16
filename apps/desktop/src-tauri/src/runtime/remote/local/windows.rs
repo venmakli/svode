@@ -402,10 +402,7 @@ impl RemoteRoutes {
     ) -> Result<(), RuntimeError> {
         if !self.current(label, route)
             || !route.is_prepared_local()
-            || !self
-                .local_control
-                .as_ref()
-                .is_some_and(|control| std::sync::Arc::ptr_eq(control, &host.control))
+            || !std::sync::Arc::ptr_eq(&self.local_control, &host.control)
         {
             return Err(RuntimeError::AddressDenied);
         }

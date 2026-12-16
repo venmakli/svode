@@ -269,20 +269,15 @@ impl Machine {
         Ok(())
     }
 
-    /// Settings, CLI and MCP all describe the generation the stable
-    /// launcher runs. Neither a pending candidate nor a standby changes
-    /// this choice. Keep the linked Desktop exception only until 7.6b.
-    pub fn uses_server_agent_config(&self) -> bool {
-        self.active_agent_config() == Some(true)
-    }
-
-    pub(crate) fn active_agent_config(&self) -> Option<bool> {
+    /// Settings, CLI and MCP only accept a verified non-legacy active runtime.
+    /// Neither a pending candidate nor a standby satisfies this check.
+    pub(crate) fn has_verified_active_runtime(&self) -> bool {
         #[cfg(any(unix, windows))]
         return svode_install::Layout::at(self.home.join(".svode"))
             .verified_active_runtime()
-            .map(|active| !active.is_linked_desktop());
+            .is_some_and(|active| !active.is_linked_desktop());
         #[cfg(not(any(unix, windows)))]
-        None
+        false
     }
 
     /// Searches agent executables in `path` instead of the process PATH.

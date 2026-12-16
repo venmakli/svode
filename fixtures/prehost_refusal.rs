@@ -10,7 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use svode_install::{DesktopRuntime, Layout, take_desktop_ownership};
+use svode_install::{DesktopRuntime, Layout, prepare_immutable_desktop_ownership};
 
 pub const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
 pub const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
@@ -39,7 +39,7 @@ impl Fixture {
         for name in svode_install::RUNTIME_BINARIES {
             svode_testkit::write_executable(
                 binaries.join(name),
-                "#!/bin/sh\nif [ -n \"$SVODE_PREHOST_CANDIDATE_MARKER\" ]; then : > \"$SVODE_PREHOST_CANDIDATE_MARKER\"; fi\ncase \"$1\" in --bridge-protocol) echo svode-desktop-bridge-v1;; *) echo 0.0.9;; esac\n",
+                "#!/bin/sh\nif [ -n \"$SVODE_PREHOST_CANDIDATE_MARKER\" ]; then : > \"$SVODE_PREHOST_CANDIDATE_MARKER\"; fi\ncase \"$*\" in --bridge-protocol|'--bridge-protocol --app server') echo svode-agent-r2-generation-1;; *) echo 0.0.9;; esac\n",
             )
             .unwrap();
         }
@@ -48,13 +48,15 @@ impl Fixture {
             r#"{"name":"svode","version":"0.0.9"}"#,
         );
         write(&payload.join("skills/svode/SKILL.md"), "Test skill");
-        take_desktop_ownership(
+        let desktop = DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: "0.0.9",
+        };
+        prepare_immutable_desktop_ownership(
             &Layout::at(home.join(".svode")),
-            &DesktopRuntime {
-                binaries: &binaries,
-                payload: &payload,
-                version: "0.0.9",
-            },
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
         )
         .unwrap();
         // An existing marked but incomplete client must not be repaired
@@ -121,8 +123,8 @@ impl Fixture {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("SVODE_MCP_DISCOVERY", self.root.join("discovery.json"))
             .env_remove("SVODE_MCP_PROJECT_PATH")
+            .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
             .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
             .stdin(Stdio::null());
         command

@@ -20,8 +20,10 @@ use svode_runtime::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     sync::{oneshot, watch},
 };
 use uuid::Uuid;
@@ -186,7 +188,6 @@ pub(crate) enum ExportOutcome {
 // matching filename is not a substitute for the opened viewer.
 enum Placement {
     Remote(Arc<RemoteProject>),
-    Embedded(PathBuf),
     Session(Arc<crate::runtime::remote::session_content::SessionContentBinding>),
 }
 struct Source {
@@ -207,17 +208,6 @@ impl Source {
             Placement::Session(binding)
         } else if let Some(route) = routes.window(label) {
             Placement::Remote(route)
-        } else if routes.allows_embedded_content(label) {
-            let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
-            let host = embedded
-                .get()
-                .await
-                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-            let project = app
-                .state::<crate::app_windows::AppWindowState>()
-                .bound_content_project(host, label)
-                .ok_or(RuntimeError::AddressDenied)?;
-            Placement::Embedded(project)
         } else {
             return Err(RuntimeError::AddressDenied);
         };
@@ -243,7 +233,6 @@ impl Source {
         match &self.placement {
             Placement::Session(binding) => binding.current(app),
             Placement::Remote(route) if routes.current(label, route) => Ok(()),
-            Placement::Embedded(_) if routes.allows_embedded_content(label) => Ok(()),
             _ => Err(RuntimeError::AddressDenied),
         }
     }
@@ -256,26 +245,6 @@ impl Source {
         let extent = match &self.placement {
             Placement::Remote(route) => route.export_extent(&self.token).await?,
             Placement::Session(binding) => binding.extent(app).await?,
-            Placement::Embedded(project) => {
-                let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
-                let host = embedded
-                    .get()
-                    .await
-                    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-                if !app
-                    .state::<crate::app_windows::AppWindowState>()
-                    .admits_content_project(host, label, project)
-                {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                let facts =
-                    app.state::<ContentSourceState>()
-                        .metadata(label, project, &self.token)?;
-                ExportExtent {
-                    length: facts.size(),
-                    playback: facts.playback(),
-                }
-            }
         };
         self.current_window(app, label)?;
         Ok(extent)
@@ -298,30 +267,6 @@ impl Source {
             Placement::Remote(route) => {
                 route.write_export(&self.token, self.extent, writer).await?
             }
-            Placement::Embedded(project) => {
-                let state = app.state::<ContentSourceState>();
-                for window in export_windows(self.extent) {
-                    let mut file = if window.partial {
-                        state.open_range(
-                            label,
-                            project,
-                            &self.token,
-                            window.offset,
-                            window.length,
-                        )?
-                    } else {
-                        state.open(label, project, &self.token)?
-                    };
-                    if file.length() != window.length {
-                        return Err(source_changed());
-                    }
-                    let cancelled = file.cancelled();
-                    let written = tokio::select! {biased; _=cancelled=>return Err(source_changed()), result=copy_guarded(&mut file,writer)=>result?};
-                    if written != window.length {
-                        return Err(source_changed());
-                    }
-                }
-            }
         }
         self.validate(app, label).await
     }
@@ -338,48 +283,22 @@ impl Source {
             return binding.publish_export(app, || attempt.publish(|| stage.publish()));
         }
         let routes = app.state::<RemoteRoutes>();
-        let embedded = matches!(&self.placement, Placement::Embedded(_))
-            .then(|| app.state::<crate::runtime::identity::EmbeddedHost>());
-        let host = if let Some(embedded) = &embedded {
-            Some(
-                embedded
-                    .get()
-                    .await
-                    .map_err(|_| RuntimeError::RuntimeUnavailable)?,
-            )
-        } else {
-            None
-        };
         self.current_window(app, label)?;
-        let expected = match &self.placement {
-            Placement::Remote(route) => Some(route.as_ref()),
-            _ => None,
+        let Placement::Remote(route) = &self.placement else {
+            return Err(RuntimeError::AddressDenied);
         };
-        routes.publish_content_export(label, expected, || {
-            attempt.publish(|| match &self.placement {
-                Placement::Remote(route) => {
-                    app.state::<ContentSourceState>()
-                        .with_current_epoch(label, self.epoch, || {
-                            route.publish_export(&self.token, || stage.publish())
-                        })
-                }
-                Placement::Session(_) => Err(RuntimeError::AddressDenied),
-                Placement::Embedded(project) => app
-                    .state::<crate::app_windows::AppWindowState>()
-                    .with_content_project(host.unwrap(), label, project, || {
-                        app.state::<ContentSourceState>().with_current_file(
-                            label,
-                            project,
-                            &self.token,
-                            self.epoch,
-                            || stage.publish(),
-                        )
-                    }),
+        routes.publish_content_export(label, Some(route.as_ref()), || {
+            attempt.publish(|| {
+                app.state::<ContentSourceState>()
+                    .with_current_epoch(label, self.epoch, || {
+                        route.publish_export(&self.token, || stage.publish())
+                    })
             })
         })
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn copy_guarded(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -794,17 +713,6 @@ pub(crate) fn cancel_content_copy(window: WebviewWindow, attempt_id: Uuid) {
 mod tests {
     use super::*;
     use std::io::Write;
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn unbound_client_only_content_never_admits_embedded_capture_or_revalidation() {
-        let fixture = tempfile::tempdir().unwrap();
-        let routes = RemoteRoutes::client_only(fixture.path().into());
-        assert!(routes.window("unbound").is_none());
-        assert!(!routes.allows_embedded_content("unbound"));
-        assert!(!routes.allows_embedded_content("retired"));
-        assert!(RemoteRoutes::default().allows_embedded_content("legacy"));
-    }
 
     fn stage(path: &Path, bytes: &[u8]) -> Stage {
         let mut stage = Destination::capture(path.into()).unwrap().stage().unwrap();

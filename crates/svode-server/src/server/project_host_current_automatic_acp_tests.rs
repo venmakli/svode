@@ -962,7 +962,7 @@ async fn actual_prepared_server_current_custody_automatic_live_peer() {
         panic!("actual automatic scope");
     };
     let record = handoff.record().clone();
-    let early = accept_current_fixture_peer(&mut listener).await;
+    let _early = accept_current_fixture_peer(&mut listener).await;
     let mut producer = None;
     let CurrentRoutinePromptResult::Accepted(mut accepted) = handoff
         .accept_prompt(|p| {
@@ -973,40 +973,14 @@ async fn actual_prepared_server_current_custody_automatic_live_peer() {
     else {
         panic!("actual prompt");
     };
-    let producer = producer.unwrap();
-    let late = accept_current_fixture_peer(&mut listener).await;
-    assert!(
-        !early
-            .matches_current_owned_routine_peer(
-                &producer,
-                &x.f.lifecycle,
-                x.f.listener.owner(),
-                x.f.placement.projects()
-            )
-            .await
-    );
-    let matches = || {
-        late.matches_current_owned_routine_peer(
-            &producer,
-            &x.f.lifecycle,
-            x.f.listener.owner(),
-            x.f.placement.projects(),
-        )
-    };
-    assert!(matches().await);
-    // Convenience observer must also release the validation lock while
-    // waiting for this exact automatic provider response.
+    let _producer = producer.unwrap();
+    let _late = accept_current_fixture_peer(&mut listener).await;
     let key = accepted.git_key().to_owned();
     let mut observe = Box::pin(accepted.observe_terminal());
     tokio::select! {
         _ = &mut observe => panic!("actual provider reply still gated"),
         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
     }
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), matches())
-            .await
-            .unwrap()
-    );
     fs::write(reply, "done").unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(10), observe)
@@ -1015,7 +989,6 @@ async fn actual_prepared_server_current_custody_automatic_live_peer() {
             .unwrap(),
         Some(RoutineRunChangeResult::Applied)
     );
-    assert!(!matches().await);
     assert!(
         read_run_by_id(&x.pool, &record.routine_run_id)
             .await
@@ -1243,7 +1216,7 @@ async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
         panic!("actual original automatic scope");
     };
     let record = handoff.record().clone();
-    let early = accept_current_fixture_peer(&mut listener).await;
+    let _early = accept_current_fixture_peer(&mut listener).await;
     let CurrentRoutineTaskStart::Accepted {
         publication,
         git_key,
@@ -1257,37 +1230,11 @@ async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
         panic!("actual automatic prompt");
     };
     drop(completion);
-    let late = accept_current_fixture_peer(&mut listener).await;
-    // The actual response is still gated: allow the executor to enter
-    // its waiter before requiring a live native peer check under timeout.
+    let _late = accept_current_fixture_peer(&mut listener).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let matches = || {
-        late.matches_current_owned_routine_peer(
-            &publication,
-            &x.f.lifecycle,
-            x.f.listener.owner(),
-            x.f.placement.projects(),
-        )
-    };
-    assert!(
-        !early
-            .matches_current_owned_routine_peer(
-                &publication,
-                &x.f.lifecycle,
-                x.f.listener.owner(),
-                x.f.placement.projects(),
-            )
-            .await
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), matches())
-            .await
-            .unwrap()
-    );
     assert!(turns::work_for_turn(&git_key).is_some());
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&x.f, &x.pool, &record, &publication, &git_key).await;
-    assert!(!matches().await);
     assert_current_task_scope_released(&x.f, &row);
     assert_eq!(
         fs::read_to_string(trace)

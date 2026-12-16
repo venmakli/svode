@@ -68,8 +68,7 @@ async fn admitted_window(
         root.to_owned(),
         root.canonicalize().unwrap(),
         host.local_project_address(id.to_owned()),
-        routes.local_control.as_ref().unwrap().clone(),
-        None,
+        routes.local_control.clone(),
     ));
     route.state.lock().await.client = Some(Arc::new(
         routes.join_local_channel().await.unwrap().unwrap(),
@@ -807,7 +806,7 @@ async fn native_recovery_rejects_replaced_installation_or_caller() {
             }
             assert_eq!(next.accepted(), 1);
             assert!(matches!(
-                project.connect(None).await,
+                project.connect().await,
                 Err(RuntimeError::AddressDenied)
             ));
             assert_eq!(

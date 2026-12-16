@@ -7,9 +7,11 @@ use crate::runtime::remote::native_intents;
 use svode_core::system_path;
 use svode_runtime::{RuntimeError, content_source::native::NativeSource};
 
+#[cfg(test)]
+use svode_runtime::content_source::document::resolve_document_source_for_external;
 use svode_runtime::content_source::document::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
-    read_local_document_source, resolve_document_source_for_external,
+    read_local_document_source,
 };
 use svode_runtime::content_source::web_html::resolve_local_html;
 
@@ -26,15 +28,6 @@ fn document_native_error(error: RuntimeError) -> DocumentSourceError {
     DocumentSourceError::SourceInaccessible
 }
 
-fn resolve_external_path(
-    project_path: &str,
-    space_id: Option<&str>,
-    target_path: &str,
-) -> Result<std::path::PathBuf, DocumentSourceError> {
-    resolve_document_source_for_external(Path::new(project_path), space_id, target_path)
-        .map(|source| source.path)
-}
-
 async fn with_external_path<T>(
     window: &WebviewWindow,
     project_path: String,
@@ -42,31 +35,22 @@ async fn with_external_path<T>(
     target_path: String,
     effect: impl FnOnce(&Path) -> Result<T, DocumentSourceError>,
 ) -> Result<T, DocumentSourceError> {
-    if native_intents::prepared(window) {
-        return native_intents::source_effect(
-            window,
-            Some(&project_path),
-            NativeSource::Document {
-                space_id,
-                target_path,
-            },
-            |path| {
-                effect(path).map_err(|error| RuntimeError::Operation {
-                    code: "content_source".into(),
-                    evidence: serde_json::to_value(error).unwrap_or_default(),
-                })
-            },
-        )
-        .await
-        .map_err(document_native_error);
-    }
-    native_intents::require_legacy(window, &[&project_path, &target_path])
-        .map_err(document_native_error)?;
-    effect(&resolve_external_path(
-        &project_path,
-        space_id.as_deref(),
-        &target_path,
-    )?)
+    native_intents::source_effect(
+        window,
+        Some(&project_path),
+        NativeSource::Document {
+            space_id,
+            target_path,
+        },
+        |path| {
+            effect(path).map_err(|error| RuntimeError::Operation {
+                code: "content_source".into(),
+                evidence: serde_json::to_value(error).unwrap_or_default(),
+            })
+        },
+    )
+    .await
+    .map_err(document_native_error)
 }
 
 #[tauri::command]
@@ -182,18 +166,21 @@ mod external_app_tests {
         )
         .unwrap();
         fs::write(temp.path().join("guide.pdf"), b"%PDF fixture").unwrap();
-        let project = temp.path().to_string_lossy().into_owned();
+        let project = temp.path();
 
         assert!(matches!(
-            resolve_external_path(&project, None, "../outside.pdf"),
+            resolve_document_source_for_external(project, None, "../outside.pdf"),
             Err(DocumentSourceError::SourceInaccessible)
         ));
         assert!(matches!(
-            resolve_external_path(&project, None, "missing.pdf"),
+            resolve_document_source_for_external(project, None, "missing.pdf"),
             Err(DocumentSourceError::SourceMissing)
         ));
-        let apps =
-            external_apps::file_apps(&resolve_external_path(&project, None, "guide.pdf").unwrap());
+        let apps = external_apps::file_apps(
+            &resolve_document_source_for_external(project, None, "guide.pdf")
+                .unwrap()
+                .path,
+        );
         assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
         #[cfg(target_os = "macos")]
         assert!(apps.first().is_some_and(|app| app.is_default));

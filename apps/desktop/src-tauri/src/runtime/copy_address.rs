@@ -1,7 +1,6 @@
 //! Desktop's opaque string keys for project and Space addresses.
 
 use serde_json::Value;
-use svode_runtime::Address;
 use svode_runtime::identity::ProjectAddress;
 
 const PREFIX: &str = "svode-remote:";
@@ -76,20 +75,6 @@ pub(super) fn un_related_key(
         .as_str()
         .map(str::to_owned)
         .ok_or(svode_runtime::RuntimeError::AddressDenied)
-}
-
-pub(super) fn is_remote_address(address: &Address<'_>) -> bool {
-    match address {
-        Address::Project(path) => is_remote_key(path),
-        Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-            is_remote_key(space) || project.is_some_and(is_remote_key)
-        }
-        Address::SpaceSet(paths) => paths.iter().any(|path| is_remote_key(path)),
-        Address::ReleaseSpace(space) => space.is_some_and(is_remote_key),
-        Address::AgentWorkdir(path) => path.to_str().is_some_and(is_remote_key),
-        Address::DocumentPair { source, target } => is_remote_key(source) || is_remote_key(target),
-        Address::Host => false,
-    }
 }
 
 pub(crate) fn has_remote_path_argument(value: &Value) -> bool {

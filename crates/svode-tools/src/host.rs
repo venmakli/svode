@@ -461,5 +461,4 @@ pub async fn open_index_freshness(
 }
 
 /// Environment used by a tool client started in a project terminal.
-pub const MCP_DISCOVERY_ENV: &str = "SVODE_MCP_DISCOVERY";
 pub const MCP_PROJECT_PATH_ENV: &str = "SVODE_MCP_PROJECT_PATH";

@@ -3,6 +3,7 @@ import * as bunTest from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
+import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import type { AppManifestInspection, AppOwner } from "../model/types";
 
 interface PendingInspection {
@@ -15,18 +16,28 @@ const revoked: string[] = [];
 const controls: string[] = [];
 const variablesListeners = new Set<() => void>();
 const processListeners = new Set<(ownerDirectory: string) => void>();
+let nextViewer = 0;
 const mock = bunTest.mock;
 
 mock.module("../api/app-api", () => ({
-  openLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
-  refreshLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
-  controlLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
-  revokeLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
-  openLocalAppDirectory: () => Promise.reject(new Error("unexpected prepared call")),
-  openLocalAppBrowser: () => Promise.reject(new Error("unexpected prepared call")),
-  openAppOwnerDirectory: () => Promise.resolve(),
-  openAppUrlInBrowser: () => Promise.resolve(),
-  controlAppProcess: (_owner: AppOwner, action: string) => {
+  openLocalAppView: (owner: AppOwner) =>
+    new Promise<{ viewerToken: string; inspection: AppManifestInspection }>(
+      (resolve) => {
+        const viewerToken = `viewer-${++nextViewer}`;
+        inspections.push({
+          owner,
+          resolve: (inspection) => resolve({ viewerToken, inspection }),
+        });
+      },
+    ),
+  refreshLocalAppView: (_viewerToken: string) =>
+    new Promise<AppManifestInspection>((resolve) => {
+      inspections.push({
+        owner: owner("process"),
+        resolve,
+      });
+    }),
+  controlLocalAppView: (_viewerToken: string, action: string) => {
     controls.push(action);
     return Promise.resolve({
       status: "unavailable" as const,
@@ -40,6 +51,9 @@ mock.module("../api/app-api", () => ({
       },
     });
   },
+  revokeLocalAppView: () => Promise.resolve(),
+  openLocalAppDirectory: () => Promise.resolve(),
+  openLocalAppBrowser: () => Promise.resolve(),
   inspectAppManifest: (owner: AppOwner) =>
     new Promise<AppManifestInspection>((resolve) => {
       inspections.push({ owner, resolve });
@@ -72,13 +86,25 @@ test("App session ignores stale resolution and revokes every static source", asy
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (_command, args) => {
+      const request = (args as { request?: { type?: string } })?.request;
+      if (request?.type === "connect_signals") return 1;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
   const root = createRoot(dom.window.document.getElementById("app")!);
 
   try {
-    await act(async () => root.render(<Harness owner={owner("first")} />));
+    await act(async () =>
+      root.render(<Harness owner={remoteOwner("first")} />),
+    );
     expect(inspections[0]?.owner.ownerPath).toBe("first");
 
-    await act(async () => root.render(<Harness owner={owner("second")} />));
+    await act(async () =>
+      root.render(<Harness owner={remoteOwner("second")} />),
+    );
     expect(dom.window.document.body.textContent).toBe("loading");
     expect(inspections[1]?.owner.ownerPath).toBe("second");
 
@@ -101,6 +127,7 @@ test("App session ignores stale resolution and revokes every static source", asy
   } finally {
     await act(async () => root.unmount());
     expect(revoked).toEqual(["token-first", "token-second"]);
+    clearNativeMocks();
     restoreGlobals();
     dom.window.close();
   }
@@ -115,6 +142,14 @@ test("navigating away from a process App does not stop its child", async () => {
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (_command, args) => {
+      const request = (args as { request?: { type?: string } })?.request;
+      if (request?.type === "connect_signals") return 1;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
   const root = createRoot(dom.window.document.getElementById("app")!);
 
   try {
@@ -133,6 +168,7 @@ test("navigating away from a process App does not stop its child", async () => {
   } finally {
     await act(async () => root.unmount());
     expect(controls).toEqual([]);
+    clearNativeMocks();
     restoreGlobals();
     dom.window.close();
   }
@@ -146,6 +182,14 @@ test("checking an App blocked by Variables again re-inspects it with loading", a
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (_command, args) => {
+      const request = (args as { request?: { type?: string } })?.request;
+      if (request?.type === "connect_signals") return 1;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
   const root = createRoot(dom.window.document.getElementById("app")!);
   let retry: () => void = () => undefined;
 
@@ -176,6 +220,7 @@ test("checking an App blocked by Variables again re-inspects it with loading", a
     }
   } finally {
     await act(async () => root.unmount());
+    clearNativeMocks();
     restoreGlobals();
     dom.window.close();
   }
@@ -190,6 +235,14 @@ test("an App blocked by Variables is checked again without loading after a possi
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (_command, args) => {
+      const request = (args as { request?: { type?: string } })?.request;
+      if (request?.type === "connect_signals") return 1;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
   const root = createRoot(dom.window.document.getElementById("app")!);
   const text = () => dom.window.document.body.textContent;
   const render = (variablesOpen: boolean) =>
@@ -260,6 +313,7 @@ test("an App blocked by Variables is checked again without loading after a possi
     expect(inspections.length).toBe(requested);
   } finally {
     await act(async () => root.unmount());
+    clearNativeMocks();
     restoreGlobals();
     dom.window.close();
   }
@@ -274,6 +328,14 @@ test("an agent's process change moves the open App from stopped, failed and bloc
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (_command, args) => {
+      const request = (args as { request?: { type?: string } })?.request;
+      if (request?.type === "connect_signals") return 1;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
   const root = createRoot(dom.window.document.getElementById("app")!);
   const text = () => dom.window.document.body.textContent;
   const resolveLast = (inspection: AppManifestInspection) =>
@@ -316,6 +378,7 @@ test("an agent's process change moves the open App from stopped, failed and bloc
   } finally {
     await act(async () => root.unmount());
     expect(processListeners.size).toBe(0);
+    clearNativeMocks();
     restoreGlobals();
     dom.window.close();
   }
@@ -347,6 +410,15 @@ function owner(ownerPath: string): AppOwner {
     projectPath: "/repo",
     spaceId: "space",
     spacePath: "/repo/space",
+  };
+}
+
+function remoteOwner(ownerPath: string): AppOwner {
+  return {
+    ownerPath,
+    projectPath: 'svode-remote:["machine","project"]',
+    spaceId: "space",
+    spacePath: 'svode-remote:["machine","project","space"]',
   };
 }
 

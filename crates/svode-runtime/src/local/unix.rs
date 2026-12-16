@@ -319,7 +319,6 @@ impl LocalListener {
         let channel = LeasedStream {
             stream,
             _lease: self.owner.clone(),
-            native_peer: None,
             _local_interface_acceptance: Some(acceptance),
         };
         Ok((channel, connection))
@@ -332,21 +331,8 @@ pub type LocalChannel = LeasedStream<LocalOwner>;
 pub struct LeasedStream<L> {
     stream: UnixStream,
     _lease: L,
-    // Immutable accept-time observation; never refresh it from a saved PID
-    // after the actual connecting process has left or changed generation.
-    native_peer: Option<(u32, NativeProcessObservation)>,
     // The accepted Connection only observes this exact stream lifetime.
     _local_interface_acceptance: Option<Arc<()>>,
-}
-
-impl<L> LeasedStream<L> {
-    pub(super) fn native_peer(&self) -> Option<&NativeProcessObservation> {
-        let (uid, observation) = self.native_peer.as_ref()?;
-        (native_peer_pid(&self.stream, *uid) == Some(observation.pid())
-            && observation.is_current()
-            && native_peer_pid(&self.stream, *uid) == Some(observation.pid()))
-        .then_some(observation)
-    }
 }
 
 impl<L: Unpin> AsyncRead for LeasedStream<L> {
@@ -396,47 +382,6 @@ async fn accept_owner(listener: &UnixListener, uid: u32) -> Result<UnixStream, L
 /// does. The two placements may coexist while serving distinct projects.
 pub(super) type AgentStream = LeasedStream<Arc<LockedFile>>;
 
-/// A non-reading duplicate of the same accepted socket, solely to repeat
-/// the native peer observation while the original stream is in R2. It is
-/// not an independent connection: the serving lifetime revokes it.
-pub(super) struct AgentPeerProbe {
-    socket: std::sync::Weak<UnixStream>,
-    uid: u32,
-    observation: NativeProcessObservation,
-}
-
-impl AgentPeerProbe {
-    pub(super) fn native_peer(&self) -> Option<&NativeProcessObservation> {
-        let socket = self.socket.upgrade()?;
-        (native_peer_pid(&socket, self.uid) == Some(self.observation.pid())
-            && self.observation.is_current()
-            && native_peer_pid(&socket, self.uid) == Some(self.observation.pid()))
-        .then_some(&self.observation)
-    }
-}
-
-impl AgentStream {
-    pub(super) fn peer_probe(
-        &self,
-    ) -> Result<Option<(Arc<UnixStream>, AgentPeerProbe)>, LocalError> {
-        use std::os::fd::AsFd;
-        let Some(observation) = self.native_peer() else {
-            return Ok(None);
-        };
-        let (uid, _) = self.native_peer.as_ref().expect("observed native peer");
-        let descriptor = self.stream.as_fd().try_clone_to_owned()?;
-        let socket = Arc::new(UnixStream::from_std(std::os::unix::net::UnixStream::from(
-            descriptor,
-        ))?);
-        let observation = AgentPeerProbe {
-            socket: Arc::downgrade(&socket),
-            uid: *uid,
-            observation: observation.clone(),
-        };
-        Ok(Some((socket, observation)))
-    }
-}
-
 pub(super) struct AgentListener {
     listener: UnixListener,
     _socket: SocketFile,
@@ -469,11 +414,9 @@ impl AgentListener {
 
     pub(super) async fn accept(&mut self) -> Result<AgentStream, LocalError> {
         let stream = accept_owner(&self.listener, self.uid).await?;
-        let native_peer = observe_native_peer(&stream, self.uid).map(|peer| (self.uid, peer));
         Ok(LeasedStream {
             stream,
             _lease: self.lease.clone(),
-            native_peer,
             _local_interface_acceptance: None,
         })
     }

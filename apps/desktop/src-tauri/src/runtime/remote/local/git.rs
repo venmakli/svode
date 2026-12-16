@@ -17,15 +17,10 @@ impl RemoteRoutes {
         copy_session: Option<u64>,
         package: &tauri::PackageInfo,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !self.is_client_only()
-            || !matches!(
-                operation,
-                "get_git_identity"
-                    | "set_git_identity"
-                    | "git_check_availability"
-                    | "git_agent_rules"
-            )
-        {
+        if !matches!(
+            operation,
+            "get_git_identity" | "set_git_identity" | "git_check_availability" | "git_agent_rules"
+        ) {
             return Ok(None);
         }
         let kind = svode_runtime::inspect_operation(operation, params, |address, route| {

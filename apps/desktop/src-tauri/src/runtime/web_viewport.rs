@@ -3,11 +3,11 @@
 use crate::apps::{AppSourceState, SourceOwner, WEB_SOURCE_CHANGED_EVENT};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use svode_runtime::{
     RuntimeError,
     content_source::{
-        ContentSourceOperations, ContentSourceState,
+        ContentSourceState,
         web::{Theme, WebSourceDescriptor, WebSourceKind},
     },
 };
@@ -103,7 +103,7 @@ impl WebViewportRequest {
         let routes = app.state::<super::remote::RemoteRoutes>();
         match self {
             Self::OpenLocalAppView { target, opening } => {
-                if copy_session.is_some() || !routes.is_client_only() {
+                if copy_session.is_some() {
                     return Err(RuntimeError::AddressDenied);
                 }
                 state
@@ -218,47 +218,7 @@ impl WebViewportRequest {
                                 SourceOwner::remote(app, window, label, epoch, route),
                             )
                         } else {
-                            if routes.is_client_only()
-                                || copy_session.is_some()
-                                || super::copy_address::is_remote_key(&project_path)
-                                || routes.separate(Path::new(&project_path))
-                            {
-                                return Err(RuntimeError::AddressDenied);
-                            }
-                            let embedded = app.state::<super::identity::EmbeddedHost>();
-                            let host = embedded.get().await?;
-                            let runtime = super::LocalRuntime {
-                                app,
-                                host,
-                                webview_label: label,
-                                window_label: window,
-                                source_epoch: epoch,
-                                stream: None,
-                                subscriber: None,
-                            };
-                            let descriptor = runtime
-                                .content_source_web_issue(
-                                    project_path.clone(),
-                                    space_id,
-                                    target_path,
-                                    profile,
-                                    item_id,
-                                )
-                                .await?;
-                            let project = PathBuf::from(project_path)
-                                .canonicalize()
-                                .map_err(|_| RuntimeError::AddressDenied)?;
-                            (
-                                descriptor,
-                                SourceOwner::embedded(
-                                    app,
-                                    window,
-                                    label,
-                                    epoch,
-                                    Some(project),
-                                    Some(host.clone()),
-                                ),
-                            )
+                            return Err(RuntimeError::AddressDenied);
                         }
                     }
                     WebViewportSource::Session {
@@ -302,7 +262,7 @@ impl WebViewportRequest {
                         )?;
                         (
                             descriptor,
-                            SourceOwner::embedded(app, window, label, epoch, None, None),
+                            SourceOwner::local_file(app, window, label, epoch),
                         )
                     }
                 };

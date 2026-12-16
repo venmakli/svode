@@ -9,9 +9,11 @@ use crate::runtime::remote::native_intents;
 use svode_core::system_path;
 use svode_runtime::{RuntimeError, content_source::native::NativeSource};
 
+#[cfg(test)]
+use svode_runtime::content_source::media::resolve_media_source_for_external;
 use svode_runtime::content_source::media::{
     MediaSourceDescriptor, MediaSourceError, inspect_local_media_source,
-    resolve_local_media_for_external, resolve_media_source_for_external,
+    resolve_local_media_for_external,
 };
 
 #[derive(Debug, Serialize)]
@@ -64,14 +66,6 @@ fn media_native_error(error: RuntimeError) -> MediaSourceError {
     MediaSourceError::SourceUnavailable
 }
 
-fn resolve_external_path(
-    project_path: &str,
-    space_id: Option<&str>,
-    target_path: &str,
-) -> Result<std::path::PathBuf, MediaSourceError> {
-    resolve_media_source_for_external(Path::new(project_path), space_id, target_path)
-}
-
 async fn with_external_path<T>(
     window: &WebviewWindow,
     project_path: String,
@@ -79,31 +73,22 @@ async fn with_external_path<T>(
     target_path: String,
     effect: impl FnOnce(&Path) -> Result<T, MediaSourceError>,
 ) -> Result<T, MediaSourceError> {
-    if native_intents::prepared(window) {
-        return native_intents::source_effect(
-            window,
-            Some(&project_path),
-            NativeSource::Media {
-                space_id,
-                target_path,
-            },
-            |path| {
-                effect(path).map_err(|error| RuntimeError::Operation {
-                    code: "content_source".into(),
-                    evidence: serde_json::to_value(error).unwrap_or_default(),
-                })
-            },
-        )
-        .await
-        .map_err(media_native_error);
-    }
-    native_intents::require_legacy(window, &[&project_path, &target_path])
-        .map_err(media_native_error)?;
-    effect(&resolve_external_path(
-        &project_path,
-        space_id.as_deref(),
-        &target_path,
-    )?)
+    native_intents::source_effect(
+        window,
+        Some(&project_path),
+        NativeSource::Media {
+            space_id,
+            target_path,
+        },
+        |path| {
+            effect(path).map_err(|error| RuntimeError::Operation {
+                code: "content_source".into(),
+                evidence: serde_json::to_value(error).unwrap_or_default(),
+            })
+        },
+    )
+    .await
+    .map_err(media_native_error)
 }
 
 #[tauri::command]
@@ -249,18 +234,19 @@ mod external_app_tests {
             b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\n",
         )
         .unwrap();
-        let project = temp.path().to_string_lossy().into_owned();
+        let project = temp.path();
 
         assert!(matches!(
-            resolve_external_path(&project, None, "../outside.png"),
+            resolve_media_source_for_external(project, None, "../outside.png"),
             Err(MediaSourceError::SourceUnavailable)
         ));
         assert!(matches!(
-            resolve_external_path(&project, None, "pointer.png"),
+            resolve_media_source_for_external(project, None, "pointer.png"),
             Err(MediaSourceError::SourceUnavailable)
         ));
-        let apps =
-            external_apps::file_apps(&resolve_external_path(&project, None, "photo.png").unwrap());
+        let apps = external_apps::file_apps(
+            &resolve_media_source_for_external(project, None, "photo.png").unwrap(),
+        );
         assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
         #[cfg(target_os = "macos")]
         assert!(apps.first().is_some_and(|app| app.is_default));

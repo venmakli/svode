@@ -1,7 +1,3 @@
-mod actors;
-mod agent_actors;
-mod agent_context;
-mod agent_runtime;
 mod agent_setup;
 mod app_windows;
 mod apps;
@@ -12,10 +8,6 @@ mod content_export;
 mod document;
 mod exit_sequence;
 mod external_apps;
-mod files;
-mod git;
-mod index;
-mod installation;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_fullscreen;
@@ -23,26 +15,16 @@ pub mod mcp;
 mod media;
 mod native_file_drop;
 mod native_quit;
-mod navigation;
 mod process;
-mod project_list;
-mod project_runtime;
-mod properties;
-mod repo_path;
-mod routines;
 mod runtime;
 mod space;
 mod speech;
 pub mod ssh;
 mod storage;
-mod terminal;
 mod webview_file_drop;
-
-use std::sync::Arc;
 
 use tauri::Manager;
 
-use svode_agents::host::sessions::AgentSessionHost;
 use svode_runtime::error;
 pub use svode_runtime::error::AppError;
 
@@ -65,23 +47,14 @@ pub fn run() {
         }))
         .plugin(webview_file_drop::plugin())
         .manage(ssh::inspection::Attempts::default())
-        .manage(svode_runtime::agent_context::state::AgentContextState::new())
-        .manage(svode_runtime::agent_sessions::AgentSessionCatalog::new())
-        .manage(agent_runtime::WebviewClients::default())
-        .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
-        .manage(git::GitState::new())
-        .manage(routines::RoutineSchedulerState::new())
-        .manage(project_list::ProjectListState::new())
+        .manage(runtime::RuntimeSignals::default())
         .manage(app_windows::AppWindowState::new())
         .manage(native_quit::QuitCoordinator::default())
         .manage(space::settings::AppSettingsState::new())
         .manage(mcp::active::ActiveProjectState::new())
-        .manage(svode_runtime::mcp::host::McpConfigState::new())
-        .manage(actors::ActorCatalogState::new())
         .manage(media::MediaSourceState::new())
         .manage(svode_runtime::content_source::ContentSourceState::default())
         .manage(content_export::ExportAttempts::default())
-        .manage(svode_runtime::attachment_import::AttachmentImports::default())
         .manage(attachments::managed_import::DeviceImportAttempts::default())
         .register_asynchronous_uri_scheme_protocol(
             "svode-content",
@@ -122,11 +95,6 @@ pub fn run() {
                 webview
                     .state::<runtime::RuntimeSignals>()
                     .release(webview.label());
-                if let Some(terminals) =
-                    webview.try_state::<svode_runtime::terminal::TerminalManager>()
-                {
-                    terminals.detach_client(webview.label());
-                }
                 webview
                     .state::<svode_runtime::content_source::ContentSourceState>()
                     .revoke_consumer(webview.label());
@@ -139,7 +107,6 @@ pub fn run() {
                 {
                     route.release_content();
                 }
-                agent_runtime::release_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<ssh::inspection::Attempts>()
                     .release_webview(webview.label());
@@ -155,54 +122,16 @@ pub fn run() {
         })
         .setup(|app| {
             logging::open_app_log_files(app.handle());
-            app.manage(runtime::identity::EmbeddedHost::new(
+            app.manage(runtime::remote::RemoteRoutes::client_only_installed(
                 app.path().app_config_dir()?,
             ));
-            runtime::identity::EmbeddedHost::prepare(app.handle());
-            app.manage(runtime::remote::RemoteRoutes::default());
-            // The atomic cutover will construct the prepared routes here.
             // Installation fails before a dirty renderer can exist if the
             // native Quit ingress cannot be verified.
             native_quit::install(app.handle())?;
-            if native_quit::enabled(app.handle()) {
-                app_windows::rebuild_prepared_initial_menu(app.handle())?;
-            }
+            app_windows::rebuild_prepared_initial_menu(app.handle())?;
             app.manage(ssh::catalog::MachineCatalog::new(
                 &app.path().app_config_dir()?,
             ));
-            let projects = project_runtime::ProjectRuntimeState::default();
-            let runtime = projects.runtime();
-            app.manage(Arc::new(routines::RoutineStoreState::from_runtime(
-                runtime.routines().clone(),
-            )));
-            app.manage(index::IndexState::from_runtime(runtime.index().clone()));
-            app.manage(index::update::IndexUpdateState::from_runtime(
-                runtime.index_updates().clone(),
-            ));
-            app.manage(projects);
-            let agent_data = app.path().app_data_dir()?;
-            let agent_setup =
-                svode_agents::host::AgentSetupHost::new(&agent_data, app.path().app_config_dir()?);
-            agent_setup::publish_enabled_changes(app.handle().clone(), &agent_setup);
-            if let Err(error) = agent_setup.seed_default_agent() {
-                tracing::warn!("the initial default agent was not stored: {error}");
-            }
-            app.manage(agent_setup.clone());
-            let agents = Arc::new(AgentSessionHost::for_installation(
-                &agent_data,
-                agent_setup,
-                tauri::async_runtime::handle().inner().clone(),
-            ));
-            // Managed PTYs use the same writer registry as the ACP host.
-            app.manage(svode_runtime::terminal::TerminalManager::new(
-                agents.runtime().writers(),
-            ));
-            app.manage(routines::RoutineAcpLaunches::new(agents.clone()));
-            app.manage(agents.clone());
-            app.manage(git::access::RepositoryAccessState::new(
-                app.handle().clone(),
-            ));
-            git::delivery::initialize(app.handle(), &app.path().app_config_dir()?);
             app_windows::build_main_window(app.handle())?;
             let speech = speech::SpeechState::new(
                 &app.path().app_data_dir()?,
@@ -216,34 +145,8 @@ pub fn run() {
             if let Err(error) = app_windows::rebuild_app_menu(app.handle()) {
                 tracing::warn!("failed to rebuild app menu during setup: {error}");
             }
-            // ACP turns in a repository hold its content versions (Stage 11 1.E).
-            agents
-                .runtime()
-                .observe_turns(git::delivery::service(app.handle()).inner().clone());
-            app.state::<routines::RoutineSchedulerState>()
-                .sync(app.handle());
-            app.state::<project_list::ProjectListState>()
-                .follow(app.handle());
             #[cfg(target_os = "macos")]
             macos_fullscreen::install(app.handle());
-            app.state::<svode_runtime::agent_sessions::AgentSessionCatalog>()
-                .follow_acp_changes(tauri::async_runtime::handle().inner(), &agents);
-            if !app
-                .state::<runtime::remote::RemoteRoutes>()
-                .is_client_only()
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let updated_from = installation::take_ownership(&handle).await;
-                    mcp::commands::reconcile_clients(&handle, updated_from).await;
-                });
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = mcp::ipc::start_desktop_ipc(handle).await {
-                        tracing::warn!("failed to start MCP desktop IPC: {}", error.message);
-                    }
-                });
-            }
             Ok(())
         })
         .invoke_handler(commands::ordered::ordered_handler![
@@ -269,8 +172,6 @@ pub fn run() {
             ssh::inspection::ssh_inspect_cancel,
             attachments::commands::attachments_inspect_import_source,
             attachments::managed_import::attachments_import_virtual_file,
-            apps::commands::app_open_owner_directory,
-            apps::commands::app_open_browser,
             document::commands::document_list_external_apps,
             document::commands::document_open_external,
             document::commands::document_reveal_external,
@@ -314,10 +215,6 @@ pub fn run() {
             agent_setup::commands::agent_setup_sign_in_control,
             storage::commands::read_file_for_upload,
             storage::commands::open_asset_external,
-            terminal::commands::managed_terminal_resize,
-            terminal::commands::managed_terminal_kill,
-            terminal::commands::managed_terminal_prepare_paths,
-            terminal::commands::managed_terminal_prepare_resource_paths,
             native_file_drop::native_file_drop_paths,
             native_file_drop::materialize_file_drop,
             native_file_drop::materialize_native_file_drop_paths,
@@ -353,7 +250,7 @@ pub fn run() {
                     tauri::RunEvent::ExitRequested { api, code, .. } => {
                         native_quit::on_exit_requested(app_handle, &api, code)
                     }
-                    tauri::RunEvent::Exit => shutdown_desktop(app_handle),
+                    tauri::RunEvent::Exit => detach_desktop_client(app_handle),
                     _ => {}
                 }
             });
@@ -385,53 +282,19 @@ fn run_event_loop<T>(event_loop: impl FnOnce() -> T, emergency_stop: impl FnOnce
 }
 
 /// What the emergency stop after a panic of the event loop signals, without
-/// any wait and without the waiting steps of the exit (DF-333 R3): the App
-/// processes, the agent process trees and the terminal processes. The
-/// speech recognizer exits by itself once its stdin closes.
+/// any wait: client routes are detached and SSH inspection attempts cancelled.
+/// Server jobs, project stores and Git stay with their owner. The speech
+/// recognizer exits by itself once its stdin closes.
 fn emergency_stop(app_handle: &tauri::AppHandle) {
-    let routes = app_handle.state::<runtime::remote::RemoteRoutes>();
-    if routes.is_client_only() {
-        routes.begin_client_exit();
-        app_handle.state::<ssh::inspection::Attempts>().cancel_all();
-        return;
-    }
-    app_handle.state::<ssh::inspection::Attempts>().cancel_all();
     app_handle
-        .state::<project_runtime::ProjectRuntimeState>()
-        .runtime()
-        .apps()
-        .kill_all();
-    force_stop_managed_processes(app_handle);
-}
-
-/// The exit sequence of DF-365 R3. The main thread runs it inside `Exit`
-/// and never waits for the tokio runtime: the waiting steps run on the exit
-/// thread for at most `exit_sequence::WAIT_DEADLINE`.
-fn shutdown_desktop(app_handle: &tauri::AppHandle) {
-    if app_handle
         .state::<runtime::remote::RemoteRoutes>()
-        .is_client_only()
-    {
-        detach_desktop_client(app_handle);
-        return;
-    }
-    tracing::info!("running desktop shutdown sequence");
-    exit_sequence::run(
-        || stop_before_exit_waits(app_handle),
-        exit_waiting_steps(app_handle),
-        exit_sequence::WAIT_DEADLINE,
-        || {
-            force_stop_managed_processes(app_handle);
-            if let Err(error) = native_file_drop::clear_materialized_file_drops(app_handle) {
-                tracing::warn!("failed to clear dropped-file cache during exit: {error}");
-            }
-        },
-    );
+        .begin_client_exit();
+    app_handle.state::<ssh::inspection::Attempts>().cancel_all();
 }
 
-/// Prepared quitting only retires client connections, native recognizer and
+/// Client quitting only retires client connections, native recognizer and
 /// temporary file drops. Server jobs, project stores and Git stay with their
-/// owner; the old exit sequence remains exclusive to the embedded placement.
+/// owner.
 fn detach_desktop_client(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     exit_sequence::run(
@@ -472,59 +335,6 @@ fn detach_desktop_client(app: &tauri::AppHandle) {
     );
 }
 
-/// What stops without any wait before the exit waits (DF-365 R3 step 1):
-/// the Routine scheduler and the App processes, which get their signal.
-fn stop_before_exit_waits(app_handle: &tauri::AppHandle) {
-    app_handle.state::<ssh::inspection::Attempts>().cancel_all();
-    app_handle
-        .state::<routines::RoutineSchedulerState>()
-        .stop_all();
-    app_handle
-        .state::<project_runtime::ProjectRuntimeState>()
-        .runtime()
-        .apps()
-        .kill_all();
-}
-
-/// The waiting steps of the exit in their order, each with its own timeouts
-/// (DF-365 R3 step 2).
-fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::WaitingStep> {
-    let step = |name, run: fn(&tauri::AppHandle)| {
-        let app_handle = app_handle.clone();
-        exit_sequence::WaitingStep::new(name, move || run(&app_handle))
-    };
-    vec![
-        step("agent sessions", |app| {
-            on_exit_thread(app.state::<Arc<AgentSessionHost>>().shutdown());
-        }),
-        step("speech recognition", |app| {
-            on_exit_thread(app.state::<speech::SpeechState>().shutdown());
-        }),
-        step("routine outcomes", |app| {
-            app.state::<routines::RoutineAcpLaunches>().record_exit();
-        }),
-        step("terminals", |app| {
-            app.state::<svode_runtime::terminal::TerminalManager>()
-                .kill_all();
-        }),
-        step("automatic versions", |app| {
-            on_exit_thread(git::delivery::service(app).close_on_quit());
-        }),
-        step("autocommit flush", |app| {
-            on_exit_thread(
-                app.state::<Arc<svode_core::git::autocommit::AutocommitService>>()
-                    .flush_all(),
-            );
-        }),
-        step("project runtime", |app| {
-            on_exit_thread(
-                app.state::<project_runtime::ProjectRuntimeState>()
-                    .close_all(app),
-            );
-        }),
-    ]
-}
-
 /// Waits for `future` on the exit thread, never on the main thread.
 #[expect(
     clippy::disallowed_methods,
@@ -532,18 +342,6 @@ fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::Waiti
 )]
 fn on_exit_thread<F: std::future::Future>(future: F) -> F::Output {
     tauri::async_runtime::block_on(future)
-}
-
-/// Stops the agent process trees and terminal processes still running
-/// without waiting for them (DF-365 R3 step 3, R4).
-fn force_stop_managed_processes(app_handle: &tauri::AppHandle) {
-    app_handle
-        .state::<Arc<AgentSessionHost>>()
-        .runtime()
-        .kill_process_trees();
-    app_handle
-        .state::<svode_runtime::terminal::TerminalManager>()
-        .force_stop_all();
 }
 
 #[cfg(test)]

@@ -127,9 +127,6 @@ impl RemoteRoutes {
     /// Register the one explicit native launch before creating the first
     /// renderer. A reader can await completion without initiating a launch.
     pub(crate) fn begin_local_home_startup(&self) -> Option<tokio::sync::watch::Sender<bool>> {
-        if !self.is_client_only() {
-            return None;
-        }
         let mut startup = self.local_home_startup.lock().unwrap();
         if startup.is_some() {
             return None;
@@ -358,7 +355,7 @@ impl RemoteRoutes {
             return clear;
         };
         if !self.current(&selected.label, &route)
-            || !matches!(&route.placement, super::super::ProjectPlacement::Local { control, compatibility_owner: None, .. } if Arc::ptr_eq(control, &host.control))
+            || !matches!(&route.placement, super::super::ProjectPlacement::Local { control, .. } if Arc::ptr_eq(control, &host.control))
             || route.address != selected.project
             || selected.project.machine_id != host.channel.hello().machine.id
         {
@@ -454,7 +451,6 @@ impl RemoteRoutes {
 
     /// Full client detach/Quit releases the host connection independently
     /// of project-window retargets. Never send Stop from this boundary.
-    #[allow(dead_code, reason = "prepared target, activated in 7.3c/7.6")]
     pub(crate) async fn detach_local_home(&self) {
         drop(self.local_home.lock().await.take());
     }
@@ -464,10 +460,7 @@ impl RemoteRoutes {
 /// order and never wait for host IO on the main thread. The asynchronous
 /// publisher resolves the latest aggregate after acquiring its delivery lock.
 pub(crate) fn schedule_active_context_publication(app: &AppHandle) {
-    if !app
-        .try_state::<RemoteRoutes>()
-        .is_some_and(|routes| routes.is_client_only())
-    {
+    if app.try_state::<RemoteRoutes>().is_none() {
         return;
     }
     let app = app.clone();

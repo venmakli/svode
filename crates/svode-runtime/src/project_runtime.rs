@@ -1188,6 +1188,108 @@ impl ProjectRuntime {
         .await)
     }
 
+    /// Knowledge snapshot, search and neighbors for a served or protected
+    /// registered unserved project.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_project_knowledge_with_services(
+        &self,
+        project: &Path,
+        services: Option<svode_core::runtime::session::SharedProjectSessionServices>,
+        scope: Option<KnowledgeScope>,
+        query: Option<&str>,
+        node_offset: Option<usize>,
+        edge_offset: Option<usize>,
+        node_limit: Option<usize>,
+        edge_limit: Option<usize>,
+        search_limit: Option<usize>,
+        filters: KnowledgeFilters,
+    ) -> Result<KnowledgeResponse, crate::error::AppError> {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if self.sessions.is_protected() && !self.index.is_project_open(project).await {
+            if let Some(services) = services {
+                let prepared = self
+                    .prepare_registered_search_session(project, services)
+                    .await?;
+                if let Some(session) = prepared.short_session() {
+                    let root = session.open_project(prepared.owner_project()).await?;
+                    let target_scope = scope.as_ref().unwrap_or(&KnowledgeScope::Project);
+                    if let Ok(keys) = session.index().keys_for_scope(root, target_scope).await
+                        && let Err(error) = session.prepare_index(&keys).await
+                    {
+                        tracing::warn!("the index of a Search read could not be prepared: {error}");
+                    }
+                    return Ok(svode_core::index::service::read_project_knowledge(
+                        session.index(),
+                        root,
+                        scope,
+                        query,
+                        node_offset,
+                        edge_offset,
+                        node_limit,
+                        edge_limit,
+                        search_limit,
+                        filters,
+                    )
+                    .await);
+                }
+                return Ok(svode_core::index::service::read_project_knowledge(
+                    &self.index,
+                    project,
+                    scope,
+                    query,
+                    node_offset,
+                    edge_offset,
+                    node_limit,
+                    edge_limit,
+                    search_limit,
+                    filters,
+                )
+                .await);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let _ = services;
+        Ok(self
+            .read_project_knowledge(
+                project,
+                scope,
+                query,
+                node_offset,
+                edge_offset,
+                node_limit,
+                edge_limit,
+                search_limit,
+                filters,
+            )
+            .await?)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn prepare_registered_search_session(
+        &self,
+        project: &Path,
+        services: svode_core::runtime::session::SharedProjectSessionServices,
+    ) -> Result<crate::project_sessions::PreparedLocalMcpRequest, crate::error::AppError> {
+        let denied = || crate::error::AppError::PathNotAccessible(project.display().to_string());
+        let canonical = project.canonicalize().map_err(|_| denied())?;
+        let user_path = svode_core::system_path::user_facing_path(&canonical);
+        let target = crate::mcp::context::ActiveProjectContext {
+            project_path: user_path.clone(),
+            active_space_id: None,
+            active_space_path: user_path,
+        };
+        let claim = self
+            .prepare_local_mcp_claim(&target)
+            .await
+            .map_err(|_| denied())?;
+        if claim.is_ephemeral() {
+            return Err(denied());
+        }
+        self.prepare_local_mcp_request(claim, services)
+            .await
+            .map_err(|_| denied())
+    }
+
     pub async fn repair_space(&self, key: &IndexKey) -> Result<(), IndexUpdateError> {
         let git = detected_cli();
         self.updates
@@ -1196,11 +1298,71 @@ impl ProjectRuntime {
     }
 
     pub async fn repair_project(&self, project: &Path) {
-        if RequestSession::default()
+        self.repair_project_with_services(project, None).await;
+    }
+
+    pub async fn repair_project_with_services(
+        &self,
+        project: &Path,
+        services: Option<svode_core::runtime::session::SharedProjectSessionServices>,
+    ) {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if self.sessions.is_protected() {
+            if !self.index.is_project_open(project).await {
+                let Some(services) = services else {
+                    return;
+                };
+                match self
+                    .prepare_registered_search_session(project, services)
+                    .await
+                {
+                    Ok(prepared) => {
+                        if let Some(session) = prepared.short_session() {
+                            let root = match session.open_project(prepared.owner_project()).await {
+                                Ok(root) => root,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "the index session of a project could not open it: {error}"
+                                    );
+                                    return;
+                                }
+                            };
+                            let git = session.git().cli().ok();
+                            for key in session.index().keys_for_project(root).await {
+                                if let Err(error) = session
+                                    .index_updates()
+                                    .repair_space(session.index(), &key, git)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "project index repair failed for {key:?}: {error}"
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!("protected project index repair refused: {error}");
+                        return;
+                    }
+                }
+            }
+        } else if RequestSession::default()
             .repair_index(&self.sessions, &self.index, project)
             .await
         {
             return;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = services;
+            if RequestSession::default()
+                .repair_index(&self.sessions, &self.index, project)
+                .await
+            {
+                return;
+            }
         }
         let semaphore = Arc::new(Semaphore::new(REINDEX_PARALLELISM));
         let mut tasks = JoinSet::new();

@@ -1,9 +1,5 @@
 import * as m from "@/paraglide/messages.js";
-import {
-  invokeCommand as invoke,
-  NativeChannel,
-} from "@/platform/native/invoke";
-import { listen, type UnlistenFn } from "@/platform/native/events";
+import { NativeChannel } from "@/platform/native/invoke";
 import {
   invokeRuntime,
   invokeRuntimeDeviceCommand,
@@ -23,20 +19,6 @@ export interface TerminalSession {
   rows: number;
   /** Present only for an issued private sign-in on the local runtime. */
   hostInstanceId?: string;
-}
-
-export interface TerminalOutputEvent {
-  ptyId: string;
-  data: string;
-}
-
-export interface TerminalExitEvent {
-  ptyId: string;
-}
-
-export interface TerminalErrorEvent {
-  ptyId: string;
-  message: string;
 }
 
 export interface PanelTerminal extends TerminalSession {
@@ -82,12 +64,9 @@ export type TerminalAttachmentMessage =
   | { kind: "reconnecting" | "restarted" | "unavailable" };
 
 // Addresses are issued by spawn/list and remain fixed for the PTY.
-// A detached callback must not fall through to managed compatibility IPC.
 const panelProjects = new Map<string, string>();
 const panelLeases = new Map<string, string>();
-// Explicit private sign-in identity only, until 3.9e.2. Missing addressed
-// terminals never fall through to a client-native command.
-const privateSignIn = new Set<string>();
+// Explicit hosted private sign-in identity.
 const hostedSignIn = new Map<string, string>();
 export function bindTerminalProject(
   ptyId: string,
@@ -102,15 +81,10 @@ export function bindPrivateSignInTerminal(
   ptyId: string,
   hostInstanceId?: string,
 ): void {
-  privateSignIn.add(ptyId);
   if (hostInstanceId) hostedSignIn.set(ptyId, hostInstanceId);
 }
 export function isHostedPrivateSignInTerminal(ptyId: string): boolean {
   return hostedSignIn.has(ptyId);
-}
-function requirePrivateSignIn(ptyId: string): void {
-  if (!privateSignIn.has(ptyId))
-    throw new Error(m.runtime_error_connection_unavailable());
 }
 
 interface PanelRoute {
@@ -402,8 +376,7 @@ export async function writeTerminal(
     );
   const projectPath = panelProjects.get(ptyId);
   if (!projectPath) {
-    requirePrivateSignIn(ptyId);
-    return invoke("managed_terminal_write", { ptyId, data });
+    throw new Error(m.runtime_error_connection_unavailable());
   }
   const lease = activePanels.get(ptyId)?.lease ?? null;
   return queuePanelMutation(ptyId, pendingWrites, (grant) =>
@@ -432,8 +405,7 @@ export async function resizeTerminal(
     );
   const projectPath = panelProjects.get(ptyId);
   if (!projectPath) {
-    requirePrivateSignIn(ptyId);
-    return invoke("managed_terminal_resize", { ptyId, cols, rows });
+    throw new Error(m.runtime_error_connection_unavailable());
   }
   const lease = activePanels.get(ptyId)?.lease ?? null;
   return queuePanelMutation(ptyId, pendingResizes, (grant) =>
@@ -457,16 +429,12 @@ export async function killTerminal(ptyId: string): Promise<void> {
     await hostedControl<void>(ptyId, { type: "close" });
     await detachPanelRoute(ptyId);
     hostedSignIn.delete(ptyId);
-    privateSignIn.delete(ptyId);
     return;
   }
   const projectPath = panelProjects.get(ptyId);
   if (projectPath)
     return terminalCall(ptyId, "terminal_kill", { projectPath, ptyId });
-  requirePrivateSignIn(ptyId);
-  return invoke<void>("managed_terminal_kill", { ptyId }).then(() => {
-    privateSignIn.delete(ptyId);
-  });
+  throw new Error(m.runtime_error_connection_unavailable());
 }
 
 /** A prepared drop belongs to the input grant that admitted it, not merely
@@ -475,11 +443,7 @@ export function captureTerminalInput(ptyId: string): () => boolean {
   const projectPath = panelProjects.get(ptyId);
   const hostInstance = hostedSignIn.get(ptyId);
   if (!projectPath && !hostInstance) {
-    // Only the legacy private sign-in compatibility view is unaddressed.
-    return () =>
-      privateSignIn.has(ptyId) &&
-      !panelProjects.has(ptyId) &&
-      !hostedSignIn.has(ptyId);
+    return () => false;
   }
   const route = activePanels.get(ptyId);
   const grant = route?.grant;
@@ -528,8 +492,7 @@ export async function prepareTerminalPaths(
     requireCurrentInput(current);
     return prepared;
   }
-  requirePrivateSignIn(ptyId);
-  return invoke<string>("managed_terminal_prepare_paths", { ptyId, paths });
+  throw new Error(m.runtime_error_connection_unavailable());
 }
 
 export async function prepareTerminalResourcePaths(
@@ -555,11 +518,7 @@ export async function prepareTerminalResourcePaths(
   }
   const projectPath = panelProjects.get(ptyId);
   if (!projectPath) {
-    requirePrivateSignIn(ptyId);
-    return invoke<string>("managed_terminal_prepare_resource_paths", {
-      ptyId,
-      resources,
-    });
+    throw new Error(m.runtime_error_connection_unavailable());
   }
   if (
     !resources.length ||
@@ -599,29 +558,5 @@ export function registerAgentTerminalSession(
     return Promise.reject(new Error(m.runtime_error_connection_unavailable()));
   return terminalCall(input.ptyId, "terminal_register_agent_session", {
     ...input,
-  });
-}
-
-export function onTerminalOutput(
-  handler: (event: TerminalOutputEvent) => void,
-): Promise<UnlistenFn> {
-  return listen<TerminalOutputEvent>("terminal:output", (event) => {
-    handler(event.payload);
-  });
-}
-
-export function onTerminalExit(
-  handler: (event: TerminalExitEvent) => void,
-): Promise<UnlistenFn> {
-  return listen<TerminalExitEvent>("terminal:exit", (event) => {
-    handler(event.payload);
-  });
-}
-
-export function onTerminalError(
-  handler: (event: TerminalErrorEvent) => void,
-): Promise<UnlistenFn> {
-  return listen<TerminalErrorEvent>("terminal:error", (event) => {
-    handler(event.payload);
   });
 }

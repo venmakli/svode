@@ -1,10 +1,12 @@
 //! The client-only, per-open loopback presentation bridge. All source paths,
 //! resource eligibility, metadata and bytes belong to ContentSourceState.
 use serde::Serialize;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -46,29 +48,18 @@ pub(crate) struct SourceOwner {
     window: String,
     consumer: String,
     epoch: u64,
-    project: Option<PathBuf>,
     route: Option<Arc<RemoteProject>>,
-    host: Option<Arc<svode_runtime::identity::RuntimeHost>>,
     session: Option<crate::runtime::remote::session_content::SessionSourceRoute>,
 }
 
 impl SourceOwner {
-    pub(crate) fn embedded(
-        app: &AppHandle,
-        window: &str,
-        consumer: &str,
-        epoch: u64,
-        project: Option<PathBuf>,
-        host: Option<Arc<svode_runtime::identity::RuntimeHost>>,
-    ) -> Self {
+    pub(crate) fn local_file(app: &AppHandle, window: &str, consumer: &str, epoch: u64) -> Self {
         Self {
             app: app.clone(),
             window: window.into(),
             consumer: consumer.into(),
             epoch,
-            project,
             route: None,
-            host,
             session: None,
         }
     }
@@ -84,8 +75,6 @@ impl SourceOwner {
             window: window.into(),
             consumer: consumer.into(),
             epoch,
-            project: None,
-            host: None,
             route: Some(route),
             session: None,
         }
@@ -102,17 +91,9 @@ impl SourceOwner {
             window: window.into(),
             consumer: consumer.into(),
             epoch,
-            project: source.web_embedded().map(|(project, _)| project.to_owned()),
-            route: source.web_remote(),
-            host: None,
+            route: Some(source.web_remote()),
             session: Some(source),
         }
-    }
-    fn source_consumer(&self) -> &str {
-        self.session
-            .as_ref()
-            .and_then(|source| source.web_embedded().map(|(_, consumer)| consumer))
-            .unwrap_or(&self.consumer)
     }
     fn current(&self) -> bool {
         if let Some(source) = &self.session {
@@ -125,22 +106,9 @@ impl SourceOwner {
         if let Some(route) = &self.route {
             return routes.current(&self.window, route);
         }
-        if self.project.is_none() {
-            return !routes
-                .window(&self.window)
-                .is_some_and(|route| route.is_external());
-        }
-        if routes.is_client_only() || routes.window(&self.window).is_some() {
-            return false;
-        }
-        if let Some(project) = &self.project {
-            return self.host.as_ref().is_some_and(|host| {
-                self.app
-                    .state::<crate::app_windows::AppWindowState>()
-                    .admits_content_project(host, &self.window, project)
-            });
-        }
-        true
+        !routes
+            .window(&self.window)
+            .is_some_and(|route| route.is_external())
     }
 }
 
@@ -178,8 +146,8 @@ impl Endpoint {
                     route.validate_web_content(token).await?;
                 } else {
                     owner.app.state::<ContentSourceState>().validate_web(
-                        owner.source_consumer(),
-                        owner.project.as_deref(),
+                        &owner.consumer,
+                        None,
                         token,
                     )?;
                 }
@@ -206,8 +174,8 @@ impl Endpoint {
                     return route.web_lifetime(token);
                 }
                 owner.app.state::<ContentSourceState>().web_lifetime(
-                    owner.source_consumer(),
-                    owner.project.as_deref(),
+                    &owner.consumer,
+                    None,
                     token,
                 )?
             }
@@ -232,12 +200,10 @@ impl Endpoint {
                 if let Some(route) = &owner.route {
                     route.release_content_token(token);
                 } else {
-                    let sources = owner.app.state::<ContentSourceState>();
-                    if let Some(project) = &owner.project {
-                        sources.revoke(&owner.consumer, project, token);
-                    } else {
-                        sources.web_revoke_local(&owner.consumer, token);
-                    }
+                    owner
+                        .app
+                        .state::<ContentSourceState>()
+                        .web_revoke_local(&owner.consumer, token);
                 }
             }
             #[cfg(test)]
@@ -281,10 +247,10 @@ impl Endpoint {
                     ));
                 }
                 let sources = owner.app.state::<ContentSourceState>();
-                self.embedded_resource(
+                self.local_resource(
                     &sources,
-                    owner.source_consumer(),
-                    owner.project.as_deref(),
+                    &owner.consumer,
+                    None,
                     token,
                     relative,
                     theme,
@@ -297,7 +263,7 @@ impl Endpoint {
             Self::Test {
                 sources, project, ..
             } => {
-                self.embedded_resource(
+                self.local_resource(
                     sources,
                     self.consumer(),
                     project.as_deref(),
@@ -311,7 +277,7 @@ impl Endpoint {
             }
         }
     }
-    async fn embedded_resource(
+    async fn local_resource(
         &self,
         sources: &ContentSourceState,
         consumer: &str,

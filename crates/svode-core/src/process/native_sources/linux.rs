@@ -1,6 +1,6 @@
 //! Read-only same-account process observation from fixed Linux procfs paths.
 use super::*;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -248,43 +248,6 @@ pub(super) fn image_match(
     }
 }
 
-/// Only the fixed same-account process cmdline, bounded by the expected
-/// argv length plus a byte to reject extra data. Never read environ.
-pub(super) fn argv_matches(pid: libc::pid_t, expected: &ExpectedArgv<'_>) -> bool {
-    let Ok(file) = std::fs::File::open(proc_file(pid, "cmdline")) else {
-        return false;
-    };
-    let limit = expected.byte_count() + 1;
-    let mut bytes = Vec::with_capacity(limit);
-    file.take(limit as u64).read_to_end(&mut bytes).is_ok() && cmdline_matches(&bytes, expected)
-}
-
-fn cmdline_matches(bytes: &[u8], expected: &ExpectedArgv<'_>) -> bool {
-    bytes.len() == expected.byte_count() && expected.matches_prefix(bytes)
-}
-
-/// Read the actual native cwd handle and physical directory identity,
-/// not a saved pathname or the observer's own working directory.
-pub(super) fn working_directory(pid: libc::pid_t) -> Option<NativeWorkingDirectory> {
-    let entry = proc_file(pid, "cwd");
-    let path = std::fs::read_link(&entry).ok()?;
-    if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
-        return None;
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(&entry)
-        .ok()?;
-    let identity = DirectoryIdentity::from_metadata(&file.metadata().ok()?)?;
-    if std::fs::read_link(&entry).ok()? != path
-        || DirectoryIdentity::from_metadata(&std::fs::metadata(&entry).ok()?)? != identity
-    {
-        return None;
-    }
-    Some(NativeWorkingDirectory { path, identity })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,26 +331,6 @@ mod tests {
         assert!(matches!(
             sample_executable(process, denied, || Presence::Unknown),
             Err(Occupant::Unverified)
-        ));
-    }
-
-    #[test]
-    fn exact_native_argv_parser_refuses_extra_truncated_and_nonexact_cmdline() {
-        let args = vec!["two words".into(), "Своде".into(), String::new()];
-        let expected = ExpectedArgv::new(b"/tmp/direct", &args).unwrap();
-        let bytes = "/tmp/direct\0two words\0Своде\0\0".as_bytes();
-        assert!(cmdline_matches(bytes, &expected));
-        assert!(!cmdline_matches(&bytes[..bytes.len() - 1], &expected));
-        let extra = [bytes, b"extra\0"].concat();
-        assert!(!cmdline_matches(&extra, &expected));
-        assert!(!cmdline_matches(&[], &expected));
-        assert!(!cmdline_matches(
-            "direct\0two words\0Своде\0\0".as_bytes(),
-            &expected
-        ));
-        assert!(!cmdline_matches(
-            "/tmp/direct\0two  words\0Своде\0\0".as_bytes(),
-            &expected
         ));
     }
 

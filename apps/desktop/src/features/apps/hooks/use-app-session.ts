@@ -11,7 +11,6 @@ import {
 } from "@/platform/runtime/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  controlAppProcess,
   controlLocalAppView,
   inspectAppManifest,
   openLocalAppView,
@@ -19,8 +18,6 @@ import {
   revokeLocalAppView,
   openLocalAppDirectory,
   openLocalAppBrowser,
-  openAppOwnerDirectory,
-  openAppUrlInBrowser,
   type AppViewRefresh,
   type LocalAppView,
   listenAppManifestChanges,
@@ -56,8 +53,7 @@ function retireOpening(opening: Opening | null): void {
 // `variablesOpen`: the Variables window of this App is open in its host.
 export function useAppSession(owner: AppOwner, variablesOpen = false) {
   const { ownerPath, projectPath, spaceId, spacePath } = owner;
-  const prepared =
-    isHostOwnedProject(projectPath) && !isRemoteCopyKey(projectPath);
+  const prepared = !isRemoteCopyKey(projectPath);
   const [request, setRequest] = useState<{
     revision: number;
     mode: AppViewRefresh;
@@ -377,20 +373,18 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
 
   const runProcessControl = useCallback(
     (action: AppProcessControlAction) => {
-      const currentOwner = { ownerPath, projectPath, spaceId, spacePath };
       const operation = ++operationRef.current;
       if (prepared)
         controlRef.current = { key: sessionKey, operation, reconcile: false };
       setResult({ key: sessionKey, session: { status: "loading" } });
       const slot = openingRef.current;
-      const command = prepared
-        ? slot && slot.key === sessionKey && !slot.retired
+      const command =
+        prepared && slot && slot.key === sessionKey && !slot.retired
           ? slot.promise.then(({ viewerToken }) => {
               if (slot.retired) throw new Error("App viewer was retired");
               return controlLocalAppView(viewerToken, action);
             })
-          : Promise.reject(new Error("App viewer unavailable"))
-        : controlAppProcess(currentOwner, action);
+          : Promise.reject(new Error("App viewer unavailable"));
       void command
         .then((inspection) => {
           if (operation === operationRef.current) {
@@ -410,7 +404,7 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
             refresh(false, "reconcile");
         });
     },
-    [ownerPath, prepared, projectPath, refresh, sessionKey, spaceId, spacePath],
+    [prepared, refresh, sessionKey],
   );
 
   const retry = useCallback(() => {
@@ -448,13 +442,8 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
     retry,
     session,
     stop: () => runProcessControl("stop"),
-    showFiles: () =>
-      prepared
-        ? nativeAction(openLocalAppDirectory)
-        : void openAppOwnerDirectory(owner),
+    showFiles: () => nativeAction(openLocalAppDirectory),
     openBrowser: (url: string) =>
-      prepared
-        ? nativeAction((token) => openLocalAppBrowser(token, url))
-        : void openAppUrlInBrowser(url),
+      nativeAction((token) => openLocalAppBrowser(token, url)),
   };
 }

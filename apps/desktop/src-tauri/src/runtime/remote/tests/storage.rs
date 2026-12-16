@@ -129,6 +129,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
         let routes = RemoteRoutes::client_only(config.clone());
         let global = json!({"scope":"global"});
         assert!(matches!(routes.try_prepared_host_variables("home", "get_secret_store", &json!({}), None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
+        ensure_protected_anchor(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],
@@ -202,11 +203,11 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
         let second = routes.open_local_project("second", routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(), other.clone()).await.unwrap();
         assert_eq!(first.address.project_id, "copy-one");
         assert_eq!(second.address.project_id, "copy-two");
-        assert_eq!(first.connect(None).await.unwrap().hello().instance_id, second.connect(None).await.unwrap().hello().instance_id);
+        assert_eq!(first.connect().await.unwrap().hello().instance_id, second.connect().await.unwrap().hello().instance_id);
         first.set_interest(SignalScope::Project { project: first.root_key() }, true).await.unwrap();
         first.set_interest(SignalScope::Space { project: first.root_key(), space: first.root_key() }, true).await.unwrap();
         first.set_interest(SignalScope::ExecutionHost, true).await.unwrap();
-        let first_channel = first.connect(None).await.unwrap();
+        let first_channel = first.connect().await.unwrap();
         let root_scope = json!({"projectPath":project,"spaceId":null});
         let child_scope = json!({"projectPath":project,"spaceId":child});
         let other_scope = json!({"projectPath":other,"spaceId":other_child});

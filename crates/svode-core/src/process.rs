@@ -11,10 +11,6 @@ use tokio::process::{Child, Command};
 pub mod execution_scope;
 pub mod native_sources;
 use execution_scope::ExecutionScopeWitness;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use native_sources::{
-    NativeExecutableSource, NativeProcessObservation, observe_same_account_process,
-};
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -85,34 +81,6 @@ impl TreeStop {
         if let Some(signal) = self.0.upgrade() {
             signal.kill();
         }
-    }
-}
-
-/// Sampled native root evidence from the existing tree's owned child.
-/// It keeps neither the process nor its owner alive. A changed native
-/// generation or loaded image refuses; an unseen same-image exec is not
-/// certified absent. This is not evidence of unique work or cessation.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Clone)]
-pub struct ProcessTreeRootObservation {
-    tree: Weak<TreeSignal>,
-    process: NativeProcessObservation,
-    image: NativeExecutableSource,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-impl ProcessTreeRootObservation {
-    /// Equality of sampled root generations, not session attribution.
-    /// Currentness still requires the actual owning ProcessTree.
-    pub fn same_root_generation(&self, other: &Self) -> bool {
-        self.tree.ptr_eq(&other.tree) && self.process == other.process && self.image == other.image
-    }
-
-    /// Sample the existing bounded native ancestry relation to this exact
-    /// root. This is not a proof that the owning tree or its turn is live;
-    /// the actual owner must recheck those on both sides of this observation.
-    pub fn has_current_peer_ancestry(&self, peer: &NativeProcessObservation) -> bool {
-        peer.has_current_ancestor(&self.process)
     }
 }
 
@@ -194,39 +162,6 @@ impl ProcessTree {
 
     pub fn child(&mut self) -> &mut Child {
         &mut self.child
-    }
-
-    /// Observes the actual live root of this tree, not a caller-supplied
-    /// PID or its launch description. The tree's child remains owned and
-    /// unreaped during the sample. Unknown native evidence refuses.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn observe_root_generation(&self) -> Option<ProcessTreeRootObservation> {
-        let child = self.child.id()?;
-        if *self.signal.group() != Some(child) {
-            return None;
-        }
-        let pid = libc::pid_t::try_from(child).ok()?;
-        let process = observe_same_account_process(pid)?;
-        // SAFETY: this is the actual observing process, not a supplied PID.
-        let parent = observe_same_account_process(unsafe { libc::getpid() })?;
-        if process.process_group() != pid || !process.is_direct_child_of(&parent) {
-            return None;
-        }
-        let image = NativeExecutableSource::observe_loaded(&process)?;
-        process.is_current().then(|| ProcessTreeRootObservation {
-            tree: Arc::downgrade(&self.signal),
-            process,
-            image,
-        })
-    }
-
-    /// Recheck this same actual tree and root image/generation.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn is_current_root_generation(&self, observed: &ProcessTreeRootObservation) -> bool {
-        observed.tree.ptr_eq(&Arc::downgrade(&self.signal))
-            && self
-                .observe_root_generation()
-                .is_some_and(|current| observed.same_root_generation(&current))
     }
 
     pub fn execution_scope(&self) -> Option<&ExecutionScopeWitness> {

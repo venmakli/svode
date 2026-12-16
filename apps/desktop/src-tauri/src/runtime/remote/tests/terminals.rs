@@ -255,6 +255,7 @@ printf 'MANAGED_DONE\n'
             .unwrap();
     }
     drop(setup);
+    ensure_protected_anchor(&config);
     let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({"paths":[],"guarantees":Guarantees{mode:RuntimeMode::OnDemand,supervisor:Supervisor::Detached,last_logout:LoginSurvival::Unknown,boot_start:BootStart::NotStarted,condition:HostCondition::NoUserManager,action:OwnerAction::ConfigureSupervisor}})).unwrap()).unwrap();
     drop(startup);
@@ -438,7 +439,7 @@ printf 'MANAGED_DONE\n'
     // Starve a local positioned consumer of byte credit while a real PTY
     // produces more than its entire detached tail. The active local stream
     // must retain every output byte, not switch to the bounded replay path.
-    let channel = first.connect(None).await.unwrap();
+    let channel = first.connect().await.unwrap();
     let raw = first
         .un_scope_terminal_id(&channel, id.as_str().unwrap())
         .unwrap();
@@ -746,7 +747,7 @@ printf 'MANAGED_DONE\n'
     view.output_until(&format!("RETURN:{pid}")).await;
     // Lifecycle is intentionally a Host channel control, not a project
     // registry operation. Query the retained admitted server directly.
-    let stop = source.connect(None).await.unwrap();
+    let stop = source.connect().await.unwrap();
     let status: LifecycleStatus = serde_json::from_value(
         stop.call(
             RequestAddress::Host,

@@ -1,17 +1,13 @@
-//! Client-only address bridge. The remote source stays on its issued byte
-//! channel. Embedded sources use exactly the same source owner and checks.
+//! Client-only address bridge. Every source stays on its issued byte
+//! channel.
 use svode_runtime::{
     RuntimeError,
-    content_source::{
-        ContentSourceState,
-        range::{RangeFailure, ReadWindow, response_window},
-    },
+    content_source::{ContentSourceState, range::ReadWindow},
 };
 use tauri::{
     AppHandle, Manager, UriSchemeResponder,
     http::{Method, Request, Response, StatusCode},
 };
-use tokio::io::AsyncReadExt;
 
 pub(crate) fn handle(
     app: AppHandle,
@@ -129,92 +125,13 @@ async fn read(
         }
         return result;
     }
-    if !routes.allows_embedded_content(label) {
-        return Err(RuntimeError::AddressDenied);
-    }
-    let binding = app.state::<crate::app_windows::AppWindowState>();
-    let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
-    let host = embedded
-        .get()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let project = binding
-        .bound_content_project(host, window.label())
-        .ok_or(RuntimeError::AddressDenied)?;
-    let source = sources;
-    let result = read_embedded(&source, label, &project, token, head, range).await;
-    // A completed read is not permission to return bytes to a window that
-    // has since retargeted, lost its binding or revoked the consumer.
-    if routes.window(window.label()).is_some()
-        || source.epoch(label) != epoch
-        || !binding.admits_content_project(host, window.label(), &project)
-    {
-        return Err(RuntimeError::AddressDenied);
-    }
-    source.validate(label, &project, token)?;
-    if routes.window(window.label()).is_some()
-        || source.epoch(label) != epoch
-        || !binding.admits_content_project(host, window.label(), &project)
-    {
-        return Err(RuntimeError::AddressDenied);
-    }
-    result
-}
-
-/// The same bounded local byte delivery for an ordinary or session-owned
-/// capability. The caller must separately fence its exact window/lease.
-pub(crate) async fn read_embedded(
-    source: &ContentSourceState,
-    consumer: &str,
-    project: &std::path::Path,
-    token: &str,
-    head: bool,
-    range: Option<&str>,
-) -> Result<(String, ReadWindow, Vec<u8>), RuntimeError> {
-    let result = async {
-        let facts = source.metadata(consumer, project, token)?;
-        let read_window = response_window(facts.size(), head, range, facts.playback())
-            .map_err(RangeFailure::runtime_error)?;
-        let mime = facts.mime().to_owned();
-        let mut bytes = Vec::new();
-        if !head {
-            let mut file = if read_window.partial {
-                source.open_range(
-                    consumer,
-                    project,
-                    token,
-                    read_window.offset,
-                    read_window.length,
-                )?
-            } else {
-                source.open(consumer, project, token)?
-            };
-            let cancelled = file.cancelled();
-            let result = tokio::select! {
-                biased;
-                _ = cancelled => Err(RuntimeError::AddressDenied),
-                result = file.read_to_end(&mut bytes) => {
-                    result.map_err(|_| svode_runtime::content_source::source_changed_error())
-                },
-            };
-            if let Err(error) = result {
-                source.validate(consumer, project, token)?;
-                return Err(error);
-            }
-            if bytes.len() as u64 != read_window.length {
-                return Err(RuntimeError::RuntimeUnavailable);
-            }
-        }
-        Ok((mime, read_window, bytes))
-    }
-    .await;
-    source.validate(consumer, project, token)?;
-    result
+    Err(RuntimeError::AddressDenied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_runtime::content_source::range::{RangeFailure, response_window};
     #[test]
     fn response_uses_exact_range_headers_and_preserves_ordinary_policy() {
         let total = 100_000_000;

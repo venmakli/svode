@@ -4,12 +4,8 @@
 use super::*;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 use crate::local::AcceptedAgent;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::local::AcceptedNativeCandidate;
 use crate::mcp::context::ActiveProjectContext;
 use crate::routine_execution::boot_witness::RoutinePromptProducer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::terminal::AcceptedTerminalPublication;
 use crate::terminal::{CurrentManagedPty, PreparedTerminalHost, TerminalManager};
 use svode_agents::AgentRuntime;
 use svode_core::git::{version_context::VersionWork, versions::turns};
@@ -19,38 +15,15 @@ use svode_tools::host::RoutineCaller;
 enum FrozenProducer {
     Ordinary(AcceptedExclusiveTurn),
     Routine(Arc<RoutinePromptProducer>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Terminal(AcceptedTerminalPublication),
     ManagedPty(CurrentManagedPty),
 }
 
 impl FrozenProducer {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn from_candidate(candidate: AcceptedNativeCandidate<'_>) -> Self {
-        match candidate {
-            AcceptedNativeCandidate::Ordinary(value) => Self::Ordinary(value.clone()),
-            AcceptedNativeCandidate::Routine(value) => Self::Routine(Arc::new(value.clone())),
-            AcceptedNativeCandidate::Terminal(value) => Self::Terminal(value.clone()),
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn matches(&self, candidate: AcceptedNativeCandidate<'_>) -> bool {
-        match (self, candidate) {
-            (Self::Ordinary(a), AcceptedNativeCandidate::Ordinary(b)) => a.same_publication(b),
-            (Self::Routine(a), AcceptedNativeCandidate::Routine(b)) => a.same_publication(b),
-            (Self::Terminal(a), AcceptedNativeCandidate::Terminal(b)) => a.same_publication(b),
-            _ => false,
-        }
-    }
-
     fn same_producer(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ordinary(a), Self::Ordinary(b)) => a.same_publication(b),
             (Self::Routine(a), Self::Routine(b)) => a.same_publication(b),
             (Self::ManagedPty(a), Self::ManagedPty(b)) => a == b,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            (Self::Terminal(a), Self::Terminal(b)) => a.same_publication(b),
             _ => false,
         }
     }
@@ -102,43 +75,22 @@ impl FrozenProducer {
                     Path::new(&publication.cwd),
                 )?,
             )),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Self::Terminal(publication) => {
-                let command = publication.command();
-                let facts = command.facts()?;
-                Some((
-                    facts.project,
-                    facts.space_id,
-                    None,
-                    turns::work_for_turn_at(
-                        &format!("terminal:{}", command.pty_id()),
-                        Path::new(&facts.cwd),
-                    )?,
-                ))
-            }
         }
     }
 }
 
-/// The frozen native producer of this exact accepted stream. No strong
+/// The frozen runtime-bound producer of this exact accepted stream. No strong
 /// Work/VersionWork or project lease is held by the connection. Each
 /// request must re-observe them from the original current owner.
 #[derive(Clone)]
 pub struct ManagedAgentOrigin {
-    proof: ManagedProof,
+    token: Arc<str>,
     producer: FrozenProducer,
     project: ProjectAddress,
     target: ActiveProjectContext,
     routine: Option<RoutineCaller>,
     agents: AgentRuntime,
     terminals: TerminalManager,
-}
-
-#[derive(Clone)]
-enum ManagedProof {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Native(Arc<AcceptedAgent>),
-    Token(Arc<str>),
 }
 
 fn unverified() -> RuntimeError {
@@ -298,43 +250,6 @@ impl ProjectRuntime {
         Ok(())
     }
 
-    /// Freeze exactly one positive native candidate at the actual accept.
-    /// Any subsequent transition to a different publication is a refusal.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn bind_managed_agent_origin(
-        &self,
-        accepted: Arc<AcceptedAgent>,
-        lifecycle: &Lifecycle,
-        agents: &AgentRuntime,
-        terminals: &TerminalManager,
-    ) -> Result<ManagedAgentOrigin, RuntimeError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .filter(|gate| lifecycle.has_startup_gate(gate))
-            .ok_or_else(unverified)?;
-        let producer = FrozenProducer::from_candidate(
-            self.classify_automatic_agent_origin(&accepted, lifecycle, agents, terminals)
-                .await?,
-        );
-        let (project, space, routine, _) = producer
-            .current_source(lifecycle)
-            .await
-            .ok_or_else(unverified)?;
-        let target = exact_target(&gate.host, &project, space.as_deref())?;
-        let origin = ManagedAgentOrigin {
-            proof: ManagedProof::Native(accepted),
-            producer,
-            project,
-            target,
-            routine,
-            agents: agents.clone(),
-            terminals: terminals.clone(),
-        };
-        origin.current_work(self, lifecycle).await?;
-        Ok(origin)
-    }
-
     /// Each invocation observes the current publication of the exact
     /// runtime-issued connection token. The connection itself does not
     /// retain a Work across the idle interval between calls.
@@ -359,7 +274,7 @@ impl ProjectRuntime {
             .ok_or_else(unverified)?;
         let target = exact_target(&gate.host, &project, space.as_deref())?;
         let origin = ManagedAgentOrigin {
-            proof: ManagedProof::Token(token),
+            token,
             producer,
             project,
             target,
@@ -471,27 +386,13 @@ impl ManagedAgentOrigin {
             .filter(|gate| lifecycle.has_startup_gate(gate))
             .ok_or_else(unverified)?;
         let classify = async || {
-            let matches = match &self.proof {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                ManagedProof::Native(accepted) => {
-                    let current = runtime
-                        .classify_automatic_agent_origin(
-                            accepted,
-                            lifecycle,
-                            &self.agents,
-                            &self.terminals,
-                        )
-                        .await?;
-                    self.producer.matches(current)
-                }
-                ManagedProof::Token(token) => {
-                    let current = runtime
-                        .current_token_producer(lifecycle, &self.agents, &self.terminals, token)
-                        .await?;
-                    self.producer.same_producer(&current)
-                }
-            };
-            matches.then_some(()).ok_or_else(unverified)
+            let current = runtime
+                .current_token_producer(lifecycle, &self.agents, &self.terminals, &self.token)
+                .await?;
+            self.producer
+                .same_producer(&current)
+                .then_some(())
+                .ok_or_else(unverified)
         };
         classify().await?;
         let (project, space, routine, work) = self

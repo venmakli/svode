@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
-import { controlAppProcess, listenAppProcessChanges } from "./apps-api";
+import { controlLocalAppView, listenAppProcessChanges } from "./apps-api";
 
 test("App process controls use the runtime and changes keep exact project interest", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
@@ -21,6 +21,8 @@ test("App process controls use the runtime and changes keep exact project intere
     enabled?: boolean;
     operation?: string;
     params?: unknown;
+    viewerToken?: string;
+    action?: string;
   }> = [];
   mockNativeIpc(
     (command, args) => {
@@ -44,7 +46,7 @@ test("App process controls use the runtime and changes keep exact project intere
         if (request.enabled === false) releaseCompleted?.();
         return null;
       }
-      if (request.operation === "app_process_control") {
+      if (request.type === "control_local_app_view") {
         return {
           status: "unavailable",
           runtimeType: "process",
@@ -85,25 +87,12 @@ test("App process controls use the runtime and changes keep exact project intere
       },
     });
     expect(received).toEqual(["/project/shared/app"]);
-    const reply = await controlAppProcess(
-      {
-        projectPath: "/project/current",
-        spacePath: "/project/current",
-        spaceId: null,
-        ownerPath: "app",
-      },
-      "stop",
-    );
+    const reply = await controlLocalAppView("viewer-1", "stop");
     expect(reply.status).toBe("unavailable");
     expect(calls.at(-1)).toEqual({
-      type: "call",
-      operation: "app_process_control",
-      params: {
-        projectPath: "/project/current",
-        spaceId: null,
-        ownerPath: "app",
-        action: "stop",
-      },
+      type: "control_local_app_view",
+      viewerToken: "viewer-1",
+      action: "stop",
     });
     unlisten();
     await released;

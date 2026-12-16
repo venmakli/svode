@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use svode_install::{DesktopRuntime, Layout, take_desktop_ownership};
+use svode_install::{DesktopRuntime, Layout, prepare_immutable_desktop_ownership};
 use tempfile::TempDir;
 
 use svode_core::agent_adapters::AgentAdapterKind;
@@ -42,13 +42,15 @@ impl Home {
         let home = Self::new();
         let payload = home.bundle.join("../Resources/plugins/svode");
         runtime_files(&home.bundle, &payload, "0.0.9");
-        take_desktop_ownership(
+        let desktop = DesktopRuntime {
+            binaries: &home.bundle,
+            payload: &payload,
+            version: "0.0.9",
+        };
+        prepare_immutable_desktop_ownership(
             &Layout::at(home.home.join(".svode")),
-            &DesktopRuntime {
-                binaries: &home.bundle,
-                payload: &payload,
-                version: "0.0.9",
-            },
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
         )
         .unwrap();
         home
@@ -204,7 +206,7 @@ fn connecting_codex_links_the_shared_skill_and_starts_the_launcher_in_automatic_
     assert!(entry.get("args").is_none());
     assert_eq!(
         entry["env_vars"].as_array().unwrap(),
-        &[toml::Value::from("SVODE_MCP_ROUTINE_CALLER_TOKEN")]
+        &[toml::Value::from(crate::entry::MANAGED_AGENT_TOKEN_ENV)]
     );
     assert_eq!(
         entry["env"]["SVODE_MCP_MANAGED"].as_str(),
@@ -235,7 +237,7 @@ fn reconcile_makes_a_managed_codex_entry_forward_the_routine_caller_token() {
         config["mcp_servers"]["svode"]["env_vars"]
             .as_array()
             .unwrap(),
-        &[toml::Value::from("SVODE_MCP_ROUTINE_CALLER_TOKEN")]
+        &[toml::Value::from(crate::entry::MANAGED_AGENT_TOKEN_ENV)]
     );
     assert!(client(&status(&home.machine(), &[], None), codex_client()).complete);
     assert_eq!(reconcile(&home.machine()), (false, Vec::new()));
@@ -263,7 +265,7 @@ fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
         crate::entry::codex_block(&home.launcher(), true, "SVODE_MCP_ROUTINE_CALLER_TOKEN");
     let content = format!("# user settings\nmodel = \"test\"\n\n{previous}");
     home.write(".codex/config.toml", &content);
-    assert!(machine.uses_server_agent_config());
+    assert!(machine.has_verified_active_runtime());
     assert_eq!(reconcile(&machine), (true, Vec::new()));
     let config = home.read(".codex/config.toml");
     assert!(config.starts_with("# user settings\nmodel = \"test\""));
@@ -296,7 +298,7 @@ fn prepared_server_reconciles_the_same_managed_entry_with_runtime_token_name() {
     svode_testkit::write_executable(&binary, "#!/bin/sh\nexit 0\n").unwrap();
     fs::remove_file(home.path(".agents/skills/svode")).unwrap();
     home.write(".codex/config.toml", &content);
-    assert!(!machine.uses_server_agent_config());
+    assert!(!machine.has_verified_active_runtime());
     let (changed, errors) = reconcile(&machine);
     assert!(!changed);
     assert_eq!(errors.len(), 1);
@@ -335,16 +337,21 @@ fn pending_candidate_does_not_change_the_active_codex_profile() {
         version: "0.0.11",
     };
     assert!(matches!(
-        take_desktop_ownership(&layout, &desktop).unwrap(),
+        prepare_immutable_desktop_ownership(
+            &layout,
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
+        )
+        .unwrap(),
         svode_install::Ownership::Pending { .. }
     ));
     assert_eq!(reconcile(&machine), (false, Vec::new()));
     assert_eq!(home.read(path), config);
     drop(lease);
     assert!(layout.apply_idle_update().unwrap());
-    assert_eq!(reconcile(&machine), (true, Vec::new()));
-    assert!(home.read(path).contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
-    assert!(!home.read(path).contains("SVODE_MCP_MANAGED_AGENT_TOKEN"));
+    assert_eq!(reconcile(&machine), (false, Vec::new()));
+    assert!(home.read(path).contains("SVODE_MCP_MANAGED_AGENT_TOKEN"));
+    assert!(!home.read(path).contains("SVODE_MCP_ROUTINE_CALLER_TOKEN"));
 }
 
 #[test]
@@ -360,18 +367,21 @@ fn missing_active_binary_does_not_authorize_repair_against_a_standby() {
     svode_install::install_standalone(&layout, &source, "0.0.9").unwrap();
     let payload = home.bundle.join("../Resources/plugins/svode");
     runtime_files(&home.bundle, &payload, "0.0.11");
-    take_desktop_ownership(
+    let desktop = DesktopRuntime {
+        binaries: &home.bundle,
+        payload: &payload,
+        version: "0.0.11",
+    };
+    prepare_immutable_desktop_ownership(
         &layout,
-        &DesktopRuntime {
-            binaries: &home.bundle,
-            payload: &payload,
-            version: "0.0.11",
-        },
+        &desktop,
+        &desktop.immutable_image_sha256().unwrap(),
     )
     .unwrap();
     home.previous_entries();
     let before = home.read(".codex/config.toml");
-    fs::remove_file(home.bundle.join("svode-mcp")).unwrap();
+    let active = layout.active().unwrap();
+    fs::remove_file(active.binary("svode-mcp")).unwrap();
     let (changed, errors) = reconcile(&home.machine());
     assert!(!changed);
     assert_eq!(errors.len(), 2);
@@ -818,7 +828,8 @@ fn the_manual_config_starts_the_stable_launcher_and_carries_no_marker() {
     assert_eq!(manual.command, home.launcher().display().to_string());
     assert!(manual.args.is_empty() && manual.env.is_empty());
     let codex = crate::manual_config_text(&home.machine(), codex_client());
-    assert!(!codex.contains(crate::MARKER_ENV));
+    assert!(!codex.contains(&format!("{} =", crate::MARKER_ENV)));
+    assert!(!codex.contains("[mcp_servers.svode.env]"));
     let claude = crate::manual_config_text(&home.machine(), claude_client());
     assert!(claude.ends_with(&format!("-- '{}'", home.launcher().display())));
 }
@@ -828,13 +839,10 @@ fn the_doctor_reports_whether_the_runtime_speaks_the_bridge_protocol() {
     let home = Home::with_desktop();
     let probe = |protocol: &str| crate::BridgeProbe {
         protocol: protocol.into(),
-        discovery_file: None,
-        discovery_present: false,
-        desktop_reachable: false,
         agent: None,
     };
-    // The script binaries of the runtime answer `--bridge-protocol` with this line.
-    let spoken = "svode-mcp 0.0.9 --bridge-protocol";
+    // The script binaries of the runtime answer `--bridge-protocol --app server` with this line.
+    let spoken = "svode-mcp 0.0.9 --bridge-protocol --app server";
     let machine = home.machine();
 
     assert_eq!(crate::doctor(&machine, None).bridge_compatible, None);

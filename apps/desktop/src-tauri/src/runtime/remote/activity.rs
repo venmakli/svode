@@ -50,7 +50,7 @@ impl RemoteProject {
             }
             return Ok(Value::Null);
         }
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let mut state = self.state.lock().await;
         self.require_client(&state, &client)?;
         if !client
@@ -108,7 +108,7 @@ impl RemoteProject {
         let stream = stream.ok_or(RuntimeError::InvalidParameters {
             message: "A runtime stream channel is required".into(),
         })?;
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let mut session = params["session"].clone();
         let session = self.un_scope_session_key(&client, &mut session)?;
         let target = self.project_target();
@@ -235,7 +235,7 @@ impl RemoteProject {
             }
             loop {
                 tokio::time::sleep(RECONNECT_INTERVAL).await;
-                if let Ok(next) = self.connect(None).await {
+                if let Ok(next) = self.connect().await {
                     client = next;
                     break;
                 }

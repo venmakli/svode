@@ -6,9 +6,6 @@ import {
   detachPanelRoute,
   captureTerminalInput,
   listTerminals as listTerminalSessions,
-  onTerminalError as listenTerminalErrors,
-  onTerminalExit as listenTerminalExits,
-  onTerminalOutput as listenTerminalOutput,
   prepareTerminalPaths as prepareTerminalPathInput,
   prepareTerminalResourcePaths as prepareTerminalResourcePathInput,
   registerAgentTerminalSession as registerAgentTerminalSessionCommand,
@@ -19,9 +16,6 @@ import {
 } from "@/platform/terminal";
 import type {
   RegisterAgentTerminalSessionInput,
-  TerminalErrorEvent,
-  TerminalExitEvent,
-  TerminalOutputEvent,
   TerminalSession,
   PanelTerminal,
   TerminalAttachmentMessage,
@@ -37,9 +31,6 @@ export {
 };
 
 export type {
-  TerminalErrorEvent,
-  TerminalExitEvent,
-  TerminalOutputEvent,
   TerminalSession,
   PanelTerminal,
   TerminalAttachmentMessage,
@@ -112,20 +103,6 @@ export function registerAgentTerminalSession(
   input: RegisterAgentTerminalSessionInput,
 ): Promise<void> {
   return registerAgentTerminalSessionCommand(input);
-}
-
-export function onTerminalOutput(
-  handler: (event: TerminalOutputEvent) => void,
-) {
-  return listenTerminalOutput(handler);
-}
-
-export function onTerminalExit(handler: (event: TerminalExitEvent) => void) {
-  return listenTerminalExits(handler);
-}
-
-export function onTerminalError(handler: (event: TerminalErrorEvent) => void) {
-  return listenTerminalErrors(handler);
 }
 
 export {

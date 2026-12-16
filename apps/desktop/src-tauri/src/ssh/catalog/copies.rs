@@ -109,11 +109,6 @@ impl<T: CopyFacts> CopyFacts for Arc<T> {
 
 #[derive(Clone)]
 pub(crate) enum CopyContext {
-    Legacy(Arc<RuntimeHost>),
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", windows)),
-        allow(dead_code)
-    )]
     Client {
         machine: MachineIdentity,
         caller: CallerIdentity,
@@ -123,27 +118,21 @@ pub(crate) enum CopyContext {
 
 impl CopyFacts for CopyContext {
     fn participant(&self) -> Uuid {
-        match self {
-            Self::Legacy(host) => host.participant(),
-            Self::Client { caller, .. } => caller.participant_id,
-        }
+        let Self::Client { caller, .. } = self;
+        caller.participant_id
     }
     fn machine_id(&self) -> Uuid {
-        match self {
-            Self::Legacy(host) => host.machine_id(),
-            Self::Client { machine, .. } => machine.id,
-        }
+        let Self::Client { machine, .. } = self;
+        machine.id
     }
     fn known_local(&self) -> Result<Option<HashSet<ProjectAddress>>, SshError> {
-        match self {
-            Self::Legacy(host) => host.known_local(),
-            Self::Client { registered, .. } => Ok(registered.as_ref().map(|records| {
-                records
-                    .iter()
-                    .map(|record| record.address.clone())
-                    .collect()
-            })),
-        }
+        let Self::Client { registered, .. } = self;
+        Ok(registered.as_ref().map(|records| {
+            records
+                .iter()
+                .map(|record| record.address.clone())
+                .collect()
+        }))
     }
 }
 
@@ -152,25 +141,16 @@ impl CopyContext {
     /// admission tokens. Do not retain a second catalogue snapshot for its
     /// lifetime; confirmed host removals reconcile those tokens in place.
     pub(crate) fn membership_identity(&self) -> Self {
-        match self {
-            Self::Legacy(host) => Self::Legacy(host.clone()),
-            Self::Client {
-                machine, caller, ..
-            } => Self::Client {
-                machine: machine.clone(),
-                caller: *caller,
-                registered: None,
-            },
+        let Self::Client {
+            machine, caller, ..
+        } = self;
+        Self::Client {
+            machine: machine.clone(),
+            caller: *caller,
+            registered: None,
         }
     }
 
-    pub(crate) fn legacy(&self) -> Option<&Arc<RuntimeHost>> {
-        if let Self::Legacy(host) = self {
-            Some(host)
-        } else {
-            None
-        }
-    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_record(
         &self,
@@ -181,15 +161,6 @@ impl CopyContext {
             return Err(RuntimeError::AddressDenied);
         }
         match self {
-            Self::Legacy(host) => {
-                let entry = host
-                    .resolve_project(address)
-                    .map_err(|_| RuntimeError::AddressDenied)?;
-                Ok(KnownProject {
-                    address: address.clone(),
-                    path: entry.path,
-                })
-            }
             Self::Client {
                 registered: Some(records),
                 ..
@@ -209,31 +180,21 @@ impl CopyContext {
         let canonical = std::path::Path::new(path)
             .canonicalize()
             .map_err(|_| RuntimeError::AddressDenied)?;
-        let records: Vec<KnownProject> = match self {
-            Self::Legacy(host) => host
-                .projects()
-                .map_err(crate::AppError::from)?
-                .spaces
-                .into_iter()
-                .map(|entry| KnownProject {
-                    address: host.local_project_address(entry.id),
-                    path: entry.path,
-                })
-                .collect(),
-            Self::Client {
-                registered: Some(records),
-                ..
-            } => records.clone(),
-            Self::Client { .. } => return Err(RuntimeError::RemoteConnectionUnavailable),
+        let Self::Client {
+            registered: Some(records),
+            ..
+        } = self
+        else {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
         };
-        let mut matching = records.into_iter().filter(|record| {
+        let mut matching = records.iter().filter(|record| {
             std::path::Path::new(&record.path)
                 .canonicalize()
                 .ok()
                 .as_ref()
                 == Some(&canonical)
         });
-        let record = matching.next().ok_or(RuntimeError::AddressDenied)?;
+        let record = matching.next().ok_or(RuntimeError::AddressDenied)?.clone();
         if matching.next().is_some() {
             return Err(RuntimeError::AddressDenied);
         }
@@ -243,18 +204,17 @@ impl CopyContext {
     /// Passive copy operations can join the already admitted installation;
     /// the device identity is read-only even if the host is stopped.
     pub(crate) async fn read(app: &AppHandle) -> Result<Self, SshError> {
+        let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+        let (machine, caller) =
+            tokio::task::spawn_blocking(move || RuntimeIdentity::read_local(&config))
+                .await
+                .map_err(SshError::catalog)?
+                .map_err(SshError::catalog)?;
+        let catalog = app.state::<MachineCatalog>();
+        let before = catalog.local_memberships(machine.id)?;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if routes.is_client_only() {
-            let config = app.path().app_config_dir().map_err(SshError::catalog)?;
-            let (machine, caller) =
-                tokio::task::spawn_blocking(move || RuntimeIdentity::read_local(&config))
-                    .await
-                    .map_err(SshError::catalog)?
-                    .map_err(SshError::catalog)?;
-            let catalog = app.state::<MachineCatalog>();
-            let before = catalog.local_memberships(machine.id)?;
+        let registered = {
+            let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
             let registered = routes
                 .registered_copy_records(machine.id, caller)
                 .await
@@ -263,19 +223,18 @@ impl CopyContext {
                 catalog.reconcile_local_memberships(&before, records)?;
                 routes.linked.retire_unlinked(app);
             }
-            return Ok(Self::Client {
-                machine,
-                caller,
-                registered,
-            });
-        }
-        let host = app
-            .state::<crate::runtime::identity::EmbeddedHost>()
-            .get()
-            .await
-            .map_err(SshError::catalog)?
-            .clone();
-        Ok(Self::Legacy(host))
+            registered
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let registered = {
+            let _ = before;
+            None
+        };
+        Ok(Self::Client {
+            machine,
+            caller,
+            registered,
+        })
     }
 }
 

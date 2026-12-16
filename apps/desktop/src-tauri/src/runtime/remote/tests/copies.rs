@@ -1004,7 +1004,7 @@ async fn machine_disconnect_keeps_copy_identity_and_fences_passive_join_until_re
     let local = tempfile::tempdir().unwrap();
     let a = ServedCopy::new(local.path(), "A", "Source A");
     let b = ServedCopy::new(local.path(), "B", "Source B");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route_a = routes.project_copy(&key_a).unwrap();
@@ -1063,7 +1063,7 @@ async fn exercise_two_copies() {
 
     let a = ServedCopy::new(local.path(), "Plan A", "Source A");
     let b = ServedCopy::new(local.path(), "Plan B", "Source B");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     assert_ne!(key_a, key_b);
@@ -1108,7 +1108,7 @@ async fn exercise_two_copies() {
         json!({ "space": space_a, "watchFiles": true }),
     )
     .await;
-    let client_a = route_a.connect(None).await.unwrap();
+    let client_a = route_a.connect().await.unwrap();
     let signal_a = client_a.next_signal().await.unwrap();
     let old = route_a.clone();
     let late = tokio::spawn(async move {
@@ -1158,11 +1158,11 @@ async fn exercise_two_copies() {
     assert!(routes.current("window", &route_b));
     assert!(matches!(
         routes.route_call("window", "read_page", &read(&space_a)),
-        Err(RuntimeError::CapabilityUnavailable)
+        Err(RuntimeError::AddressDenied)
     ));
     assert!(matches!(
         routes.route_call("window", "read_page", &read(local.path().to_str().unwrap())),
-        Err(RuntimeError::CapabilityUnavailable)
+        Err(RuntimeError::AddressDenied)
     ));
 
     project_call(
@@ -1171,7 +1171,7 @@ async fn exercise_two_copies() {
         json!({ "space": space_b, "watchFiles": true }),
     )
     .await;
-    let client_b = route_b.connect(None).await.unwrap();
+    let client_b = route_b.connect().await.unwrap();
     let queued = route_b
         .translate(&client_b, client_b.next_signal().await.unwrap())
         .await
@@ -1212,7 +1212,7 @@ async fn external_window_checks_an_accepted_create_after_a_lost_reply() {
 async fn exercise_lost_creation() {
     let local = tempfile::tempdir().unwrap();
     let copy = ServedCopy::new(local.path(), "Plan", "Source");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key = routes.prepare_copy(copy.address.clone(), copy.connector());
     let route = choose(&routes, &key).await;
     let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
@@ -1251,7 +1251,7 @@ async fn exercise_lost_creation() {
         "Copy"
     );
     *copy.instance.lock().unwrap() = test_id();
-    route.connect(None).await.unwrap().disconnect();
+    route.connect().await.unwrap().disconnect();
     loop {
         let notice = recv.recv().await.unwrap();
         if notice["name"] == "runtime:connection"
@@ -1271,7 +1271,7 @@ async fn exercise_lost_creation() {
 async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_unopened_channels() {
     let fixture = tempfile::tempdir().unwrap();
     let copy = ServedCopy::new(fixture.path(), "remote", "body");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let first = (copy.connector())().await.unwrap();
     let (key, lease) =
         routes.prepare_authenticated_copy(copy.address.clone(), first, copy.connector());
@@ -1298,7 +1298,7 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
 
         let fixture = tempfile::tempdir().unwrap();
         let copy = ServedCopy::new(fixture.path(), "remote", "body");
-        let routes = RemoteRoutes::default();
+        let routes = test_routes();
         let blocked: copy::CopyConnector = Arc::new(|| {
             Box::pin(std::future::ready(Err(ConnectionFailure::ssh(
                 ConnectionPhase::RuntimeStopped,
@@ -1339,8 +1339,8 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
         );
 
         // The runtime is stopped while the old project stays bound to the window.
-        active.connect(None).await.unwrap().disconnect();
-        assert!(active.connect(None).await.is_err());
+        active.connect().await.unwrap().disconnect();
+        assert!(active.connect().await.is_err());
         *copy.instance.lock().unwrap() = test_id();
         let fresh = (copy.connector())().await.unwrap();
         let fresh_instance = fresh.hello().instance_id;
@@ -1361,7 +1361,7 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
         assert!(Arc::ptr_eq(&active, &reopened));
         assert_eq!(reopened.copy_session(), copy_session);
         assert_eq!(
-            reopened.connect(None).await.unwrap().hello().instance_id,
+            reopened.connect().await.unwrap().hello().instance_id,
             fresh_instance
         );
         assert!(reopened.state.lock().await.watches.contains_key(&space));
@@ -1403,17 +1403,17 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
 async fn explicit_same_copy_handoff_fences_old_instance_and_foreign_participant() {
     let fixture = tempfile::tempdir().unwrap();
     let copy = ServedCopy::new(fixture.path(), "remote", "body");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key = routes.prepare_copy(copy.address.clone(), copy.connector());
     let active = choose(&routes, &key).await;
-    let old = active.connect(None).await.unwrap();
+    let old = active.connect().await.unwrap();
     let canceled = (copy.connector())().await.unwrap();
     let (_, canceled_lease) =
         routes.prepare_authenticated_copy(copy.address.clone(), canceled, copy.connector());
     drop(canceled_lease);
     let still_active = routes.route_for_open("window", &key, true).await.unwrap();
     assert!(Arc::ptr_eq(&active, &still_active));
-    assert!(Arc::ptr_eq(&old, &active.connect(None).await.unwrap()));
+    assert!(Arc::ptr_eq(&old, &active.connect().await.unwrap()));
 
     let participant = copy.participant.lock().unwrap().clone();
     *copy.instance.lock().unwrap() = test_id();
@@ -1427,7 +1427,7 @@ async fn explicit_same_copy_handoff_fences_old_instance_and_foreign_participant(
     ));
     drop(rejected);
     assert!(!old.is_closed());
-    assert!(Arc::ptr_eq(&old, &active.connect(None).await.unwrap()));
+    assert!(Arc::ptr_eq(&old, &active.connect().await.unwrap()));
 
     *copy.participant.lock().unwrap() = participant;
     let replacement = (copy.connector())().await.unwrap();
@@ -1438,7 +1438,7 @@ async fn explicit_same_copy_handoff_fences_old_instance_and_foreign_participant(
     accepted.taken().await;
     assert!(Arc::ptr_eq(&restored, &active));
     assert_eq!(
-        restored.connect(None).await.unwrap().hello().instance_id,
+        restored.connect().await.unwrap().hello().instance_id,
         instance
     );
     assert!(old.is_closed());
@@ -1463,7 +1463,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
                 )))) as _
             })
         };
-        let routes = RemoteRoutes::default();
+        let routes = test_routes();
         let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), first, blocked);
         let route = choose(&routes, &key).await;
         lease.taken().await;
@@ -1492,7 +1492,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
         };
         let notice = recv.recv().await.unwrap();
         assert_eq!(notice["payload"]["status"]["phase"], "connected");
-        route.connect(None).await.unwrap().disconnect();
+        route.connect().await.unwrap().disconnect();
         loop {
             let notice = recv.recv().await.unwrap();
             if notice["name"] == "runtime:connection"
@@ -1508,7 +1508,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
             }
         }
         for _ in 0..5 {
-            assert!(route.connect(None).await.is_err());
+            assert!(route.connect().await.is_err());
             assert!(route.retry_connection().await.is_err());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1551,7 +1551,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
         }
         assert!(route.state.lock().await.watches.contains_key(&space));
         route.close();
-        assert!(route.connect(None).await.is_err());
+        assert!(route.connect().await.is_err());
         relay.abort();
     })
     .await
@@ -1565,7 +1565,7 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
     let b = ServedCopy::new(fixture.path(), "B", "B");
     a.collection_caps.store(true, Ordering::Relaxed);
     b.collection_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
@@ -1655,7 +1655,7 @@ async fn app_process_control_and_signal_keep_their_issued_copy_without_enabling_
     let b = ServedCopy::new(fixture.path(), "B", "Body B");
     a.collection_caps.store(true, Ordering::Relaxed);
     b.collection_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
@@ -1698,7 +1698,7 @@ async fn app_process_control_and_signal_keep_their_issued_copy_without_enabling_
         route.call("app_manifest_inspect", args, None).await,
         Err(RuntimeError::CapabilityUnavailable)
     ));
-    let client = route.connect(None).await.unwrap();
+    let client = route.connect().await.unwrap();
     let received = route
         .translate(
             &client,
@@ -1742,7 +1742,7 @@ async fn collection_metadata_routes_to_the_copy_and_creation_outcome_is_read_onl
     let b = ServedCopy::new(fixture.path(), "B", "Body B");
     a.collection_caps.store(true, Ordering::Relaxed);
     b.collection_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
@@ -1825,7 +1825,7 @@ async fn collection_metadata_routes_to_the_copy_and_creation_outcome_is_read_onl
             .await,
         Err(RuntimeError::AddressDenied)
     ));
-    let client = route.connect(None).await.unwrap();
+    let client = route.connect().await.unwrap();
     let signal = SignalNotification::Changed {
         address: RequestAddress::Space {
             project: a.address.clone(),
@@ -1868,7 +1868,7 @@ async fn structure_and_index_issued_keys_translate_without_using_client_disk() {
     let a = ServedCopy::new(&fixture.path().join("host-a"), "A", "Body A");
     let b = ServedCopy::new(&fixture.path().join("host-b"), "B", "Body B");
     a.structure_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
@@ -1992,7 +1992,7 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
     let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
     left.agent_caps.store(true, Ordering::Relaxed);
     right.agent_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
@@ -2122,7 +2122,7 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
         json!({"agent":"fixture","cwd":left_child}),
     )
     .await;
-    left_route.connect(None).await.unwrap().disconnect();
+    left_route.connect().await.unwrap().disconnect();
     // A connection-local draft hold cannot silently turn into a fresh
     // start after reconnect; the user has to obtain a new draft.
     assert!(matches!(
@@ -2170,10 +2170,10 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
     ));
     // Reconnect to the same machine but a different participant must not reuse
     // the previous participant's scoped IDs or stale activity.
-    let before = right_route.connect(None).await.unwrap();
+    let before = right_route.connect().await.unwrap();
     before.disconnect();
     *right.participant.lock().unwrap() = test_id();
-    assert!(right_route.connect(None).await.is_err());
+    assert!(right_route.connect().await.is_err());
     right_route.close();
 }
 
@@ -2184,12 +2184,15 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
     let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
     left.storage_caps.store(true, Ordering::Relaxed);
     right.storage_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
     let left_child = child_key(&routes, &left_key).await;
-    let host = project_call(&routes, "get_app_variables", json!({})).await;
+    let host = left_route
+        .call("get_app_variables", json!({}), None)
+        .await
+        .unwrap();
     assert_eq!(host["owners"][0]["label"], "left");
     let catalog = project_call(
         &routes,
@@ -2223,7 +2226,7 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
             left.root.join("host-child").to_str().unwrap()
         )
     );
-    let client = left_route.connect(None).await.unwrap();
+    let client = left_route.connect().await.unwrap();
     let event = left_route.translate(&client, SignalNotification::Changed {
         address: left_route.project_target(), name: "space:lfs_state_changed".into(),
         evidence: json!({"spaceId":"same/child:space","status":{"state":"ready","missing":null,"unsent":null}})
@@ -2277,7 +2280,10 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
     let right_route = choose(&routes, &right_key).await;
     let right_child = child_key(&routes, &right_key).await;
     assert_ne!(left_child, right_child);
-    let host = project_call(&routes, "get_app_variables", json!({})).await;
+    let host = right_route
+        .call("get_app_variables", json!({}), None)
+        .await
+        .unwrap();
     assert_eq!(host["owners"][0]["label"], "right");
     assert!(matches!(
         right_route
@@ -2350,7 +2356,7 @@ async fn routine_definitions_resolve_the_issued_root_child_and_collection_owners
     let fixture = tempfile::tempdir().unwrap();
     let a = ServedCopy::new(&fixture.path().join("host-a"), "A", "Body A");
     let b = ServedCopy::new(&fixture.path().join("host-b"), "B", "Body B");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     for copy in [&a, &b] {
         copy.routine_caps.store(true, Ordering::Relaxed);
     }
@@ -2430,7 +2436,7 @@ async fn routine_definitions_resolve_the_issued_root_child_and_collection_owners
         ));
     }
     // Reconnect reloads registered Spaces and uses the same issued keys.
-    route.connect(None).await.unwrap().disconnect();
+    route.connect().await.unwrap().disconnect();
     assert_eq!(
         route
             .call("routines_refresh", params(&key_a, &key_a, false), None)
@@ -2469,7 +2475,7 @@ async fn participant_navigation_and_query_keys_follow_the_issued_copy() {
         copy.agent_caps.store(true, Ordering::Relaxed);
         copy.navigation_caps.store(true, Ordering::Relaxed);
     }
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
@@ -2534,7 +2540,7 @@ async fn participant_navigation_and_query_keys_follow_the_issued_copy() {
     assert_eq!(query["state"]["sort"][0]["field"], "left");
     let written = call(&left_route,"personal_view_write",json!({"projectPath":left_key,"space":left_child,"collectionPath":"","viewName":"Cards","state":query["state"]})).await;
     assert_eq!(written, query);
-    let client = left_route.connect(None).await.unwrap();
+    let client = left_route.connect().await.unwrap();
     for name in ["navigation:changed", "personal-view:changed"] {
         let signal = left_route
             .translate(
@@ -2609,7 +2615,7 @@ async fn linked_navigation_admission_transports_only_the_exact_inert_reference()
             .save_project(copy.address.clone(), info(copy))
             .unwrap();
     }
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
@@ -2763,7 +2769,7 @@ async fn git_evidence_binds_exact_registered_repository_to_current_copy() {
     let local = tempfile::tempdir().unwrap();
     let a = ServedCopy::new(local.path(), "A", "Source A");
     let b = ServedCopy::new(local.path(), "B", "Source B");
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let first = routes
         .project_copy(&routes.prepare_copy(a.address.clone(), a.connector()))
         .unwrap();
@@ -2811,7 +2817,7 @@ async fn managed_import_uses_native_bytes_exact_copy_and_recovers_only_key() {
     a.import_caps.store(true, Ordering::Relaxed);
     a.collection_caps.store(true, Ordering::Relaxed);
     b.collection_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_a = routes.prepare_copy(a.address.clone(), a.connector());
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
@@ -2883,7 +2889,7 @@ async fn managed_terminal_copy_projection_and_lost_resume_outcome_are_exact() {
         copy.agent_caps.store(true, Ordering::Relaxed);
         copy.terminal_caps.store(true, Ordering::Relaxed);
     }
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
@@ -2969,7 +2975,7 @@ async fn playback_bridge_seeks_on_real_channel_and_retires_stalled_copy() {
         copy.collection_caps.store(true, Ordering::Relaxed);
     }
     a.playback_supported.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key = routes.prepare_copy(a.address.clone(), a.connector());
     let other_key = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key).await;
@@ -3087,7 +3093,7 @@ async fn chat_send_reads_only_device_bytes_and_checks_the_original_copy() {
     let left = ServedCopy::new(fixture.path(), "Left", "left");
     let right = ServedCopy::new(fixture.path(), "Right", "right");
     left.chat_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key_left = routes.prepare_copy(left.address.clone(), left.connector());
     let key_right = routes.prepare_copy(right.address.clone(), right.connector());
     let route = choose(&routes, &key_left).await;
@@ -3175,7 +3181,7 @@ async fn web_resource_bridge_uses_exact_route_and_stalled_terminal_failure() {
     host.collection_caps.store(true, Ordering::Relaxed);
     other.collection_caps.store(true, Ordering::Relaxed);
     host.web_supported.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key = routes.prepare_copy(host.address.clone(), host.connector());
     let other_key = routes.prepare_copy(other.address.clone(), other.connector());
     let route = choose(&routes, &key).await;
@@ -3285,12 +3291,10 @@ async fn file_export_streams_whole_original_and_retires_while_waiting() {
         copy.playback_supported.store(true, Ordering::Relaxed);
         copy.export_playback.store(true, Ordering::Relaxed);
     }
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let key = routes.prepare_copy(a.address.clone(), a.connector());
     let other_key = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key).await;
-    assert!(!routes.allows_embedded_content("window"));
-    assert!(routes.allows_embedded_content("unbound-legacy-window"));
     let space = child_key(&routes, &key).await;
     let other = routes.project_copy(&other_key).unwrap();
     other.config().await.unwrap();
@@ -3383,7 +3387,7 @@ async fn linked_session_join_with_empty_artifact_map_keeps_exact_copy_and_owner(
     let b = ServedCopy::new(&temp.path().join("b"), "b", "B body");
     a.agent_caps.store(true, Ordering::Relaxed);
     b.agent_caps.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let a_key = routes.prepare_copy(a.address.clone(), a.connector());
     let a_route = choose(&routes, &a_key).await;
     let b_key = crate::runtime::copy_address::project_key(&b.address);
@@ -3429,7 +3433,7 @@ async fn session_file_binding_never_downgrades_to_active_artifact_or_another_cop
     left.collection_caps.store(true, Ordering::Relaxed);
     right.collection_caps.store(true, Ordering::Relaxed);
     left.playback_supported.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = routes.project_copy(&left_key).unwrap();
@@ -3523,7 +3527,7 @@ async fn session_html_raw_export_is_bound_to_exact_web_revision_and_copy() {
         copy.collection_caps.store(true, Ordering::Relaxed);
     }
     left.web_supported.store(true, Ordering::Relaxed);
-    let routes = RemoteRoutes::default();
+    let routes = test_routes();
     let a = routes.prepare_copy(left.address.clone(), left.connector());
     let b = routes.prepare_copy(right.address.clone(), right.connector());
     let ar = routes.project_copy(&a).unwrap();

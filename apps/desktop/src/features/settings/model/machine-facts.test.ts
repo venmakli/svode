@@ -29,7 +29,6 @@ const empty: MachineReportDto = {
   serviceEnabled: false,
   cleanupPending: false,
   connected: false,
-  embedded: false,
 };
 
 test("a stopped on-demand runtime does not imply a logout guarantee", () => {
@@ -70,15 +69,17 @@ test("last logout and reboot are independent machine facts", () => {
   ).toBe("After user login");
 });
 
-test("embedded and unverified installations cannot change machine mode", () => {
+test("unverified installations cannot change machine mode", () => {
   expect(
     String(
-      machineModeSummary({ ...empty, embedded: true, installation: null }),
+      machineModeSummary({
+        ...empty,
+        installation: null,
+        serviceEnabled: null,
+      }),
     ),
-  ).toBe("Embedded in Desktop");
-  expect(
-    desiredMode({ ...empty, embedded: true, installation: null }),
-  ).toBeNull();
+  ).toBe("Unknown");
+  expect(desiredMode({ ...empty, installation: null })).toBeNull();
   expect(desiredMode({ ...empty, phase: "connected" })).toBeNull();
   expect(desiredMode({ ...empty, phase: "machineChanged" })).toBeNull();
 });

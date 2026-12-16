@@ -397,7 +397,6 @@ async fn exercise(binary: PathBuf) {
         None,
         other.to_str().unwrap(),
     )
-    .unwrap()
     .unwrap();
     assert!(Arc::ptr_eq(&same, &b));
     process.kill().await.unwrap();

@@ -66,7 +66,7 @@ impl LocalAppConnection {
         if !route.is_prepared_local() || route.root_key() != target.project_path {
             return Err(RuntimeError::AddressDenied);
         }
-        let client = route.connect(None).await?;
+        let client = route.connect().await?;
         if !client
             .hello()
             .capabilities

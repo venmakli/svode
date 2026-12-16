@@ -186,6 +186,7 @@ async fn exercise(binary: PathBuf) {
     })
     .await
     .unwrap();
+    ensure_protected_anchor(&config);
     let mut process = Command::new(&binary)
         .arg("--project")
         .arg(&first)
@@ -211,18 +212,27 @@ async fn exercise(binary: PathBuf) {
     })
     .await
     .unwrap();
-    let route = routes
-        .open_local_project("first", host, alias.clone())
-        .await
-        .unwrap();
-    let _other = routes
-        .open_local_project(
-            "other",
-            routes.local_host(JoinOnly).await.unwrap(),
-            other.clone(),
-        )
-        .await
-        .unwrap();
+    let open_registered = |window: &'static str, id: &'static str| {
+        let routes = &routes;
+        let address = host.address(id.into());
+        async move {
+            let local::RegisteredLocalOpening::Opened { route, .. } = routes
+                .open_local_registered_project(
+                    window,
+                    routes.local_host(JoinOnly).await.unwrap(),
+                    address,
+                    false,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("registered project {id} must hydrate");
+            };
+            route
+        }
+    };
+    let route = open_registered("first", "first").await;
+    let _other = open_registered("other", "other").await;
     let selected = alias.to_str().unwrap();
     let child = alias.join("notes");
     let actual_child = first.join("notes");
@@ -542,7 +552,7 @@ async fn exercise(binary: PathBuf) {
         .begin_config_repair("repair", "broken", path, epoch)
         .await
         .unwrap();
-    let retained = _other.connect(None).await.unwrap();
+    let retained = _other.connect().await.unwrap();
     for (action, canonical) in [
         (
             json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}}),
@@ -867,23 +877,30 @@ async fn exercise(binary: PathBuf) {
         local::RegisteredLocalOpening::ConfigUnreadable { .. }
     ));
     let delete_path = deleted.to_str().unwrap();
-    let delete_lease = routes
+    // Protected config repair rejects modify/delete conflicts upfront at
+    // `begin_config_repair` (or on resolve), never allowing deletion of `.svode/config.json`.
+    match routes
         .begin_config_repair("delete-check", "deleted", delete_path, 3)
         .await
-        .unwrap();
-    assert!(
-        routes
-            .call_config_repair(
-                "delete-check",
-                delete_lease,
-                3,
-                ConfigRepairAction::Resolve {
-                    resolution: FileResolution::Side { side: Side::Theirs },
-                }
-            )
-            .await
-            .is_err()
-    );
+    {
+        Err(RuntimeError::AddressDenied) => {}
+        Ok(delete_lease) => {
+            assert!(
+                routes
+                    .call_config_repair(
+                        "delete-check",
+                        delete_lease,
+                        3,
+                        ConfigRepairAction::Resolve {
+                            resolution: FileResolution::Side { side: Side::Theirs },
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        other => panic!("unexpected modify/delete repair admission: {other:?}"),
+    }
     assert_eq!(fs::read(deleted.join(CONFIG_PATH)).unwrap(), delete_markers);
     assert!(routes.window("delete-check").is_none());
     process.kill().await.unwrap();

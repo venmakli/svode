@@ -9,12 +9,8 @@ use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::local::Placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use svode_runtime::local::{OwnerIdentity, control::ControlError};
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-type OwnerIdentity = ();
+use svode_runtime::local::control::ControlError;
 use svode_runtime::stream::Stream;
 use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
 
@@ -38,7 +34,7 @@ impl RemoteProject {
         check_only: bool,
         package: &tauri::PackageInfo,
     ) -> Result<Value, RuntimeError> {
-        let (channel, _) = self.connect_channel(None, None).await.map_err(|error| {
+        let channel = self.connect_channel(None).await.map_err(|error| {
             if matches!(error.error, RuntimeError::RuntimeUnavailable) {
                 RuntimeError::RemoteConnectionUnavailable
             } else {
@@ -78,7 +74,7 @@ impl RemoteProject {
                 // Never replay the destructive request. A fresh authenticated
                 // host registry read can confirm absence, not a pending or
                 // failed filesystem mutation.
-                let Ok((reader, _)) = self.connect_channel(None, None).await else {
+                let Ok(reader) = self.connect_channel(None).await else {
                     return Err(RuntimeError::OperationOutcomeUnknown);
                 };
                 self.check_removal(&reader)
@@ -104,7 +100,7 @@ impl RemoteProject {
     }
 
     pub(crate) async fn config(&self) -> Result<SpaceConfig, AppError> {
-        let client = self.connect(None).await.map_err(remote_open_error)?;
+        let client = self.connect().await.map_err(remote_open_error)?;
         let config = client
             .call(self.root_target(), "get_space_config", Map::new())
             .await
@@ -112,34 +108,7 @@ impl RemoteProject {
         decode(config).map_err(remote_open_error)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn owner(&self) -> Result<OwnerIdentity, RuntimeError> {
-        let ProjectPlacement::Local {
-            canonical,
-            compatibility_owner: Some(owner),
-            ..
-        } = &self.placement
-        else {
-            return Err(RuntimeError::AddressDenied);
-        };
-        let owner = owner.clone();
-        let path = canonical.clone();
-        let evidence = tokio::task::spawn_blocking(move || owner.project_owner(&path))
-            .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)?
-            .map_err(|error| {
-                tracing::debug!(%error, "failed to verify separate project owner");
-                RuntimeError::RuntimeUnavailable
-            })?;
-        evidence
-            .filter(|owner| owner.placement == Placement::Standalone)
-            .ok_or(RuntimeError::RuntimeUnavailable)
-    }
-
-    pub(super) async fn connect(
-        &self,
-        expected: Option<OwnerIdentity>,
-    ) -> Result<Arc<ChannelClient>, RuntimeError> {
+    pub(super) async fn connect(&self) -> Result<Arc<ChannelClient>, RuntimeError> {
         self.can_connect()?;
         let mut state = self.state.lock().await;
         self.can_connect()?;
@@ -163,10 +132,8 @@ impl RemoteProject {
         let mut stop = self.stopped.subscribe();
         let mut pause = self.manually_paused.subscribe();
         let attempt = async {
-            let (client, owner) = self
-                .connect_channel(expected, state.client.as_deref())
-                .await?;
-            self.install_channel(&mut state, client, owner)
+            let client = self.connect_channel(state.client.as_deref()).await?;
+            self.install_channel(&mut state, client)
                 .await
                 .map_err(ConnectionFailure::hydration)
         };
@@ -241,7 +208,7 @@ impl RemoteProject {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
             _ = pause.wait_for(|paused| paused.is_some()) => Err(RuntimeError::RemoteConnectionUnavailable),
-            result = self.install_channel(&mut state, channel, None) => result,
+            result = self.install_channel(&mut state, channel) => result,
         };
         match result {
             Ok(_) => {
@@ -289,17 +256,13 @@ impl RemoteProject {
         &self,
         state: &mut Connected,
         client: ChannelClient,
-        owner: Option<OwnerIdentity>,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         if self.uses_connection_recovery() {
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                self.hydrate_channel(state, client, owner),
-            )
-            .await
-            .unwrap_or(Err(RuntimeError::RuntimeUnavailable))
+            tokio::time::timeout(Duration::from_secs(15), self.hydrate_channel(state, client))
+                .await
+                .unwrap_or(Err(RuntimeError::RuntimeUnavailable))
         } else {
-            self.hydrate_channel(state, client, owner).await
+            self.hydrate_channel(state, client).await
         }
     }
 
@@ -307,7 +270,6 @@ impl RemoteProject {
         &self,
         state: &mut Connected,
         client: ChannelClient,
-        owner: Option<OwnerIdentity>,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
         if state
@@ -337,29 +299,11 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?;
         }
-        if !self.is_external()
-            && !self.is_prepared_local()
-            && hello.capabilities.contains(&Capability::Git)
-        {
-            client
-                .set_signal_interest(RequestAddress::Host, Capability::Git, true)
-                .await
-                .map_err(channel_error)?;
-        }
         let mut spaces = client
             .call(project_target, "list_spaces", Map::new())
             .await
             .map_err(channel_error)?;
         self.install_spaces(&mut spaces)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(owner) = owner
-            && self.owner().await? != owner
-        {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = owner;
 
         for (target, capability) in state.scopes.values() {
             let result = self
@@ -407,55 +351,22 @@ impl RemoteProject {
 
     async fn connect_channel(
         &self,
-        expected: Option<OwnerIdentity>,
         previous: Option<&ChannelClient>,
-    ) -> Result<(ChannelClient, Option<OwnerIdentity>), ConnectionFailure> {
+    ) -> Result<ChannelClient, ConnectionFailure> {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let _ = (expected, previous);
-        let (client, owner) = match &self.placement {
-            ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
+        let _ = previous;
+        let client = match &self.placement {
+            ProjectPlacement::External { connector, .. } => (connector)().await?,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            ProjectPlacement::Local {
-                control,
-                compatibility_owner,
-                ..
-            } => {
-                let owner = {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if compatibility_owner.is_some() {
-                        Some(self.owner().await?)
-                    } else {
-                        None
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    {
-                        let _ = compatibility_owner;
-                        None
-                    }
-                };
-                if expected.is_some() && expected != owner {
-                    return Err(RuntimeError::RuntimeRestarted.into());
-                }
-                let client = match previous {
-                    Some(lost) if self.is_prepared_local() => control.rejoin_after_loss(lost).await,
-                    _ => control.join_only().await,
-                }
-                .map_err(|error| match error {
-                    ControlError::MachineChanged => ConnectionFailure::machine_changed(),
-                    error => super::local::control_error(error).into(),
-                })?
-                .ok_or_else(|| {
-                    if self.is_prepared_local() {
-                        ConnectionFailure::stopped_local()
-                    } else {
-                        RuntimeError::RuntimeUnavailable.into()
-                    }
-                })?;
-                if owner.is_some_and(|owner| client.hello().instance_id != owner.instance_id) {
-                    return Err(RuntimeError::AddressDenied.into());
-                }
-                (client, owner)
+            ProjectPlacement::Local { control, .. } => match previous {
+                Some(lost) => control.rejoin_after_loss(lost).await,
+                None => control.join_only().await,
             }
+            .map_err(|error| match error {
+                ControlError::MachineChanged => ConnectionFailure::machine_changed(),
+                error => super::local::control_error(error).into(),
+            })?
+            .ok_or_else(ConnectionFailure::stopped_local)?,
         };
         let hello = client.hello();
         if self.uses_connection_recovery() && hello.machine.id != self.address.machine_id {
@@ -471,7 +382,7 @@ impl RemoteProject {
         {
             return Err(RuntimeError::AddressDenied.into());
         }
-        Ok((client, owner))
+        Ok(client)
     }
 
     pub(super) fn scope_repository(&self, value: &mut Value) {
@@ -1479,7 +1390,7 @@ impl RemoteProject {
             }
             client.clone()
         } else {
-            self.connect(None).await?
+            self.connect().await?
         };
         if !client
             .hello()
@@ -1844,11 +1755,7 @@ impl RemoteProject {
                 self.require_client(&state, &client)?;
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if declaration.capability == Capability::Mcp
-                    && let ProjectPlacement::Local {
-                        control,
-                        compatibility_owner: None,
-                        ..
-                    } = &self.placement
+                    && let ProjectPlacement::Local { control, .. } = &self.placement
                 {
                     control.present_mcp_status(&mut value);
                 }
@@ -2046,7 +1953,7 @@ impl RemoteProject {
                                 // second current-route connection is required.
                                 self.scope_terminal_result(&client, operation, &mut result)?;
                             } else {
-                                let recovered_client = self.connect(None).await?;
+                                let recovered_client = self.connect().await?;
                                 if recovered_client.hello().instance_id != key.instance_id {
                                     return Err(RuntimeError::OperationOutcomeUnknown);
                                 }
@@ -2060,7 +1967,7 @@ impl RemoteProject {
                         self.scope_structure_index_result(operation, &mut result)?;
                         self.scope_storage_result(operation, &mut result);
                         if declaration.capability == Capability::AgentSessions {
-                            let client = self.connect(None).await?;
+                            let client = self.connect().await?;
                             let mut state = self.state.lock().await;
                             self.require_client(&state, &client)?;
                             if client.hello().instance_id != key.instance_id {
@@ -2125,7 +2032,7 @@ impl RemoteProject {
                 state.reconnect.retry_now();
             }
         }
-        let result = self.connect(None).await.map(|_| ());
+        let result = self.connect().await.map(|_| ());
         self.reconnect_wake.notify_one();
         result
     }
@@ -2150,7 +2057,7 @@ impl RemoteProject {
         if result["attemptId"] != json!(key.key) {
             return Err(RuntimeError::OperationOutcomeUnknown);
         }
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         if client.hello().instance_id != key.instance_id {
             return Err(RuntimeError::OperationOutcomeUnknown);
         }
@@ -2209,7 +2116,7 @@ impl RemoteProject {
             loop {
                 self.live()
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                if let Ok(client) = self.connect(None).await {
+                if let Ok(client) = self.connect().await {
                     if client.hello().instance_id != key.instance_id {
                         return Err(RuntimeError::OperationOutcomeUnknown);
                     }
@@ -2243,7 +2150,7 @@ impl RemoteProject {
             loop {
                 self.live()
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                if let Ok(client) = self.connect(None).await {
+                if let Ok(client) = self.connect().await {
                     let path = request
                         .get("path")
                         .ok_or(RuntimeError::OperationOutcomeUnknown)?;
@@ -2306,7 +2213,6 @@ mod actor_projection_tests {
                 project_id: "example".into(),
             },
             Arc::new(LocalControl::new("unused", "test")),
-            None,
         )
     }
 

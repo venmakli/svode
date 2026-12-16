@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::HashSet;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 
@@ -83,85 +82,6 @@ impl FileIdentity {
             return None;
         }
         Self::from_metadata(&std::fs::symlink_metadata(path).ok()?)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct DirectoryIdentity {
-    pub device: u64,
-    pub inode: u64,
-}
-
-impl DirectoryIdentity {
-    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
-        meta.is_dir().then_some(Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-        })
-    }
-}
-
-// Conservative prepared direct-command bounds. A provider requiring larger
-// or transformed argv is not covered by this evidence.
-const MAX_ARGV_BYTES: usize = 256 * 1024;
-const MAX_ARGC: usize = 4096;
-
-/// Expected bytes from the existing generated direct command only.
-/// Compare native bytes without exposing or storing observed argv.
-pub(super) struct ExpectedArgv<'a> {
-    pub program: &'a [u8],
-    args: &'a [String],
-    bytes: usize,
-}
-
-impl<'a> ExpectedArgv<'a> {
-    fn new(program: &'a [u8], args: &'a [String]) -> Option<Self> {
-        if program.is_empty() || program.contains(&0) || args.len() >= MAX_ARGC {
-            return None;
-        }
-        let bytes = args
-            .iter()
-            .try_fold(program.len().checked_add(1)?, |len, arg| {
-                if arg.as_bytes().contains(&0) {
-                    return None;
-                }
-                len.checked_add(arg.len().checked_add(1)?)
-            })?;
-        (bytes <= MAX_ARGV_BYTES).then_some(Self {
-            program,
-            args,
-            bytes,
-        })
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn count(&self) -> usize {
-        self.args.len() + 1
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn byte_count(&self) -> usize {
-        self.bytes
-    }
-
-    /// Consume exactly the expected argv byte sequence. The Mac caller
-    /// must first validate native argc and must not inspect the remainder
-    /// (KERN_PROCARGS2 includes data after argv).
-    pub(super) fn matches_prefix(&self, bytes: &[u8]) -> bool {
-        let Some(mut remaining) = bytes.get(..self.bytes) else {
-            return false;
-        };
-        for expected in std::iter::once(self.program).chain(self.args.iter().map(String::as_bytes))
-        {
-            let Some(next) = remaining
-                .strip_prefix(expected)
-                .and_then(|rest| rest.strip_prefix(&[0]))
-            else {
-                return false;
-            };
-            remaining = next;
-        }
-        remaining.is_empty()
     }
 }
 
@@ -331,37 +251,6 @@ fn confirmed_exit(observed: &ProcessObservation, current: Presence<ProcessObserv
     }
 }
 
-pub(super) fn recheck_ancestry(
-    peer: &NativeProcessObservation,
-    ancestor: &NativeProcessObservation,
-) -> bool {
-    const MAX_ANCESTORS: usize = 64;
-    let mut chain = vec![peer.clone()];
-    let mut seen = HashSet::from([peer.pid()]);
-    for _ in 0..MAX_ANCESTORS {
-        let current = chain.last().expect("nonempty chain");
-        if current.pid() == ancestor.pid() {
-            // Verify every relationship again: an arbitrary later PID, a
-            // retired source, or a reparented member is not the same chain.
-            return current == ancestor
-                && chain.iter().rev().all(NativeProcessObservation::is_current)
-                && chain.iter().all(NativeProcessObservation::is_current);
-        }
-        let parent_pid = current.0.parent;
-        if !seen.insert(parent_pid) {
-            return false;
-        }
-        let Some(parent) = observe_same_account_process(parent_pid) else {
-            return false;
-        };
-        if !direct_parent(&current.0, &parent.0) {
-            return false;
-        }
-        chain.push(parent);
-    }
-    false
-}
-
 pub(super) fn observe_executable_source(path: &Path) -> Option<NativeExecutableSource> {
     if !safe_source_path(path) {
         return None;
@@ -371,22 +260,6 @@ pub(super) fn observe_executable_source(path: &Path) -> Option<NativeExecutableS
         path: path.to_owned(),
         identity,
     })
-}
-
-pub(super) fn observe_loaded_executable(
-    process: &NativeProcessObservation,
-) -> Option<NativeExecutableSource> {
-    if !process.is_current() {
-        return None;
-    }
-    let Presence::Present(loaded) = platform::loaded_path(process.pid()) else {
-        return None;
-    };
-    if loaded.deleted {
-        return None;
-    }
-    let source = observe_executable_source(&loaded.path)?;
-    matches_loaded(&source, process).then_some(source)
 }
 
 pub(super) fn matches_loaded(
@@ -402,46 +275,6 @@ pub(super) fn matches_loaded(
         )
         .is_ok_and(|generation| generation == process.0.generation)
         && process.is_current()
-}
-
-pub(super) fn observe_working_directory(path: &Path) -> Option<NativeWorkingDirectory> {
-    if !path.is_absolute()
-        || !path
-            .components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
-        || std::fs::canonicalize(path).ok()?.as_path() != path
-    {
-        return None;
-    }
-    let identity = DirectoryIdentity::from_metadata(&std::fs::symlink_metadata(path).ok()?)?;
-    Some(NativeWorkingDirectory {
-        path: path.to_owned(),
-        identity,
-    })
-}
-
-pub(super) fn matches_invocation(
-    source: &NativeExecutableSource,
-    process: &NativeProcessObservation,
-    args: &[String],
-    initial_cwd: Option<&NativeWorkingDirectory>,
-) -> bool {
-    let Some(expected) = ExpectedArgv::new(source.path.as_os_str().as_bytes(), args) else {
-        return false;
-    };
-    let check = || {
-        matches_loaded(source, process)
-            && platform::argv_matches(process.pid(), &expected)
-            && initial_cwd.is_none_or(|cwd| {
-                platform::working_directory(process.pid()).as_ref() == Some(cwd)
-                    && observe_working_directory(&cwd.path).as_ref() == Some(cwd)
-            })
-            && process.is_current()
-    };
-    // Re-observe both facts around the exact native image/generation, not
-    // a mixture of an earlier cwd, another process's args or a later exec.
-    // This still cannot establish an unseen intermediate exec/argv change.
-    check() && check() && matches_loaded(source, process)
 }
 
 pub(super) fn observe_current_source() -> Result<CurrentNativeSource, NativeSourceProcessError> {

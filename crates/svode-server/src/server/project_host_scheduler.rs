@@ -31,9 +31,6 @@ impl ProjectPlacement {
         stop: impl Future<Output = ()>,
     ) {
         tokio::pin!(stop);
-        if !self.projects().routines().is_protected() {
-            return;
-        }
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Each registered project progresses independently, as in the old

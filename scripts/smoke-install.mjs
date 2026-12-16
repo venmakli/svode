@@ -29,11 +29,6 @@ const version = productVersion();
 const temp = mkdtempSync(join(tmpdir(), "svode-install-smoke-"));
 const home = join(temp, "home");
 mkdirSync(home);
-const discovery = join(temp, "incompatible-desktop.json");
-writeFileSync(
-  discovery,
-  JSON.stringify({ host: "127.0.0.1", port: 1, token: "smoke", pid: 0, version: "other", bridgeProtocol: "none" }),
-);
 // Only system tools on PATH: no Svode binary is installed beforehand.
 const env = {
   HOME: home,
@@ -41,7 +36,6 @@ const env = {
   PATH: "/usr/bin:/bin",
   TMPDIR: temp,
   SVODE_PRODUCT_IDENTIFIER: "app.svode.desktop.smoke",
-  SVODE_MCP_DISCOVERY: discovery,
 };
 const stable = join(home, ".svode");
 const profile = join(home, process.platform === "darwin" ? ".bash_profile" : ".bashrc");

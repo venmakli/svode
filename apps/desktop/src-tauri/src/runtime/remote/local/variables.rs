@@ -22,7 +22,7 @@ impl RemoteRoutes {
         copy_session: Option<u64>,
         package: &tauri::PackageInfo,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !self.is_client_only() || !Operation::ALL.iter().any(|op| op.name() == operation) {
+        if !Operation::ALL.iter().any(|op| op.name() == operation) {
             return Ok(None);
         }
         let (host, kind) =

@@ -79,7 +79,6 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       serviceEnabled: true,
       cleanupPending: false,
       connected: true,
-      embedded: false,
       lifecycle: {
         instanceId: "instance",
         guarantees,
@@ -122,12 +121,12 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         if (!(payload as Record<string, unknown>).machineId)
           return {
             ...running,
-            embedded: true,
+            localClient: true,
             guarantees: null,
             lifecycle: null,
             installation: null,
             serviceEnabled: null,
-            connected: false,
+            connected: true,
           };
         return disconnected
           ? {

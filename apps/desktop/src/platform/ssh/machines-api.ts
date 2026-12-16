@@ -59,7 +59,6 @@ export type MachineReportDto = {
   serviceEnabled: boolean | null;
   cleanupPending: boolean;
   connected: boolean;
-  embedded: boolean;
   localClient?: boolean;
 };
 

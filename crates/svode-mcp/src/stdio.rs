@@ -3,16 +3,7 @@ use svode_tools::error::ToolError;
 use svode_tools::result::ToolCallResult;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::bridge;
 use crate::protocol::IpcResponse;
-
-pub(crate) async fn run_stdio() -> Result<(), ToolError> {
-    serve(
-        |method, params| async move { bridge::desktop_request(&method, params).await },
-        false,
-    )
-    .await
-}
 
 /// Serves one MCP stdio session until stdin ends or the process receives
 /// SIGINT/SIGTERM. A request in flight completes first; nothing runs after
@@ -139,8 +130,8 @@ fn forward_desktop_response(
             None => ok_tool_response(
                 id,
                 ToolCallResult::business_error(ToolError::new(
-                    "DESKTOP_PROTOCOL_ERROR",
-                    "desktop did not return a tool result",
+                    "RUNTIME_PROTOCOL_ERROR",
+                    "runtime did not return a tool result",
                 )),
             ),
         };

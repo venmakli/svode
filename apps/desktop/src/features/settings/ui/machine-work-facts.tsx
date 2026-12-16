@@ -69,24 +69,15 @@ export function MachineWorkFacts({ report }: { report: MachineReportDto }) {
               <dd>{machineModeLabel(configured)}</dd>
             </>
           )}
-        {!report.embedded && (
-          <>
-            <dt className="text-muted-foreground">
-              {m.settings_machines_after_logout()}
-            </dt>
-            <dd>{lastLogoutLabel(report.guarantees)}</dd>
-            <dt className="text-muted-foreground">
-              {m.settings_machines_after_boot()}
-            </dt>
-            <dd>{bootStartLabel(report)}</dd>
-          </>
-        )}
+        <dt className="text-muted-foreground">
+          {m.settings_machines_after_logout()}
+        </dt>
+        <dd>{lastLogoutLabel(report.guarantees)}</dd>
+        <dt className="text-muted-foreground">
+          {m.settings_machines_after_boot()}
+        </dt>
+        <dd>{bootStartLabel(report)}</dd>
       </dl>
-      {report.embedded && (
-        <p className="text-muted-foreground">
-          {m.settings_machines_embedded_description()}
-        </p>
-      )}
       {report.guarantees && (
         <p className="text-muted-foreground">
           {guaranteeCondition(report.guarantees)}{" "}

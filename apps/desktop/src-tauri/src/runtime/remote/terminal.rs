@@ -118,7 +118,7 @@ impl RemoteProject {
         let stream = stream.ok_or(RuntimeError::InvalidParameters {
             message: "A runtime stream channel is required".into(),
         })?;
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let pty = self.un_scope_terminal_id(&client, pty)?;
         let id = uuid::Uuid::new_v4().to_string();
         let (ready, started) = tokio::sync::oneshot::channel();
@@ -239,7 +239,7 @@ impl RemoteProject {
             }
             loop {
                 tokio::time::sleep(RECONNECT_INTERVAL).await;
-                if let Ok(next) = self.connect(None).await {
+                if let Ok(next) = self.connect().await {
                     client = next;
                     break;
                 }

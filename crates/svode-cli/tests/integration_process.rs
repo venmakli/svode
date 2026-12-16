@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use common::process::json_with;
 use serde_json::Value;
-use svode_install::{DesktopRuntime, Layout, take_desktop_ownership};
+use svode_install::{DesktopRuntime, Layout, prepare_immutable_desktop_ownership};
 
 struct Home {
     _dir: tempfile::TempDir,
@@ -43,13 +43,15 @@ impl Home {
             format!("{{\"name\":\"svode\",\"version\":\"{version}\"}}"),
         )
         .unwrap();
-        take_desktop_ownership(
+        let desktop = DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version,
+        };
+        prepare_immutable_desktop_ownership(
             &Layout::at(self.home.join(".svode")),
-            &DesktopRuntime {
-                binaries: &binaries,
-                payload: &payload,
-                version,
-            },
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
         )
         .unwrap();
         binaries

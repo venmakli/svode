@@ -235,19 +235,17 @@ impl RemoteRoutes {
         progress: Option<&Stream>,
         copy_session: Option<u64>,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !self.is_client_only()
-            || !matches!(
-                operation,
-                OPEN_FOLDER_OPERATION
-                    | "create_project"
-                    | "project_clone"
-                    | "project_target_exists"
-                    | "delete_project"
-                    | "git_credential_plan_clone"
-                    | "git_credential_save_clone"
-                    | "git_credential_check_clone"
-            )
-        {
+        if !matches!(
+            operation,
+            OPEN_FOLDER_OPERATION
+                | "create_project"
+                | "project_clone"
+                | "project_target_exists"
+                | "delete_project"
+                | "git_credential_plan_clone"
+                | "git_credential_save_clone"
+                | "git_credential_check_clone"
+        ) {
             return Ok(None);
         }
         if copy_session.is_some() || copy_address::has_remote_path_argument(params) {

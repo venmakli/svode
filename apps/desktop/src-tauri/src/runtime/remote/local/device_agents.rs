@@ -16,17 +16,16 @@ impl RemoteRoutes {
         copy_session: Option<u64>,
         package: &tauri::PackageInfo,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !self.is_client_only()
-            || !(svode_runtime::device_agents::Operation::ALL
+        if !(svode_runtime::device_agents::Operation::ALL
+            .iter()
+            .any(|op| op.name() == operation)
+            || svode_runtime::mcp::Operation::ALL
                 .iter()
                 .any(|op| op.name() == operation)
-                || svode_runtime::mcp::Operation::ALL
-                    .iter()
-                    .any(|op| op.name() == operation)
-                || matches!(
-                    operation,
-                    "agent_runtime_check" | "agent_runtime_last_declarations"
-                ))
+            || matches!(
+                operation,
+                "agent_runtime_check" | "agent_runtime_last_declarations"
+            ))
         {
             return Ok(None);
         }
@@ -96,7 +95,7 @@ impl RemoteRoutes {
             let route = windows
                 .get(window)
                 .filter(|route| {
-                    matches!(&route.placement, super::super::ProjectPlacement::Local { control, compatibility_owner: None, .. } if self.local_control.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, control)))
+                    matches!(&route.placement, super::super::ProjectPlacement::Local { control, .. } if std::sync::Arc::ptr_eq(&self.local_control, control))
                         && route.live().is_ok()
                         && route.is_root(Path::new(project))
                 })

@@ -18,16 +18,16 @@ fn assert_refused(machine: &Machine, expected: &str) {
     // Even a stale bridge probe may not advertise a route or invoke the
     // active candidate's binary after migration is observed.
     let bridge = BridgeProbe {
-        protocol: "svode-desktop-bridge-v1".into(),
-        discovery_file: Some("/unused".into()),
-        discovery_present: true,
-        desktop_reachable: true,
-        agent: None,
+        protocol: "svode-agent-r2-generation-1".into(),
+        agent: Some(svode_connect::AgentBridgeProbe {
+            endpoint_reachable: true,
+            error_code: None,
+        }),
     };
     let status = svode_connect::status(machine, &[], Some(&bridge));
     assert_ne!(status.server.status, "installed");
     assert!(!status.doctor.ok);
-    assert!(!status.doctor.desktop_reachable);
+    assert!(status.doctor.agent.is_none());
     assert!(!status.doctor.binary_exists);
     assert!(status.doctor.bridge_compatible.is_none());
     assert!(status.doctor.binary_path.is_empty());

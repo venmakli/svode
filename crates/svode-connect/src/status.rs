@@ -132,9 +132,6 @@ pub struct AgentBridgeProbe {
 #[derive(Debug, Clone)]
 pub struct BridgeProbe {
     pub protocol: String,
-    pub discovery_file: Option<String>,
-    pub discovery_present: bool,
-    pub desktop_reachable: bool,
     pub agent: Option<AgentBridgeProbe>,
 }
 
@@ -144,7 +141,6 @@ pub struct DoctorReport {
     pub ok: bool,
     /// Stable `svode-mcp` launcher.
     pub command: Option<String>,
-    pub discovery_file: Option<String>,
     pub messages: Vec<String>,
     pub errors: Vec<String>,
     /// `svode-mcp` of the active runtime.
@@ -157,8 +153,6 @@ pub struct DoctorReport {
     /// `svode-mcp` of the runtime speaks the bridge protocol of the host that
     /// asked; unknown without a bridge probe or a runtime.
     pub bridge_compatible: Option<bool>,
-    pub discovery_present: bool,
-    pub desktop_reachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentBridgeProbe>,
     pub issues: Vec<String>,
@@ -504,11 +498,9 @@ pub fn manual_config_text(machine: &Machine, client: Client) -> String {
             "claude mcp add --transport stdio --scope user svode -- {}",
             shell_quote(&command)
         ),
-        Kit::CodexMcp => entry::codex_block(
-            Path::new(&command),
-            false,
-            entry::codex_token_env(machine.uses_server_agent_config()),
-        ),
+        Kit::CodexMcp => {
+            entry::codex_block(Path::new(&command), false, entry::MANAGED_AGENT_TOKEN_ENV)
+        }
         Kit::AgentMcp(kind) => kind
             .manual(&shell_quote(&command))
             .unwrap_or_else(|| mcp_servers_json(&command)),
@@ -579,7 +571,7 @@ pub(crate) fn doctor_with(
     if let Some(bridge) = bridge {
         messages.push(format!("Bridge protocol: {}", bridge.protocol));
         if let Some(binary) = &binary {
-            let protocol = bridge_protocol_of(binary, bridge.agent.is_some());
+            let protocol = bridge_protocol_of(binary);
             bridge_compatible = Some(protocol.as_deref() == Some(bridge.protocol.as_str()));
             match protocol {
                 Some(protocol) if protocol == bridge.protocol => {
@@ -602,14 +594,6 @@ pub(crate) fn doctor_with(
             if let Some(code) = &agent.error_code {
                 issues.push(format!("Server Agent probe refused: {code}"));
             }
-        } else if !bridge.discovery_present {
-            messages.push("Svode Desktop is not running: sessions use the headless runtime".into());
-        } else if bridge.desktop_reachable {
-            messages.push("Svode Desktop IPC is reachable".into());
-        } else {
-            issues.push(
-                "Svode desktop discovery file exists but desktop IPC is not reachable".into(),
-            );
         }
     }
     for client in clients {
@@ -637,7 +621,6 @@ pub(crate) fn doctor_with(
     DoctorReport {
         ok: issues.is_empty(),
         command: runtime.command.clone(),
-        discovery_file: bridge.and_then(|bridge| bridge.discovery_file.clone()),
         messages,
         errors: issues.clone(),
         binary_path: binary
@@ -650,20 +633,14 @@ pub(crate) fn doctor_with(
             .map(|bridge| bridge.protocol.clone())
             .unwrap_or_default(),
         bridge_compatible,
-        discovery_present: bridge.is_some_and(|bridge| bridge.discovery_present),
-        desktop_reachable: bridge.is_some_and(|bridge| bridge.desktop_reachable),
         agent: bridge.and_then(|bridge| bridge.agent.clone()),
         issues,
     }
 }
 
-fn bridge_protocol_of(binary: &Path, agent: bool) -> Option<String> {
-    let mut command = Command::new(binary);
-    command.arg("--bridge-protocol");
-    if agent {
-        command.args(["--app", "server"]);
-    }
-    let output = command
+fn bridge_protocol_of(binary: &Path) -> Option<String> {
+    let output = Command::new(binary)
+        .args(["--bridge-protocol", "--app", "server"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

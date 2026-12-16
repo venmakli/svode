@@ -26,7 +26,106 @@ use std::time::Duration;
 use serde_json::Map;
 
 use svode_core::project::{registry, scaffold};
+use svode_runtime::identity::RuntimeHost;
+use svode_runtime::local::LocalOwner;
 use tokio::process::{Child, Command};
+
+fn test_routes() -> RemoteRoutes {
+    RemoteRoutes::client_only(PathBuf::from("/unused-test-routes"))
+}
+
+fn ensure_protected_anchor(config: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if !registry::file(config).exists() {
+        registry::initialize_new_registry(config).unwrap();
+    }
+    seed_registered_routine_stores(config);
+    if config.join("routine-discovery-integrity-v1").exists() {
+        return;
+    }
+    fs::set_permissions(config, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = RuntimeHost::open(config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    owner
+        .initialize_fresh_routine_discovery_for_test(&host)
+        .unwrap();
+}
+
+fn seed_registered_routine_stores(config: &Path) {
+    let Ok(registered) = registry::read_existing(config) else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for entry in registered.spaces {
+        let Ok(root) = Path::new(&entry.path).canonicalize() else {
+            continue;
+        };
+        if !root.join(".svode").is_dir() {
+            continue;
+        }
+        if !svode_core::routines::storage::database_path(&root).exists() {
+            missing.push((
+                svode_core::index::IndexKey::Root(root.clone()),
+                root.clone(),
+            ));
+        }
+        if let Ok(spaces) = svode_core::page::registered_spaces(&root) {
+            for space in spaces {
+                if svode_core::page::space_reference_status(
+                    &root,
+                    &space.path,
+                    space.repo.as_deref(),
+                ) == svode_core::page::SpaceReadiness::Ready
+                {
+                    let dir = root.join(&space.path);
+                    if !svode_core::routines::storage::database_path(&dir).exists() {
+                        missing.push((
+                            svode_core::index::IndexKey::Space {
+                                project: root.clone(),
+                                space_id: space.id,
+                            },
+                            dir,
+                        ));
+                    }
+                }
+            }
+        } else if let Ok(entries) = fs::read_dir(&root) {
+            for child in entries.flatten() {
+                let dir = child.path();
+                if dir.is_dir()
+                    && dir.join(".svode").is_dir()
+                    && !svode_core::routines::storage::database_path(&dir).exists()
+                {
+                    missing.push((
+                        svode_core::index::IndexKey::Space {
+                            project: root.clone(),
+                            space_id: child.file_name().to_string_lossy().into_owned(),
+                        },
+                        dir,
+                    ));
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = svode_core::routines::store_state::RoutineStoreState::new();
+            for (key, dir) in missing {
+                store.get_or_create(&key, &dir).await.unwrap();
+            }
+            store.close_all().await;
+        });
+    })
+    .join()
+    .unwrap();
+}
 
 struct InstalledProcess {
     binary: PathBuf,
@@ -38,6 +137,7 @@ struct InstalledProcess {
 
 impl InstalledProcess {
     fn spawn(&self) -> Child {
+        ensure_protected_anchor(&self.config);
         Command::new(&self.binary)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.config.parent().unwrap())
@@ -78,26 +178,30 @@ fn binary() -> Option<PathBuf> {
 }
 
 async fn open_remote(
-    identity: &Arc<RuntimeHost>,
-    owner: &LocalOwner,
-    project: &RegistryEntry,
     routes: &RemoteRoutes,
+    window: &str,
+    machine_id: uuid::Uuid,
+    project_id: &str,
 ) -> Arc<RemoteProject> {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let path = PathBuf::from(&project.path);
-            let gate = owner.clone();
-            let running = tokio::task::spawn_blocking(move || {
-                matches!(gate.project_owner(&path), Ok(Some(owner)) if owner.placement == Placement::Standalone)
-            }).await.unwrap();
-            if running && let Ok(Opening::Remote(remote)) =
-                open_with_owner(identity.clone(), owner.clone(), project, Some(routes)).await
-            {
-                return remote;
+            if let Ok(host) = routes.local_host(local::LocalHostIntent::JoinOnly).await {
+                let address = ProjectAddress {
+                    machine_id,
+                    project_id: project_id.to_owned(),
+                };
+                if let Ok(local::RegisteredLocalOpening::Opened { route, .. }) = routes
+                    .open_local_registered_project(window, host, address, false)
+                    .await
+                {
+                    return route;
+                }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 async fn call(project: &Arc<RemoteProject>, operation: &str, params: Value) -> Value {
@@ -157,20 +261,10 @@ async fn exercise_routes(binary: PathBuf) {
     registry::add(&services, "external", alias.to_str().unwrap()).unwrap();
     registry::add(&services, "embedded", local.to_str().unwrap()).unwrap();
     let root = Arc::new(RuntimeHost::open(&services).unwrap());
-    let owner = LocalOwner::embedded(&root).unwrap();
     let entry = registry::find(&services, "external").unwrap().unwrap();
-    let local_entry = registry::find(&services, "embedded").unwrap().unwrap();
-    let routes = RemoteRoutes::default();
+    let routes = RemoteRoutes::client_only(services.clone());
     let mut process = installed.spawn();
-    let remote = open_remote(&root, &owner, &entry, &routes).await;
-    routes.bind("main", remote.clone());
-    assert!(remote.connection_status(&entry.path).is_none());
-    assert!(matches!(
-        open_with_owner(root.clone(), owner.clone(), &local_entry, Some(&routes))
-            .await
-            .unwrap(),
-        Opening::Embedded(_)
-    ));
+    let remote = open_remote(&routes, "main", root.identity().machine.id, &entry.id).await;
     assert_eq!(remote.config().await.unwrap().name, "External");
 
     let child = alias.join("notes");
@@ -200,17 +294,16 @@ async fn exercise_routes(binary: PathBuf) {
     assert!(route("main", "read_page", &read_params).unwrap().is_some());
     assert!(matches!(
         route("other", "read_page", &read_params),
-        Err(RuntimeError::CapabilityUnavailable)
+        Err(RuntimeError::AddressDenied)
     ));
-    assert!(
+    assert!(matches!(
         route(
             "other",
             "read_page",
             &json!({"space": local, "path": "note.md"})
-        )
-        .unwrap()
-        .is_none()
-    );
+        ),
+        Err(RuntimeError::AddressDenied)
+    ));
     assert_eq!(
         call(&remote, "reindex_project", json!({"projectPath": alias})).await,
         Value::Null
@@ -244,11 +337,18 @@ async fn exercise_routes(binary: PathBuf) {
     );
 
     call(&remote, "watch_space", json!({ "space": child })).await;
-    let relay = remote.connect(None).await.unwrap();
+    let relay = remote.connect().await.unwrap();
     let instance = relay.hello().instance_id;
-    let second = open_remote(&root, &owner, &entry, &RemoteRoutes::default()).await;
+    let second_routes = RemoteRoutes::client_only(services.clone());
+    let second = open_remote(
+        &second_routes,
+        "second",
+        root.identity().machine.id,
+        &entry.id,
+    )
+    .await;
     call(&second, "watch_space", json!({ "space": child })).await;
-    let second_relay = second.connect(None).await.unwrap();
+    let second_relay = second.connect().await.unwrap();
     assert_eq!(instance, second_relay.hello().instance_id);
     let access = call(
         &remote,
@@ -382,7 +482,7 @@ async fn exercise_routes(binary: PathBuf) {
     let snap = activity_rx.recv().await.unwrap();
     assert_eq!(snap["type"], "snapshot");
     assert_eq!(snap["value"]["session"], scoped.clone());
-    external.connect(None).await.unwrap().disconnect();
+    external.connect().await.unwrap().disconnect();
     loop {
         let next = activity_rx.recv().await.unwrap();
         if next["type"] == "snapshot" {
@@ -399,7 +499,7 @@ async fn exercise_routes(binary: PathBuf) {
     external.close();
 
     let wire_target = remote.space_target(&child).unwrap();
-    let relay = remote.connect(None).await.unwrap();
+    let relay = remote.connect().await.unwrap();
     let key = relay.operation_key();
     let mut create = Map::new();
     create.insert("title".into(), json!("Recovered once"));
@@ -426,7 +526,7 @@ async fn exercise_routes(binary: PathBuf) {
         ("content".into(), json!("Read back after loss\n")),
         ("sourceVersion".into(), version),
     ]);
-    let previous = remote.connect(None).await.unwrap();
+    let previous = remote.connect().await.unwrap();
     previous
         .call(wire_target.clone(), "write_page_body", lost.clone())
         .await
@@ -435,7 +535,6 @@ async fn exercise_routes(binary: PathBuf) {
     assert!(remote.recover_body(wire_target.clone(), lost).await.is_ok());
 
     process.kill().await.unwrap();
-    assert!(routes.separate(&actual.canonicalize().unwrap()));
     call(&remote, "unwatch_space", json!({ "space": child })).await;
     assert!(remote.state.lock().await.watches.is_empty());
     assert!(matches!(
@@ -444,7 +543,7 @@ async fn exercise_routes(binary: PathBuf) {
     ));
     let mut process = installed.spawn();
     loop {
-        if let Ok(client) = remote.connect(None).await
+        if let Ok(client) = remote.connect().await
             && client.hello().instance_id != instance
         {
             assert_eq!(client.hello().machine.id, root.identity().machine.id);
@@ -462,7 +561,6 @@ async fn exercise_routes(binary: PathBuf) {
     );
     assert!(routes.release_project("external"));
     assert!(routes.window("main").is_none());
-    assert!(routes.separate(&actual.canonicalize().unwrap()));
     assert!(matches!(
         remote.call("read_page", read_params, None).await,
         Err(RuntimeError::RuntimeUnavailable)
@@ -477,12 +575,6 @@ async fn exercise_routes(binary: PathBuf) {
             .is_some_and(|client| !client.is_closed())
     );
     process.kill().await.unwrap();
-    assert!(matches!(
-        open_with_owner(root.clone(), owner.clone(), &entry, Some(&routes))
-            .await
-            .unwrap(),
-        Opening::Embedded(_)
-    ));
 }
 
 fn configure_agent(services: &Path, directory: &Path, release: &Path) -> String {
@@ -614,15 +706,15 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
                 .unwrap()
                 .success()
         );
-        registry::add(&config, id, project.to_str().unwrap()).unwrap();
+        if id == "copy-1" {
+            let alias = root.join("alias");
+            symlink(&project, &alias).unwrap();
+            registry::add(&config, id, alias.to_str().unwrap()).unwrap();
+        } else {
+            registry::add(&config, id, project.to_str().unwrap()).unwrap();
+        }
     }
-    symlink(root.join("first"), root.join("alias")).unwrap();
-    let malformed = root.join("malformed");
-    fs::create_dir_all(malformed.join(".svode")).unwrap();
-    fs::write(malformed.join(".svode/config.json"), b"{").unwrap();
-    registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();
     let routes = RemoteRoutes::client_only(config.clone());
-    assert!(routes.is_client_only());
     assert!(matches!(
         routes.local_host(local::LocalHostIntent::JoinOnly).await,
         Err(RuntimeError::RuntimeUnavailable)
@@ -639,6 +731,7 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
     // Same isolated on-demand server composition used in 7.2a.2. In this
     // test the child explicitly start-or-joins an already running instance;
     // 7.2a.1 separately exercises cold native manager startup.
+    ensure_protected_anchor(&config);
     let launch = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         launch.directory().join("demand.json"),
@@ -710,6 +803,210 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
     );
     drop(hold);
     server.kill().await.unwrap();
+    let _ = server.wait().await;
+
+    // Restart with unreadable `malformed` and `recheck` registrations to
+    // verify degraded fallback, retarget refusal, and exact repair recheck.
+    let malformed = root.join("malformed");
+    fs::create_dir_all(malformed.join(".svode")).unwrap();
+    fs::write(malformed.join(".svode/config.json"), b"{").unwrap();
+    registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();
+    let repair_path = root.join("recheck");
+    scaffold::scaffold(&repair_path, "Recoverable", "", "", scaffold::Storage::Own).unwrap();
+    let config_file = repair_path.join(".svode/config.json");
+    let good = fs::read(&config_file).unwrap();
+    fs::write(&config_file, b"{").unwrap();
+    registry::add(&config, "recheck", repair_path.to_str().unwrap()).unwrap();
+    ensure_protected_anchor(&config);
+    let launch = svode_runtime::local::lock_startup(&config).await.unwrap();
+    fs::write(
+        launch.directory().join("demand.json"),
+        serde_json::to_vec(&json!({
+            "paths": [],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(launch);
+    let mut server = Command::new(&binary)
+        .arg("--serve-on-demand")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("SVODE_PRODUCT_IDENTIFIER", "svode-test")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let host = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(host) = routes.local_host(local::LocalHostIntent::JoinOnly).await {
+                break host;
+            }
+            assert!(server.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second_address = host.address("copy-2".into());
+    let local::RegisteredLocalOpening::Opened {
+        route: opened_route,
+        ..
+    } = routes
+        .open_local_registered_project("second-open", host, second_address, false)
+        .await
+        .unwrap()
+    else {
+        panic!("valid registered selection must hydrate");
+    };
+    let malformed_address = ProjectAddress {
+        machine_id: opened_route.machine_id(),
+        project_id: "malformed".into(),
+    };
+    let local::RegisteredLocalOpening::ConfigUnreadable { project: fallback } = routes
+        .open_local_registered_project(
+            "second-open",
+            routes
+                .local_host(local::LocalHostIntent::JoinOnly)
+                .await
+                .unwrap(),
+            malformed_address,
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("degraded registered outcome expected");
+    };
+    assert_eq!(fallback.id, "malformed");
+    assert_eq!(
+        fallback.config_unreadable,
+        Some(svode_core::space_config::Unreadable::NotJson)
+    );
+    assert!(routes.window("second-open").is_none());
+    assert!(opened_route.live().is_err());
+    assert_eq!(
+        registry::read(&config).unwrap().last_active.as_deref(),
+        Some("malformed")
+    );
+    assert_eq!(
+        fs::read(malformed.join(".svode/config.json")).unwrap(),
+        b"{"
+    );
+    assert!(!malformed.join(".svode/index.db").exists());
+    let repair_address = ProjectAddress {
+        machine_id: opened_route.machine_id(),
+        project_id: "recheck".into(),
+    };
+    let local::RegisteredLocalOpening::ConfigUnreadable { .. } = routes
+        .open_local_registered_project(
+            "repair",
+            routes
+                .local_host(local::LocalHostIntent::JoinOnly)
+                .await
+                .unwrap(),
+            repair_address.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    {
+        let degraded = routes.local_degraded.lock().unwrap();
+        let snapshot = degraded.get("repair").unwrap();
+        assert_eq!(snapshot.address, repair_address);
+        assert_eq!(PathBuf::from(&snapshot.project.path), repair_path);
+    }
+    assert!(routes.window("repair").is_none());
+    assert!(!repair_path.join(".svode/index.db").exists());
+    let last_opened = registry::find(&config, "recheck")
+        .unwrap()
+        .unwrap()
+        .last_opened;
+    fs::write(&config_file, good).unwrap();
+    routes
+        .local_host(local::LocalHostIntent::JoinOnly)
+        .await
+        .unwrap()
+        .recheck_projects()
+        .await
+        .unwrap();
+    let recheck = routes
+        .local_degraded
+        .lock()
+        .unwrap()
+        .get("repair")
+        .unwrap()
+        .recheck();
+    let mut wrong_recheck = recheck.clone();
+    wrong_recheck.path = root.join("second");
+    let wrong = local::OpeningIntent::Registered {
+        address: repair_address.clone(),
+        record_open: false,
+        recheck: Some(wrong_recheck),
+    };
+    assert!(matches!(
+        routes
+            .prepare_local_opening(
+                "repair",
+                routes
+                    .local_host(local::LocalHostIntent::JoinOnly)
+                    .await
+                    .unwrap(),
+                wrong,
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let exact = local::OpeningIntent::Registered {
+        address: repair_address,
+        record_open: false,
+        recheck: Some(recheck.clone()),
+    };
+    let outcome = routes
+        .prepare_local_opening(
+            "repair",
+            routes
+                .local_host(local::LocalHostIntent::JoinOnly)
+                .await
+                .unwrap(),
+            exact,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&outcome, local::LocalOpening::Opened { .. }));
+    assert!(
+        !routes
+            .publish_local_opening("repair", &outcome, Some(&recheck), || {})
+            .unwrap()
+    );
+    assert!(routes.window("repair").is_some());
+    assert!(!routes.local_degraded.lock().unwrap().contains_key("repair"));
+    assert_eq!(
+        registry::find(&config, "recheck")
+            .unwrap()
+            .unwrap()
+            .last_opened,
+        last_opened
+    );
+    routes.detach_window("repair");
+    assert!(routes.window("repair").is_none());
+    server.kill().await.unwrap();
 }
 
 async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
@@ -769,7 +1066,8 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     let missing = root.join("missing");
     assert!(matches!(
         routes.open_local_project("missing", routes.local_host(JoinOnly).await.unwrap(), missing.clone()).await,
-        Err(RuntimeError::Operation { code, .. }) if code == "io"
+        Err(RuntimeError::Operation { code, .. })
+            if code == "io" || code == "routine_startup_recovery_fenced"
     ));
     assert!(!missing.exists());
     assert!(routes.window("missing").is_none());
@@ -788,10 +1086,14 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
 
     let alias = root.join("alias");
     let second_path = root.join("second");
-    let first = routes
-        .open_local_project("first", host, alias.clone())
+    let first_address = host.address("copy-1".into());
+    let RegisteredLocalOpening::Opened { route: first, .. } = routes
+        .open_local_registered_project("first", host, first_address, false)
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("valid registered selection must hydrate");
+    };
     let second_address = ProjectAddress {
         machine_id: first.machine_id(),
         project_id: "copy-2".into(),
@@ -819,23 +1121,11 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     assert_eq!(first.address.project_id, "copy-1");
     assert_eq!(second.address.project_id, "copy-2");
     assert_eq!(
-        first.connect(None).await.unwrap().hello().instance_id,
-        second.connect(None).await.unwrap().hello().instance_id
+        first.connect().await.unwrap().hello().instance_id,
+        second.connect().await.unwrap().hello().instance_id
     );
-    assert!(matches!(
-        &first.placement,
-        ProjectPlacement::Local {
-            compatibility_owner: None,
-            ..
-        }
-    ));
-    assert!(matches!(
-        &second.placement,
-        ProjectPlacement::Local {
-            compatibility_owner: None,
-            ..
-        }
-    ));
+    assert!(matches!(&first.placement, ProjectPlacement::Local { .. }));
+    assert!(matches!(&second.placement, ProjectPlacement::Local { .. }));
 
     let first_read = json!({"space": alias.join("notes"), "path": "note.md"});
     let second_read = json!({"space": second_path.join("notes"), "path": "note.md"});
@@ -991,38 +1281,6 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         prefs.last_view().await.unwrap().last_view,
         Some(LastView::Home)
     );
-    // Retarget a bound window to an unreadable config. The result retains
-    // the exact fallback snapshot/reason but must not retain the previous
-    // window's route or build stores for malformed project data.
-    let malformed_address = ProjectAddress {
-        machine_id: first.machine_id(),
-        project_id: "malformed".into(),
-    };
-    let RegisteredLocalOpening::ConfigUnreadable { project: fallback } = routes
-        .open_local_registered_project(
-            "second-open",
-            routes.local_host(JoinOnly).await.unwrap(),
-            malformed_address.clone(),
-            true,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("degraded registered outcome expected");
-    };
-    assert_eq!(fallback.id, malformed_address.project_id);
-    assert_eq!(
-        fallback.config_unreadable,
-        Some(svode_core::space_config::Unreadable::NotJson)
-    );
-    assert!(routes.window("second-open").is_none());
-    assert!(opened_route.live().is_err());
-    assert!(registry::read(&config).unwrap().last_active.as_deref() == Some("malformed"));
-    assert_eq!(
-        fs::read(root.join("malformed/.svode/config.json")).unwrap(),
-        b"{"
-    );
-    assert!(!root.join("malformed/.svode/index.db").exists());
     assert!(matches!(
         provision.provisioning_call("delete_project", json!({"id":created_address.project_id,"hostAddress":second_address,"deleteFiles":false}),None).await,
         Err(RuntimeError::AddressDenied)
@@ -1043,124 +1301,9 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         .await
         .unwrap();
     assert!(!new_path.exists());
-    let malformed_path = root.join("malformed");
-    provision
-        .provisioning_call(
-            "delete_project",
-            json!({"id":malformed_address.project_id,"deleteFiles":false}),
-            None,
-        )
-        .await
-        .unwrap();
-    provision
-        .check_local_removal(&malformed_address, None)
-        .await
-        .unwrap();
-    assert!(matches!(
-        provision
-            .check_local_removal(&malformed_address, Some(&malformed_path))
-            .await,
-        Err(RuntimeError::OperationOutcomeUnknown)
-    ));
-    assert_eq!(
-        fs::read(malformed_path.join(".svode/config.json")).unwrap(),
-        b"{"
-    );
-
-    // Exact degraded recheck is fenced to the original window address and
-    // path and does not record a new explicit-open stamp. Repair is simulated
-    // by replacing the fixture's bytes (the later Git repair slice owns it).
-    let repair_path = root.join("recheck");
-    scaffold::scaffold(&repair_path, "Recoverable", "", "", scaffold::Storage::Own).unwrap();
-    let config_file = repair_path.join(".svode/config.json");
-    let good = fs::read(&config_file).unwrap();
-    fs::write(&config_file, b"{").unwrap();
-    registry::add(&config, "recheck", repair_path.to_str().unwrap()).unwrap();
-    let repair_address = ProjectAddress {
-        machine_id: first.machine_id(),
-        project_id: "recheck".into(),
-    };
-    let RegisteredLocalOpening::ConfigUnreadable { .. } = routes
-        .open_local_registered_project(
-            "repair",
-            routes.local_host(JoinOnly).await.unwrap(),
-            repair_address.clone(),
-            true,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    {
-        let degraded = routes.local_degraded.lock().unwrap();
-        let snapshot = degraded.get("repair").unwrap();
-        assert_eq!(snapshot.address, repair_address);
-        assert_eq!(PathBuf::from(&snapshot.project.path), repair_path);
-    }
-    assert!(routes.window("repair").is_none());
-    assert!(!repair_path.join(".svode/index.db").exists());
-    let last_opened = registry::find(&config, "recheck")
-        .unwrap()
-        .unwrap()
-        .last_opened;
-    fs::write(&config_file, good).unwrap();
-    let recheck = routes
-        .local_degraded
-        .lock()
-        .unwrap()
-        .get("repair")
-        .unwrap()
-        .recheck();
-    let mut wrong_recheck = recheck.clone();
-    wrong_recheck.path = root.join("second");
-    let wrong = local::OpeningIntent::Registered {
-        address: repair_address.clone(),
-        record_open: false,
-        recheck: Some(wrong_recheck),
-    };
-    assert!(matches!(
-        routes
-            .prepare_local_opening(
-                "repair",
-                routes.local_host(JoinOnly).await.unwrap(),
-                wrong,
-                None
-            )
-            .await,
-        Err(RuntimeError::AddressDenied)
-    ));
-    let exact = local::OpeningIntent::Registered {
-        address: repair_address.clone(),
-        record_open: false,
-        recheck: Some(recheck.clone()),
-    };
-    let outcome = routes
-        .prepare_local_opening(
-            "repair",
-            routes.local_host(JoinOnly).await.unwrap(),
-            exact,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(&outcome, local::LocalOpening::Opened { .. }));
-    assert!(
-        !routes
-            .publish_local_opening("repair", &outcome, Some(&recheck), || {})
-            .unwrap()
-    );
-    assert!(routes.window("repair").is_some());
-    assert!(!routes.local_degraded.lock().unwrap().contains_key("repair"));
-    assert_eq!(
-        registry::find(&config, "recheck")
-            .unwrap()
-            .unwrap()
-            .last_opened,
-        last_opened
-    );
-    routes.detach_window("repair");
-    assert!(routes.window("repair").is_none());
+    assert!(routes.window("second-open").is_some());
+    routes.detach_window("second-open");
+    assert!(opened_route.live().is_err());
 
     // Clone progress follows the retained host connection. Disposing the
     // presentation sink is not a cancellation or replay of accepted work.

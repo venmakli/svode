@@ -43,7 +43,7 @@ impl RemoteProject {
         let stream = stream.ok_or(RuntimeError::InvalidParameters {
             message: "A Git transfer channel is required".into(),
         })?;
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         if !client.hello().capabilities.contains(&Capability::Git) {
             return Err(RuntimeError::CapabilityUnavailable);
         }
@@ -164,7 +164,7 @@ impl RemoteProject {
             // Git action. Clear stale progress even if a transfer ended offline.
             tokio::time::sleep(RECONNECT_INTERVAL).await;
             loop {
-                match self.connect(None).await {
+                match self.connect().await {
                     Ok(current) => {
                         client = current;
                         break;

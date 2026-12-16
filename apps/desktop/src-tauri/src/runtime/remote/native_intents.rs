@@ -22,7 +22,6 @@ impl RemoteRoutes {
         let route = self.window(label);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if route.is_none()
-            && self.is_client_only()
             && let NativeSource::Artifact {
                 owner_root,
                 canonical_artifact_path,
@@ -99,7 +98,7 @@ impl RemoteRoutes {
         if !route.is_prepared_local() || !route.is_root(Path::new(project)) {
             return Err(RuntimeError::AddressDenied);
         }
-        let client = route.connect(None).await?;
+        let client = route.connect().await?;
         let snapshot = client
             .call(
                 RequestAddress::Host,
@@ -148,7 +147,7 @@ impl RemoteProject {
         if !self.is_prepared_local() {
             return Err(RuntimeError::AddressDenied);
         }
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let proof = self.native_observed_proof_on(&client, source).await?;
         let state = self.state.lock().await;
         self.require_client(&state, &client)?;
@@ -273,28 +272,6 @@ pub(crate) async fn session_native_external(
                 }),
         })
         .await
-}
-
-pub(crate) fn prepared(window: &WebviewWindow) -> bool {
-    window.state::<RemoteRoutes>().is_client_only()
-}
-
-/// Compatibility stays dormant beside the prepared client. It may never
-/// execute an external project's path even when local spellings coincide.
-pub(crate) fn require_legacy(window: &WebviewWindow, paths: &[&str]) -> Result<(), RuntimeError> {
-    let routes = window.state::<RemoteRoutes>();
-    if routes.is_client_only()
-        || routes
-            .window(window.label())
-            .is_some_and(|route| route.is_external())
-        || paths
-            .iter()
-            .any(|path| crate::runtime::copy_address::is_remote_key(path))
-    {
-        Err(RuntimeError::AddressDenied)
-    } else {
-        Ok(())
-    }
 }
 
 pub(crate) async fn source_effect<T>(

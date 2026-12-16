@@ -676,8 +676,8 @@ async fn exercise(binary: PathBuf) {
         .unwrap();
     assert_eq!(first.address, reopened.address);
     assert_eq!(
-        reader.connect(None).await.unwrap().hello().instance_id,
-        reopened.connect(None).await.unwrap().hello().instance_id
+        reader.connect().await.unwrap().hello().instance_id,
+        reopened.connect().await.unwrap().hello().instance_id
     );
     let opening = call(
         "agent_runtime_open_session",

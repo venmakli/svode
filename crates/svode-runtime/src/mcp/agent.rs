@@ -486,9 +486,6 @@ pub async fn probe(build: &str) -> svode_connect::BridgeProbe {
     };
     svode_connect::BridgeProbe {
         protocol: protocol(),
-        discovery_file: None,
-        discovery_present: false,
-        desktop_reachable: false,
         agent: Some(svode_connect::AgentBridgeProbe {
             endpoint_reachable: reachable,
             error_code: error.map(|error| error.code),

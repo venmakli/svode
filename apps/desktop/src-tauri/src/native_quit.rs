@@ -315,11 +315,6 @@ pub(crate) struct QuitCoordinator {
     state: Arc<Mutex<State>>,
 }
 
-pub(crate) fn enabled(app: &AppHandle) -> bool {
-    app.try_state::<crate::runtime::remote::RemoteRoutes>()
-        .is_some_and(|routes| routes.is_client_only())
-}
-
 fn state(app: &AppHandle) -> Arc<Mutex<State>> {
     app.state::<QuitCoordinator>().state.clone()
 }
@@ -341,10 +336,7 @@ impl Drop for TopologyChange {
     }
 }
 
-pub(crate) fn topology_change(app: &AppHandle) -> Result<Option<TopologyChange>, AppError> {
-    if !enabled(app) {
-        return Ok(None);
-    }
+pub(crate) fn topology_change(app: &AppHandle) -> Result<TopologyChange, AppError> {
     let state = state(app);
     {
         let mut inner = state.lock().unwrap();
@@ -353,7 +345,7 @@ pub(crate) fn topology_change(app: &AppHandle) -> Result<Option<TopologyChange>,
         }
         inner.topology_changes += 1;
     }
-    Ok(Some(TopologyChange(state)))
+    Ok(TopologyChange(state))
 }
 
 pub(crate) fn begin_close(app: &AppHandle, label: &str) -> bool {
@@ -367,22 +359,15 @@ pub(crate) fn begin_close(app: &AppHandle, label: &str) -> bool {
 }
 
 pub(crate) fn cancel_close(app: &AppHandle, label: &str) {
-    if enabled(app) {
-        state(app).lock().unwrap().closing.remove(label);
-    }
+    state(app).lock().unwrap().closing.remove(label);
 }
 
 pub(crate) fn invalidate_window(app: &AppHandle, label: &str) {
-    if enabled(app) {
-        let action = state(app).lock().unwrap().invalidate(label);
-        dispatch(app, action);
-    }
+    let action = state(app).lock().unwrap().invalidate(label);
+    dispatch(app, action);
 }
 
 pub(crate) fn install(app: &AppHandle) -> Result<(), AppError> {
-    if !enabled(app) {
-        return Ok(());
-    }
     #[cfg(target_os = "macos")]
     {
         let app = app.clone();
@@ -399,13 +384,12 @@ pub(crate) fn install(app: &AppHandle) -> Result<(), AppError> {
         })
         .map_err(AppError::General)?;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
     Ok(())
 }
 
 pub(crate) fn request(app: &AppHandle) {
-    if !enabled(app) {
-        return;
-    }
     let snapshot = bindings(app);
     let mut windows: Vec<_> = snapshot.keys().cloned().collect();
     if let Some(focused) = app
@@ -517,11 +501,7 @@ fn cancel_if_current(app: &AppHandle, id: u64) -> Action {
 }
 
 pub(crate) fn on_exit_requested(app: &AppHandle, api: &tauri::ExitRequestApi, code: Option<i32>) {
-    if !enabled(app) {
-        return;
-    }
-    // Tauri restart is not a cancellable normal Quit; its installer/guard
-    // admission must be integrated by 7.5 before activation.
+    // Tauri restart is not a cancellable normal Quit.
     if code == Some(tauri::RESTART_EXIT_CODE) {
         return;
     }
@@ -547,36 +527,30 @@ pub(crate) fn register_window_quit_guard(
     window: Window,
     registration: String,
 ) -> bool {
-    if enabled(&app) {
-        let action = state(&app)
-            .lock()
-            .unwrap()
-            .register(window.label(), registration);
-        dispatch(&app, action);
-        true
-    } else {
-        false
-    }
+    let action = state(&app)
+        .lock()
+        .unwrap()
+        .register(window.label(), registration);
+    dispatch(&app, action);
+    true
 }
 
 #[tauri::command]
 pub(crate) fn unregister_window_quit_guard(app: AppHandle, window: Window, registration: String) {
-    if enabled(&app) {
-        let action = {
-            let state = state(&app);
-            let mut inner = state.lock().unwrap();
-            if inner.registrations.get(window.label()) == Some(&registration) {
-                // Renderer provider disposal is not native window destruction.
-                // Keep independent ordinary Close admission fenced until its
-                // own reply, reload or Destroyed.
-                inner.registrations.remove(window.label());
-                inner.cancel()
-            } else {
-                Action::None
-            }
-        };
-        dispatch(&app, action);
-    }
+    let action = {
+        let state = state(&app);
+        let mut inner = state.lock().unwrap();
+        if inner.registrations.get(window.label()) == Some(&registration) {
+            // Renderer provider disposal is not native window destruction.
+            // Keep independent ordinary Close admission fenced until its
+            // own reply, reload or Destroyed.
+            inner.registrations.remove(window.label());
+            inner.cancel()
+        } else {
+            Action::None
+        }
+    };
+    dispatch(&app, action);
 }
 
 #[tauri::command]
@@ -587,18 +561,16 @@ pub(crate) fn complete_window_quit_guard(
     registration: String,
     ready: bool,
 ) {
-    if enabled(&app) {
-        let action = state(&app).lock().unwrap().acknowledge(
-            window.label(),
-            &Ticket {
-                attempt,
-                registration,
-            },
-            ready,
-            Instant::now(),
-        );
-        dispatch(&app, action);
-    }
+    let action = state(&app).lock().unwrap().acknowledge(
+        window.label(),
+        &Ticket {
+            attempt,
+            registration,
+        },
+        ready,
+        Instant::now(),
+    );
+    dispatch(&app, action);
 }
 
 #[tauri::command]
@@ -609,9 +581,6 @@ pub(crate) fn window_quit_guard_status(
     registration: String,
     waiting: bool,
 ) -> bool {
-    if !enabled(&app) {
-        return false;
-    }
     let (active, focus, action) = state(&app).lock().unwrap().heartbeat(
         window.label(),
         &Ticket {

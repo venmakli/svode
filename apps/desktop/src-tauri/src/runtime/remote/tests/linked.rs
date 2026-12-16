@@ -179,6 +179,12 @@ async fn exercise(binary: PathBuf) {
     .unwrap();
     let a_agent = setup_agent(&local, &root, &fake, "local-release");
     let b_agent = setup_agent(&remote, &root, &fake, "remote-release");
+    // A conflicting historical embedded physical owner held before protected
+    // startup blocks metadata writes until released and rescanned.
+    ensure_protected_anchor(&local.config);
+    let identity = Arc::new(RuntimeHost::open(&local.config).unwrap());
+    let conflicting = LocalOwner::embedded(&identity).unwrap();
+    let claim = conflicting.claim_project(&a).unwrap();
     let mut a_process = local.spawn();
     let mut b_process = remote.spawn();
     let routes = RemoteRoutes::client_only(local.config.clone());
@@ -221,6 +227,21 @@ async fn exercise(binary: PathBuf) {
         .groups
         .remove(0);
     assert!(routes.window("window").is_none());
+    // While the competing embedded claim is held, protected startup refuses
+    // both operational and metadata admission without mutating files.
+    assert!(matches!(
+        routes.linked_local_route(&record, false, false).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        routes.linked_local_route(&record, true, false).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(!a.join(".svode/navigation.json").exists());
+    drop(claim);
+    drop(conflicting);
+    drop(identity);
+    a_host.recheck_projects().await.unwrap();
     assert!(matches!(
         routes.linked_local_route(&record, false, false).await,
         Err(RuntimeError::RemoteConnectionUnavailable)
@@ -252,22 +273,6 @@ async fn exercise(binary: PathBuf) {
             .is_err()
     );
     let pin = json!({"projectPath":a,"item":{"key":{"kind":"page","spaceId":child,"path":"Plan.md"},"title":"Local plan"}});
-    // A conflicting historical embedded physical owner must not be bypassed
-    // by the new registered-metadata permission. This is a synthetic claim,
-    // not an operational Desktop runtime or provider.
-    let identity = Arc::new(RuntimeHost::open(&local.config).unwrap());
-    let conflicting = LocalOwner::embedded(&identity).unwrap();
-    let claim = conflicting.claim_project(&a).unwrap();
-    assert!(
-        metadata
-            .call("navigation_pin", pin.clone(), None)
-            .await
-            .is_err()
-    );
-    assert!(!a.join(".svode/navigation.json").exists());
-    drop(claim);
-    drop(conflicting);
-    drop(identity);
     assert_eq!(
         call(&metadata, "navigation_pin", pin).await["pinned"]
             .as_array()
@@ -340,7 +345,7 @@ async fn exercise(binary: PathBuf) {
     paired.config().await.unwrap();
     routes.bind("window", paired.clone());
     let b_key = paired.root_key();
-    let paired_client = paired.connect(None).await.unwrap();
+    let paired_client = paired.connect().await.unwrap();
     assert!(
         !paired_client
             .hello()
@@ -493,7 +498,7 @@ async fn exercise(binary: PathBuf) {
 
     // Both physical copies have identical portable IDs. The linked lease
     // binds owner, artifact window, membership token and exact channel.
-    let a_owner = linked.agent_owner(&linked.connect(None).await.unwrap());
+    let a_owner = linked.agent_owner(&linked.connect().await.unwrap());
     let b_owner = paired.agent_owner(&paired_client);
     let lease = fixture_lease(
         context.clone(),
@@ -589,7 +594,7 @@ async fn exercise(binary: PathBuf) {
     .await
     .unwrap();
     let session: SessionKey = decode(sent["session"].clone()).unwrap();
-    let channel = source.connect(None).await.unwrap();
+    let channel = source.connect().await.unwrap();
     let mut activity = channel
         .follow(
             source.project_target(),

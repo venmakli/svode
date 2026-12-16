@@ -1,25 +1,22 @@
 //! `svode-mcp` without arguments as a real process: the mode is chosen once
-//! at session start. A desktop app answering the bridge serves the session
-//! with the launch directory as caller context; otherwise the Project
-//! containing the launch directory is served headless, and outside a
-//! Project the session still starts and tool calls answer
-//! `PROJECT_UNAVAILABLE`.
+//! at session start. A managed Agent token or active local Svode server lease
+//! commits the session to the OS-private server Agent endpoint with the launch
+//! directory as caller context; otherwise the Project containing the launch
+//! directory is served headless, and outside a Project the session still starts
+//! and tool calls answer `PROJECT_UNAVAILABLE`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_svode-mcp");
 const ROUTINE_CALLER_TOKEN: &str = "SVODE_MCP_ROUTINE_CALLER_TOKEN";
-const TOKEN: &str = "desktop-token";
+const MANAGED_AGENT_TOKEN: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -62,20 +59,28 @@ fn method(id: u64, method: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })
 }
 
-/// Runs one whole session without arguments: sends `requests`, closes
-/// stdin and returns the responses by id once the process has exited.
-fn session(
-    cwd: &Path,
-    discovery: &Path,
-    env: &[(&str, &str)],
-    requests: &[Value],
-) -> BTreeMap<u64, Value> {
-    session_with_args(cwd, discovery, env, requests, &[])
+/// Runs one whole session without arguments against an isolated device config:
+/// sends `requests`, closes stdin and returns the responses by id once the
+/// process has exited.
+fn session(cwd: &Path, env: &[(&str, &str)], requests: &[Value]) -> BTreeMap<u64, Value> {
+    let isolated = tempfile::tempdir().unwrap();
+    let home = isolated.path().canonicalize().unwrap();
+    let config = home.join(".config");
+    fs::create_dir_all(&config).unwrap();
+    let mut base_env = vec![
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+        ("APPDATA", config.to_str().unwrap()),
+        ("LOCALAPPDATA", config.to_str().unwrap()),
+        ("SVODE_PRODUCT_IDENTIFIER", "svode-mcp-auto-test"),
+    ];
+    base_env.extend_from_slice(env);
+    session_with_args(cwd, &base_env, requests, &[])
 }
 
 fn session_with_args(
     cwd: &Path,
-    discovery: &Path,
     env: &[(&str, &str)],
     requests: &[Value],
     args: &[&str],
@@ -83,10 +88,10 @@ fn session_with_args(
     let mut child = Command::new(BIN)
         .args(args)
         .current_dir(cwd)
-        .env("SVODE_MCP_DISCOVERY", discovery)
         .env("SVODE_PRODUCT_IDENTIFIER", "app.svode.desktop.test")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove(ROUTINE_CALLER_TOKEN)
+        .env_remove(MANAGED_AGENT_TOKEN)
         .env_remove("SVODE_MCP_PROJECT_PATH")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
@@ -140,110 +145,15 @@ fn tool_names(response: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Discovery file of a desktop app listening on `port`.
-fn discovery(dir: &Path, port: u16) -> PathBuf {
-    let path = dir.join("desktop-mcp.json");
-    write(
-        &path,
-        &json!({
-            "host": "127.0.0.1",
-            "port": port,
-            "token": TOKEN,
-            "pid": std::process::id(),
-            "version": "desktop-build",
-            "bridgeProtocol": "svode-desktop-bridge-v1",
-        })
-        .to_string(),
-    );
-    path
-}
-
-/// Discovery file of a desktop app with another bridge protocol. The
-/// session never reaches it, and it keeps the process off the discovery
-/// file of the user's own desktop app.
-fn incompatible_desktop(dir: &Path) -> PathBuf {
-    let path = dir.join("incompatible-desktop.json");
-    write(
-        &path,
-        &json!({
-            "host": "127.0.0.1",
-            "port": 1,
-            "token": TOKEN,
-            "pid": 0,
-            "version": "other",
-            "bridgeProtocol": "svode-desktop-bridge-v0",
-        })
-        .to_string(),
-    );
-    path
-}
-
-/// Private bridge of a running desktop app that answers `connections`
-/// requests, one per connection, and then closes, recording each request.
-struct FakeDesktop {
-    port: u16,
-    requests: Arc<Mutex<Vec<Value>>>,
-    thread: JoinHandle<()>,
-}
-
-impl FakeDesktop {
-    fn start(connections: usize) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming().take(connections) {
-                let mut stream = stream.unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let response = match request["method"].as_str().unwrap() {
-                    "ping" => json!({ "result": { "ok": true } }),
-                    "initialize" => json!({
-                        "result": { "serverInfo": { "name": "svode", "version": "desktop-build" } }
-                    }),
-                    "tools/list" => json!({ "result": { "tools": [{ "name": "run_routine" }] } }),
-                    _ => json!({
-                        "toolResult": {
-                            "content": [{ "type": "text", "text": "desktop" }],
-                            "structuredContent": { "servedBy": "desktop" }
-                        }
-                    }),
-                };
-                recorded.lock().unwrap().push(request);
-                writeln!(stream, "{response}").unwrap();
-            }
-        });
-        Self {
-            port,
-            requests,
-            thread,
-        }
-    }
-
-    fn finish(self) -> Vec<Value> {
-        self.thread.join().unwrap();
-        Arc::try_unwrap(self.requests)
-            .unwrap()
-            .into_inner()
-            .unwrap()
-    }
-}
-
 #[cfg(unix)]
 #[test]
-fn selected_server_refuses_unavailable_endpoint_without_legacy_or_headless_fallback() {
+fn selected_server_refuses_unavailable_endpoint_without_headless_fallback() {
     let (temp, project) = fixture();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
-    // An actual compatibility-shaped legacy discovery and a valid
-    // project must not redirect this selected server session.
-    let legacy = discovery(temp.path(), 1);
     let home = home.to_str().unwrap();
     let responses = session_with_args(
         &project,
-        &legacy,
         &[
             ("HOME", home),
             ("XDG_CONFIG_HOME", home),
@@ -279,9 +189,23 @@ fn selected_server_refuses_unavailable_endpoint_without_legacy_or_headless_fallb
 }
 
 #[test]
-fn without_desktop_the_session_serves_the_project_of_the_launch_directory() {
-    let (temp, project) = fixture();
-    let no_desktop = incompatible_desktop(temp.path());
+fn legacy_app_desktop_flag_is_refused() {
+    let output = Command::new(BIN)
+        .args(["--app", "desktop"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("INVALID_ARGS"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn without_server_the_session_serves_the_project_of_the_launch_directory() {
+    let (_temp, project) = fixture();
     for (cwd, space) in [
         (project.join("child"), "child"),
         (project.join("docs"), "root"),
@@ -289,7 +213,6 @@ fn without_desktop_the_session_serves_the_project_of_the_launch_directory() {
     ] {
         let responses = session(
             &cwd,
-            &no_desktop,
             &[],
             &[
                 method(1, "initialize"),
@@ -324,10 +247,8 @@ fn without_desktop_the_session_serves_the_project_of_the_launch_directory() {
 fn outside_a_project_the_session_starts_and_tool_calls_answer_project_unavailable() {
     let (temp, _project) = fixture();
     let outside = temp.path();
-    let no_desktop = incompatible_desktop(outside);
     let responses = session(
         outside,
-        &no_desktop,
         &[],
         &[
             method(1, "initialize"),
@@ -352,12 +273,7 @@ fn outside_a_project_the_session_starts_and_tool_calls_answer_project_unavailabl
 
     // A broken Project config is reported the same way, not as a crash.
     write(&outside.join(".svode/config.json"), "{");
-    let responses = session(
-        outside,
-        &no_desktop,
-        &[],
-        &[call(1, "list_pages", json!({}))],
-    );
+    let responses = session(outside, &[], &[call(1, "list_pages", json!({}))]);
     assert_eq!(
         responses[&1]["result"]["structuredContent"]["error"]["code"],
         "INVALID_PROJECT_CONFIG"
@@ -374,12 +290,10 @@ fn outside_a_project_the_session_works_with_the_project_it_creates() {
     let home = outside.join("home");
     fs::create_dir_all(&home).unwrap();
     let config = home.join(".config");
-    let no_desktop = incompatible_desktop(&outside);
     let acme = outside.join("acme");
     let other = outside.join("other");
     let responses = session(
         &outside,
-        &no_desktop,
         &[
             ("HOME", home.to_str().unwrap()),
             ("XDG_CONFIG_HOME", config.to_str().unwrap()),
@@ -449,20 +363,32 @@ fn outside_a_project_the_session_works_with_the_project_it_creates() {
     assert!(!other.join("Kickoff.md").exists());
 }
 
+#[cfg(unix)]
 #[test]
-fn a_stale_discovery_file_starts_the_headless_session() {
+fn an_unlocked_server_lease_starts_the_headless_session() {
+    use std::sync::Arc;
+    use svode_runtime::{identity::RuntimeHost, local::LocalOwner};
+
     let (temp, project) = fixture();
-    let closed_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let stale = discovery(temp.path(), closed_port);
-    let responses = session(
+    let home = temp.path().canonicalize().unwrap().join("home");
+    #[cfg(target_os = "macos")]
+    let config = home.join("Library/Application Support/svode-unlocked-test");
+    #[cfg(not(target_os = "macos"))]
+    let config = home.join("svode-unlocked-test");
+    fs::create_dir_all(&config).unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    // Elect and immediately drop the owner so `.rt/d` exists on disk but is not held.
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    drop(owner);
+    let responses = session_with_args(
         &project,
-        &stale,
-        &[],
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", home.to_str().unwrap()),
+            ("SVODE_PRODUCT_IDENTIFIER", "svode-unlocked-test"),
+        ],
         &[call(1, "get_project_info", json!({}))],
+        &[],
     );
     assert_eq!(
         structured(&responses[&1])["projectPath"],
@@ -470,58 +396,121 @@ fn a_stale_discovery_file_starts_the_headless_session() {
     );
 }
 
-#[test]
-fn with_the_desktop_app_running_the_session_bridges_with_its_launch_directory() {
-    let (temp, project) = fixture();
+#[cfg(unix)]
+#[tokio::test]
+async fn with_the_server_running_the_session_bridges_with_its_launch_directory() {
+    use std::sync::{Arc, Mutex};
+    use svode_runtime::{
+        ChannelCapability, ChannelRegistry,
+        identity::RuntimeHost,
+        local::{AgentListener, LocalOwner, Placement},
+    };
+
+    let (_temp, project) = fixture();
     let cwd = project.join("child");
-    // ping probe, initialize, tools/list and one tool call; the desktop app
-    // then quits.
-    let desktop = FakeDesktop::start(4);
-    let discovery = discovery(temp.path(), desktop.port);
-    let responses = session(
-        &cwd,
-        &discovery,
-        &[(ROUTINE_CALLER_TOKEN, "opaque-launch")],
-        &[
-            method(1, "initialize"),
-            method(2, "tools/list"),
-            call(3, "read_page", json!({ "path": "notes.md" })),
-            call(4, "read_page", json!({ "path": "notes.md" })),
-        ],
-    );
-    let requests = desktop.finish();
+    let home_dir = tempfile::Builder::new()
+        .prefix("sv-auto-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = home_dir.path().canonicalize().unwrap();
+    #[cfg(target_os = "macos")]
+    let config = home.join("Library/Application Support/auto-r2");
+    #[cfg(not(target_os = "macos"))]
+    let config = home.join("auto-r2");
+    fs::create_dir_all(&config).unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    let _owner = LocalOwner::elect_for_test(&host).unwrap();
+    let mut listener = AgentListener::bind(host.clone(), Placement::Standalone)
+        .await
+        .unwrap();
+
+    let observed_cwd = Arc::new(Mutex::new(None::<String>));
+    let observed_cwd_server = Arc::clone(&observed_cwd);
+    let machine_id = host.identity().machine.id;
+    let project_for_server = project.clone();
+    let server_task = tokio::spawn(async move {
+        let accepted = listener.accept().await.unwrap();
+        accepted
+            .serve_contextual("server-build", move |context| {
+                let observed = Arc::clone(&observed_cwd_server);
+                let root = project_for_server.clone();
+                async move {
+                    *observed.lock().unwrap() = context.caller_cwd;
+                    let group = ChannelCapability::bind_prepared_agent_tools(
+                        |name| name == "read_page",
+                        move |_name, _params, _address| async move {
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": "server" }],
+                                "structuredContent": { "servedBy": "server" }
+                            }))
+                        },
+                    );
+                    ChannelRegistry::new(group).with_agent_local_target(machine_id, Some(root))
+                }
+            })
+            .await
+            .unwrap();
+    });
+
+    let cwd_for_client = cwd.clone();
+    let home_str = home.to_str().unwrap().to_owned();
+    let responses = tokio::task::spawn_blocking(move || {
+        session_with_args(
+            &cwd_for_client,
+            &[
+                ("HOME", &home_str),
+                ("XDG_CONFIG_HOME", &home_str),
+                ("SVODE_PRODUCT_IDENTIFIER", "auto-r2"),
+            ],
+            &[
+                method(1, "initialize"),
+                method(2, "tools/list"),
+                call(3, "read_page", json!({ "path": "notes.md" })),
+            ],
+            &[],
+        )
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         responses[&1]["result"]["serverInfo"]["version"],
-        "desktop-build"
+        "server-build"
     );
-    assert_eq!(tool_names(&responses[&2]), ["run_routine"]);
-    assert_eq!(structured(&responses[&3])["servedBy"], "desktop");
-    // The mode stays fixed: with the desktop app gone the call fails
-    // instead of switching to the headless project.
+    assert_eq!(tool_names(&responses[&2]), ["read_page"]);
+    assert_eq!(structured(&responses[&3])["servedBy"], "server");
     assert_eq!(
-        responses[&4]["result"]["isError"], true,
-        "{}",
-        responses[&4]
-    );
-    assert_ne!(
-        responses[&4]["result"]["structuredContent"]["page"]["body"],
-        "Notes body\n"
+        observed_cwd.lock().unwrap().as_deref(),
+        Some(cwd.to_str().unwrap())
     );
 
-    let methods: Vec<_> = requests
-        .iter()
-        .map(|request| request["method"].as_str().unwrap())
-        .collect();
-    assert_eq!(methods, ["ping", "initialize", "tools/list", "tools/call"]);
-    for request in &requests {
-        assert_eq!(request["token"], TOKEN);
-        assert_eq!(request["bridgeProtocol"], "svode-desktop-bridge-v1");
-        let context = &request["context"];
-        assert_eq!(context["callerCwd"], cwd.to_str().unwrap());
-        assert_eq!(context["routineCallerToken"], "opaque-launch");
-        assert!(context.get("projectPath").is_none(), "{context}");
-    }
+    // Managed Agent token commits to server bridge and refuses without fallback when unreachable.
+    let home_str = home.to_str().unwrap().to_owned();
+    let project_for_refusal = project.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        session_with_args(
+            &project_for_refusal,
+            &[
+                ("HOME", &home_str),
+                ("XDG_CONFIG_HOME", &home_str),
+                ("SVODE_PRODUCT_IDENTIFIER", "auto-r2"),
+                (MANAGED_AGENT_TOKEN, "unverified-token"),
+            ],
+            &[call(1, "read_page", json!({ "path": "notes.md" }))],
+            &[],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused[&1]["result"]["isError"], true);
+    assert_eq!(
+        refused[&1]["result"]["structuredContent"]["error"]["code"],
+        "RUNTIME_UNAVAILABLE"
+    );
 }
 
 #[test]
@@ -531,9 +520,10 @@ fn help_names_the_automatic_mode_next_to_the_explicit_ones() {
     let usage = String::from_utf8(output.stdout).unwrap();
     for line in [
         "  svode-mcp\n      Automatic mode",
-        "  svode-mcp --app desktop\n",
+        "  svode-mcp --app server\n",
         "  svode-mcp --project <path> [--space <root|space-id>]\n",
     ] {
         assert!(usage.contains(line), "{usage}");
     }
+    assert!(!usage.contains("--app desktop"), "{usage}");
 }

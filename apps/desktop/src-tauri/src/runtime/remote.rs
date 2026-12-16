@@ -10,33 +10,19 @@ use std::sync::{Arc, Mutex};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use svode_agents::identity::SessionKey;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_core::project::registry::RegistryEntry;
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::identity::RuntimeHost;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use svode_runtime::local::LocalOwner;
 use svode_runtime::local::control::LocalControl;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::local::{LocalError, Placement};
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::signals::SignalScope;
 use svode_runtime::{Address, Capability, OperationRouting, RuntimeError};
-use tauri::{AppHandle, Manager};
+use tauri::Manager;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::AppError;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::project_runtime::ProjectClaim;
 
-use super::copy_address::{
-    has_remote_path_argument, is_remote_address, is_remote_key, project_key, space_key,
-};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::identity::EmbeddedHost;
+use super::copy_address::{is_remote_key, project_key, space_key};
 use copy::CopySource;
 
 mod activity;
@@ -62,7 +48,6 @@ mod terminal;
 
 use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 
-#[derive(Default)]
 pub(crate) struct RemoteRoutes(Arc<RemoteRoutesState>);
 
 // The Home relay can weakly reference the same route registry for recovery
@@ -75,7 +60,6 @@ impl std::ops::Deref for RemoteRoutes {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct RemoteRoutesState {
     pub(crate) linked: linked_sessions::LinkedSessions,
     pub(crate) session_content: session_content::SessionContentRoutes,
@@ -85,12 +69,7 @@ pub(crate) struct RemoteRoutesState {
     // Explicit local disconnect/removal blocks all saved-copy join attempts,
     // including passive Home reads, until authenticated user reconnection.
     suspended_machines: Mutex<HashMap<uuid::Uuid, ConnectionPhase>>,
-    // Window closure drops the connection, not the admission fence against
-    // background work. Only an explicit open can select the embedded owner.
-    separate: Mutex<HashMap<PathBuf, PathBuf>>,
-    // Prepared Client Only composition; the production Default remains the
-    // transitional placement until the atomic 7.6 cutover.
-    local_control: Option<Arc<LocalControl>>,
+    local_control: Arc<LocalControl>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -110,16 +89,6 @@ pub(crate) struct RemoteRoutesState {
 }
 
 impl RemoteRoutes {
-    pub(crate) fn is_client_only(&self) -> bool {
-        self.local_control.is_some()
-    }
-
-    // Only the transitional placement may read an embedded viewer source.
-    // An unbound/degraded Client Only window is not an embedded project.
-    pub(crate) fn allows_embedded_content(&self, label: &str) -> bool {
-        !self.is_client_only() && self.window(label).is_none()
-    }
-
     fn machine_routes(&self) -> Vec<Arc<RemoteProject>> {
         let mut routes: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
         routes.extend(self.linked.remotes());
@@ -209,50 +178,6 @@ impl RemoteRoutes {
         action()
     }
 
-    pub(super) fn may_route(&self, window: &str, params: &Value) -> bool {
-        if self.is_client_only() {
-            return true;
-        }
-        if self.windows.lock().unwrap().contains_key(window) {
-            return true;
-        }
-        if has_remote_path_argument(params) {
-            return true;
-        }
-        let paths = self.separate.lock().unwrap();
-        if paths.is_empty() {
-            return false;
-        }
-        let known = |value: &Value| {
-            value.as_str().is_some_and(|value| {
-                let path = Path::new(value);
-                paths
-                    .iter()
-                    .any(|(root, canonical)| path.starts_with(root) || path.starts_with(canonical))
-            })
-        };
-        // A Variables request additionally carries its address in a
-        // nested scope or App context DTO. Inspect those explicit path
-        // fields, not arbitrary payload values or large content trees.
-        let nested_owner = |params: &Value| {
-            ["scope", "context"].iter().any(|name| {
-                params
-                    .get(name)
-                    .and_then(|owner| owner.get("projectPath"))
-                    .is_some_and(known)
-            })
-        };
-        params.as_object().is_some_and(|params| {
-            params.values().any(|value| {
-                known(value)
-                    || value
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(known))
-            })
-        }) || nested_owner(params)
-            || params.get("input").is_some_and(nested_owner)
-    }
-
     pub(crate) fn window(&self, label: &str) -> Option<Arc<RemoteProject>> {
         self.windows.lock().unwrap().get(label).cloned()
     }
@@ -268,49 +193,18 @@ impl RemoteRoutes {
         Ok(())
     }
 
-    pub(crate) fn separate(&self, path: &Path) -> bool {
-        self.separate
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(root, canonical)| path.starts_with(root) || path.starts_with(canonical))
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn remember(&self, path: &Path, canonical: &Path) {
-        self.separate
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), canonical.to_owned());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn explicit_embedded(&self, path: &Path) {
-        self.separate
-            .lock()
-            .unwrap()
-            .retain(|root, canonical| root != path && canonical != path);
-    }
-
     pub(super) fn route_call(
         &self,
         window: &str,
         operation: &str,
         params: &Value,
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
-        if !self.is_client_only()
-            && matches!(operation, "get_git_identity" | "set_git_identity")
-            && self.window(window).is_some_and(|route| route.is_external())
-        {
-            return Ok(None);
-        }
         svode_runtime::inspect_operation(operation, params, |address, routing| {
             // These host-addressed wire calls are connection-owned window
             // resources, not independent installation-level actions. Their
             // exact route owns the catalogue/draft/stream or issued Skill
             // handle; the server proves the object on that channel.
-            if self.is_client_only()
-                && matches!(address, Address::Host)
+            if matches!(address, Address::Host)
                 && matches!(
                     operation,
                     "agent_runtime_subscribe"
@@ -330,19 +224,6 @@ impl RemoteRoutes {
                     .map(Some)
                     .ok_or(RuntimeError::AddressDenied);
             }
-            // Only release the embedded signal subscriber when a previous
-            // local view is retired during a remote opening. This cleanup
-            // cannot dispatch any source operation or address a new copy.
-            if !self.is_client_only()
-                && operation == "unsubscribe_git_transfer"
-                && let Address::Project(path) = &address
-                && !is_remote_address(&address)
-                && !self
-                    .window(window)
-                    .is_some_and(|route| route.is_root(Path::new(path)))
-            {
-                return Ok(None);
-            }
             self.for_call(window, &address, routing)
         })?
     }
@@ -359,8 +240,7 @@ impl RemoteRoutes {
         params: &Value,
         copy_session: Option<u64>,
     ) -> Result<Option<String>, RuntimeError> {
-        if !self.is_client_only()
-            || copy_session.is_some()
+        if copy_session.is_some()
             || !svode_runtime::project_open::registered_search_operation(operation)
         {
             return Ok(None);
@@ -397,58 +277,27 @@ impl RemoteRoutes {
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
         let routes = self.windows.lock().unwrap();
         let bound = routes.get(window);
-        if self.is_client_only() {
-            // Host intent cannot be inferred from the active window (which
-            // may be an SSH copy). Use the explicit host route instead.
-            if matches!(address, Address::Host) && operation.scope != svode_runtime::Scope::Project
-            {
-                return Err(RuntimeError::AddressDenied);
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if bound.is_none()
-                && let Some(error) = self
-                    .local_degraded
-                    .lock()
-                    .unwrap()
-                    .get(window)
-                    .and_then(|source| source.data_error(address, operation.capability))
-            {
-                return Err(error);
-            }
-            return bound
-                .filter(|remote| remote.matches(address, operation))
-                .cloned()
-                .map(Some)
-                .ok_or(RuntimeError::AddressDenied);
+        // Host intent cannot be inferred from the active window (which
+        // may be an SSH copy). Use the explicit host route instead.
+        if matches!(address, Address::Host) && operation.scope != svode_runtime::Scope::Project {
+            return Err(RuntimeError::AddressDenied);
         }
-        if let Some(remote) = bound.filter(|remote| remote.matches(address, operation)) {
-            return Ok(Some(remote.clone()));
-        }
-        if is_remote_address(address)
-            || bound.is_some_and(|remote| remote.is_external() && !matches!(address, Address::Host))
-            || self.separate_address(address)
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if bound.is_none()
+            && let Some(error) = self
+                .local_degraded
+                .lock()
+                .unwrap()
+                .get(window)
+                .and_then(|source| source.data_error(address, operation.capability))
         {
-            return Err(RuntimeError::CapabilityUnavailable);
+            return Err(error);
         }
-        Ok(None)
-    }
-
-    pub(super) fn separate_address(&self, address: &Address<'_>) -> bool {
-        if is_remote_address(address) {
-            return true;
-        }
-        let separate = |path: &str| self.separate(Path::new(path));
-        match address {
-            Address::Host => false,
-            Address::Project(path) => separate(path),
-            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-                separate(space) || project.is_some_and(separate)
-            }
-            Address::AgentWorkdir(path) => self.separate(path),
-            Address::DocumentPair { source, target } => separate(source) || separate(target),
-            Address::SpaceSet(spaces) => spaces.iter().any(|path| separate(path)),
-            Address::ReleaseSpace(space) => space.is_some_and(separate),
-        }
+        bound
+            .filter(|remote| remote.matches(address, operation))
+            .cloned()
+            .map(Some)
+            .ok_or(RuntimeError::AddressDenied)
     }
 
     pub(crate) fn current(&self, label: &str, remote: &RemoteProject) -> bool {
@@ -497,17 +346,6 @@ impl RemoteRoutes {
         self.local_degraded.lock().unwrap().remove(label);
         if let Some(previous) = windows.insert(label.into(), remote) {
             previous.close();
-        }
-    }
-
-    pub(crate) fn has_local_window(&self, project: &Path) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        return self.windows.lock().unwrap().values().any(|route| route.is_prepared_local()
-            && (route.root == project || matches!(&route.placement, ProjectPlacement::Local { canonical, .. } if canonical == project)));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            let _ = project;
-            false
         }
     }
 
@@ -565,88 +403,6 @@ impl RemoteRoutes {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) enum Opening {
-    Embedded(ProjectClaim),
-    Remote(Arc<RemoteProject>),
-}
-
-/// Acquire the embedded claim or authenticate the owner that refused it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn open(app: &AppHandle, entry: &RegistryEntry) -> Result<Opening, AppError> {
-    let routes = app.state::<RemoteRoutes>();
-    if routes.is_client_only() {
-        return Err(remote_open_error(RuntimeError::AddressDenied));
-    }
-    let embedded = app.state::<EmbeddedHost>();
-    let identity = embedded.get().await?.clone();
-    let owner = embedded.local_owner().await?.clone();
-    open_with_owner(identity, owner, entry, Some(&routes)).await
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn open_with_owner(
-    identity: Arc<RuntimeHost>,
-    owner: LocalOwner,
-    entry: &RegistryEntry,
-    routes: Option<&RemoteRoutes>,
-) -> Result<Opening, AppError> {
-    let path = PathBuf::from(&entry.path);
-    let probe = path.clone();
-    let registry = owner.clone();
-    let (canonical, placement) = crate::commands::blocking(move || {
-        let canonical = std::fs::canonicalize(probe)?;
-        let placement = registry.claim_project(&canonical);
-        Ok((canonical, placement))
-    })
-    .await?;
-    match placement {
-        Ok(claim) => Ok(Opening::Embedded(claim)),
-        Err(LocalError::ProjectOwned(expected)) if expected.placement == Placement::Standalone => {
-            if let Some(routes) = routes {
-                routes.remember(&path, &canonical);
-            }
-            let remote = Arc::new(RemoteProject::new(identity, owner, entry, path, canonical));
-            remote
-                .connect(Some(expected))
-                .await
-                .map_err(remote_open_error)?;
-            Ok(Opening::Remote(remote))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Opening a known folder must follow the same placement before scaffold or Git repair.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn existing_folder(
-    app: &AppHandle,
-    path: &Path,
-) -> Result<Option<(RegistryEntry, Arc<RemoteProject>)>, AppError> {
-    if app.state::<RemoteRoutes>().is_client_only() {
-        return Err(remote_open_error(RuntimeError::AddressDenied));
-    }
-    let embedded = app.state::<EmbeddedHost>();
-    let identity = embedded.get().await?;
-    let owner = embedded.local_owner().await?.clone();
-    let probe = path.to_path_buf();
-    let config = identity.config_dir().to_path_buf();
-    let entry = crate::commands::blocking(move || match owner.project_owner(&probe)? {
-        Some(evidence) if evidence.placement == Placement::Standalone => Ok(Some(
-            svode_core::project::registry::find_by_path(&config, &probe)?,
-        )),
-        _ => Ok(None),
-    })
-    .await?;
-    let Some(entry) = entry else { return Ok(None) };
-    match open(app, &entry).await? {
-        Opening::Remote(remote) => Ok(Some((entry, remote))),
-        Opening::Embedded(_) => Err(AppError::General(
-            "The project runtime changed during opening".into(),
-        )),
-    }
-}
-
 pub(crate) fn remote_open_error(error: RuntimeError) -> AppError {
     match error {
         RuntimeError::CapabilityUnavailable => AppError::RuntimeCapabilityUnavailable,
@@ -682,9 +438,6 @@ enum ProjectPlacement {
     Local {
         canonical: PathBuf,
         control: Arc<LocalControl>,
-        // Only the transitional placement selection requires an embedded
-        // owner's competing claim evidence. Client Only has none.
-        compatibility_owner: Option<LocalOwner>,
     },
     External {
         session: u64,
@@ -724,42 +477,17 @@ pub(crate) struct RemoteProject {
 }
 
 impl RemoteProject {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn new(
-        identity: Arc<RuntimeHost>,
-        owner: LocalOwner,
-        entry: &RegistryEntry,
-        root: PathBuf,
-        canonical: PathBuf,
-    ) -> Self {
-        Self::local(
-            root,
-            canonical,
-            identity.local_project_address(entry.id.clone()),
-            Arc::new(LocalControl::new(
-                identity.config_dir(),
-                env!("CARGO_PKG_VERSION"),
-            )),
-            Some(owner),
-        )
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn local(
         root: PathBuf,
         canonical: PathBuf,
         address: ProjectAddress,
         control: Arc<LocalControl>,
-        compatibility_owner: Option<LocalOwner>,
     ) -> Self {
         Self {
             address,
             root,
-            placement: ProjectPlacement::Local {
-                canonical,
-                control,
-                compatibility_owner,
-            },
+            placement: ProjectPlacement::Local { canonical, control },
             stopped: watch::channel(false).0,
             manually_paused: watch::channel(None).0,
             resume_pending: AtomicBool::new(false),
@@ -800,13 +528,7 @@ impl RemoteProject {
     /// external copies, without adopting their opaque path/copySession vocabulary.
     pub(in crate::runtime) fn is_prepared_local(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        return matches!(
-            &self.placement,
-            ProjectPlacement::Local {
-                compatibility_owner: None,
-                ..
-            }
-        );
+        return matches!(&self.placement, ProjectPlacement::Local { .. });
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         false
     }
@@ -1733,28 +1455,18 @@ fn external_channel_open_error(error: ChannelError) -> RuntimeError {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
-// The placement predicate follows the prepared controller on every platform;
-// it is never inferred from the OS or availability of an executable.
-// Production default remains embedded until the atomic 7.6 cutover.
 #[cfg(test)]
 mod prepared_placement_tests {
     use super::*;
 
     #[test]
-    fn client_only_predicate_uses_the_controller_not_the_platform() {
-        let embedded = RemoteRoutes::default();
-        assert!(!embedded.is_client_only());
-        assert!(embedded.allows_embedded_content("home"));
-
+    fn client_only_constructors_leave_runtime_dir_absent_until_explicit_start() {
         let temp = tempfile::tempdir().unwrap();
         let routes = RemoteRoutes::client_only(temp.path().to_path_buf());
-        assert!(routes.is_client_only());
-        assert!(!routes.allows_embedded_content("home"));
+        assert!(routes.window("home").is_none());
         assert!(!temp.path().join(".rt").exists());
 
         let installed = RemoteRoutes::client_only_installed(temp.path().to_path_buf());
-        assert!(installed.is_client_only());
-        assert!(!installed.allows_embedded_content("home"));
         assert!(matches!(
             installed.local_start_intent(),
             Ok(local::LocalHostIntent::ExplicitInstalledStart)

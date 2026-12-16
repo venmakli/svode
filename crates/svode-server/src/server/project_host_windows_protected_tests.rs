@@ -373,7 +373,6 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
         data,
         foreground_spec(vec![project.clone()]),
         false,
-        true,
         &mut no_restart,
     ));
 
@@ -679,7 +678,6 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         data,
         foreground_spec(vec![project.clone()]),
         false,
-        true,
         &mut no_restart,
     ));
 

@@ -111,9 +111,6 @@ impl ProjectAccess {
         let startup = try_lock_startup(self.placement.identity().config_dir())
             .await
             .map_err(AppError::from)?;
-        if !self.placement.projects().routines().is_protected() {
-            return Ok(());
-        }
         let placement = self.placement.clone();
         let executor = tokio::runtime::Handle::current();
         // The existing recovery future borrows its store verification

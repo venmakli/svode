@@ -39,6 +39,18 @@ impl Fixture {
             .join(IDENTIFIER);
         #[cfg(target_os = "linux")]
         let config = home.path().join("config").join(IDENTIFIER);
+        device::create_config_dir(&config).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let host = svode_runtime::identity::RuntimeHost::open(&config).unwrap();
+        registry::initialize_new_registry(&config).unwrap();
+        let owner = local::LocalOwner::elect_for_test(&host).unwrap();
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .unwrap();
+        drop(owner);
         let executable = home.path().join("svode-server");
         fs::copy(BINARY, &executable).unwrap();
         Self {

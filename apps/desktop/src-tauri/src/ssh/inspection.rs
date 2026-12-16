@@ -1302,9 +1302,9 @@ async fn run_attempt(
 
 async fn owner_profile_proposal(app: &AppHandle) -> Option<ParticipantProfile> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if app.state::<RemoteRoutes>().is_client_only() {
+    {
         // The proposal is optional. Offline/failed read remains a blank form,
-        // not a desktop GitState fallback or an implicit local server start.
+        // never an implicit local server start.
         return app
             .state::<RemoteRoutes>()
             .local_git_profile_proposal()
@@ -1312,15 +1312,11 @@ async fn owner_profile_proposal(app: &AppHandle) -> Option<ParticipantProfile> {
             .ok()
             .flatten();
     }
-    let cli = crate::git::require_cli(&app.state::<crate::git::GitState>()).ok()?;
-    svode_runtime::git::identity::get_global_identity_result(&cli)
-        .await
-        .ok()?
-        .global
-        .map(|identity| ParticipantProfile {
-            name: identity.name,
-            email: identity.email,
-        })
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = app;
+        None
+    }
 }
 
 async fn project_flow(

@@ -160,7 +160,7 @@ impl ClientPlacement {
                 .expect("AgentSessions has a complete channel binding"),
         ];
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if authority.is_local() && host.placement.projects().routines().is_protected() {
+        if authority.is_local() {
             capabilities.push(
                 svode_runtime::routine_execution::Operation::bind_channel(host.clone())
                     .expect("Routines execution has a complete channel binding"),
@@ -684,7 +684,7 @@ impl svode_runtime::routines::host::RoutineDefinitionHost for ClientPlacement {
         )
     }
     fn defines_only(&self) -> bool {
-        !self.authority.is_local() || !self.placement.projects().routines().is_protected()
+        !self.authority.is_local()
     }
     fn emit_routine_invalidation(&self, owner: &svode_core::routines::model::ResolvedRoutineOwner) {
         self.placement.signals().publish(&Signal::routine(
@@ -1118,6 +1118,20 @@ impl svode_runtime::index::IndexHost for ClientPlacement {
 
     fn index_project_runtime(&self) -> &svode_runtime::project_runtime::ProjectRuntime {
         self.placement.projects()
+    }
+    fn index_short_session_services(
+        &self,
+    ) -> Option<svode_core::runtime::session::SharedProjectSessionServices> {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            self.authority
+                .is_local()
+                .then(|| self.placement.short_session_services())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            None
+        }
     }
     fn index_files_project_relative(&self) -> bool {
         true

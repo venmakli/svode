@@ -104,7 +104,7 @@ impl RemoteProject {
             SignalScope::ExecutionHost => (RequestAddress::Host, Capability::DeviceAgents),
             _ => return Err(RuntimeError::AddressDenied),
         };
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let mut state = self.state.lock().await;
         self.require_client(&state, &client)?;
         self.set_channel_interest(&client, target.0.clone(), target.1, true)
@@ -119,7 +119,7 @@ impl RemoteProject {
         target: RequestAddress,
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         let mut state = self.state.lock().await;
         self.require_client(&state, &client)?;
         let space = self
@@ -206,8 +206,7 @@ impl RemoteProject {
                     // A response from a window's retired route is never delivered.
                     let _ = routes.with_current(&label, &current, || {
                         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                        if routes.is_client_only()
-                            && current.is_prepared_local()
+                        if current.is_prepared_local()
                             // A fast channel replacement can preserve the connection
                             // phase; its existing hydration refresh is still evidence.
                             && matches!(signal["name"].as_str(), Some("runtime:connection" | "runtime:refresh"))
@@ -241,7 +240,7 @@ impl RemoteProject {
                 let _ = manual.changed().await;
                 continue;
             }
-            let client = match self.connect(None).await {
+            let client = match self.connect().await {
                 Ok(client) => client,
                 Err(error) => {
                     if manual.has_changed().unwrap_or(false) {

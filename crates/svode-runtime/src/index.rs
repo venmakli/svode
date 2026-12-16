@@ -47,6 +47,11 @@ pub trait IndexHost: Sync {
     ) -> impl std::future::Future<Output = Result<Self::Claim, AppError>> + Send;
 
     fn index_project_runtime(&self) -> &ProjectRuntime;
+    fn index_short_session_services(
+        &self,
+    ) -> Option<svode_core::runtime::session::SharedProjectSessionServices> {
+        None
+    }
     fn index_files_project_relative(&self) -> bool {
         false
     }
@@ -68,7 +73,10 @@ impl<T: IndexHost> IndexOperations for T {
     async fn reindex_project(&self, project_path: String) -> Result<(), AppError> {
         let _claim = self.index_claim(Path::new(&project_path)).await?;
         self.index_project_runtime()
-            .repair_project(Path::new(&project_path))
+            .repair_project_with_services(
+                Path::new(&project_path),
+                self.index_short_session_services(),
+            )
             .await;
         Ok(())
     }
@@ -107,10 +115,10 @@ impl<T: IndexHost> IndexOperations for T {
         filters: Option<KnowledgeFilters>,
     ) -> Result<KnowledgeResponse, AppError> {
         let _claim = self.index_claim(Path::new(&project_path)).await?;
-        Ok(self
-            .index_project_runtime()
-            .read_project_knowledge(
+        self.index_project_runtime()
+            .read_project_knowledge_with_services(
                 Path::new(&project_path),
+                self.index_short_session_services(),
                 scope,
                 query.as_deref(),
                 node_offset,
@@ -120,7 +128,7 @@ impl<T: IndexHost> IndexOperations for T {
                 search_limit,
                 filters.unwrap_or_default(),
             )
-            .await?)
+            .await
     }
     async fn search_project_files(
         &self,

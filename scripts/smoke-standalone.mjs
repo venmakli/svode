@@ -28,20 +28,13 @@ const app = join(dirname(fileURLToPath(import.meta.url)), "..");
 const version = JSON.parse(readFileSync(join(app, "apps/desktop/package.json"), "utf8")).version;
 
 const temp = mkdtempSync(join(tmpdir(), "svode-smoke-"));
-// A discovery file of another bridge protocol: no desktop bridge, not even
-// the user's own desktop app.
-const discovery = join(temp, "incompatible-desktop.json");
-writeFileSync(
-  discovery,
-  JSON.stringify({ host: "127.0.0.1", port: 1, token: "smoke", pid: 0, version: "other", bridgeProtocol: "none" }),
-);
 const env = {
   ...process.env,
-  // Device-local settings apart from the user's own.
+  // Device-local settings apart from the user's own running server.
   SVODE_PRODUCT_IDENTIFIER: "app.svode.desktop.smoke",
-  SVODE_MCP_DISCOVERY: discovery,
   GIT_TERMINAL_PROMPT: "0",
 };
+delete env.SVODE_MCP_MANAGED_AGENT_TOKEN;
 delete env.SVODE_MCP_ROUTINE_CALLER_TOKEN;
 
 function check(condition, message) {

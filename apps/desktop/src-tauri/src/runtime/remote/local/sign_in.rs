@@ -68,9 +68,6 @@ impl RemoteRoutes {
         &self,
         instance: Option<Uuid>,
     ) -> Result<Arc<LocalHostRoute>, RuntimeError> {
-        if !self.is_client_only() {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
         let host = self
             .retained_local_home()
             .await

@@ -23,10 +23,6 @@ type PreferenceWrite = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub struct AppSettingsState {
-    /// Serializes Variables operations, which hold it around their Keychain
-    /// calls (`run_locked`); the preference commands never take it
-    /// (DF-365 R2).
-    variables: svode_runtime::variables::VariableState,
     /// The queue of the settings executor, started with the first write.
     preference_writes: Mutex<Option<mpsc::Sender<PreferenceWrite>>>,
 }
@@ -34,10 +30,6 @@ pub struct AppSettingsState {
 impl AppSettingsState {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn variables(&self) -> &svode_runtime::variables::VariableState {
-        &self.variables
     }
 
     /// Queues the locale write behind the earlier preference writes and
@@ -663,7 +655,7 @@ mod tests {
     /// catalog of `owner` and waits in the secret store until released, as
     /// it waits for a Keychain prompt.
     async fn variables_operation_waiting_on_the_secret_store(
-        state: &Arc<AppSettingsState>,
+        variables: &Arc<svode_runtime::variables::VariableState>,
         owner: Owner,
     ) -> (
         tokio::task::JoinHandle<Result<usize, AppError>>,
@@ -671,10 +663,9 @@ mod tests {
     ) {
         let (secrets, entered, release) = GatedSecretStore::new();
         let operation = tokio::spawn({
-            let state = Arc::clone(state);
+            let variables = Arc::clone(variables);
             async move {
-                state
-                    .variables()
+                variables
                     .run_locked(move || {
                         Service::new(&secrets)
                             .catalog(&owner)
@@ -728,8 +719,9 @@ mod tests {
         let owner = Owner::in_context(&context, &SourceOwner::Project).expect("project owner");
         with_secret(&owner);
         let state = Arc::new(AppSettingsState::new());
+        let variables = Arc::new(svode_runtime::variables::VariableState::default());
         let (operation, release) =
-            variables_operation_waiting_on_the_secret_store(&state, owner).await;
+            variables_operation_waiting_on_the_secret_store(&variables, owner).await;
 
         let path = config_dir.path().to_path_buf();
         assert_eq!(
@@ -793,8 +785,9 @@ mod tests {
         owner: Owner,
         path: PathBuf,
     ) {
+        let variables = Arc::new(svode_runtime::variables::VariableState::default());
         let (operation, release) =
-            variables_operation_waiting_on_the_secret_store(&state, owner.clone()).await;
+            variables_operation_waiting_on_the_secret_store(&variables, owner.clone()).await;
 
         // `get_app_preferences` reads without the lock.
         let preferences = read_app_preferences(&path).expect("read preferences");

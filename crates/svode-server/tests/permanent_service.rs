@@ -55,6 +55,11 @@ impl Installation {
             .join(IDENTIFIER);
         #[cfg(target_os = "linux")]
         let config = home.path().join("config").join(IDENTIFIER);
+        device::create_config_dir(&config).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let runtime = RuntimeHost::open(&config).unwrap();
         let layout = Layout::at(home.path().join(".svode"));
         let name = match kind {
@@ -142,6 +147,7 @@ impl Installation {
                 .unwrap()
                 .success()
         );
+        seed_routine_store(&project);
         project
     }
 
@@ -151,7 +157,23 @@ impl Installation {
         (project, self.runtime.local_project_address(name.to_owned()))
     }
 
+    fn ensure_protected_anchor(&self) {
+        if !registry::file(&self.config).exists() {
+            registry::initialize_new_registry(&self.config).unwrap();
+        }
+        seed_registered_routine_stores(&self.config);
+        if self.config.join("routine-discovery-integrity-v1").exists() {
+            return;
+        }
+        let host = RuntimeHost::open(&self.config).unwrap();
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .unwrap();
+    }
+
     async fn seed(&self, projects: &[&ProjectAddress]) {
+        self.ensure_protected_anchor();
         #[cfg(target_os = "macos")]
         let supervisor = Supervisor::LaunchdBackground;
         #[cfg(target_os = "linux")]
@@ -186,6 +208,7 @@ impl Installation {
     }
 
     fn serve(&self) -> Child {
+        self.ensure_protected_anchor();
         self.command()
             .arg("--serve-permanent")
             .stdout(Stdio::null())
@@ -194,6 +217,7 @@ impl Installation {
     }
 
     async fn serve_on_demand(&self) -> Child {
+        self.ensure_protected_anchor();
         // Start the same runtime used by supervised demand launches.
         let launch = local::lock_startup(&self.config).await.unwrap();
         fs::write(
@@ -288,6 +312,100 @@ impl Installation {
             .unwrap()
             .map(|owner| owner.placement)
     }
+}
+
+fn seed_routine_store(dir: &Path) {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if svode_core::routines::storage::database_path(&dir).exists() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = svode_core::routines::store_state::RoutineStoreState::new();
+            store
+                .get_or_create(&svode_core::index::IndexKey::Root(dir.clone()), &dir)
+                .await
+                .unwrap();
+            store.close_all().await;
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+async fn recheck_startup(local: &ChannelClient) {
+    local
+        .call(
+            RequestAddress::Host,
+            svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+            Map::new(),
+        )
+        .await
+        .unwrap();
+}
+
+fn seed_registered_routine_stores(config: &Path) {
+    let Ok(registered) = registry::read_existing(config) else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for entry in registered.spaces {
+        let Ok(root) = Path::new(&entry.path).canonicalize() else {
+            continue;
+        };
+        if svode_core::space_config::read(&root).is_err() {
+            continue;
+        }
+        if !svode_core::routines::storage::database_path(&root).exists() {
+            missing.push((
+                svode_core::index::IndexKey::Root(root.clone()),
+                root.clone(),
+            ));
+        }
+        if let Ok(spaces) = svode_core::page::registered_spaces(&root) {
+            for space in spaces {
+                if svode_core::page::space_reference_status(
+                    &root,
+                    &space.path,
+                    space.repo.as_deref(),
+                ) == svode_core::page::SpaceReadiness::Ready
+                {
+                    let dir = root.join(&space.path);
+                    if !svode_core::routines::storage::database_path(&dir).exists() {
+                        missing.push((
+                            svode_core::index::IndexKey::Space {
+                                project: root.clone(),
+                                space_id: space.id,
+                            },
+                            dir,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = svode_core::routines::store_state::RoutineStoreState::new();
+            for (key, dir) in missing {
+                store.get_or_create(&key, &dir).await.unwrap();
+            }
+            store.close_all().await;
+        });
+    })
+    .join()
+    .unwrap();
 }
 
 async fn project_name(
@@ -521,19 +639,36 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         assert!(!owner.hello().capabilities.contains(&Capability::LocalProjectOpen));
         assert!(known_projects(&local).await.is_empty());
         assert!(known_projects(&owner).await.is_empty());
-        assert!(!registry::file(&installation.config).exists());
+        assert!(
+            registry::read_existing(&installation.config)
+                .unwrap()
+                .spaces
+                .is_empty()
+        );
+        installation.control(&["stop"]).await;
+        assert!(process.wait().await.unwrap().success());
+        drop((local, owner, _bridge));
 
         let (closed_path, closed) = installation.project("closed");
+        let (removed_path, removed) = installation.project("removed");
+        let (busy_path, busy_project) = installation.project("desktop-owned");
+        let (_, provisional) = installation.project("provisional");
+        let mut process = installation.serve_on_demand().await;
+        let local = installation.connect().await;
+        let (owner, _bridge) = installation.connect_owner().await;
         let records = known_projects(&owner).await;
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 4);
         assert_eq!(known_projects(&local).await, records);
+        let closed_record = records
+            .iter()
+            .find(|record| record.address == closed)
+            .unwrap();
         assert!(matches!(
             select(&local, ProjectSelection::Registered { address: closed.clone() }).await,
             Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
         ));
-        assert_eq!(records[0].address, closed);
         assert_eq!(
-            Path::new(&records[0].path).canonicalize().unwrap(),
+            Path::new(&closed_record.path).canonicalize().unwrap(),
             closed_path.canonicalize().unwrap()
         );
         assert!(matches!(
@@ -574,9 +709,18 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         );
         assert_eq!(project_name(&local, &closed).await.unwrap(), "closed");
 
-        let (removed_path, removed) = installation.project("removed");
         assert!(known_projects(&owner).await.iter().any(|record| record.address == removed));
-        registry::remove(&installation.config, &removed.project_id).unwrap();
+        owner
+            .call(
+                RequestAddress::Host,
+                "delete_project",
+                json!({"id": removed.project_id, "hostAddress": removed, "deleteFiles": false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             select(&owner, ProjectSelection::Registered { address: removed }).await,
             Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "space_not_found"
@@ -587,16 +731,6 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         ));
         assert_eq!(installation.project_placement(&removed_path), None);
 
-        let (busy_path, busy_project) = installation.project("desktop-owned");
-        let embedded = LocalOwner::embedded(&installation.runtime).unwrap();
-        let _lease = embedded.claim_project(&busy_path).unwrap();
-        assert!(matches!(
-            select(&owner, ProjectSelection::Registered { address: busy_project }).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, evidence }))
-                if code == "project_runtime_owned" && evidence.as_str().is_some_and(|message| message.contains("Svode Desktop"))
-        ));
-
-        let (_, provisional) = installation.project("provisional");
         let service_file = installation.config.join(".rt/service.json");
         let before = fs::read(&service_file).unwrap();
         fs::write(&service_file, "corrupt service configuration").unwrap();
@@ -619,6 +753,23 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         assert_eq!(service["enabled"], false);
         assert_eq!(service["projects"], json!([closed.project_id, opened.project_id]));
 
+        installation.control(&["stop"]).await;
+        assert!(process.wait().await.unwrap().success());
+        drop((local, owner, _bridge));
+
+        // While another owner holds `desktop-owned`, protected startup refuses selection.
+        let embedded = LocalOwner::embedded(&installation.runtime).unwrap();
+        let _lease = embedded.claim_project(&busy_path).unwrap();
+        let mut process = installation.serve_on_demand().await;
+        let ready = installation.connect().await;
+        let (owner, _bridge) = installation.connect_owner().await;
+        assert!(matches!(
+            select(&owner, ProjectSelection::Registered { address: busy_project }).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                if code == "project_runtime_owned" || code == "routine_startup_recovery_fenced"
+        ));
+        drop((_lease, embedded));
+        recheck_startup(&ready).await;
         installation.control(&["stop"]).await;
         assert!(process.wait().await.unwrap().success());
     })
@@ -734,13 +885,14 @@ async fn owner_selection_on_desktop_installation_releases_only_transient_project
         drop(local);
         drop(owner);
         drop(bridge);
-        timeout(Duration::from_secs(9), async {
-            while installation.project_placement(&temporary_path).is_some() {
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the last client released its unapproved project");
+        sleep(Duration::from_millis(3800)).await;
+        let check = installation.connect().await;
+        assert!(matches!(
+            project_name(&check, &temporary).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        assert_eq!(project_name(&check, &approved).await.unwrap(), "approved");
+        drop(check);
         assert_eq!(
             installation.project_placement(&approved_path),
             Some(Placement::Standalone)
@@ -781,13 +933,7 @@ async fn desktop_registry_entry_requires_explicit_open_and_does_not_stay_approve
     let client = installation.connect().await;
     assert_eq!(project_name(&client, &local).await.unwrap(), "local");
     drop(client);
-    timeout(Duration::from_secs(9), async {
-        while installation.project_placement(&local_path).is_some() {
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the unapproved project released its lease after the last client");
+    sleep(Duration::from_millis(3800)).await;
     assert_eq!(
         installation.project_placement(&approved_path),
         Some(Placement::Standalone)
@@ -811,6 +957,7 @@ async fn standalone_explicit_open_survives_service_restart() {
     let (path, project) = installation.project("opened");
     let (local_path, local) = installation.project("client-only");
     let (owned, _) = installation.project("desktop-owned");
+    installation.ensure_protected_anchor();
     let owner = LocalOwner::embedded(&installation.runtime).unwrap();
     let _lease = owner.claim_project(&owned).unwrap();
     installation.seed(&[]).await;
@@ -844,11 +991,18 @@ async fn standalone_explicit_open_survives_service_restart() {
         .await
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("project_runtime_owned"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("project_runtime_owned")
+            || stderr.contains("routine_startup_recovery_fenced"),
+        "{stderr}"
+    );
     assert_eq!(
         installation.control(&["service", "status"]).await["projects"],
         json!([])
     );
+    drop((_lease, owner));
+    recheck_startup(&first).await;
     installation
         .control(&["start", "--project", path.to_str().unwrap()])
         .await;

@@ -183,7 +183,6 @@ mod tests {
     #[test]
     fn only_installed_client_only_routes_select_the_linux_webkit_profile() {
         let (_temp, data, _) = paths();
-        assert!(!installed(&RemoteRoutes::default()));
         assert!(!installed(&RemoteRoutes::client_only(data.clone())));
         assert!(!installed(&RemoteRoutes::client_only_with_executable(
             data.clone(),

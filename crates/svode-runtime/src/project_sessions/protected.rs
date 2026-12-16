@@ -84,6 +84,10 @@ impl PreparedLocalMcpRequest {
         self.lease().entry.session.is_none()
     }
 
+    pub(crate) fn short_session(&self) -> Option<&ProjectSession> {
+        self.lease().entry.session.as_deref()
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn same_entry(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.lease().entry, &other.lease().entry)

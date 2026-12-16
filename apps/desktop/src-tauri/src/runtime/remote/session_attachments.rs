@@ -264,7 +264,7 @@ impl RemoteProject {
         if stop() {
             return Ok(not_sent("attachment_cancelled"));
         }
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         if !client
             .hello()
             .capabilities
@@ -454,7 +454,7 @@ impl RemoteProject {
         }
     }
     pub(super) async fn check_chat_send(&self, attempt: Uuid) -> Result<Value, RuntimeError> {
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         if !client
             .hello()
             .capabilities

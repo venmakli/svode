@@ -61,7 +61,7 @@ impl RemoteProject {
         operation_id: uuid::Uuid,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Value, RuntimeError> {
-        let client = self.connect(None).await?;
+        let client = self.connect().await?;
         if !client
             .hello()
             .capabilities
@@ -187,7 +187,7 @@ impl RemoteProject {
         let key = match (key, operation_id) {
             (Some(key), None) => key,
             (None, Some(id)) => {
-                let client = self.connect(None).await?;
+                let client = self.connect().await?;
                 svode_runtime::channel::OperationKey {
                     instance_id: client.hello().instance_id,
                     key: id,
@@ -207,14 +207,13 @@ impl RemoteRoutes {
     pub(crate) async fn check_import_outcome(
         &self,
         app: &tauri::AppHandle,
-        consumer: &str,
         window: &str,
         project_path: &str,
         key: Option<svode_runtime::channel::OperationKey>,
         operation_id: Option<uuid::Uuid>,
     ) -> Result<Value, RuntimeError> {
         use tauri::Manager;
-        if !crate::runtime::copy_address::is_remote_key(project_path) && self.is_client_only() {
+        if !crate::runtime::copy_address::is_remote_key(project_path) {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 if let Some(route) = self
@@ -228,47 +227,6 @@ impl RemoteRoutes {
                     .await;
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
-        if !crate::runtime::copy_address::is_remote_key(project_path) {
-            let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
-            let host = embedded.get().await?;
-            if key.is_none_or(|key| key.instance_id == host.identity().instance_id) {
-                let project =
-                    std::fs::canonicalize(project_path).map_err(|_| RuntimeError::AddressDenied)?;
-                let registry = host.projects().map_err(|_| RuntimeError::AddressDenied)?;
-                let mut entries = registry.spaces.iter().filter(|entry| {
-                    std::fs::canonicalize(&entry.path).is_ok_and(|path| path == project)
-                });
-                let entry = entries
-                    .next()
-                    .filter(|_| entries.next().is_none())
-                    .ok_or(RuntimeError::AddressDenied)?;
-                let embedded_key = match (key, operation_id) {
-                    (Some(key), None) => key,
-                    (None, Some(id)) => host.embedded_import_key(id),
-                    _ => return Err(RuntimeError::AddressDenied),
-                };
-                let result = host
-                    .check_embedded_import(
-                        host.local_project_address(entry.id.clone()),
-                        consumer,
-                        embedded_key,
-                    )
-                    .await;
-                // A complete key names exactly its original instance. An
-                // IPC-loss UUID without a returned instance can only read
-                // outcomes of the same registered local project.
-                if key.is_some() || !matches!(result, Err(RuntimeError::OperationOutcomeUnknown)) {
-                    return result;
-                }
-            }
-            if let Some(route) = self
-                .window(window)
-                .filter(|route| route.root_key() == project_path)
-            {
-                return route.check_attachment_import(key, operation_id).await;
-            }
             return Err(RuntimeError::OperationOutcomeUnknown);
         }
         if let Some(route) = self

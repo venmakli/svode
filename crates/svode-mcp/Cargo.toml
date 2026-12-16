@@ -4,7 +4,7 @@ version = "0.0.11"
 edition = "2024"
 authors = ["Kamnev Ilya"]
 repository = "https://github.com/venmakli/svode"
-description = "Svode MCP server: MCP control plane over the svode-tools surface, stdio transport, desktop bridge client and the client connection subcommands."
+description = "Svode MCP server: MCP control plane over the svode-tools surface, stdio transport, server Agent bridge client and the client connection subcommands."
 
 [lib]
 name = "svode_mcp"
@@ -21,7 +21,7 @@ svode-core = { path = "../svode-core" }
 svode-runtime = { path = "../svode-runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "signal", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]

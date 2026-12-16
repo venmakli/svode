@@ -1151,73 +1151,8 @@ impl AppProcessHost for ServerToolHost<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-impl ProjectPlacement {
-    /// The actual server's prepared native Agent route. It authenticates
-    /// the original accepted producer and binds the existing R2 Agent
-    /// group to its exact ToolHost. No ordinary startup caller selects
-    /// this route until all parity and cutover gates are satisfied.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared native Agent route; cutover pending")
-    )]
-    pub(super) async fn serve_prepared_agent(
-        &self,
-        accepted: svode_runtime::local::AcceptedAgent,
-        access: ProjectAccess,
-    ) -> Result<(), svode_runtime::channel::ChannelError> {
-        use svode_runtime::ChannelRegistry;
-        use svode_runtime::channel::RequestAddress;
-        // Freeze on the exact serving lifetime, not a late candidate cut
-        // from an older/pool-shared/native process.
-        let placement = self.clone();
-        accepted
-            .serve_prepared(env!("CARGO_PKG_VERSION"), move |accepted| async move {
-                let bound = placement
-                    .projects()
-                    .bind_managed_agent_origin(
-                        accepted,
-                        &placement.0.lifecycle,
-                        placement.agents().runtime(),
-                        placement.terminals(),
-                    )
-                    .await
-                    .ok();
-                let address = bound.as_ref().map(|origin| origin.project().clone());
-                let registry = match bound {
-                    Some(origin) => {
-                        let project = origin.project().clone();
-                        let target = origin.target().clone();
-                        placement.agent_tool_registry(
-                            AgentCallAuthority::Native(std::sync::Arc::new(origin)),
-                            Some(target),
-                            access,
-                            Some(project),
-                        )
-                    }
-                    None => ChannelRegistry::refused_agent_origin(),
-                };
-                let may_serve =
-                    move |_: &svode_runtime::Connection,
-                          request: &RequestAddress,
-                          _: &svode_core::project::registry::RegistryEntry| {
-                        match request {
-                            RequestAddress::Project { project } => {
-                                address.as_ref() == Some(project)
-                            }
-                            _ => false,
-                        }
-                    };
-                (registry, may_serve)
-            })
-            .await
-    }
-}
-
 #[derive(Clone)]
 enum AgentCallAuthority {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Native(std::sync::Arc<ManagedAgentOrigin>),
     Token(std::sync::Arc<str>),
     External,
     ShortTopology {
@@ -1262,7 +1197,6 @@ impl ProjectPlacement {
                         AgentCallAuthority::Token(token),
                         None,
                         access,
-                        None,
                     );
                 }
                 if let Some(short) = context.short_topology {
@@ -1283,7 +1217,6 @@ impl ProjectPlacement {
                             AgentCallAuthority::ShortTopology { session: short.session, frozen },
                             target,
                             access,
-                            None,
                         ),
                         _ => ChannelRegistry::refused_agent_context(
                             svode_runtime::RuntimeError::Operation {
@@ -1314,7 +1247,6 @@ impl ProjectPlacement {
                         AgentCallAuthority::External,
                         target,
                         access,
-                        None,
                     ),
                     Ok(Err(error)) => {
                         let error = ToolError::from(error);
@@ -1338,7 +1270,6 @@ impl ProjectPlacement {
         authority: AgentCallAuthority,
         target: Option<ActiveProjectContext>,
         access: ProjectAccess,
-        legacy_address: Option<svode_runtime::identity::ProjectAddress>,
     ) -> svode_runtime::ChannelRegistry {
         use svode_runtime::channel::ResolvedAddress;
         use svode_runtime::{ChannelCapability, ChannelRegistry, RuntimeError};
@@ -1381,8 +1312,6 @@ impl ProjectPlacement {
                         _ => None,
                     };
                     let origin = match authority {
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        AgentCallAuthority::Native(origin) => Some((*origin).clone()),
                         AgentCallAuthority::Token(token) => Some(
                             owner
                                 .projects()
@@ -1549,12 +1478,73 @@ impl ProjectPlacement {
                 }
             },
         );
-        match legacy_address {
-            Some(project) => ChannelRegistry::new(group).with_agent_project(project),
-            None if managed => ChannelRegistry::new(group)
-                .with_managed_agent_target(self.identity().identity().machine.id),
-            None => ChannelRegistry::new(group)
-                .with_agent_local_target(self.identity().identity().machine.id, root),
+        if managed {
+            ChannelRegistry::new(group)
+                .with_managed_agent_target(self.identity().identity().machine.id)
+        } else {
+            ChannelRegistry::new(group)
+                .with_agent_local_target(self.identity().identity().machine.id, root)
         }
+    }
+}
+
+#[cfg(test)]
+mod context_resolution_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn public_project_paths_match_the_desktop_active_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("Project Пример");
+        let child = project.join("Child Space");
+        std::fs::create_dir_all(project.join(".svode")).unwrap();
+        std::fs::create_dir_all(child.join(".svode")).unwrap();
+        std::fs::write(
+            project.join(".svode/config.json"),
+            r#"{"name":"Project","spaces":[{"id":"child","path":"Child Space","repo":null}]}"#,
+        )
+        .unwrap();
+        std::fs::write(child.join(".svode/config.json"), r#"{"name":"Child"}"#).unwrap();
+        let caller = child.canonicalize().unwrap();
+        let context = svode_runtime::mcp::context::resolve_context(
+            None,
+            CallerPaths {
+                project_path: Some(&project),
+                caller_cwd: Some(&caller),
+            },
+            || None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(context.active_space_id.as_deref(), Some("child"));
+        let target = RequestTarget {
+            project_path: context.project_path.clone(),
+            default_space_id: context.active_space_id.clone(),
+            default_space_path: context.active_space_path.clone(),
+            routine_caller: None,
+        };
+        let host = svode_tools::standalone::StandaloneHost::new("test");
+        let result = svode_tools::dispatch::call_tool(
+            &host,
+            Some(&target),
+            "get_project_info",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let info = result.structured_content.unwrap();
+        assert_eq!(info["projectPath"], context.project_path);
+        assert_eq!(info["activeSpacePath"], context.active_space_path);
+        assert_eq!(info["spaces"][0]["path"], context.project_path);
+        assert_eq!(info["spaces"][1]["path"], context.active_space_path);
+        let result = svode_tools::dispatch::call_tool(
+            &host,
+            Some(&target),
+            "list_spaces",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.structured_content.unwrap()["spaces"], info["spaces"]);
     }
 }

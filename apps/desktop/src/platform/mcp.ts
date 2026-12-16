@@ -39,7 +39,6 @@ export interface McpActiveContext {
 export interface McpDoctorReport {
   ok: boolean;
   command?: string | null;
-  discoveryFile?: string | null;
   messages: string[];
   errors: string[];
   bridgeProtocol?: string;

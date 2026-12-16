@@ -74,10 +74,7 @@ pub fn bridge_request(host: &impl ToolHost, method: &str, params: &Value) -> Bri
                 args,
             };
         }
-        _ => Err(ToolError::new(
-            "UNKNOWN_METHOD",
-            "unknown desktop IPC method",
-        )),
+        _ => Err(ToolError::new("UNKNOWN_METHOD", "unknown MCP method")),
     };
     match result {
         Ok(result) => BridgeCall::Respond(IpcResponse {

@@ -6,8 +6,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use svode_agents::SessionConnectionRootObservation;
 use svode_agents::activity::{DetailOutcome, MediaOutcome};
 use svode_agents::adapters::LaunchUnavailable;
 use svode_agents::drafts::AgentDeclaration;
@@ -498,21 +496,12 @@ pub struct AcceptedExclusiveTurn {
 
 struct ExclusiveTurnPublication {
     canonical: AcceptedCanonicalTurn,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    native_root: Option<SessionConnectionRootObservation>,
 }
 
 impl AcceptedExclusiveTurn {
-    // The existing publication type retains the Unix native proof for
-    // the old prepared route until cutover. The tokenized canonical
-    // publication uses the same WorkEntry with no native root evidence.
     fn tokenized_canonical(canonical: AcceptedCanonicalTurn) -> Self {
         Self {
-            publication: Arc::new(ExclusiveTurnPublication {
-                canonical,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                native_root: None,
-            }),
+            publication: Arc::new(ExclusiveTurnPublication { canonical }),
         }
     }
 
@@ -520,16 +509,12 @@ impl AcceptedExclusiveTurn {
     // observation, never an arbitrary caller, Work ID or late sample.
     fn new(work: AcceptedHostWorkWitness, receipt: CanonicalPromptAcceptance) -> Self {
         debug_assert!(receipt.is_exclusive());
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let native_root = receipt.native_root().cloned();
         Self {
             publication: Arc::new(ExclusiveTurnPublication {
                 canonical: AcceptedCanonicalTurn {
                     work,
                     turn: receipt.into_turn(),
                 },
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                native_root,
             }),
         }
     }
@@ -539,52 +524,14 @@ impl AcceptedExclusiveTurn {
         Arc::ptr_eq(&self.publication, &other.publication)
     }
 
-    /// Preserve the actual accepted canonical Work and turn, even with
-    /// unavailable native evidence or after terminal revocation.
+    /// Preserve the actual accepted canonical Work and turn, even after
+    /// terminal revocation.
     pub fn canonical(&self) -> &AcceptedCanonicalTurn {
         &self.publication.canonical
     }
-
-    /// The sampled evidence, if it existed at this acceptance handoff.
-    /// It must never be used without revalidating the same publication,
-    /// source, Work, turn and root. An absent sample cannot be reconstructed.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn native_root(&self) -> Option<&SessionConnectionRootObservation> {
-        self.publication.native_root.as_ref()
-    }
-
-    /// Only the actual publication on this Work, original physical claim
-    /// and exact current exclusive turn can revalidate the retained root.
-    /// Physical and native observations occur outside the agent and
-    /// lifecycle admission locks.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn validate_native_root(
-        &self,
-        host: &RuntimeHost,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        claim: &ProjectLease,
-        runtime: &AgentRuntime,
-    ) -> Result<&SessionConnectionRootObservation, RuntimeError> {
-        let root = self.native_root().ok_or(RuntimeError::AddressDenied)?;
-        let canonical = self.canonical();
-        if !lifecycle.matches_exclusive_publication(self) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        canonical.validate(host, lifecycle, owner, claim, runtime)?;
-        if !root.is_for_turn(&canonical.turn)
-            || !runtime.is_current_exclusive_session_connection_root(root)
-            || !canonical.work.is_current_work(lifecycle, claim)
-            || !lifecycle.matches_exclusive_publication(self)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
-        Ok(root)
-    }
 }
 
-/// The exclusive prepared first send has the same ordinary outcomes,
-/// including successful acceptance with no native root evidence.
+/// The exclusive prepared first send has the same ordinary outcomes.
 pub enum AcceptedExclusiveManagedStart {
     Started(Box<AcceptedExclusiveTurn>),
     Unavailable { reason: LaunchUnavailable },

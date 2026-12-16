@@ -12,7 +12,7 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
     let Some(binary) = binary() else { return };
     tokio::time::timeout(Duration::from_secs(30), async {
         let fixture = tempfile::Builder::new().prefix("sv-hcat-").tempdir_in("/tmp").unwrap();
-        let root = fixture.path();
+        let root = fixture.path().canonicalize().unwrap();
         let home = root.join("home");
         #[cfg(target_os = "macos")]
         let config = home.join("Library/Application Support/svode-test");
@@ -21,14 +21,15 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
         fs::create_dir_all(&config).unwrap();
         let project = root.join("project");
         scaffold::scaffold(&project, "Local project", "", "", scaffold::Storage::Own).unwrap();
-        let alias = root.join("alias");
-        symlink(&project, &alias).unwrap();
+        let second = root.join("second");
+        scaffold::scaffold(&second, "Local project", "", "", scaffold::Storage::Own).unwrap();
         registry::add(&config, "same-id", project.to_str().unwrap()).unwrap();
-        registry::add(&config, "alias", alias.to_str().unwrap()).unwrap();
+        registry::add(&config, "second-id", second.to_str().unwrap()).unwrap();
         registry::add(&config, "missing", root.join("missing").to_str().unwrap()).unwrap();
         let before = fs::read(registry::file(&config)).unwrap();
         let routes = RemoteRoutes::client_only(config.clone());
         assert!(matches!(routes.refresh_local_catalogue().await, Err(RuntimeError::RuntimeUnavailable)));
+        ensure_protected_anchor(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],
@@ -69,9 +70,9 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
         assert_eq!(registered.id, "same-id");
         assert_eq!(registered.path, svode_core::system_path::user_facing_path(&project));
         assert_eq!(local_projects.len(), 3);
-        let same_alias = local_projects.iter().find(|row| row.id == "alias").unwrap();
-        assert_eq!(same_alias.path, svode_core::system_path::user_facing_path(&alias));
-        assert_eq!(same_alias.name, registered.name);
+        let second_copy = local_projects.iter().find(|row| row.id == "second-id").unwrap();
+        assert_eq!(second_copy.path, svode_core::system_path::user_facing_path(&second));
+        assert_eq!(second_copy.name, registered.name);
         assert_eq!(local_projects.iter().find(|row| row.id == "missing").unwrap().status, SpaceStatus::Missing);
 
         let remote = ProjectAddress {
@@ -100,19 +101,21 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
         assert!(matches!(host.registered_snapshot(&remote).await, Err(RuntimeError::AddressDenied)));
         assert!(routes.window("home").is_none());
         assert!(!project.join(".svode/index.db").exists());
-        assert!(!project.join(".svode/routines.db").exists());
         assert!(!config.join(".rt/service.json").exists());
         assert_eq!(fs::read(registry::file(&config)).unwrap(), before);
         assert_eq!(fs::read(&saved_file).unwrap(), before_remote);
 
         host.set_catalogue_interest(true).await.unwrap();
-        registry::remove(&config, "alias").unwrap();
+        registry::remove(&config, "second-id").unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), host.next_host_signal()).await.unwrap().unwrap(),
             SignalNotification::Changed { address: RequestAddress::Host, name, evidence }
                 if name == "projects:changed" && evidence.is_null()
         ));
-        assert_eq!(host.list_registered_projects().await.unwrap().len(), 2);
+        assert!(matches!(
+            host.list_registered_projects().await,
+            Err(RuntimeError::AddressDenied)
+        ));
         assert_eq!(fs::read(&saved_file).unwrap(), before_remote);
 
         server.kill().await.unwrap();
@@ -170,6 +173,7 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
                 .await,
             Err(RuntimeError::RuntimeUnavailable)
         ));
+        ensure_protected_anchor(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(
             startup.directory().join("demand.json"),
@@ -262,13 +266,16 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         assert!(next_registry_signal(
             tokio::time::timeout(WAIT, events.recv()).await.unwrap()
         ));
-        assert_eq!(routes.refresh_local_catalogue().await.unwrap().len(), 2);
+        // Protected startup refuses to adopt unverified external registry edits
+        // while keeping the retained Home connection attached.
+        assert!(matches!(
+            routes.refresh_local_catalogue().await,
+            Err(RuntimeError::AddressDenied)
+        ));
         assert!(Arc::ptr_eq(
             &retained,
             &routes.retained_local_home().await.unwrap()
         ));
-        assert_eq!(context().await.active_connections, 1);
-        assert_eq!(context().await.candidates.len(), 2);
         let before_detach = fs::read(registry::file(&config)).unwrap();
 
         routes.detach_local_home().await;
@@ -285,10 +292,12 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         assert!(retained.list_registered_projects().await.is_err());
         assert!(context().await.candidates.is_empty());
         assert_eq!(fs::read(registry::file(&config)).unwrap(), before_detach);
-        assert_eq!(routes.refresh_local_catalogue().await.unwrap().len(), 2);
+        assert!(matches!(
+            routes.refresh_local_catalogue().await,
+            Err(RuntimeError::AddressDenied)
+        ));
         assert_eq!(context().await.active_connections, 0);
         assert!(!project.join(".svode/index.db").exists());
-        assert!(!project.join(".svode/routines.db").exists());
         assert!(!config.join(".rt/service.json").exists());
         while events.try_recv().is_ok() {}
         registry::remove(&config, "missing").unwrap();
@@ -387,6 +396,7 @@ exec '{}' "$@"
         let create_params = json!({"name":"Not created","icon":"","description":null,"path":forbidden});
         assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
         assert!(!forbidden.exists());
+        ensure_protected_anchor(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],

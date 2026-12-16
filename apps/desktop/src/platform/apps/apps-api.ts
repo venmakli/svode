@@ -4,13 +4,12 @@ import {
   listenFileDeleted,
   type FileEventDto,
 } from "@/platform/filesystem/file-events-api";
-import { invokeCommand } from "@/platform/native/invoke";
 import {
   openWebViewport,
   revokeWebViewport,
   listenWebSourceChanged,
 } from "@/platform/content-source/web-source-api";
-import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   listenRuntimeSpaceRefresh,
   listenScopedSignal,
@@ -143,13 +142,8 @@ function backendOwner(owner: AppOwnerDto) {
 export async function inspectAppManifest(
   owner: AppOwnerDto,
 ): Promise<AppManifestInspectionDto> {
-  if (isHostOwnedProject(owner.projectPath) && !isRemoteCopyKey(owner.projectPath))
-    throw new RuntimeCapabilityUnavailableError("Prepared App view requires an admitted viewer");
   if (!isRemoteCopyKey(owner.projectPath))
-    return invokeRuntime<AppManifestInspectionDto>(
-      "app_manifest_inspect",
-      backendOwner(owner),
-    );
+    throw new RuntimeCapabilityUnavailableError("Local App view requires an admitted viewer");
   const metadata = await invokeRuntime<AppManifestInspectionDto>(
     "app_manifest_metadata",
     backendOwner(owner),
@@ -202,18 +196,6 @@ export async function inspectAppManifest(
   }
 }
 
-export function controlAppProcess(
-  owner: AppOwnerDto,
-  action: AppProcessControlActionDto,
-): Promise<AppManifestInspectionDto> {
-  if (isHostOwnedProject(owner.projectPath) && !isRemoteCopyKey(owner.projectPath))
-    return Promise.reject(new RuntimeCapabilityUnavailableError("Prepared App view requires an admitted viewer"));
-  return invokeRuntime("app_process_control", {
-    ...backendOwner(owner),
-    action,
-  });
-}
-
 /** The local App opening fixes its Host/channel/owner. All subsequent
  * readback, controls and explicit native actions address that lease only. */
 export type AppViewRefreshDto = "status" | "reconcile" | "retry_opening";
@@ -243,14 +225,6 @@ export function openLocalAppBrowser(viewerToken: string, expectedUrl: string): P
 
 export function revokeAppSource(capabilityToken: string): Promise<void> {
   return revokeWebViewport(capabilityToken);
-}
-
-export function openAppOwnerDirectory(owner: AppOwnerDto): Promise<void> {
-  return invokeCommand("app_open_owner_directory", backendOwner(owner));
-}
-
-export function openAppUrlInBrowser(url: string): Promise<void> {
-  return invokeCommand("app_open_browser", { url });
 }
 
 export function listenAppManifestChanges(

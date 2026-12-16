@@ -116,7 +116,6 @@ async fn exercise(binary: PathBuf) {
     symlink(&first, &alias).unwrap();
     registry::add(&config, "first-copy", alias.to_str().unwrap()).unwrap();
     registry::add(&config, "second-copy", other.to_str().unwrap()).unwrap();
-    registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();
     let installed = InstalledProcess {
         binary,
         home,
@@ -137,26 +136,28 @@ async fn exercise(binary: PathBuf) {
     })
     .await
     .unwrap();
-    let route = routes
-        .open_local_project("main", host, alias.clone())
-        .await
-        .unwrap();
-    let writer = routes
-        .open_local_project(
-            "writer",
-            routes.local_host(JoinOnly).await.unwrap(),
-            alias.clone(),
-        )
-        .await
-        .unwrap();
-    let second = routes
-        .open_local_project(
-            "second",
-            routes.local_host(JoinOnly).await.unwrap(),
-            other.clone(),
-        )
-        .await
-        .unwrap();
+    let open_registered = |window: &'static str, id: &'static str| {
+        let routes = &routes;
+        let address = host.address(id.into());
+        async move {
+            let local::RegisteredLocalOpening::Opened { route, .. } = routes
+                .open_local_registered_project(
+                    window,
+                    routes.local_host(JoinOnly).await.unwrap(),
+                    address,
+                    false,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("registered project {id} must hydrate");
+            };
+            route
+        }
+    };
+    let route = open_registered("main", "first-copy").await;
+    let writer = open_registered("writer", "first-copy").await;
+    let second = open_registered("second", "second-copy").await;
     assert!(route.is_prepared_local() && writer.is_prepared_local() && second.is_prepared_local());
     assert_ne!(route.address, second.address);
     let child = alias.join("notes");
@@ -526,19 +527,30 @@ async fn exercise(binary: PathBuf) {
     ));
     call("unwatch_space", json!({"space":child})).await.unwrap();
 
-    // No valid route or index for the unreadable registration. Exact legacy
-    // config-error evidence, never another copy's data or a disk fallback.
-    let bad_address = ProjectAddress {
-        machine_id: route.address.machine_id,
-        project_id: "malformed".into(),
-    };
+    // Restart with the unreadable registration present so protected startup
+    // verifies `first-copy` and `second-copy` alongside `malformed`'s
+    // degraded config-error fallback without opening an operational store.
+    process.kill().await.unwrap();
+    let _ = process.wait().await;
+    routes.detach_window("main");
+    routes.detach_window("writer");
+    routes.detach_window("second");
+    registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();
+    let mut process = installed.spawn();
+    let host = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(host) = routes.local_host(JoinOnly).await {
+                break host;
+            }
+            assert!(process.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let bad_address = host.address("malformed".into());
     let local::RegisteredLocalOpening::ConfigUnreadable { project } = routes
-        .open_local_registered_project(
-            "main",
-            routes.local_host(JoinOnly).await.unwrap(),
-            bad_address.clone(),
-            true,
-        )
+        .open_local_registered_project("main", host, bad_address.clone(), true)
         .await
         .unwrap()
     else {
@@ -632,6 +644,13 @@ async fn exercise(binary: PathBuf) {
     assert!(routes.window("main").is_none());
     registry::write(&config, &original_registry).unwrap();
     fs::write(malformed.join(".svode/config.json"), valid).unwrap();
+    routes
+        .local_host(JoinOnly)
+        .await
+        .unwrap()
+        .recheck_projects()
+        .await
+        .unwrap();
     let local::RegisteredLocalOpening::Opened {
         route: recovered,
         project,
@@ -664,8 +683,20 @@ async fn exercise(binary: PathBuf) {
         "Degraded source\n"
     );
 
-    // The prepared route must go unavailable with the host, even though the
-    // source remains on the very same disk as this client.
+    // Re-open `second` on the restarted host so the kill below proves its live
+    // prepared route goes unavailable with the host even on the same disk.
+    let local::RegisteredLocalOpening::Opened { route: second, .. } = routes
+        .open_local_registered_project(
+            "second",
+            routes.local_host(JoinOnly).await.unwrap(),
+            second.address.clone(),
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("second registered project must hydrate after restart");
+    };
     process.kill().await.unwrap();
     assert!(matches!(
         routed(

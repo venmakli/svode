@@ -1,19 +1,6 @@
-//! Desktop effects around the shared preparation host.
+//! Desktop presentation adapter around agent sign-in.
 
 pub mod commands;
-
-use svode_agents::host::AgentSetupHost;
-use svode_runtime::signals::{DeviceAgentSignal, Signal};
-use tauri::{AppHandle, Manager};
-
-use crate::runtime::RuntimeSignals;
-
-pub(crate) fn publish_enabled_changes(app: AppHandle, host: &AgentSetupHost) {
-    host.on_enabled_changed(move || {
-        app.state::<RuntimeSignals>()
-            .publish(&Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
-    });
-}
 
 /// Agent setup of live tests in `root`: the pinned adapters of every agent
 /// installed from npm and every agent enabled.
@@ -23,11 +10,11 @@ mod tests {
 
     use svode_agents::adapters::LaunchUnavailable;
     use svode_agents::custom::CustomAgentDefinition;
+    use svode_agents::host::AgentSetupHost;
     use svode_agents::registry::AdapterRuntimeRegistry;
     use svode_agents::{AgentCheck, AgentRuntime};
     use svode_core::agent_adapters::AgentAdapterKind;
 
-    use super::*;
     use svode_runtime::agent_sessions::test_support::live_setup_with_pinned_adapters;
 
     /// Live acceptance of the explicit check with the user's CLIs: installs

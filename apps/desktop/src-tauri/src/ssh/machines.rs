@@ -24,7 +24,6 @@ use super::bridge;
 use super::catalog::{MachineCatalog, SavedMachine};
 use super::client::Client;
 use super::inspection::{SshError, collect_command};
-use crate::runtime::identity::EmbeddedHost;
 use crate::runtime::remote::{
     RemoteRoutes,
     status::{ConnectionFailure, ConnectionPhase},
@@ -73,7 +72,6 @@ pub(crate) struct MachineReport {
     pub(crate) service_enabled: Option<bool>,
     pub(crate) cleanup_pending: bool,
     pub(crate) connected: bool,
-    pub(crate) embedded: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) local_client: bool,
 }
@@ -91,7 +89,6 @@ impl MachineReport {
             service_enabled: None,
             cleanup_pending: false,
             connected: false,
-            embedded: false,
             local_client: false,
         }
     }
@@ -405,32 +402,17 @@ pub(crate) fn ensure_client_device(config: &Path) -> Result<DeviceIdentity, SshE
 /// Only an explicit new connection may initialize a cold device identity.
 /// Passive status and existing bindings continue to use `device` below.
 pub(super) async fn device_for_connection(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
-    if app.state::<RemoteRoutes>().is_client_only() {
-        let config = app.path().app_config_dir().map_err(SshError::catalog)?;
-        return tokio::task::spawn_blocking(move || ensure_client_device(&config))
-            .await
-            .map_err(SshError::catalog)?;
-    }
-    device(app).await
+    let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+    tokio::task::spawn_blocking(move || ensure_client_device(&config))
+        .await
+        .map_err(SshError::catalog)?
 }
 
 pub(crate) async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
-    if app.state::<RemoteRoutes>().is_client_only() {
-        let config = app.path().app_config_dir().map_err(SshError::catalog)?;
-        return tokio::task::spawn_blocking(move || read_client_device(&config))
-            .await
-            .map_err(SshError::catalog)?;
-    }
-    let identity = app
-        .state::<EmbeddedHost>()
-        .get()
+    let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+    tokio::task::spawn_blocking(move || read_client_device(&config))
         .await
         .map_err(SshError::catalog)?
-        .clone();
-    Ok(DeviceIdentity {
-        id: identity.identity().owner().device_id,
-        name: identity.identity().machine.name.clone(),
-    })
 }
 
 async fn saved(app: &AppHandle, id: Uuid) -> Result<SavedMachine, SshError> {
@@ -617,21 +599,12 @@ pub(crate) async fn ssh_machine_status(
 
 async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if app.state::<RemoteRoutes>().is_client_only() {
-        return Ok(prepared_local_status(&app.state::<RemoteRoutes>()).await);
+    return Ok(prepared_local_status(&app.state::<RemoteRoutes>()).await);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = app;
+        Ok(MachineReport::blank(ConnectionPhase::RuntimeStopped))
     }
-    let mut report = MachineReport::blank(ConnectionPhase::Connected);
-    report.embedded = true;
-    report.version = Some(app.package_info().version.to_string());
-    report.compatibility = Some(true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(channel) = local_channel(app).await? {
-        report.embedded = false;
-        if let Err(error) = report.observe(&channel).await {
-            report.diagnostic = Some(error.message);
-        }
-    }
-    Ok(report)
 }
 
 /// Observations use the same authenticated local-control join-only path as
@@ -694,53 +667,6 @@ fn local_join_failure(error: svode_runtime::RuntimeError) -> SshError {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn local_channel(app: &AppHandle) -> Result<Option<ChannelClient>, SshError> {
-    use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
-    use svode_runtime::local::{self, LocalError};
-    let identity = app
-        .state::<EmbeddedHost>()
-        .get()
-        .await
-        .map_err(SshError::catalog)?
-        .clone();
-    let io = match local::connect(identity.config_dir()).await {
-        Ok(io) => io,
-        Err(LocalError::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::NotConnected
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(SshError::catalog(error)),
-    };
-    let channel = tokio::time::timeout(
-        STATUS_TIMEOUT,
-        ChannelClient::connect(
-            io,
-            ClientHello {
-                client_class: ClientClass::Desktop,
-                build: app.package_info().version.to_string(),
-                generations: SUPPORTED_GENERATIONS,
-            },
-        ),
-    )
-    .await
-    .map_err(|_| SshError::new("SSH_TIMEOUT", "The separate runtime did not answer."))?
-    .map_err(SshError::channel)?;
-    if channel.hello().machine.id != identity.identity().machine.id {
-        return Err(SshError::new(
-            "SSH_MACHINE_CHANGED",
-            "The separate runtime identity has changed.",
-        ));
-    }
-    Ok(Some(channel))
-}
-
 fn runtime_stopped() -> SshError {
     SshError::new(
         "SSH_RUNTIME_STOPPED",
@@ -778,9 +704,8 @@ pub(crate) async fn prepared_local_stop(
     Ok(outcome)
 }
 
-// Stopping an embedded Desktop is not a separate runtime action. The local
-// service's project toggles and handoff belong to 5.4. A confirmation belongs
-// to the exact observed instance, not any process that later owns the socket.
+// A confirmation belongs to the exact observed instance, not any process that
+// later owns the control endpoint.
 #[tauri::command]
 pub(crate) async fn local_machine_stop(
     app: AppHandle,
@@ -788,15 +713,12 @@ pub(crate) async fn local_machine_stop(
     confirmation: String,
 ) -> Result<StopOutcome, SshError> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if app.state::<RemoteRoutes>().is_client_only() {
-        return prepared_local_stop(&app.state::<RemoteRoutes>(), instance_id, confirmation).await;
+    return prepared_local_stop(&app.state::<RemoteRoutes>(), instance_id, confirmation).await;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (app, instance_id, confirmation);
+        Err(runtime_stopped())
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(channel) = local_channel(&app).await? {
-        return stop_observed_instance(&channel, instance_id, confirmation).await;
-    }
-    let _ = (app, instance_id, confirmation);
-    Err(runtime_stopped())
 }
 
 #[tauri::command]

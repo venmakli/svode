@@ -15,7 +15,6 @@ use tauri::{Runtime, Webview};
 
 use crate::commands::space;
 use crate::error::AppError;
-use crate::terminal;
 
 /// `tauri::generate_handler!` over the listed commands, with the ordered
 /// commands dispatched by [`with_ordered_calls`].
@@ -41,9 +40,6 @@ pub(crate) fn with_ordered_calls<R: Runtime>(
             return true;
         }
         let ordered: fn(Invoke<R>) = match invoke.message.command() {
-            terminal::commands::MANAGED_TERMINAL_WRITE => {
-                terminal::commands::managed_terminal_write
-            }
             space::SET_APP_LOCALE => space::set_app_locale,
             space::SET_APP_THEME => space::set_app_theme,
             _ => return commands(invoke),

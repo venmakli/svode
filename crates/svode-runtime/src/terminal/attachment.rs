@@ -64,10 +64,6 @@ impl Default for Attachments {
 }
 
 impl Attachments {
-    pub(super) fn never_attached(&self) -> bool {
-        self.next_view == 0
-    }
-
     fn publish(&self, position: u64, change: Change) {
         let event = Event { position, change };
         let _ = self.events.send(event.clone());

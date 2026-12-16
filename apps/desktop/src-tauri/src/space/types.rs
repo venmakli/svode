@@ -69,7 +69,6 @@ impl Default for AppSettings {
 // The portable config model and its write rule are owned by `svode-core`.
 #[cfg(test)]
 pub use svode_core::space_config::Unreadable;
-pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults};
 
 #[cfg(test)]
 pub use svode_core::index::resolver::SpaceStatus;
@@ -140,6 +139,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-pub use svode_core::space_config::SpaceRef;

@@ -85,7 +85,6 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
         root.clone(),
         project.clone(),
         Arc::new(LocalControl::new(dir.path(), "test")),
-        None,
     ));
     let design = root.join("Design");
     let other = root.join("Other");
@@ -237,28 +236,31 @@ async fn exercise_admission() {
     let root = dir.path().join("project");
     fs::create_dir(&root).unwrap();
     let _claim = listener.owner().claim_project(&root).unwrap();
-    let desktop = Arc::new(RuntimeHost::open(dir.path()).unwrap());
-    let owner = LocalOwner::embedded(&desktop).unwrap();
-    let entry = RegistryEntry::new("test", root.to_str().unwrap());
-    let routes = RemoteRoutes::default();
-    let open = || open_with_owner(desktop.clone(), owner.clone(), &entry, Some(&routes));
+    let address = server.local_project_address("test".into());
+    let make_remote = || {
+        Arc::new(RemoteProject::local(
+            root.clone(),
+            root.canonicalize().unwrap(),
+            address.clone(),
+            Arc::new(LocalControl::new(dir.path(), "test")),
+        ))
+    };
 
     for missing_base in [[ProjectDetails], [Pages]] {
-        let (opening, ()) = tokio::join!(open(), serve(&listener, &server, &missing_base, &[]));
-        assert!(matches!(
-            opening.map_err(RuntimeError::from),
-            Err(RuntimeError::CapabilityUnavailable)
-        ));
-        assert!(routes.separate(&root));
+        let candidate = make_remote();
+        let (opening, ()) = tokio::join!(
+            candidate.connect(),
+            serve(&listener, &server, &missing_base, &[])
+        );
+        assert!(matches!(opening, Err(RuntimeError::CapabilityUnavailable)));
     }
 
     let opened = async {
-        let Opening::Remote(remote) = open().await.unwrap() else {
-            panic!()
-        };
+        let remote = make_remote();
+        remote.connect().await.unwrap();
         call(&remote, "watch_space", json!({"space": root})).await;
         let hold = call(&remote, "agent_sessions_hold_catalog", json!({})).await;
-        remote.connect(None).await.unwrap().disconnect();
+        remote.connect().await.unwrap().disconnect();
         (remote, hold)
     };
     let ((remote, hold), ()) = tokio::join!(
@@ -277,8 +279,11 @@ async fn exercise_admission() {
         )
     );
     for missing_base in [[Pages], [ProjectDetails]] {
+        remote
+            .resume_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (connection, ()) = tokio::join!(
-            remote.connect(None),
+            remote.connect(),
             serve(&listener, &server, &missing_base, &[])
         );
         assert!(matches!(
@@ -287,6 +292,9 @@ async fn exercise_admission() {
         ));
     }
 
+    remote
+        .resume_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let resumed = async {
         let body = call(
             &remote,
@@ -450,7 +458,6 @@ async fn prepared_local_lost_create_requires_exact_key_readback_without_automati
         project.clone(),
         address.clone(),
         Arc::new(LocalControl::new(dir.path(), "test")),
-        None,
     ));
     let expected = RequestAddress::Space {
         project: address.clone(),

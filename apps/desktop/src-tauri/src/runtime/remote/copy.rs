@@ -313,15 +313,11 @@ pub(in crate::runtime) async fn open_copy(
                 WindowBinding::Bound { .. } | WindowBinding::Unchanged => {}
             }
             if !routes.current(label, &route) {
-                let active = app.state::<crate::mcp::active::ActiveProjectState>();
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                if routes.is_client_only() {
-                    app_windows::invalidate_prepared_active_context(app, label);
-                } else {
-                    active.clear_window(label);
-                }
+                app_windows::invalidate_prepared_active_context(app, label);
                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-                active.clear_window(label);
+                app.state::<crate::mcp::active::ActiveProjectState>()
+                    .clear_window(label);
                 routes.bind(label, route.clone());
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 super::local::schedule_active_context_publication(app);
@@ -369,7 +365,8 @@ pub(crate) fn project_snapshot(
 #[cfg(test)]
 #[test]
 fn an_earlier_copy_open_cannot_replace_the_latest_window_attempt() {
-    let routes = RemoteRoutes::default();
+    let dir = tempfile::tempdir().unwrap();
+    let routes = RemoteRoutes::client_only(dir.path().to_path_buf());
     let old = routes.begin_copy_opening("window");
     let latest = routes.begin_copy_opening("window");
     assert!(matches!(

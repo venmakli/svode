@@ -32,8 +32,7 @@ use svode_runtime::channel::{
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
 use svode_runtime::lifecycle::{
-    BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
-    Supervisor,
+    BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
 };
 #[cfg(unix)]
 use svode_runtime::local::control::{connect_existing, request_stop, status};
@@ -58,11 +57,6 @@ const IDLE_GRACE: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-// Prepared common serving path. The isolated cutover build selects this
-// before startup; production activation and removal of the former path
-// remain the single atomic cutover. Never choose by missing anchor.
-const PROTECTED_SERVE_PREPARED: bool = false;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -275,9 +269,8 @@ async fn run_installation(
     Ok(ExitCode::SUCCESS)
 }
 
-// Production default remains unchanged (`PROTECTED_SERVE_PREPARED = false`).
 // Explicit isolated fixtures and guarded installed Desktop preparations share
-// the single common placement without promoting FixtureInstall into production.
+// the single common protected placement without promoting FixtureInstall into production.
 #[cfg(windows)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter().peekable();
@@ -446,16 +439,7 @@ async fn run_placement(
                     "Use the registered fixture service; no second placement may start".into(),
                 );
             }
-            serve(
-                listener,
-                runtime,
-                data,
-                spec,
-                managed,
-                PROTECTED_SERVE_PREPARED,
-                restart,
-            )
-            .await?
+            serve(listener, runtime, data, spec, managed, restart).await?
         }
         LocalStart::Connected(io) => {
             if replacing {
@@ -533,9 +517,16 @@ async fn join_after_launch(config: &Path) -> Result<ChannelClient> {
 
 #[cfg(unix)]
 async fn prepare_server_start(config: &Path, explicit: bool) -> Result<()> {
-    if PROTECTED_SERVE_PREPARED {
+    // Installed production scopes (`app.svode.desktop`) enforce strict
+    // OwnedAppConfigDirectory + fresh standalone bootstrap before RuntimeHost
+    // can touch the directory. Isolated dev/test product identifiers cannot
+    // target `app.svode.desktop` and still run full protected StartupGate and
+    // recovery in `serve()`.
+    if config.file_name().and_then(|name| name.to_str()) == Some(device::PRODUCT_IDENTIFIER) {
         let fresh = explicit.then(|| foreground_spec(Vec::new()).guarantees);
         svode_runtime::local::LocalOwner::prepare_server_start(config, fresh).await?;
+    } else if std::fs::symlink_metadata(config).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refusing symlinked configuration directory".into());
     }
     Ok(())
 }
@@ -684,7 +675,6 @@ async fn serve(
     data: PathBuf,
     spec: LaunchSpec,
     managed: bool,
-    protected_prepared: bool,
     restart: &mut Option<update::Restart>,
 ) -> Result<()> {
     let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
@@ -735,34 +725,25 @@ async fn serve(
     if permanent {
         windows_service::receipt(runtime.config_dir(), "construct common placement");
     }
-    let (placement, lifecycle) = if protected_prepared {
-        let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
-            &listener,
-            runtime.clone(),
-            &data,
-            spec.guarantees,
-        )?;
-        let report = Box::pin(placement.recover_prepared_startup()).await?;
-        // A verified bare local owner can still publish the saved list
-        // and accept an explicit rescan. Do not complete a handoff, admit
-        // service or open a requested source on diagnostic evidence.
-        if (report.prior.is_none()
-            && (permanent
-                || restart.is_some()
-                || !spec.paths.is_empty()
-                || !placement.projects().startup_catalogue_available()))
-            || (restart.is_some() && lifecycle.has_pending_work())
-        {
-            return Err("Protected startup inventory could not be verified".into());
-        }
-        (placement, lifecycle)
-    } else {
-        let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
-        (
-            ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone()),
-            lifecycle,
-        )
-    };
+    let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+        &listener,
+        runtime.clone(),
+        &data,
+        spec.guarantees,
+    )?;
+    let report = Box::pin(placement.recover_prepared_startup()).await?;
+    // A verified bare local owner can still publish the saved list
+    // and accept an explicit rescan. Do not complete a handoff, admit
+    // service or open a requested source on diagnostic evidence.
+    if (report.prior.is_none()
+        && (permanent
+            || restart.is_some()
+            || !spec.paths.is_empty()
+            || !placement.projects().startup_catalogue_available()))
+        || (restart.is_some() && lifecycle.has_pending_work())
+    {
+        return Err("Protected startup inventory could not be verified".into());
+    }
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
         #[cfg(windows)]
@@ -811,11 +792,8 @@ async fn serve(
                 },
             )
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if placement.projects().routines().is_protected() && !missing.is_empty() {
+        if !missing.is_empty() {
             return Err("Protected startup cannot create unverified project registrations".into());
-        }
-        for path in missing {
-            registry::register(runtime.config_dir(), path)?;
         }
         for (path, claim) in claims {
             access.open_startup_project(&path, claim).await?;
@@ -826,19 +804,14 @@ async fn serve(
         placement.shutdown().await;
         return service::refuse_disabled_handoff(restart.is_some());
     }
-    // The protected composition owns both native projections. Never
-    // publish the Agent endpoint alongside the former default runtime.
+    // The protected composition owns both native projections.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let mut agent_listener = if protected_prepared {
-        Some(
-            placement
-                .projects()
-                .bind_prepared_agent_listener(&lifecycle)
-                .await?,
-        )
-    } else {
-        None
-    };
+    let mut agent_listener = Some(
+        placement
+            .projects()
+            .bind_prepared_agent_listener(&lifecycle)
+            .await?,
+    );
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let mut agent_listener: Option<svode_runtime::local::AgentListener> = None;
     let serve_agent = agent_listener.is_some();

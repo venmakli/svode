@@ -177,26 +177,28 @@ async fn exercise(binary: PathBuf) {
     })
     .await
     .unwrap();
-    let route = routes
-        .open_local_project("main", host, alias.clone())
-        .await
-        .unwrap();
-    let reader = routes
-        .open_local_project(
-            "reader",
-            routes.local_host(JoinOnly).await.unwrap(),
-            actual.clone(),
-        )
-        .await
-        .unwrap();
-    let second = routes
-        .open_local_project(
-            "other",
-            routes.local_host(JoinOnly).await.unwrap(),
-            other.clone(),
-        )
-        .await
-        .unwrap();
+    let open_registered = |window: &'static str, id: &'static str| {
+        let routes = &routes;
+        let address = host.address(id.into());
+        async move {
+            let local::RegisteredLocalOpening::Opened { route, .. } = routes
+                .open_local_registered_project(
+                    window,
+                    routes.local_host(JoinOnly).await.unwrap(),
+                    address,
+                    false,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("registered project {id} must hydrate");
+            };
+            route
+        }
+    };
+    let route = open_registered("main", "primary").await;
+    let reader = open_registered("reader", "primary").await;
+    let second = open_registered("other", "other").await;
     assert!(route.is_prepared_local() && reader.is_prepared_local() && second.is_prepared_local());
     assert_eq!(route.address, reader.address);
     assert_ne!(route.address, second.address);
@@ -206,7 +208,7 @@ async fn exercise(binary: PathBuf) {
     let mut channels = Vec::new();
     for (window, client, project) in [
         ("main", &route, &alias),
-        ("reader", &reader, &actual),
+        ("reader", &reader, &alias),
         ("other", &second, &other),
     ] {
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
@@ -278,7 +280,7 @@ async fn exercise(binary: PathBuf) {
             &routes,
             "reader",
             "routines_refresh",
-            owner(&actual, canonical, id, path),
+            owner(&alias, space, id, path),
         )
         .await
         .unwrap();
@@ -325,8 +327,8 @@ async fn exercise(binary: PathBuf) {
         let fingerprint = item["fingerprint"].clone();
         let created_path = canonical.join(item["path"].as_str().unwrap());
         assert!(created_path.is_file(), "{created_path:?}");
-        for (index, project, space) in [(0, &alias, space), (1, &actual, canonical)] {
-            owner_signal(&mut channels[index].1, project, space, kind, path).await;
+        for (index, project, target_space) in [(0, &alias, space), (1, &alias, space)] {
+            owner_signal(&mut channels[index].1, project, target_space, kind, path).await;
         }
         let mut edit = params.clone();
         edit["routineId"] = routine_id.clone();
@@ -381,14 +383,7 @@ async fn exercise(binary: PathBuf) {
     )
     .unwrap();
     owner_signal(&mut channels[0].1, &alias, &child, "collection", "External").await;
-    owner_signal(
-        &mut channels[1].1,
-        &actual,
-        &actual_child,
-        "collection",
-        "External",
-    )
-    .await;
+    owner_signal(&mut channels[1].1, &alias, &child, "collection", "External").await;
     let refreshed = call("routines_refresh", external_owner).await.unwrap();
     assert_ne!(
         refreshed["catalogFingerprint"],
@@ -540,30 +535,23 @@ async fn exercise(binary: PathBuf) {
         .find(|row| row["routineId"] == scheduled_id)
         .unwrap();
     assert_eq!(scheduled["enabled"], true);
-    assert!(scheduled["nextRunAt"].is_null() && scheduled["lastRun"].is_null());
-    let mut dispatch = local_root.clone();
-    dispatch["routineId"] = json!(scheduled_id);
-    assert!(matches!(
-        call("routines_dispatch_manual", dispatch).await,
-        Err(RuntimeError::CapabilityUnavailable)
-    ));
+    assert!(scheduled["nextRunAt"].is_string() && scheduled["lastRun"].is_null());
     let store = actual.join(".svode/routines.db");
-    if store.exists() {
-        let pool = storage::reopen_current_pool(&store).await.unwrap();
-        assert!(
-            operational::schedule_state(&pool, ".", scheduled_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            operational::latest_run(&pool, ".", scheduled_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        pool.close().await;
-    }
+    assert!(store.exists());
+    let pool = storage::reopen_current_pool(&store).await.unwrap();
+    assert!(
+        operational::schedule_state(&pool, ".", scheduled_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        operational::latest_run(&pool, ".", scheduled_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    pool.close().await;
 
     // Unreadable configuration at the selected registration retains the
     // same existing typed definition error, with no fallback store/runtime.
@@ -604,7 +592,7 @@ async fn exercise(binary: PathBuf) {
         .unwrap(),
         serde_json::to_value(error).unwrap()
     );
-    assert!(!malformed.join(".svode/routines.db").exists());
+    assert!(!malformed.join(".svode/index.db").exists());
     assert!(matches!(
         routes.route_call("main", "routines_list", &local_root),
         Err(RuntimeError::AddressDenied)
@@ -615,7 +603,7 @@ async fn exercise(binary: PathBuf) {
             &routes,
             "reader",
             "routines_list",
-            owner(&actual, &actual, "root", ".")
+            owner(&alias, &alias, "root", ".")
         )
         .await
         .is_err()

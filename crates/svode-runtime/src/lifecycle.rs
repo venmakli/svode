@@ -43,8 +43,6 @@ use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
 use crate::routine_execution::boot_witness::{RoutinePromptProducer, VerifiedRoutineScopeRelease};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::routine_execution::property_action::VerifiedPropertyRoutineClearance;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::terminal::AcceptedTerminalPublication;
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
 pub mod local_automation;
@@ -212,10 +210,6 @@ struct WorkEntry {
     // WorkLease/strong Lifecycle link, and snapshots never clone this hold.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     routine_custody: Option<Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>>,
-    // Positively observed native direct command on the original terminal
-    // Operation. No new Work, claim, process or status authority.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    terminal_capture: Option<AcceptedTerminalPublication>,
     // One actual ordinary Operation, with a private source hold. In
     // particular an unregistered target is never serialized as an address.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -271,8 +265,6 @@ impl WorkEntry {
             routine_prompt: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             routine_custody: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            terminal_capture: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             local_mcp: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -502,35 +494,9 @@ impl AgentLifecycleWitness {
         self.0.ptr_eq(&Arc::downgrade(&owner.0))
     }
 
-    #[cfg(windows)]
     pub(crate) fn is_present(&self) -> bool {
         self.0.strong_count() != 0
     }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn acceptance_snapshot(&self) -> Option<AgentAcceptancePublications> {
-        let lifecycle = self.0.upgrade()?;
-        let state = lifecycle.state.lock().ok()?;
-        // All producer publications come from one original inventory cut;
-        // no native process/source observation or second lock at accept.
-        Some(AgentAcceptancePublications {
-            ordinary: Lifecycle::exclusive_publications(&state),
-            routine: Lifecycle::routine_publications(&state),
-            terminal: state
-                .work
-                .iter()
-                .filter(|(id, _)| state.terminal_work(**id).is_some())
-                .filter_map(|(_, entry)| entry.terminal_capture.clone())
-                .collect(),
-        })
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) struct AgentAcceptancePublications {
-    pub(crate) ordinary: Vec<AcceptedExclusiveTurn>,
-    pub(crate) routine: Vec<RoutinePromptProducer>,
-    pub(crate) terminal: Vec<AcceptedTerminalPublication>,
 }
 
 struct Inner {
@@ -1289,49 +1255,6 @@ impl Lifecycle {
                 .lock()
                 .ok()
                 .is_some_and(|state| state.terminal_work(lease.id) == Some(&witness.project))
-    }
-
-    /// Attach the positively sampled direct command only to the same
-    /// original accepted terminal Operation. The host has already done
-    /// native/source checks outside this lock. A later sample or a stale
-    /// Work cannot replace this one original publication.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn publish_terminal_capture(&self, publication: AcceptedTerminalPublication) {
-        let work = publication.work();
-        if !self.matches_terminal_owner(work) {
-            return;
-        }
-        let Ok(mut state) = self.0.state.lock() else {
-            return;
-        };
-        let id = work.id;
-        if state.terminal_work(id) != Some(&work.project) {
-            return;
-        }
-        let Some(entry) = state.work.get_mut(&id) else {
-            return;
-        };
-        if entry.terminal_capture.is_none() {
-            entry.terminal_capture = Some(publication);
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn matches_terminal_publication(
-        &self,
-        publication: &AcceptedTerminalPublication,
-    ) -> bool {
-        let work = publication.work();
-        self.matches_terminal_owner(work)
-            && self.0.state.lock().ok().is_some_and(|state| {
-                state.terminal_work(work.id) == Some(&work.project)
-                    && state.work.get(&work.id).is_some_and(|entry| {
-                        entry
-                            .terminal_capture
-                            .as_ref()
-                            .is_some_and(|original| original.same_publication(publication))
-                    })
-            })
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

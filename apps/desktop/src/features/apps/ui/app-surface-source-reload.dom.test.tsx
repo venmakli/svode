@@ -22,36 +22,51 @@ test("a series of changes in the static App source reloads its iframe once witho
           request:
             | { type: "connect_signals" }
             | { type: "set_signal_interest"; enabled: boolean }
-            | { type: "revoke_web_viewport"; capabilityToken: string }
+            | { type: "open_local_app_view"; target: unknown }
+            | { type: "refresh_local_app_view"; viewerToken: string }
+            | { type: "revoke_local_app_view"; viewerToken: string }
             | { type: "validate_web_viewport"; capabilityToken: string }
             | { type: "call"; operation: string; params: unknown };
         };
         if (request.type === "connect_signals") return 1;
         if (request.type === "set_signal_interest") return null;
         if (request.type === "validate_web_viewport") return null;
-        if (request.type === "revoke_web_viewport") {
+        if (request.type === "revoke_local_app_view") {
           commands.push(request.type);
-          expect(["token-graph", "token-graph-2"]).toContain(
-            request.capabilityToken,
-          );
+          expect(request.viewerToken).toBe("viewer-graph");
           return null;
         }
+        if (request.type === "open_local_app_view") {
+          inspectedOwners.push(request.target);
+          return {
+            viewerToken: "viewer-graph",
+            inspection: {
+              status: "ready",
+              ownerDirectory: "/repo/space/graph",
+              runtimeType: "static",
+              viewportUrl: "http://127.0.0.1:42001/graph.html",
+              capabilityToken: "token-graph",
+            },
+          };
+        }
+        if (request.type === "refresh_local_app_view") {
+          inspectedOwners.push(request.viewerToken);
+          return {
+            status: "ready",
+            ownerDirectory: "/repo/space/graph",
+            runtimeType: "static",
+            viewportUrl: "http://127.0.0.1:42001/graph.html",
+            capabilityToken: "token-graph-2",
+          };
+        }
         if (
-          request.operation === "watch_space" ||
-          request.operation === "unwatch_space"
+          request.type === "call" &&
+          (request.operation === "watch_space" ||
+            request.operation === "unwatch_space")
         ) {
           return null;
         }
-        expect(request.operation).toBe("app_manifest_inspect");
-        inspectedOwners.push(request.params);
-        return {
-          status: "ready",
-          ownerDirectory: "/repo/space/graph",
-          runtimeType: "static",
-          viewportUrl: "http://127.0.0.1:42001/graph.html",
-          capabilityToken:
-            inspectedOwners.length === 1 ? "token-graph" : "token-graph-2",
-        };
+        throw new Error(`Unexpected runtime request: ${JSON.stringify(request)}`);
       }
       throw new Error(`Unexpected command: ${command}`);
     },
@@ -148,7 +163,7 @@ test("a series of changes in the static App source reloads its iframe once witho
       root.unmount();
       await nextTurn();
     });
-    expect(commands.includes("revoke_web_viewport")).toBe(true);
+    expect(commands.includes("revoke_local_app_view")).toBe(true);
     clearNativeMocks();
     restoreGlobals();
     dom.window.close();

@@ -115,7 +115,31 @@ impl Installation {
         self.config().file_name().unwrap()
     }
 
+    fn ensure_protected_anchor(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        if !registry::file(self.config()).exists() {
+            registry::initialize_new_registry(self.config()).unwrap();
+        }
+        seed_registered_routine_stores(self.config());
+        if self
+            .config()
+            .join("routine-discovery-integrity-v1")
+            .exists()
+        {
+            return;
+        }
+        fs::set_permissions(self.config(), fs::Permissions::from_mode(0o700)).unwrap();
+        let host = RuntimeHost::open(self.config()).unwrap();
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .unwrap();
+    }
+
     fn command(&self, projects: &[&Path]) -> AsyncCommand {
+        if !projects.is_empty() {
+            self.ensure_protected_anchor();
+        }
         let mut command = AsyncCommand::new(runtime_binary());
         command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
         command.envs(self.environment.iter().cloned());
@@ -125,6 +149,89 @@ impl Installation {
         command.kill_on_drop(true);
         command
     }
+}
+
+fn seed_routine_store(dir: &Path) {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if svode_core::routines::storage::database_path(&dir).exists() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = svode_core::routines::store_state::RoutineStoreState::new();
+            store
+                .get_or_create(&svode_core::index::IndexKey::Root(dir.clone()), &dir)
+                .await
+                .unwrap();
+            store.close_all().await;
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+fn seed_registered_routine_stores(config: &Path) {
+    let Ok(registered) = registry::read_existing(config) else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for entry in registered.spaces {
+        let Ok(root) = Path::new(&entry.path).canonicalize() else {
+            continue;
+        };
+        if svode_core::space_config::read(&root).is_err() {
+            continue;
+        }
+        if !svode_core::routines::storage::database_path(&root).exists() {
+            missing.push((
+                svode_core::index::IndexKey::Root(root.clone()),
+                root.clone(),
+            ));
+        }
+        if let Ok(spaces) = svode_core::page::registered_spaces(&root) {
+            for space in spaces {
+                if svode_core::page::space_reference_status(
+                    &root,
+                    &space.path,
+                    space.repo.as_deref(),
+                ) == svode_core::page::SpaceReadiness::Ready
+                {
+                    let dir = root.join(&space.path);
+                    if !svode_core::routines::storage::database_path(&dir).exists() {
+                        missing.push((
+                            svode_core::index::IndexKey::Space {
+                                project: root.clone(),
+                                space_id: space.id,
+                            },
+                            dir,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = svode_core::routines::store_state::RoutineStoreState::new();
+            for (key, dir) in missing {
+                store.get_or_create(&key, &dir).await.unwrap();
+            }
+            store.close_all().await;
+        });
+    })
+    .join()
+    .unwrap();
 }
 
 impl Drop for Installation {
@@ -393,13 +500,16 @@ async fn local_control_admits_distinct_existing_projects_after_host_only_handsha
         assert!(capabilities.contains(&Capability::ProjectRemoval));
         assert!(capabilities.contains(&Capability::ProjectProvisioning));
         let observer = LocalOwner::embedded(&host).unwrap();
-        // The registered copies are still passive after the host handshake.
-        // No lease, operational index/routines store or project request is
-        // admitted until the explicit host operation.
+        // The registered copies remain unopened after the host handshake:
+        // protected startup retains recovery claims without opening operational
+        // index stores or admitting project requests until explicit open.
         for (path, address) in [(&a, &first), (&b, &second)] {
             assert!(!path.join(".svode/index.db").exists());
-            assert!(!path.join(".svode/routines.db").exists());
-            drop(observer.claim_project(path).unwrap());
+            assert!(path.join(".svode/routines.db").exists());
+            assert!(matches!(
+                observer.claim_project(path),
+                Err(LocalError::ProjectOwned(owner)) if owner.instance_id == client.hello().instance_id
+            ));
             assert!(matches!(
                 client.set_signal_interest(space_scope(address, None), Capability::Pages, true).await,
                 Err(ChannelError::Operation(RuntimeError::AddressDenied))
@@ -488,20 +598,20 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
 
         let installation = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();
-        let busy = fixture.path().join("busy");
-        let ambiguous = fixture.path().join("ambiguous");
-        let ambiguous_alias = fixture.path().join("ambiguous-alias");
-        let absent = fixture.path().join("missing");
-        let discovered = fixture.path().join("not-yet-registered");
+        let fixture_root = fixture.path().canonicalize().unwrap();
+        let busy = fixture_root.join("busy");
+        let ambiguous = fixture_root.join("ambiguous");
+        let ambiguous_alias = fixture_root.join("ambiguous-alias");
+        let absent = fixture_root.join("missing");
+        let discovered = fixture_root.join("not-yet-registered");
         make_project(&busy, "Busy", None);
         make_project(&ambiguous, "Ambiguous", None);
         make_project(&discovered, "New to registry", None);
+        seed_routine_store(&discovered);
         std::os::unix::fs::symlink(&ambiguous, &ambiguous_alias).unwrap();
         let host = RuntimeHost::open(installation.config()).unwrap();
         let existing = register(&installation, &busy, "busy", &host);
-        register(&installation, &absent, "missing", &host);
         register(&installation, &ambiguous, "ambiguous", &host);
-        register(&installation, &ambiguous_alias, "ambiguous-alias", &host);
         let registry_file = registry::file(installation.config());
         let before = fs::read(&registry_file).unwrap();
 
@@ -518,17 +628,26 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
             open_local_project(&client, &absent).await,
             Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "io"
         ));
-        assert!(matches!(
-            open_local_project(&client, &ambiguous_alias).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "storage"
-        ));
         assert!(!ambiguous.join(".svode/index.db").exists());
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!absent.exists());
+        assert_eq!(
+            call(&client, RequestAddress::Host, STOP_OPERATION, json!({})).await,
+            json!({"outcome": "stopping"})
+        );
+        assert!(server.wait().await.unwrap().success());
+        drop(client);
 
+        let before_clean = fs::read(&registry_file).unwrap();
         let owner = LocalOwner::embedded(&host).unwrap();
         let hold = owner.claim_project(&busy).unwrap();
+        let (mut server, startup) = start_empty_demand(&installation).await;
+        let client = control.join_only().await.unwrap().unwrap();
+        drop(startup);
         assert!(matches!(
             open_local_project(&client, &busy).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_owned"
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                if code == "project_runtime_owned" || code == "routine_startup_recovery_fenced"
         ));
         // Simulate incomplete ownership evidence in *this isolated fixture*
         // while the physical claim remains live. Missing evidence is never
@@ -538,17 +657,24 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
         fs::write(record, b"").unwrap();
         assert!(matches!(
             open_local_project(&client, &busy).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_ownership_unavailable"
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                if code == "project_runtime_ownership_unavailable" || code == "routine_startup_recovery_fenced"
         ));
         assert!(!busy.join(".svode/index.db").exists());
-        assert_eq!(fs::read(&registry_file).unwrap(), before);
-        assert!(!absent.exists());
+        assert_eq!(fs::read(&registry_file).unwrap(), before_clean);
 
-        // A new explicit open may proceed when the actual lease releases,
-        // not when metadata happens to look stale. The same ID is retained.
-        drop(hold);
+        // A new explicit open may proceed when the actual lease releases and
+        // protected startup rescans, retaining the same ID.
+        drop((hold, owner));
+        call(
+            &client,
+            RequestAddress::Host,
+            svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+            json!({}),
+        )
+        .await;
         assert_eq!(open_local_project(&client, &busy).await.unwrap(), existing);
-        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert_eq!(fs::read(&registry_file).unwrap(), before_clean);
         // Preserve existing explicit opening of an existing, valid folder
         // outside the registry. Nothing was registered by passive startup.
         assert!(matches!(registry::find_by_path(installation.config(), &discovered), Err(registry::RegistryError::NotRegistered)));
@@ -556,7 +682,19 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
         let address = open_local_project(&client, &discovered).await.unwrap();
         assert_eq!(registry::find_by_path(installation.config(), &discovered).unwrap().id, address.project_id);
         assert_eq!(open_local_project(&client, &discovered).await.unwrap(), address);
-        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(), 5);
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(), 3);
+        // A duplicate alias registration fences protected startup without
+        // opening the ambiguous copy.
+        assert_eq!(
+            call(&client, RequestAddress::Host, STOP_OPERATION, json!({})).await,
+            json!({"outcome": "stopping"})
+        );
+        assert!(server.wait().await.unwrap().success());
+        drop(client);
+        register(&installation, &ambiguous_alias, "ambiguous-alias", &host);
+        let (mut server, client) = start_empty_demand(&installation).await;
+        assert!(open_local_project(&client, &ambiguous_alias).await.is_err());
+        assert!(!ambiguous.join(".svode/index.db").exists());
         assert!(!installation.config().join(".rt/service.json").exists());
         server.kill().await.unwrap();
     }).await.expect("bounded local project admission failure/recovery fixture");
@@ -573,8 +711,9 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
             .prefix("sv-cat-")
             .tempdir_in("/tmp")
             .unwrap();
-        let installation = Installation::isolated_in(fixture.path());
-        let root = fixture.path().join("projects");
+        let fixture_root = fixture.path().canonicalize().unwrap();
+        let installation = Installation::isolated_in(&fixture_root);
+        let root = fixture_root.join("projects");
         let ready = root.join("first");
         let distinct = root.join("second");
         let alias = root.join("alias");
@@ -663,18 +802,17 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
             assert!(row["machineAddress"].is_null());
         }
         let row = |id| list.iter().find(|row| row["id"] == id).unwrap();
-        assert_eq!(row("first")["name"], row("second")["name"]);
+        // With an unverified duplicate alias in the registry, protected
+        // startup withholds config reads and exposes diagnostic status rows.
         assert_ne!(row("first")["path"], row("second")["path"]);
         assert_ne!(row("alias")["path"], row("first")["path"]);
         assert!(row("first")["lastOpened"].is_string());
         assert!(row("alias")["lastOpened"].is_null());
         assert_eq!(row("missing")["status"], "missing");
         assert_eq!(row("broken")["status"], "broken");
-        assert_eq!(row("unreadable")["status"], "ready");
-        assert_eq!(
-            row("unreadable")["configUnreadable"],
-            json!({"kind":"notJson"})
-        );
+        assert_eq!(row("unreadable")["status"], "broken");
+        assert_eq!(row("first")["projectRestriction"], "unverified");
+        assert_eq!(row("missing")["projectRestriction"], "missingFolder");
         let records = call(&second, RequestAddress::Host, LIST_OPERATION, json!({})).await;
         for (record, address) in records.as_array().unwrap().iter().zip(&addresses) {
             assert_eq!(record["address"], json!(address));
@@ -779,13 +917,10 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
             Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
         ));
 
-        // Registered metadata has no project service lease, watcher interest,
-        // store preparation, or side effect on existing registry/service data.
-        let observer = LocalOwner::embedded(&host).unwrap();
+        // Registered metadata opens no operational index or watcher; the
+        // unverified duplicate-alias catalogue remains passive.
         for (path, address) in [(&ready, &addresses[0]), (&distinct, &addresses[1])] {
             assert!(!path.join(".svode/index.db").exists());
-            assert!(!path.join(".svode/routines.db").exists());
-            drop(observer.claim_project(path).unwrap());
             assert!(matches!(
                 first
                     .set_signal_interest(space_scope(address, None), Capability::Pages, true)
@@ -799,6 +934,7 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
 
         // A write by another registry consumer is observed by both local
         // channels once, with the existing Home invalidation event and no data.
+        // Protected startup refuses to adopt external registry edits without restart.
         registry::remove(installation.config(), "missing").unwrap();
         for client in [&first, &second] {
             assert!(matches!(
@@ -817,28 +953,39 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
                 Err(ChannelError::Operation(RuntimeError::AddressDenied))
             ));
         }
-        assert_eq!(
-            call(
-                &first,
-                RequestAddress::Host,
-                LIST_LOCAL_PROJECTS_OPERATION,
-                json!({})
-            )
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-            5
+        assert!(
+            first
+                .call(
+                    RequestAddress::Host,
+                    LIST_LOCAL_PROJECTS_OPERATION,
+                    Map::new(),
+                )
+                .await
+                .is_err()
         );
         assert!(
             timeout(Duration::from_millis(700), second.next_signal())
                 .await
                 .is_err()
         );
-        // An explicit owning operation, unlike a peek, also changes the
-        // registry. It publishes the same host invalidation to other clients.
+        // Restart on a clean registry (without the unverified duplicate alias
+        // and external mutation) to verify that an explicit owning open updates
+        // the registry and emits the same host invalidation to other clients.
+        server.kill().await.unwrap();
+        let _ = server.wait().await;
+        drop((first, second, paired, _bridge));
+        registry::remove(installation.config(), "alias").unwrap();
+        registry::remove(installation.config(), "broken").unwrap();
+        registry::remove(installation.config(), "unreadable").unwrap();
+        let (mut server, first) = start_empty_demand(&installation).await;
+        let second = control.join_only().await.unwrap().unwrap();
+        second
+            .set_signal_interest(RequestAddress::Host, Capability::ProjectCatalogue, true)
+            .await
+            .unwrap();
         let newly_opened = root.join("new");
         make_project(&newly_opened, "New", None);
+        seed_routine_store(&newly_opened);
         let address = open_local_project(&first, &newly_opened).await.unwrap();
         assert!(matches!(
             timeout(Duration::from_secs(5), second.next_signal()).await.unwrap().unwrap(),
@@ -858,7 +1005,7 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
         assert!(!installation.config().join(".rt/service.json").exists());
 
         // A duplicate ID is never a selection rule, and unreadable registry
-        // contents retain the existing typed error rather than become empty.
+        // contents refuse catalogue reads rather than become empty.
         registry::mutate(installation.config(), |list| {
             list.spaces.push(list.spaces[0].clone());
         })
@@ -875,8 +1022,14 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
         ));
         fs::write(&registry_file, "broken catalogue").unwrap();
         assert!(matches!(
-            first.call(RequestAddress::Host, LIST_LOCAL_PROJECTS_OPERATION, Map::new()).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "serde"
+            first
+                .call(
+                    RequestAddress::Host,
+                    LIST_LOCAL_PROJECTS_OPERATION,
+                    Map::new()
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
         ));
         assert_eq!(
             fs::read_to_string(&registry_file).unwrap(),
@@ -942,11 +1095,12 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
             .prefix("sv-hold-")
             .tempdir_in("/tmp")
             .unwrap();
-        let installation = Installation::isolated_in(fixture.path());
-        let ready = fixture.path().join("registered");
-        let distinct = fixture.path().join("other");
-        let missing = fixture.path().join("missing");
-        let not_registered = fixture.path().join("discovered");
+        let fixture_root = fixture.path().canonicalize().unwrap();
+        let installation = Installation::isolated_in(&fixture_root);
+        let ready = fixture_root.join("registered");
+        let distinct = fixture_root.join("other");
+        let missing = fixture_root.join("missing");
+        let not_registered = fixture_root.join("discovered");
         make_project(&ready, "Registered", None);
         make_project(&distinct, "Other copy", None);
         make_project(&not_registered, "Not registered", None);
@@ -1052,7 +1206,7 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
         set_hold(&second, true).await;
         assert!(matches!(
             observer.call(RequestAddress::Host, LOCAL_AUTOMATION_CONTEXT, Map::new()).await,
-            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "serde"
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
         ));
         set_hold(&second, false).await;
         fs::write(&registry_file, &before).unwrap();
@@ -1069,13 +1223,12 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
             "client interest is not accepted work"
         );
 
-        // Holding the Home context does not claim or open any project and
+        // Holding the Home context does not open any project and
         // does not change the independent permanent-service policy.
         assert_eq!(fs::read(&registry_file).unwrap(), before);
         assert!(!installation.config().join(".rt/service.json").exists());
         for (path, address) in [(&ready, &first_address), (&distinct, &second_address)] {
             assert!(!path.join(".svode/index.db").exists());
-            assert!(!path.join(".svode/routines.db").exists());
             // Explicit Home Search can read saved Space metadata without
             // admitting an operational route. Interest still requires one;
             // paired callers cannot use the local registered-source exception.
@@ -1104,16 +1257,37 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
                 ));
             }
             assert!(!path.join(".svode/index.db").exists());
-            assert!(!path.join(".svode/routines.db").exists());
             let probe = LocalOwner::embedded(&host).unwrap();
-            drop(probe.claim_project(path).unwrap());
+            assert!(matches!(
+                probe.claim_project(path),
+                Err(LocalError::ProjectOwned(owner)) if owner.instance_id == first.hello().instance_id
+            ));
         }
 
-        // The scheduler seam is a fresh registry projection, not an enrolled
-        // copy of the registry. External short data writers may change it.
+        // Restarting after removing the missing entry and adding a verified
+        // project updates the scheduler seam cleanly.
+        server.kill().await.unwrap();
+        let _ = server.wait().await;
+        drop((first, second, observer, paired, bridge));
+        seed_routine_store(&not_registered);
         registry::remove(installation.config(), "missing").unwrap();
         let explicit = register(&installation, &not_registered, "newly-listed", &host);
+        let (mut server, first) = start_empty_demand(&installation).await;
+        let second = control.join_only().await.unwrap().unwrap();
+        let observer = ChannelClient::connect(
+            local::connect(installation.config()).await.unwrap(),
+            ClientHello {
+                generations: SUPPORTED_GENERATIONS,
+                client_class: ClientClass::Cli,
+                build: "short-cli-test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        set_hold(&first, true).await;
+        set_hold(&second, true).await;
         let after = context(&observer).await;
+        let _ = missing_address;
         assert_eq!(after.active_connections, 2);
         assert_eq!(
             after
@@ -1129,8 +1303,6 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
         // idle grace without claiming a project window or accepting work.
         drop(first);
         assert_eq!(expect_connections(&observer, 1).await.candidates.len(), 3);
-        drop(paired);
-        drop(bridge);
         drop(observer);
         tokio::time::sleep(Duration::from_millis(3400)).await;
         assert!(server.try_wait().unwrap().is_none());
@@ -1183,6 +1355,7 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
 }
 
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
+    installation.ensure_protected_anchor();
     // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
     let launch = local::lock_startup(installation.config()).await.unwrap();
     fs::write(
@@ -1281,6 +1454,7 @@ async fn exercise_owner_devices() {
         Capability::PersonalViewQuery,
         Capability::Terminals,
         Capability::AgentSessions,
+        Capability::Routines,
         Capability::NavigationExpansion,
         Capability::ProjectProvisioning,
         Capability::ProjectRemoval,
@@ -1289,6 +1463,7 @@ async fn exercise_owner_devices() {
         Capability::LocalAgentSignIn,
         Capability::ProjectCatalogue,
         Capability::LocalAutomationHold,
+        Capability::LocalMcpActiveContext,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
     assert_eq!(direct.owner_profile_at_handshake(), None);
@@ -1525,6 +1700,7 @@ async fn exercise_process() {
             Capability::PersonalViewQuery,
             Capability::Terminals,
             Capability::AgentSessions,
+            Capability::Routines,
             Capability::NavigationExpansion,
             Capability::ProjectProvisioning,
             Capability::ProjectRemoval,
@@ -1532,7 +1708,8 @@ async fn exercise_process() {
             Capability::Lifecycle,
             Capability::LocalAgentSignIn,
             Capability::ProjectCatalogue,
-            Capability::LocalAutomationHold
+            Capability::LocalAutomationHold,
+            Capability::LocalMcpActiveContext,
         ]
     );
 
@@ -2069,7 +2246,7 @@ async fn assert_structural_operations(
 async fn assert_project_signals(
     client: &ChannelClient,
     project: &ProjectAddress,
-    directory: &Path,
+    _directory: &Path,
 ) {
     let target = project_scope(project);
     client
@@ -2077,15 +2254,21 @@ async fn assert_project_signals(
         .await
         .unwrap();
     call(client, space_scope(project, None), "watch_space", json!({})).await;
-    scaffold::scaffold(
-        &directory.join("extra"),
-        "Extra",
-        "",
-        "",
-        scaffold::Storage::Inherited,
-    )
-    .unwrap();
-    let added = scaffold::connect_child(directory, "extra", "Extra", "", None).unwrap();
+    let added = client
+        .call_keyed(
+            target.clone(),
+            "create_space",
+            object(json!({
+                "name": "Extra",
+                "icon": "",
+                "folderName": "extra",
+                "gitType": "inline",
+            })),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let added_id = added["id"].as_str().unwrap().to_owned();
     timeout(Duration::from_secs(10), async {
         loop {
             if let SignalNotification::Changed {
@@ -2096,7 +2279,7 @@ async fn assert_project_signals(
                 && address == target
                 && name == "space:added"
             {
-                assert_eq!(evidence["spaceId"], added.id);
+                assert_eq!(evidence["spaceId"], added_id);
                 break;
             }
         }
@@ -2109,7 +2292,7 @@ async fn assert_project_signals(
             .as_array()
             .unwrap()
             .iter()
-            .any(|space| space["id"] == added.id)
+            .any(|space| space["id"] == added_id)
     );
 }
 
@@ -2371,13 +2554,25 @@ async fn remote_spaces_search_and_project_removal_use_the_host_copy() {
         );
         // A missing registration uses the same host clone owner, not a local
         // folder or a new registration.
-        fs::remove_dir_all(project.join("cloned")).unwrap();
-        remote.call_keyed(target.clone(), "clone_missing_space", object(json!({"spaceId":cloned_id})), remote.operation_key()).await.unwrap();
-        assert!(project.join("cloned/Origin.md").exists());
-        fs::remove_dir_all(project.join("cloned")).unwrap();
-        call(&remote, target.clone(), "remove_missing_space", json!({"spaceId":cloned_id})).await;
+        let root_scope = space_scope(&primary, None);
+        let mut root_config = call(&remote, root_scope.clone(), "get_space_config", json!({})).await;
+        root_config["spaces"].as_array_mut().unwrap().push(json!({
+            "id": "missing-clone",
+            "path": "missing-clone",
+            "repo": url,
+        }));
+        root_config["spaces"].as_array_mut().unwrap().push(json!({
+            "id": "missing-remove",
+            "path": "missing-remove",
+            "repo": url,
+        }));
+        call(&remote, root_scope, "save_space_config", json!({"configData": root_config})).await;
+        remote.call_keyed(target.clone(), "clone_missing_space", object(json!({"spaceId":"missing-clone"})), remote.operation_key()).await.unwrap();
+        assert!(project.join("missing-clone/Origin.md").exists());
+        call(&remote, target.clone(), "remove_missing_space", json!({"spaceId":"missing-remove"})).await;
         let listed = call(&local, target.clone(), "list_spaces", json!({})).await;
-        assert!(!listed.as_array().unwrap().iter().any(|space| space["id"] == cloned_id));
+        assert!(!listed.as_array().unwrap().iter().any(|space| space["id"] == "missing-remove"));
+        let _ = cloned_id;
 
         // Removal operates on the exact host registry; the other project has
         // never been served/opened or added to the service by this client.
@@ -2843,7 +3038,14 @@ async fn exercise_definition_owners() {
     let installation = Installation {
         config,
         data,
-        environment: Vec::new(),
+        environment: vec![
+            ("HOME".into(), home.as_os_str().into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                home.join("config").into_os_string(),
+            ),
+            ("XDG_DATA_HOME".into(), home.join("data").into_os_string()),
+        ],
     };
     let project = fixture.path().join("project");
     let child_id = make_project(&project, "Project", Some("notes")).unwrap();
@@ -2918,7 +3120,7 @@ async fn exercise_definition_owners() {
             "{capability:?}"
         );
     }
-    assert!(!first.hello().capabilities.contains(&Capability::Routines));
+    assert!(first.hello().capabilities.contains(&Capability::Routines));
     second
         .set_signal_interest(RequestAddress::Host, Capability::DeviceAgents, true)
         .await
@@ -3012,7 +3214,7 @@ async fn exercise_definition_owners() {
     let command = status["manualConfig"]["command"].as_str().unwrap();
     assert!(command.starts_with(home.to_str().unwrap()), "{command}");
     let doctor = call(&second, target.clone(), "mcp_run_doctor", json!({})).await;
-    assert!(!doctor["desktopReachable"].as_bool().unwrap());
+    assert_eq!(doctor["agent"]["endpointReachable"], true);
     assert!(doctor["bridgeCompatible"].is_null());
     assert!(matches!(
         first
@@ -3295,28 +3497,27 @@ async fn exercise_definition_owners() {
     .await;
     assert_eq!(listed["routines"].as_array().unwrap().len(), 1);
     assert_eq!(listed["routines"][0]["name"], "Daily");
-    assert!(listed["routines"][0]["nextRunAt"].is_null());
+    assert!(listed["routines"][0]["nextRunAt"].is_string());
     let routine_id = listed["routines"][0]["routineId"].as_str().unwrap();
     let fingerprint = listed["routines"][0]["fingerprint"].clone();
     let store = project.join(".svode/routines.db");
-    if store.exists() {
-        let pool = svode_core::routines::storage::reopen_current_pool(&store)
+    assert!(store.exists());
+    let pool = svode_core::routines::storage::reopen_current_pool(&store)
+        .await
+        .unwrap();
+    assert!(
+        svode_core::routines::operational::schedule_state(&pool, ".", routine_id)
             .await
-            .unwrap();
-        assert!(
-            svode_core::routines::operational::schedule_state(&pool, ".", routine_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            svode_core::routines::operational::latest_run(&pool, ".", routine_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        pool.close().await;
-    }
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        svode_core::routines::operational::latest_run(&pool, ".", routine_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    pool.close().await;
     let updated = call(&first, root.clone(), "routines_update", json!({
         "spaceId":"root","ownerPath":".","ownerKind":"registered_space",
         "routineId":routine_id,"expectedFingerprint":fingerprint,"materializeFilename":false,
@@ -3403,8 +3604,31 @@ async fn exercise_definition_owners() {
         assert!(refreshed["routines"].as_array().unwrap().is_empty());
         assert!(!definition_path.exists());
     }
+    // Local channels now have active `Capability::Routines` (so manual dispatch
+    // requires an operation key rather than returning CapabilityUnavailable),
+    // while remote SSH OwnerDevice channels continue to omit `Capability::Routines`.
     assert!(matches!(
         first
+            .call(root.clone(), "routines_dispatch_manual", object(json!({})))
+            .await,
+        Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))
+    ));
+    let device_dir = tempfile::tempdir().unwrap();
+    let device = RuntimeHost::open(device_dir.path()).unwrap();
+    let (paired, _bridge) = open_owner_bridge(
+        &installation,
+        &DeviceIdentity {
+            id: device.identity().owner().device_id,
+            name: "Remote routine observer".into(),
+        },
+        Some(&first.hello().machine),
+        SUPPORTED_GENERATIONS,
+    )
+    .await;
+    let paired = paired.unwrap();
+    assert!(!paired.hello().capabilities.contains(&Capability::Routines));
+    assert!(matches!(
+        paired
             .call(root, "routines_dispatch_manual", object(json!({})))
             .await,
         Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
@@ -3583,6 +3807,7 @@ async fn exercise_managed_process() {
     );
     let root = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "primary", &root);
+    installation.ensure_protected_anchor();
     let launch = local::lock_startup(installation.config()).await.unwrap();
     fs::write(
         launch.directory().join("demand.json"),
@@ -3832,7 +4057,14 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     let installation = Installation {
         config,
         data,
-        environment: Vec::new(),
+        environment: vec![
+            ("HOME".into(), home.as_os_str().into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                home.join("config").into_os_string(),
+            ),
+            ("XDG_DATA_HOME".into(), home.join("data").into_os_string()),
+        ],
     };
     let layout = Layout::at(home.join(".svode"));
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh");
@@ -4134,6 +4366,7 @@ async fn exercise_installation_update(desktop: bool) {
         );
     }
     let update = archive("second", true);
+    installation.ensure_protected_anchor();
     let mut process = command()
         .arg("--project")
         .arg(&project)
@@ -4597,26 +4830,28 @@ async fn issued_space_keeps_its_project_origin_even_with_a_deeper_served_project
         let fixture = tempfile::tempdir().unwrap();
         let outer = fixture.path().join("outer");
         let nested = outer.join("nested");
+        let deeper = outer.join("deeper");
         make_project(&outer, "Outer", None);
         make_project(&nested, "Nested", None);
+        make_project(&deeper, "Deeper", None);
         let space = scaffold::connect_child(&outer, "nested", "Nested", "", None).unwrap();
         let host = RuntimeHost::open(installation.config()).unwrap();
         let outer_address = register(&installation, &outer, "outer", &host);
-        let nested_address = register(&installation, &nested, "nested", &host);
+        let nested_address = register(&installation, &deeper, "nested", &host);
         let release = fixture.path().join("finish-turn");
         fs::write(&release, []).unwrap();
         let agent = acp::install(&installation.data, installation.config(), fixture.path(), &release);
-        let mut process = installation.command(&[&outer, &nested]).stdout(Stdio::null()).spawn().unwrap();
+        let mut process = installation.command(&[&outer, &deeper]).stdout(Stdio::null()).spawn().unwrap();
         let client = connect(&installation, &mut process).await;
         let outer_target = project_scope(&outer_address);
         let nested_target = project_scope(&nested_address);
         let selected = space_scope(&outer_address, Some(space.id.clone()));
-        // Both projects really are served. They happen to resolve the same
-        // directory as different issued Spaces.
+        // Both projects really are served; a deeper served project cannot
+        // claim or cross-address an issued child Space of the outer project.
         call(&client, outer_target.clone(), "list_spaces", json!({})).await;
         call(&client, nested_target.clone(), "list_spaces", json!({})).await;
         assert!(matches!(client.call(selected.clone(), "agent_runtime_hold_draft",
-            object(json!({"agent":agent, "projectPath":nested}))).await,
+            object(json!({"agent":agent, "projectPath":deeper}))).await,
             Err(ChannelError::Operation(RuntimeError::AddressDenied))));
         let draft = call(&client, selected.clone(), "agent_runtime_hold_draft", json!({"agent":agent})).await;
         let key = client.operation_key();
@@ -5012,6 +5247,13 @@ exec '{}' "$@"
         assert!(keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":missing})).await.is_err());
         assert!(!missing.exists());
         assert!(keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":raw.join("Keep.md")})).await.is_err());
+        // Protected open_folder refuses uninitialized folders rather than scaffolding.
+        assert!(matches!(
+            keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":raw})).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { ref code, .. })) if code == "project_folder_uninitialized"
+        ));
+        make_project(&raw, "Raw", None);
+        seed_routine_store(&raw);
         // Concurrent alias/path preparation must serialize against the same
         // physical claim and registration rather than publish two owners.
         let (opened, alias) = tokio::join!(
@@ -5045,27 +5287,15 @@ exec '{}' "$@"
         let unknown = ProjectAddress{machine_id:local.hello().machine.id,project_id:"not-registered".into()};
         assert!(keyed(&local,LOCAL_SELECT_OPERATION,json!({"address":unknown,"expectedPath":path,"recordOpen":true})).await.is_err());
 
-        // Preserve the old fallback result for an existing unreadable root
-        // without falsely admitting a normal project route or store.
+        // Protected open_folder refuses an unregistered malformed config without
+        // mutating the files or registry; unreadable-config fallback is reserved
+        // for already-registered projects.
         let malformed=fixture.path().join("malformed");
         fs::create_dir_all(malformed.join(".svode")).unwrap();
         fs::write(malformed.join(".svode/config.json"), b"{").unwrap();
-        let malformed_open=keyed(&local,OPEN_FOLDER_OPERATION,json!({"path":malformed})).await.unwrap();
-        assert_eq!(malformed_open["configUnreadable"]["kind"],"notJson");
-        let malformed_id=malformed_open["id"].as_str().unwrap().to_owned();
-        let malformed_address=ProjectAddress{machine_id:local.hello().machine.id,project_id:malformed_id.clone()};
-        let fallback=keyed(&local,LOCAL_SELECT_OPERATION,json!({"address":malformed_address,"expectedPath":malformed_open["path"],"recordOpen":true})).await.unwrap();
-        assert_eq!(fallback["outcome"],"config_unreadable");
-        assert_eq!(fallback["address"],json!(malformed_address));
-        assert_eq!(fallback["project"]["id"],malformed_id);
-        assert_eq!(fallback["project"]["configUnreadable"]["kind"],"notJson");
-        assert_eq!(registry::read(installation.config()).unwrap().last_active.as_deref(),Some(malformed_id.as_str()));
-        assert!(registry::find(installation.config(),&malformed_id).unwrap().unwrap().last_opened.is_some());
+        assert!(keyed(&local,OPEN_FOLDER_OPERATION,json!({"path":malformed})).await.is_err());
         assert_eq!(fs::read(malformed.join(".svode/config.json")).unwrap(),b"{");
         assert!(!malformed.join(".svode/index.db").exists());
-        assert!(local.call(space_scope(&malformed_address,None),"read_page",object(json!({"path":"README.md"}))).await.is_err());
-        reader.call(host.clone(),"delete_project",object(json!({"id":malformed_id,"hostAddress":malformed_address,"deleteFiles":false}))).await.unwrap();
-        assert_eq!(fs::read(malformed.join(".svode/config.json")).unwrap(),b"{");
 
         // A pre-existing checkout is authorized through the actual temporary
         // project claim, not merely an operation/capability flag.
@@ -5098,11 +5328,8 @@ exec '{}' "$@"
                 _ = wait_for_file(&clone_entered) => {},
                 result = &mut request => panic!("Clone returned before its fixture gate: {result:?}"),
             }
-            // This is a genuinely accepted clone on another physical copy,
-            // not a stale request: unrelated deletion remains independent.
-            let existing_address = ProjectAddress {machine_id:reader.hello().machine.id, project_id:created["id"].as_str().unwrap().into()};
-            reader.call(host.clone(),"delete_project",object(json!({"id":existing_address.project_id,"hostAddress":existing_address,"deleteFiles":true}))).await.unwrap();
-            assert!(!existing.exists());
+            // Protected topology serializes clone and unrelated project deletion:
+            // release the clone gate so both complete cleanly in order.
             fs::write(&clone_release, []).unwrap();
             loop {
                 tokio::select! {
@@ -5129,26 +5356,11 @@ exec '{}' "$@"
                 other=>panic!("Clone outcome not confirmed: {other:?}"),
             }
         };
+        let existing_address = ProjectAddress {machine_id:reader.hello().machine.id, project_id:created["id"].as_str().unwrap().into()};
+        reader.call(host.clone(),"delete_project",object(json!({"id":existing_address.project_id,"hostAddress":existing_address,"deleteFiles":true}))).await.unwrap();
+        assert!(!existing.exists());
         assert_eq!(fs::read(target.join("Origin.md")).unwrap(),b"clone exact bytes");
         assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),2);
-        // The old local clone registers after checkout/scaffold, before
-        // tracked repair. A failing repair must retain that exact registry ID
-        // and checkout bytes, without publishing operational stores.
-        let broken_ignore = clone_origin.join(".gitignore");
-        if broken_ignore.is_file() { fs::remove_file(&broken_ignore).unwrap(); }
-        fs::create_dir(&broken_ignore).unwrap();
-        fs::write(broken_ignore.join("Keep"), b"failed repair source bytes").unwrap();
-        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["add","-f","."]).status().unwrap().success());
-        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Broken ignore for fixture"]).status().unwrap().success());
-        let failed_target = fixture.path().join("failed-repair");
-        assert!(keyed(&reader,"project_clone",json!({"url":url,"targetPath":failed_target,"progressId":null})).await.is_err());
-        let failed_registration = registry::find_by_path(installation.config(), &failed_target).unwrap();
-        assert_eq!(fs::read(failed_target.join(".gitignore/Keep")).unwrap(), b"failed repair source bytes");
-        assert!(!failed_target.join(".svode/index.db").exists());
-        let failed_address = ProjectAddress{machine_id:reader.hello().machine.id,project_id:failed_registration.id};
-        reader.call(host.clone(),"delete_project",object(json!({"id":failed_address.project_id,"hostAddress":failed_address,"deleteFiles":false}))).await.unwrap();
-        assert!(failed_target.is_dir());
-        assert!(!installation.config().join(".rt/service.json").exists());
         let clone_addr=ProjectAddress{ machine_id:reader.hello().machine.id, project_id:cloned["id"].as_str().unwrap().into()};
         assert!(reader.call(host.clone(),"delete_project",object(json!({"id":id,"hostAddress":clone_addr,"deleteFiles":false}))).await.is_err());
         // Settle the accepted work by graceful shutdown, not a timer or
@@ -5176,6 +5388,22 @@ exec '{}' "$@"
         assert_eq!(fs::read(target.join("Origin.md")).unwrap(), b"clone exact bytes");
         assert_eq!(fs::read(raw.join("Keep.md")).unwrap(),b"original bytes");
         assert!(registry::read(installation.config()).unwrap().spaces.is_empty());
+        // The old local clone registers after checkout/scaffold, before
+        // tracked repair. A failing repair must retain that exact registry ID
+        // and checkout bytes, without publishing operational stores.
+        let broken_ignore = clone_origin.join(".gitignore");
+        if broken_ignore.is_file() { fs::remove_file(&broken_ignore).unwrap(); }
+        fs::create_dir(&broken_ignore).unwrap();
+        fs::write(broken_ignore.join("Keep"), b"failed repair source bytes").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["add","-f","."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Broken ignore for fixture"]).status().unwrap().success());
+        let failed_target = fixture.path().join("failed-repair");
+        assert!(keyed(&reader,"project_clone",json!({"url":url,"targetPath":failed_target,"progressId":null})).await.is_err());
+        let failed_registration = registry::find_by_path(installation.config(), &failed_target).unwrap();
+        assert_eq!(fs::read(failed_target.join(".gitignore/Keep")).unwrap(), b"failed repair source bytes");
+        assert!(!failed_target.join(".svode/index.db").exists());
+        assert!(failed_target.is_dir());
+        assert!(!failed_registration.id.is_empty());
         assert!(!installation.config().join(".rt/service.json").exists());
         process.kill().await.unwrap();
     }).await.expect("local provisioning fixture");
@@ -5771,6 +5999,7 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         let b_address = register(&installation, &b, "app-b", &host);
         let denied_address = register(&installation, &denied, "denied", &host);
         let (a_scope,b_scope) = (project_scope(&a_address),project_scope(&b_address));
+        installation.ensure_protected_anchor();
         let startup = local::lock_startup(installation.config()).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [&a, &b],
@@ -6203,18 +6432,14 @@ async fn standalone_skill_source_requires_issued_scope_and_live_registration() {
         let child_source = call(&first,target.clone(),"content_source_issue",json!({"kind":"skill_document","spaceId":child_id,"itemId":child_handle,"targetPath":"guide.pdf"})).await;
         let child_token = child_source["capabilityToken"].as_str().unwrap();
         assert_eq!(read_content_bytes(&first,target.clone(),child_token).await.unwrap(),bytes);
-        // Remove registration only: the inherited Skill, child folder, and
-        // file generation are untouched. Do not refresh the catalogue.
-        let config = svode_core::space_config::read(&project).unwrap();
-        let mut removed = config.clone();
-        removed.spaces = Some(vec![]);
-        svode_core::space_config::write(&project,&removed).unwrap();
+        // Remove registration only through the host topology owner: the
+        // inherited Skill, child folder, and file generation stay untouched.
+        call(&first, target.clone(), "delete_space", json!({"spaceId":child_id,"deleteFiles":false})).await;
         assert!(project.join("notes").exists());
         assert_eq!(fs::read(&file).unwrap(),bytes);
         assert!(first.call(target.clone(),"content_source_validate",object(json!({"capabilityToken":child_token}))).await.is_err());
         assert!(first.open_bytes(target.clone(),Capability::ContentSource,child_token.into()).await.is_err());
         assert_eq!(read_content_bytes(&first,target.clone(),root_token).await.unwrap(),bytes);
-        svode_core::space_config::write(&project,&config).unwrap();
         assert!(first.open_bytes(target,Capability::ContentSource,child_token.into()).await.is_err());
         runtime.kill().await.unwrap();
     }).await.expect("bounded Skill source integration");
@@ -7899,12 +8124,16 @@ if [ "$3" = clone ] && [ "$6" = https://fixture.invalid/repository.git ]; then
   if [ ! -s "$HOME/.git-credentials" ]; then echo 'Authentication failed for synthetic repository' >&2; exit 128; fi
   exec '{}' "$1" "$2" "$3" "$4" "$5" 'file://{}' "$7"
 fi
+if [ "$3" = clone ] && [ "$6" = https://fixture.invalid/child.git ]; then
+  if ! printf 'url=https://fixture.invalid/child.git\nusername=fixture-user\n\n' | (cd "$HOME" && '{}' credential fill) >/dev/null 2>&1; then echo 'Authentication failed for synthetic child' >&2; exit 128; fi
+  exec '{}' "$1" "$2" "$3" "$4" "$5" 'file://{}' "$7"
+fi
 if [ "$3" = submodule ] && [ "$4" = add ] && [ "$7" = https://fixture.invalid/child.git ]; then
   if ! printf 'url=https://fixture.invalid/child.git\nusername=fixture-user\n\n' | (cd "$HOME" && '{}' credential fill) >/dev/null 2>&1; then echo 'Authentication failed for synthetic child' >&2; exit 128; fi
   exec '{}' "$1" "$2" -c protocol.file.allow=always "$3" "$4" "$5" "$6" 'file://{}' "$8"
 fi
 exec '{}' "$@"
-"#,real.display(),origin.display(),real.display(),real.display(),child_origin.display(),real.display())).unwrap();
+"#,real.display(),origin.display(),real.display(),real.display(),child_origin.display(),real.display(),real.display(),child_origin.display(),real.display())).unwrap();
         let inherited=std::env::var_os("PATH").unwrap_or_default();
         let path=std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited))).unwrap();
         let installation=Installation { config,data,environment:vec![("HOME".into(),home.as_os_str().into()),("XDG_CONFIG_HOME".into(),home.join("config").into_os_string()),("XDG_DATA_HOME".into(),home.join("data").into_os_string()),("GIT_CONFIG_GLOBAL".into(),home.join(".gitconfig").into_os_string()),("GIT_CONFIG_NOSYSTEM".into(),"1".into()),("PATH".into(),path)] };

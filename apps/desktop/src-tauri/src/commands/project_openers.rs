@@ -154,38 +154,27 @@ pub async fn open_project_in_tool(
     source_project_path: Option<String>,
     session_id: Option<String>,
 ) -> Result<(), AppError> {
-    if native_intents::prepared(&window) {
-        let effect =
-            |path: &Path| open_project_dir(path, app.as_deref()).map_err(RuntimeError::from);
-        return match (source_project_path.as_deref(), session_id) {
-            (Some(project), Some(session_id)) if registered_id.is_none() => {
-                native_intents::source_effect(
-                    &window,
-                    Some(project),
-                    NativeSource::SessionCwd {
-                        session_id,
-                        cwd: project_path,
-                    },
-                    effect,
-                )
-                .await
-            }
-            (None, None) => {
-                native_intents::project_effect(
-                    &window,
-                    &project_path,
-                    registered_id.as_deref(),
-                    effect,
-                )
-                .await
-            }
-            _ => Err(RuntimeError::AddressDenied),
+    let effect = |path: &Path| open_project_dir(path, app.as_deref()).map_err(RuntimeError::from);
+    match (source_project_path.as_deref(), session_id) {
+        (Some(project), Some(session_id)) if registered_id.is_none() => {
+            native_intents::source_effect(
+                &window,
+                Some(project),
+                NativeSource::SessionCwd {
+                    session_id,
+                    cwd: project_path,
+                },
+                effect,
+            )
+            .await
         }
-        .map_err(native_intents::native_app_error);
+        (None, None) => {
+            native_intents::project_effect(&window, &project_path, registered_id.as_deref(), effect)
+                .await
+        }
+        _ => Err(RuntimeError::AddressDenied),
     }
-    native_intents::require_legacy(&window, &[&project_path])
-        .map_err(native_intents::native_app_error)?;
-    open_project_dir(&resolve_project_dir(&project_path)?, app.as_deref())
+    .map_err(native_intents::native_app_error)
 }
 
 fn open_project_dir(project_dir: &Path, app: Option<&str>) -> Result<(), AppError> {
@@ -210,32 +199,23 @@ async fn with_artifact_path<T>(
     source: Option<NativeSource>,
     effect: impl FnOnce(&Path) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    if native_intents::prepared(window) {
-        // A Context item supplies its catalogue identity instead of trusting
-        // its rendered owner path; Changes supplies a registered Space file.
-        let source = source.unwrap_or_else(|| NativeSource::Artifact {
-            owner_root: target.owner_root.clone(),
-            canonical_artifact_path: target.canonical_artifact_path.clone(),
-        });
-        if !matches!(
-            &source,
-            NativeSource::Artifact { .. } | NativeSource::Context { .. }
-        ) {
-            return Err(AppError::RuntimeCapabilityUnavailable);
-        }
-        return native_intents::source_effect(window, project_path.as_deref(), source, |path| {
-            effect(path).map_err(RuntimeError::from)
-        })
-        .await
-        .map_err(native_intents::native_app_error);
+    // A Context item supplies its catalogue identity instead of trusting
+    // its rendered owner path; Changes supplies a registered Space file.
+    let source = source.unwrap_or_else(|| NativeSource::Artifact {
+        owner_root: target.owner_root.clone(),
+        canonical_artifact_path: target.canonical_artifact_path.clone(),
+    });
+    if !matches!(
+        &source,
+        NativeSource::Artifact { .. } | NativeSource::Context { .. }
+    ) {
+        return Err(AppError::RuntimeCapabilityUnavailable);
     }
-    native_intents::require_legacy(
-        window,
-        &[&target.owner_root, &target.canonical_artifact_path],
-    )
-    .map_err(native_intents::native_app_error)?;
-    let (_, path) = resolve_artifact_target(target)?;
-    effect(&path)
+    native_intents::source_effect(window, project_path.as_deref(), source, |path| {
+        effect(path).map_err(RuntimeError::from)
+    })
+    .await
+    .map_err(native_intents::native_app_error)
 }
 
 /// Applications the OS offers for an artifact file, its default first.
@@ -410,48 +390,6 @@ fn windows_terminal_targets() -> Vec<String> {
         .find_map(path)
         .into_iter()
         .collect()
-}
-
-fn resolve_project_dir(project_path: &str) -> Result<PathBuf, AppError> {
-    let path = PathBuf::from(project_path);
-    let canonical = path
-        .canonicalize()
-        .map_err(|err| AppError::PathNotAccessible(format!("{project_path}: {err}")))?;
-
-    if !canonical.is_dir() {
-        return Err(AppError::PathNotAccessible(project_path.to_string()));
-    }
-
-    Ok(PathBuf::from(system_path::user_facing_path(&canonical)))
-}
-
-fn resolve_artifact_target(target: &ArtifactOpenerTarget) -> Result<(PathBuf, PathBuf), AppError> {
-    let owner_root = canonicalize_accessible_path(&target.owner_root)?;
-    if !owner_root.is_dir() {
-        return Err(AppError::PathNotAccessible(target.owner_root.clone()));
-    }
-
-    let artifact_path = canonicalize_accessible_path(&target.canonical_artifact_path)?;
-    if !artifact_path.is_file() {
-        return Err(AppError::PathNotAccessible(
-            target.canonical_artifact_path.clone(),
-        ));
-    }
-
-    if !artifact_path.starts_with(&owner_root) {
-        return Err(AppError::PathNotAccessible(format!(
-            "artifact is outside its owner root: {}",
-            target.canonical_artifact_path
-        )));
-    }
-
-    Ok((owner_root, artifact_path))
-}
-
-fn canonicalize_accessible_path(path: &str) -> Result<PathBuf, AppError> {
-    PathBuf::from(path)
-        .canonicalize()
-        .map_err(|err| AppError::PathNotAccessible(format!("{path}: {err}")))
 }
 
 fn spawn(command: Command, label: &str) -> Result<(), AppError> {
@@ -904,96 +842,6 @@ mod tests {
         let missing = Command::new(temp.path().join("missing-opener"));
         let error = spawn(missing, "Files").unwrap_err();
         assert!(error.to_string().contains("Failed to open Files:"));
-    }
-
-    #[test]
-    fn artifact_target_requires_canonical_file_inside_canonical_owner_root() {
-        let temp = tempdir().expect("temporary directory");
-        let owner = temp.path().join("owner");
-        let nested = owner.join("nested");
-        std::fs::create_dir_all(&nested).expect("owner directory");
-        let artifact = nested.join("AGENTS.md");
-        std::fs::write(&artifact, "instructions").expect("artifact");
-
-        let (resolved_owner, resolved_artifact) = resolve_artifact_target(&ArtifactOpenerTarget {
-            owner_root: owner.to_string_lossy().into_owned(),
-            canonical_artifact_path: artifact.to_string_lossy().into_owned(),
-        })
-        .expect("valid artifact target");
-
-        assert_eq!(
-            resolved_owner,
-            owner.canonicalize().expect("canonical owner")
-        );
-        assert_eq!(
-            resolved_artifact,
-            artifact.canonicalize().expect("canonical artifact")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn artifact_target_revalidates_symlink_alias_against_canonical_owner() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempdir().expect("temporary directory");
-        let owner = temp.path().join("owner-source");
-        std::fs::create_dir_all(&owner).expect("owner directory");
-        let artifact = owner.join("AGENTS.md");
-        std::fs::write(&artifact, "instructions").expect("artifact");
-
-        let owner_alias = temp.path().join("owner-alias");
-        symlink(&owner, &owner_alias).expect("owner alias");
-        let artifact_alias = owner_alias.join("AGENTS.md");
-
-        let (resolved_owner, resolved_artifact) = resolve_artifact_target(&ArtifactOpenerTarget {
-            owner_root: owner_alias.to_string_lossy().into_owned(),
-            canonical_artifact_path: artifact_alias.to_string_lossy().into_owned(),
-        })
-        .expect("aliased target remains inside its canonical owner");
-
-        assert_eq!(
-            resolved_owner,
-            owner.canonicalize().expect("canonical owner")
-        );
-        assert_eq!(
-            resolved_artifact,
-            artifact.canonicalize().expect("canonical artifact")
-        );
-        assert!(resolved_artifact.starts_with(&resolved_owner));
-    }
-
-    #[test]
-    fn artifact_target_rejects_file_outside_owner_root() {
-        let temp = tempdir().expect("temporary directory");
-        let owner = temp.path().join("owner");
-        std::fs::create_dir_all(&owner).expect("owner directory");
-        let outside = temp.path().join("outside.md");
-        std::fs::write(&outside, "outside").expect("outside artifact");
-
-        let error = resolve_artifact_target(&ArtifactOpenerTarget {
-            owner_root: owner.to_string_lossy().into_owned(),
-            canonical_artifact_path: outside.to_string_lossy().into_owned(),
-        })
-        .expect_err("outside artifact must be rejected");
-
-        assert!(error.to_string().contains("outside its owner root"));
-    }
-
-    #[test]
-    fn artifact_target_rejects_stale_path_before_spawn() {
-        let temp = tempdir().expect("temporary directory");
-        let owner = temp.path().join("owner");
-        std::fs::create_dir_all(&owner).expect("owner directory");
-        let stale = owner.join("removed.md");
-
-        let error = resolve_artifact_target(&ArtifactOpenerTarget {
-            owner_root: owner.to_string_lossy().into_owned(),
-            canonical_artifact_path: stale.to_string_lossy().into_owned(),
-        })
-        .expect_err("stale path must be rejected");
-
-        assert!(matches!(error, AppError::PathNotAccessible(_)));
     }
 
     #[test]

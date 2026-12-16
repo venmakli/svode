@@ -1319,44 +1319,6 @@ impl ProjectRuntime {
         crate::local::AgentListener::bind_prepared(gate.host.clone(), &gate.owner, lifecycle).await
     }
 
-    /// Classify only positively proved automatic Agent origin against this
-    /// exact startup composition and its frozen native candidate union.
-    /// Absence of positive managed proof is a refusal, not external origin.
-    /// A successful observation is weak evidence, not authority or dispatch.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn classify_automatic_agent_origin<'a>(
-        &self,
-        accepted: &'a crate::local::AcceptedAgent,
-        lifecycle: &Lifecycle,
-        agents: &svode_agents::AgentRuntime,
-        terminals: &crate::terminal::TerminalManager,
-    ) -> Result<crate::local::AcceptedNativeCandidate<'a>, RuntimeError> {
-        let unverified = || {
-            RuntimeError::operation(
-                "AGENT_CALLER_ORIGIN_UNVERIFIED",
-                serde_json::json!({
-                    "message": "The origin of this automatic Agent call could not be verified."
-                }),
-            )
-        };
-        let gate = self
-            .startup
-            .as_ref()
-            .filter(|gate| lifecycle.has_startup_gate(gate))
-            .ok_or_else(unverified)?;
-        accepted
-            .unique_current_native_candidate(
-                &gate.host,
-                lifecycle,
-                &gate.owner,
-                self,
-                agents,
-                terminals,
-            )
-            .await
-            .ok_or_else(unverified)
-    }
-
     /// Retain only the actual elected owner's physical lease for an exact
     /// current registered ProjectAddress. This route never opens the project,
     /// index, operational stores or watchers, and never admits Work. An
@@ -1613,80 +1575,24 @@ mod tests {
             .await
             .unwrap();
         let accepted = listener.accept().await.unwrap();
-        let agents = svode_agents::AgentRuntime::default();
-        let terminals = crate::terminal::TerminalManager::new(agents.writers());
-        assert!(accepted.ordinary_publications().unwrap().is_empty());
-        assert!(accepted.routine_publications().unwrap().is_empty());
-        assert!(accepted.terminal_publications().unwrap().is_empty());
-        let assert_unverified = |result| {
-            let Err(error) = result else {
-                panic!("unproved automatic origin must be refused");
-            };
-            assert_eq!(
-                serde_json::to_value(error).unwrap(),
-                serde_json::json!({
-                    "class": "operation",
-                    "code": "AGENT_CALLER_ORIGIN_UNVERIFIED",
-                    "evidence": {
-                        "message": "The origin of this automatic Agent call could not be verified."
-                    }
-                })
-            );
-        };
-        assert_unverified(
-            runtime
-                .classify_automatic_agent_origin(&accepted, &lifecycle, &agents, &terminals)
-                .await,
-        );
-        assert_unverified(
-            runtime
-                .classify_automatic_agent_origin(&accepted, &other, &agents, &terminals)
-                .await,
-        );
-        assert_unverified(
-            ProjectRuntime::default()
-                .classify_automatic_agent_origin(&accepted, &lifecycle, &agents, &terminals)
-                .await,
-        );
+        assert!(runtime.accepts_contextual_agent(&accepted, &lifecycle));
+        assert!(!runtime.accepts_contextual_agent(&accepted, &other));
+        assert!(!ProjectRuntime::default().accepts_contextual_agent(&accepted, &lifecycle));
         assert!(lifecycle.status().work.is_empty());
         drop(runtime);
         drop(lifecycle);
-        // The dormant listener and accepted stream retain their original
-        // socket lease but neither keeps the elected owner/Lifecycle there.
+        // The listener and accepted stream retain their original socket lease
+        // but neither keeps the elected owner/Lifecycle alive.
         let replacement = LocalOwner::elect_for_test(&host).unwrap();
         let _later_client = tokio::net::UnixStream::connect(host.config_dir().join(".rt/as"))
             .await
             .unwrap();
         let later = listener.accept().await.unwrap();
-        assert!(later.ordinary_publications().is_none());
-        assert!(later.routine_publications().is_none());
-        assert!(later.terminal_publications().is_none());
-        assert!(accepted.ordinary_publications().unwrap().is_empty());
-        assert!(accepted.routine_publications().unwrap().is_empty());
-        assert!(accepted.terminal_publications().unwrap().is_empty());
         let (replacement_runtime, replacement_lifecycle) =
             ProjectRuntime::prepared_startup_recovery(host.clone(), replacement, guarantees)
                 .unwrap();
-        assert_unverified(
-            replacement_runtime
-                .classify_automatic_agent_origin(
-                    &later,
-                    &replacement_lifecycle,
-                    &agents,
-                    &terminals,
-                )
-                .await,
-        );
-        assert_unverified(
-            replacement_runtime
-                .classify_automatic_agent_origin(
-                    &accepted,
-                    &replacement_lifecycle,
-                    &agents,
-                    &terminals,
-                )
-                .await,
-        );
+        assert!(!replacement_runtime.accepts_contextual_agent(&later, &replacement_lifecycle));
+        assert!(!replacement_runtime.accepts_contextual_agent(&accepted, &replacement_lifecycle));
     }
 
     #[tokio::test]

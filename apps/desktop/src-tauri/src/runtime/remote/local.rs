@@ -1,5 +1,5 @@
-//! Prepared Client Only composition. No local host, registry or project owner
-//! is created in the client; the production default changes only in 7.6.
+//! Client Only local runtime composition. No local host, registry or project
+//! owner is created in the client.
 
 mod catalogue;
 mod device_agents;
@@ -12,8 +12,9 @@ pub(crate) mod sign_in;
 mod variables;
 pub(crate) mod windows;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
@@ -27,7 +28,6 @@ use super::{
     RemoteProject, RemoteRoutes, RemoteRoutesState, channel_error, external_channel_open_error,
 };
 
-#[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) enum LocalHostIntent<'a> {
     JoinOnly,
     RejoinAfterLoss(&'a ChannelClient),
@@ -40,13 +40,13 @@ pub(crate) enum LocalHostIntent<'a> {
 /// A verified direct Interface channel retained from host admission through
 /// the first host action or exact project opening. This is a client hold,
 /// not a second machine, project registry or recovery lifecycle.
-#[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) struct LocalHostRoute {
     control: Arc<LocalControl>,
     channel: ChannelClient,
 }
 
 pub(super) enum OpeningIntent {
+    #[cfg(test)]
     Path(PathBuf),
     Registered {
         address: ProjectAddress,
@@ -55,9 +55,9 @@ pub(super) enum OpeningIntent {
     },
 }
 
-/// The next window-lifecycle slice can represent the existing
-/// unreadable-config alert and recheck explicitly, without a normal route.
-#[allow(dead_code, reason = "prepared local window outcome; consumed by 7.3c")]
+/// The window lifecycle represents an unreadable-config alert and recheck
+/// explicitly, without a normal route.
+#[cfg(test)]
 pub(crate) enum RegisteredLocalOpening {
     Opened {
         route: Arc<RemoteProject>,
@@ -161,10 +161,8 @@ pub(super) enum LocalOpening {
     },
 }
 
-// Dormant entrypoints consumed by the following 7.3/7.4 slices and activated
-// together with removal of embedded placement in 7.6. No hidden mode switch.
-#[allow(dead_code)]
 impl RemoteRoutes {
+    #[cfg(test)]
     pub(crate) fn client_only(config: PathBuf) -> Self {
         Self::client_only_control(LocalControl::new(config, env!("CARGO_PKG_VERSION")), None)
     }
@@ -176,6 +174,7 @@ impl RemoteRoutes {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn client_only_with_executable(config: PathBuf, executable: PathBuf) -> Self {
         Self::client_only_control(
             LocalControl::new(config, env!("CARGO_PKG_VERSION")),
@@ -185,9 +184,20 @@ impl RemoteRoutes {
 
     fn client_only_control(control: LocalControl, local_executable: Option<PathBuf>) -> Self {
         Self(Arc::new(RemoteRoutesState {
-            local_control: Some(Arc::new(control)),
+            linked: Default::default(),
+            session_content: Default::default(),
+            windows: Mutex::new(HashMap::new()),
+            copies: Mutex::new(HashMap::new()),
+            copy_attempts: Mutex::new(HashMap::new()),
+            suspended_machines: Mutex::new(HashMap::new()),
+            local_control: Arc::new(control),
+            local_home: tokio::sync::Mutex::new(None),
+            local_home_startup: Mutex::new(None),
+            sign_in_views: Mutex::new(HashMap::new()),
+            local_degraded: Mutex::new(HashMap::new()),
             local_executable,
-            ..Default::default()
+            local_view_writes: tokio::sync::Mutex::new(()),
+            client_exiting: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -198,11 +208,7 @@ impl RemoteRoutes {
         {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        if self
-            .local_control
-            .as_ref()
-            .is_some_and(|control| control.requires_installed_source())
-        {
+        if self.local_control.requires_installed_source() {
             return Ok(LocalHostIntent::ExplicitInstalledStart);
         }
         self.local_executable
@@ -218,12 +224,7 @@ impl RemoteRoutes {
         {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        self.local_control
-            .as_ref()
-            .ok_or(RuntimeError::AddressDenied)?
-            .join_only()
-            .await
-            .map_err(control_error)
+        self.local_control.join_only().await.map_err(control_error)
     }
 
     /// A short observation join is not a retained Desktop connection. Report
@@ -271,11 +272,7 @@ impl RemoteRoutes {
         {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        let control = self
-            .local_control
-            .as_ref()
-            .ok_or(RuntimeError::AddressDenied)?
-            .clone();
+        let control = self.local_control.clone();
         let channel = match intent {
             LocalHostIntent::JoinOnly => control
                 .join_only()
@@ -302,6 +299,7 @@ impl RemoteRoutes {
     /// Open the exact selected local folder using the retained host channel,
     /// then bind a normal project route. No window binding is published before
     /// capability, address and Space hydration have succeeded.
+    #[cfg(test)]
     pub(crate) async fn open_local_project(
         &self,
         window: &str,
@@ -319,6 +317,7 @@ impl RemoteRoutes {
 
     /// Open a registered ID (not a rediscovered folder), then hydrate the
     /// existing exact local route. Home activation does not record an open.
+    #[cfg(test)]
     pub(crate) async fn open_local_registered_project(
         &self,
         window: &str,
@@ -350,6 +349,7 @@ impl RemoteRoutes {
 
     /// Recheck the exact selected degraded registration, not a new path
     /// found under the same ID. A recheck never records another open.
+    #[cfg(test)]
     pub(crate) async fn recheck_local_registered_project(
         &self,
         window: &str,
@@ -384,6 +384,7 @@ impl RemoteRoutes {
         }
     }
 
+    #[cfg(test)]
     async fn open_selected_local_project(
         &self,
         window: &str,
@@ -483,11 +484,7 @@ impl RemoteRoutes {
         intent: OpeningIntent,
         reuse: Option<Arc<RemoteProject>>,
     ) -> Result<LocalOpening, RuntimeError> {
-        if !self
-            .local_control
-            .as_ref()
-            .is_some_and(|control| Arc::ptr_eq(control, &host.control))
-        {
+        if !Arc::ptr_eq(&self.local_control, &host.control) {
             return Err(RuntimeError::AddressDenied);
         }
         let machine_id = host.channel.hello().machine.id;
@@ -505,6 +502,7 @@ impl RemoteRoutes {
             // read, not only after its reply arrives.
             let (path, selection) =
                 match intent {
+                    #[cfg(test)]
                     OpeningIntent::Path(path) => (path, None),
                     OpeningIntent::Registered {
                         address,
@@ -610,12 +608,10 @@ impl RemoteRoutes {
                 return Ok(LocalOpening::Opened { route, snapshot });
             }
             let LocalHostRoute { control, channel } = host;
-            let route = Arc::new(RemoteProject::local(
-                path, canonical, address, control, None,
-            ));
+            let route = Arc::new(RemoteProject::local(path, canonical, address, control));
             {
                 let mut state = route.state.lock().await;
-                route.install_channel(&mut state, channel, None).await?;
+                route.install_channel(&mut state, channel).await?;
             }
             Ok::<_, RuntimeError>(LocalOpening::Opened { route, snapshot })
         }
@@ -623,7 +619,6 @@ impl RemoteRoutes {
     }
 }
 
-#[allow(dead_code)]
 impl LocalHostRoute {
     pub(super) async fn config_repair(
         &self,

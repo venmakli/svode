@@ -63,7 +63,6 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
 
   /** Everything the views wrote to PTY input, in order. */
   const ptyInput: Array<{ ptyId: string; data: string }> = [];
-  const noListener = async () => () => {};
   type AttachmentMessage = import("../api/terminal").TerminalAttachmentMessage;
   const attachments = new Map<string, (message: AttachmentMessage) => void>();
   const ptyResize: string[] = [];
@@ -120,9 +119,6 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     prepareTerminalPaths: async () => "",
     prepareTerminalResourcePaths: async () => "",
     registerAgentTerminalSession: async () => {},
-    onTerminalOutput: noListener,
-    onTerminalExit: noListener,
-    onTerminalError: noListener,
   }));
 
   const { ManagedTerminalSurface } = await import("./managed-terminal-surface");

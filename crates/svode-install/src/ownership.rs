@@ -49,26 +49,15 @@ impl Ownership {
     }
 }
 
-/// Makes the desktop runtime the active one, also over a standalone runtime
-/// of a newer version, which stays installed and inactive.
-pub fn take_desktop_ownership(
-    layout: &Layout,
-    desktop: &DesktopRuntime<'_>,
-) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, None, false)
-}
-
 /// Prepare a copied, content-verified generation using the same installation
-/// transaction. Opt-in for an isolated target layout only: this does not
-/// establish that an installed legacy Desktop writer has stopped. Leave the
-/// ordinary startup caller on `take_desktop_ownership` until native migration
-/// and installed selection have been proved.
+/// transaction. Refuses an unmigrated legacy linked Desktop generation with
+/// `INSTALL_LEGACY_DESKTOP`.
 pub fn prepare_immutable_desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, Some(verified_image), false)
+    desktop_ownership(layout, desktop, verified_image, false)
 }
 
 /// Explicit offline preparation for the first protected opening, after
@@ -81,7 +70,7 @@ pub fn prepare_immutable_desktop_first_open(
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, Some(verified_image), true)
+    desktop_ownership(layout, desktop, verified_image, true)
 }
 
 /// Select the exact physical generation, not a mutable package companion
@@ -110,10 +99,9 @@ pub fn select_installed_server(layout: &Layout) -> Result<PathBuf, InstallError>
 fn desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
-    image: Option<&str>,
+    verified_image: &str,
     first_open: bool,
 ) -> Result<Ownership, InstallError> {
-    let immutable = image.is_some();
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
@@ -121,7 +109,7 @@ fn desktop_ownership(
     if first_open {
         layout.guard_offline_first_open_selection()?;
         if let Some(active) = prepared_previous(layout)?
-            && !desktop_matches(&active, &desktop_record(desktop), image)
+            && !desktop_matches(&active, &desktop_record(desktop), Some(verified_image))
         {
             return Err(InstallError::new(
                 "INSTALL_FIRST_OPEN_UNVERIFIED",
@@ -131,53 +119,34 @@ fn desktop_ownership(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = first_open;
-    if let Some(expected) = image {
-        layout.guard_ordinary_pending()?;
-        prepared_previous(layout)?;
-        if desktop.immutable_image_sha256()? != expected {
-            return Err(InstallError::new(
-                "INSTALL_IMAGE_CHANGED",
-                "The Desktop source changed since native package verification",
-            ));
-        }
+    layout.guard_ordinary_pending()?;
+    prepared_previous(layout)?;
+    if desktop.immutable_image_sha256()? != verified_image {
+        return Err(InstallError::new(
+            "INSTALL_IMAGE_CHANGED",
+            "The Desktop source changed since native package verification",
+        ));
     }
     layout.prepare_update()?;
-    let previous = if immutable {
-        // An abandoned candidate may itself be damaged. Let the existing
-        // restart recovery restore the prior image before verifying it.
-        let previous = prepared_previous(layout)?;
-        if let Some(active) = &previous {
-            active.verify_image()?;
-        }
-        previous
-    } else {
-        layout.active()
-    };
+    // An abandoned candidate may itself be damaged. Let the existing
+    // restart recovery restore the prior image before verifying it.
+    let previous = prepared_previous(layout)?;
+    if let Some(active) = &previous {
+        active.verify_image()?;
+    }
     let record = desktop_record(desktop);
-    if let Some(expected) = image
-        && let Some(active) = &previous
-        && layout.reuse_waiting_desktop(&record, expected)?
+    if let Some(active) = &previous
+        && layout.reuse_waiting_desktop(&record, verified_image)?
     {
         return Ok(Ownership::Pending {
             active: active.record.clone(),
         });
     }
     if let Some(active) = &previous
-        && desktop_matches(active, &record, image)
-        && (!immutable || !layout.has_desktop_update()?)
+        && desktop_matches(active, &record, Some(verified_image))
+        && !layout.has_desktop_update()?
     {
-        let launcher = if immutable {
-            active.binary(LAUNCHER_BINARY)
-        } else {
-            #[cfg(unix)]
-            {
-                desktop.binaries.join(LAUNCHER_BINARY)
-            }
-            #[cfg(windows)]
-            {
-                desktop.binaries.join(layout::exe_name(LAUNCHER_BINARY))
-            }
-        };
+        let launcher = active.binary(LAUNCHER_BINARY);
         layout.install_launchers(&launcher, Launchers::Missing)?;
         return Ok(Ownership::Unchanged);
     }
@@ -187,7 +156,7 @@ fn desktop_ownership(
         ensure_installation_root(layout)?;
         layout.guard_offline_first_open_selection()?;
     }
-    let runtime = create_desktop_runtime(layout, desktop, &record, image)?;
+    let runtime = create_desktop_runtime(layout, desktop, &record, Some(verified_image))?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
             previous: previous.map(|runtime| runtime.record),

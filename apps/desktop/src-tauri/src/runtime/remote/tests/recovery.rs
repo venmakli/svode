@@ -175,11 +175,11 @@ async fn exercise(binary: PathBuf) {
         json!({"space":first,"watchFiles":true}),
     )
     .await;
-    let old = route.connect(None).await.unwrap();
+    let old = route.connect().await.unwrap();
     let instance = old.hello().instance_id;
     let old_generation = route.state.lock().await.generation;
     assert_eq!(
-        writer.connect(None).await.unwrap().hello().instance_id,
+        writer.connect().await.unwrap().hello().instance_id,
         instance
     );
     let target = route.root_target();
@@ -202,7 +202,7 @@ async fn exercise(binary: PathBuf) {
     // Treat an accepted write/create as an interrupted delivery at the
     // client boundary. Only the current source and key may prove its result.
     writer
-        .connect(None)
+        .connect()
         .await
         .unwrap()
         .call(target.clone(), "write_page_body", request.clone())
@@ -228,7 +228,7 @@ async fn exercise(binary: PathBuf) {
             .unwrap()
             .contains(&json!(first))
     );
-    let next = route.connect(None).await.unwrap();
+    let next = route.connect().await.unwrap();
     assert_ne!(route.state.lock().await.generation, old_generation);
     assert_eq!(next.hello().instance_id, instance);
     assert_eq!(
@@ -277,7 +277,7 @@ async fn exercise(binary: PathBuf) {
     let restarted = restored_home(&routes, &control).await;
     assert_ne!(restarted, instance);
     assert_eq!(
-        route.connect(None).await.unwrap().hello().instance_id,
+        route.connect().await.unwrap().hello().instance_id,
         restarted
     );
     assert_eq!(
@@ -318,10 +318,7 @@ async fn exercise(binary: PathBuf) {
     let restarted = notice(&mut notices, "runtime:connection", Some("restarted")).await;
     assert_eq!(restarted["payload"]["projectPath"], json!(first));
     notice(&mut notices, "runtime:refresh", None).await;
-    assert_ne!(
-        route.connect(None).await.unwrap().hello().instance_id,
-        instance
-    );
+    assert_ne!(route.connect().await.unwrap().hello().instance_id, instance);
     assert!(matches!(
         route.recover_key(target.clone(), "create_page", key).await,
         Err(RuntimeError::OperationOutcomeUnknown)

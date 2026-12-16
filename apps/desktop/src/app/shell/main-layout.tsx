@@ -25,7 +25,6 @@ import {
   useOpenCommandPalette,
 } from "@/features/search/app-shell";
 import {
-  TerminalEventBridge,
   TerminalPanelHost,
   TerminalPanelToggle,
   useNewSpaceTerminal,
@@ -512,7 +511,7 @@ function ShellMainInset({
             </UserEditScope>
           )}
         </div>
-        {view === "space" ? <TerminalPanelHost /> : <TerminalEventBridge />}
+        {view === "space" && <TerminalPanelHost />}
       </div>
     </SidebarInset>
   );

@@ -8136,9 +8136,8 @@ mod native_connection_root {
                 )
                 .await
                 .unwrap();
-            let old_turn = begin(&runtime, &key, "hold");
+            let _old_turn = begin(&runtime, &key, "hold");
             until(|| wire_requests(dir.path(), ordinary_pid, "session/prompt").len() == 1).await;
-            let old_root = runtime.observe_session_connection_root(&old_turn).unwrap();
             stop(&runtime, &key).await;
             runtime.release_session(&key).await.unwrap();
             assert!(runtime.writers().writer(&key).is_none());
@@ -8314,21 +8313,8 @@ mod native_connection_root {
                 )
             };
             let before = counts();
-            let root = runtime
-                .observe_exclusive_session_connection_root(&turn)
-                .unwrap();
-            let same_root = runtime.observe_session_connection_root(&turn).unwrap();
-            assert!(root.root.same_root_generation(&same_root.root));
-            assert!(!root.root.same_root_generation(&old_root.root));
-            assert!(root.is_for_turn(&turn));
-            assert!(!root.is_for_turn(&old_turn));
-            assert!(runtime.is_current_exclusive_session_connection_root(&root));
-            assert!(!runtime.is_current_session_connection_root(&old_root));
-            assert_eq!(
-                counts(),
-                before,
-                "selection and root retain no additional owner"
-            );
+            assert!(runtime.is_current_session_turn(&turn));
+            assert_eq!(counts(), before, "selection retains no additional owner");
             assert_eq!(before.0, 1);
             assert_eq!(
                 runtime.release_exclusive_continued(&selected).await,
@@ -8339,9 +8325,9 @@ mod native_connection_root {
                 Err(AgentRuntimeError::ConnectionTaken)
             );
             reject_continued_replay(&runtime, &selected);
-            assert!(runtime.is_current_exclusive_session_connection_root(&root));
+            assert!(runtime.is_current_session_turn(&turn));
             stop(&runtime, &key).await;
-            assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+            assert!(!runtime.is_current_session_turn(&turn));
             reject_continued_replay(&runtime, &selected);
             assert_eq!(wire_requests(dir.path(), pid, "session/prompt").len(), 1);
             runtime
@@ -8376,12 +8362,8 @@ mod native_connection_root {
             assert!(wire_requests(dir.path(), replacement_pid, "session/close").is_empty());
             let later = began_continued(&runtime, &next, None);
             until(|| wire_requests(dir.path(), replacement_pid, "session/prompt").len() == 1).await;
-            let later_root = runtime
-                .observe_exclusive_session_connection_root(&later)
-                .unwrap();
-            assert!(!later_root.root.same_root_generation(&root.root));
-            assert!(!later_root.is_for_turn(&turn));
-            assert!(!runtime.is_current_exclusive_session_connection_root(&root));
+            assert!(runtime.is_current_session_turn(&later));
+            assert!(!runtime.is_current_session_turn(&turn));
             stop(&runtime, &key).await;
             runtime.release_exclusive_continued(&next).await.unwrap();
             runtime.shutdown().await;
@@ -9087,9 +9069,6 @@ mod native_connection_root {
             .unwrap();
         let witness = witness.unwrap();
         until(|| dir.path().join("ready").exists()).await;
-        let root = runtime
-            .observe_exclusive_session_connection_root(&witness)
-            .unwrap();
         let connection = runtime.connection(lease.connection()).unwrap();
         let root_exit = connection
             .process
@@ -9102,17 +9081,12 @@ mod native_connection_root {
         tokio::time::timeout(Duration::from_secs(5), root_exit)
             .await
             .unwrap();
-        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
-        assert!(
-            runtime
-                .observe_exclusive_session_connection_root(&witness)
-                .is_none()
-        );
         until(|| {
             runtime.connection_status(lease.connection()).unwrap().state == ConnectionState::Closed
                 && runtime.writers().writer(&key).is_none()
         })
         .await;
+        assert!(!runtime.is_current_session_turn(&witness));
         assert_eq!(wire_requests(dir.path(), pid, "session/prompt").len(), 1);
         assert!(wire_requests(dir.path(), pid, "session/new").is_empty());
         reject_continued_replay(&runtime, &selected);
@@ -9370,42 +9344,10 @@ mod native_connection_root {
             )
         };
         let before = counts();
-        let first_root = runtime
-            .observe_exclusive_session_connection_root(&first_turn)
-            .unwrap();
-        let same_root = runtime
-            .observe_session_connection_root(&first_turn)
-            .unwrap();
-        let second_root = runtime
-            .observe_exclusive_session_connection_root(&second_turn)
-            .unwrap();
-        let neutral_root = runtime
-            .observe_session_connection_root(&ordinary_turn)
-            .unwrap();
-        assert!(runtime.is_current_exclusive_session_connection_root(&first_root));
-        assert!(runtime.is_current_exclusive_session_connection_root(&second_root));
-        assert!(first_root.is_for_turn(&first_turn));
-        assert!(second_root.is_for_turn(&second_turn));
-        assert!(!first_root.is_for_turn(&second_turn));
-        assert!(!second_root.is_for_turn(&first_turn));
-        assert!(!first_root.is_for_turn(&ordinary_turn));
-        assert!(!neutral_root.is_for_turn(&first_turn));
-        assert!(first_root.root.same_root_generation(&same_root.root));
-        assert!(!first_root.root.same_root_generation(&second_root.root));
-        assert!(!first_root.root.same_root_generation(&neutral_root.root));
-        assert!(!second_root.root.same_root_generation(&neutral_root.root));
-        assert!(
-            runtime
-                .observe_exclusive_session_connection_root(&ordinary_turn)
-                .is_none()
-        );
-        assert!(!runtime.is_current_exclusive_session_connection_root(&neutral_root));
-        assert!(
-            foreign
-                .observe_exclusive_session_connection_root(&first_turn)
-                .is_none()
-        );
-        assert!(!foreign.is_current_exclusive_session_connection_root(&first_root));
+        assert!(runtime.is_current_session_turn(&first_turn));
+        assert!(runtime.is_current_session_turn(&second_turn));
+        assert!(runtime.is_current_session_turn(&ordinary_turn));
+        assert!(!foreign.is_current_session_turn(&first_turn));
         assert_eq!(counts(), before, "weak observation adds no owner or lease");
         assert_eq!(before.0, 1);
         for selected in [&first, &second] {
@@ -9430,23 +9372,9 @@ mod native_connection_root {
                 .observe_canonical_session_writer(first.session())
                 .is_none()
         );
-        {
-            let _busy = connection.process.lock().await;
-            assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
-            assert!(
-                runtime
-                    .observe_exclusive_session_connection_root(&first_turn)
-                    .is_none()
-            );
-        }
         stop(&runtime, first.session()).await;
-        assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
-        assert!(
-            runtime
-                .observe_exclusive_session_connection_root(&first_turn)
-                .is_none()
-        );
-        assert!(runtime.is_current_exclusive_session_connection_root(&second_root));
+        assert!(!runtime.is_current_session_turn(&first_turn));
+        assert!(runtime.is_current_session_turn(&second_turn));
         reject_selected_replay(&runtime, &first);
         assert_eq!(
             runtime.prompt(first.session(), &[PromptPart::text("second")]),
@@ -9472,7 +9400,7 @@ mod native_connection_root {
         // Closing the actual connection ends its turn; even with the
         // explicit selection and observation still held, neither revives.
         runtime.close_connection(b_id).await.unwrap();
-        assert!(!runtime.is_current_exclusive_session_connection_root(&second_root));
+        assert!(!runtime.is_current_session_turn(&second_turn));
         reject_selected_replay(&runtime, &second);
         assert!(matches!(
             runtime
@@ -9495,7 +9423,7 @@ mod native_connection_root {
         drop(connection);
         drop(a);
         until(|| runtime.connection_status(a_id).unwrap().state == ConnectionState::Closed).await;
-        assert!(!runtime.is_current_exclusive_session_connection_root(&first_root));
+        assert!(!runtime.is_current_session_turn(&first_turn));
         runtime.shutdown().await;
     }
 
@@ -9541,11 +9469,6 @@ mod native_connection_root {
         );
         let offered = offered.unwrap();
         assert!(!runtime.is_current_session_turn(&offered));
-        assert!(
-            runtime
-                .observe_exclusive_session_connection_root(&offered)
-                .is_none()
-        );
         reject_selected_replay(&runtime, &selected);
         assert_eq!(
             runtime.prompt(&key, &[PromptPart::text("ordinary")]),
@@ -9623,385 +9546,6 @@ mod native_connection_root {
         assert!(ordinary.is_open());
         assert_ne!(ordinary.connection(), connection);
         runtime.shutdown().await;
-    }
-
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_exclusive_root_and_selection_retire_on_real_root_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::default();
-        let plan = peer(dir.path());
-        let lease = runtime.acquire_exclusive(plan.clone()).await.unwrap();
-        let selected = runtime
-            .create_selected_session(&lease, dir.path(), &[], None)
-            .await
-            .unwrap();
-        let turn = begin_selected(&runtime, &selected, "exit-root");
-        until(|| dir.path().join("ready").exists()).await;
-        let root = runtime
-            .observe_exclusive_session_connection_root(&turn)
-            .unwrap();
-        let connection = runtime.connection(lease.connection()).unwrap();
-        let root_exit = connection
-            .process
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .root_exit();
-        std::fs::write(dir.path().join("go"), b"").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), root_exit)
-            .await
-            .unwrap();
-        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
-        assert!(
-            runtime
-                .observe_exclusive_session_connection_root(&turn)
-                .is_none()
-        );
-        until(|| {
-            runtime.connection_status(lease.connection()).unwrap().state == ConnectionState::Closed
-        })
-        .await;
-        let fresh = runtime.acquire_exclusive(plan).await.unwrap();
-        let replacement = runtime
-            .create_selected_session(&fresh, dir.path(), &[], None)
-            .await
-            .unwrap();
-        assert_eq!(replacement.session(), selected.session());
-        reject_selected_replay(&runtime, &selected);
-        let new_turn = begin_selected(&runtime, &replacement, "hold");
-        until(|| dir.path().join("1").exists()).await;
-        let new_root = runtime
-            .observe_exclusive_session_connection_root(&new_turn)
-            .unwrap();
-        assert!(!new_root.root.same_root_generation(&root.root));
-        assert!(!runtime.is_current_exclusive_session_connection_root(&root));
-        assert!(runtime.is_current_exclusive_session_connection_root(&new_root));
-        runtime.shutdown().await;
-    }
-
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_connection_root_tracks_exact_turn_not_pooled_work_and_adds_no_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::new(RuntimeConfig {
-            // Native executable startup under concurrent compile/sign
-            // fixtures need not complete inside an 80ms idle budget.
-            connection_idle: Duration::from_secs(2),
-            ..Default::default()
-        });
-        let plan = peer(dir.path());
-        let lease = runtime.acquire(plan.clone()).await.unwrap();
-        let second_lease = runtime.acquire(plan).await.unwrap();
-        let id = lease.connection();
-        assert_eq!(second_lease.connection(), id);
-        let first = confirmed_session(&runtime, id, dir.path()).await;
-        let second = confirmed_session(&runtime, id, dir.path()).await;
-        assert_ne!(first, second);
-        let first_turn = begin(&runtime, &first, "hold");
-        let second_turn = begin(&runtime, &second, "hold");
-        until(|| dir.path().join("1").exists() && dir.path().join("2").exists()).await;
-
-        let connection = runtime.connection(id).unwrap();
-        let session = runtime.session(&first).unwrap();
-        let counts = || {
-            (
-                connection.holds.load(Ordering::Acquire),
-                Arc::strong_count(&runtime.inner),
-                Arc::strong_count(&connection),
-                Arc::strong_count(&session),
-            )
-        };
-        let before = counts();
-        let first_root = runtime
-            .observe_session_connection_root(&first_turn)
-            .unwrap();
-        let second_root = runtime
-            .observe_session_connection_root(&second_turn)
-            .unwrap();
-        assert!(runtime.is_current_session_connection_root(&first_root));
-        assert!(runtime.is_current_session_connection_root(&second_root));
-        assert_eq!(
-            counts(),
-            before,
-            "observations retain no strong owners or leases"
-        );
-        assert!(first_root.root.same_root_generation(&second_root.root));
-        assert_ne!(first_root.turn.session(), second_root.turn.session());
-        assert_ne!(first_root.turn.turn_id(), second_root.turn.turn_id());
-
-        // Even an actual separate runtime with the same numeric connection
-        // ID and canonical session key cannot adopt the observation.
-        let other_dir = tempfile::tempdir().unwrap();
-        let foreign = AgentRuntime::default();
-        let foreign_lease = foreign.acquire(peer(other_dir.path())).await.unwrap();
-        assert_eq!(foreign_lease.connection(), id);
-        let foreign_key = confirmed_session(&foreign, id, other_dir.path()).await;
-        assert_eq!(foreign_key, first);
-        let foreign_turn = begin(&foreign, &foreign_key, "hold");
-        until(|| other_dir.path().join("1").exists()).await;
-        let foreign_root = foreign
-            .observe_session_connection_root(&foreign_turn)
-            .unwrap();
-        assert!(!foreign_root.root.same_root_generation(&first_root.root));
-        assert!(foreign_root.is_for_turn(&foreign_turn));
-        assert!(!first_root.is_for_turn(&foreign_turn));
-        assert!(!foreign_root.is_for_turn(&first_turn));
-        assert!(!foreign.is_current_session_connection_root(&first_root));
-        assert!(
-            foreign
-                .observe_session_connection_root(&first_turn)
-                .is_none()
-        );
-        assert!(!runtime.is_current_session_connection_root(&foreign_root));
-        foreign.shutdown().await;
-
-        {
-            // Contended/unknown tree evidence denies without waiting,
-            // even while the exact current writer and turn remain live.
-            let _busy = connection.process.lock().await;
-            assert!(runtime.is_current_session_turn(&first_turn));
-            assert!(
-                runtime
-                    .observe_session_connection_root(&first_turn)
-                    .is_none()
-            );
-            assert!(!runtime.is_current_session_connection_root(&first_root));
-        }
-        assert!(runtime.is_current_session_connection_root(&first_root));
-        stop(&runtime, &first).await;
-        assert!(!runtime.is_current_session_connection_root(&first_root));
-        assert!(
-            runtime
-                .observe_session_connection_root(&first_turn)
-                .is_none()
-        );
-        assert!(runtime.is_current_session_connection_root(&second_root));
-
-        let later = begin(&runtime, &first, "hold");
-        until(|| {
-            std::fs::read_to_string(dir.path().join("1"))
-                .is_ok_and(|text| text.lines().count() == 2)
-        })
-        .await;
-        let later_root = runtime.observe_session_connection_root(&later).unwrap();
-        assert!(later_root.root.same_root_generation(&first_root.root));
-        assert!(later_root.is_for_turn(&later));
-        assert!(!first_root.is_for_turn(&later));
-        assert!(!later_root.is_for_turn(&first_turn));
-        assert!(!runtime.is_current_session_connection_root(&first_root));
-        assert!(runtime.is_current_session_connection_root(&later_root));
-        stop(&runtime, &first).await;
-        stop(&runtime, &second).await;
-        drop(session);
-        drop(connection);
-        drop(second_lease);
-        drop(lease);
-        until(|| {
-            runtime
-                .connection_status(id)
-                .is_none_or(|status| status.state == ConnectionState::Closed)
-        })
-        .await;
-        assert!(!runtime.is_current_session_connection_root(&later_root));
-        assert!(!runtime.is_current_session_connection_root(&second_root));
-    }
-
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_connection_root_cannot_be_reminted_after_exec_in_same_owned_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::default();
-        let lease = runtime.acquire(peer(dir.path())).await.unwrap();
-        let key = confirmed_session(&runtime, lease.connection(), dir.path()).await;
-        let turn = begin(&runtime, &key, "switch");
-        until(|| dir.path().join("ready").exists()).await;
-        let observed = runtime.observe_session_connection_root(&turn).unwrap();
-        let connection = runtime.connection(lease.connection()).unwrap();
-        std::fs::write(dir.path().join("go"), b"").unwrap();
-        // Actual new loaded image in this same owned child. The fixture
-        // leaves the stdio pipes open and the projection's turn active.
-        until(|| dir.path().join("switched").exists()).await;
-        let replacement = connection
-            .process
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .observe_root_generation()
-            .unwrap();
-        assert!(!observed.root.same_root_generation(&replacement));
-        assert!(runtime.is_current_session_turn(&turn));
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        // The exact old image may return via exec on the same PID. That
-        // does not revive the already retired initialized root evidence.
-        std::fs::write(dir.path().join("back"), b"").unwrap();
-        until(|| dir.path().join("returned").exists()).await;
-        let returned = connection
-            .process
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .observe_root_generation()
-            .unwrap();
-        assert!(!replacement.same_root_generation(&returned));
-        assert!(runtime.is_current_session_turn(&turn));
-        assert!(connection.initialized_root.lock().unwrap().is_none());
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        runtime.shutdown().await;
-    }
-
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_connection_root_rejects_actual_root_exit_and_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::default();
-        let plan = peer(dir.path());
-        let lease = runtime.acquire(plan.clone()).await.unwrap();
-        let id = lease.connection();
-        let key = confirmed_session(&runtime, id, dir.path()).await;
-        let turn = begin(&runtime, &key, "exit-root");
-        until(|| dir.path().join("ready").exists()).await;
-        let observed = runtime.observe_session_connection_root(&turn).unwrap();
-        let connection = runtime.connection(id).unwrap();
-        let root_exit = {
-            let process = connection.process.lock().await;
-            process.as_ref().unwrap().root_exit()
-        };
-        std::fs::write(dir.path().join("go"), b"").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), root_exit)
-            .await
-            .unwrap();
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        until(|| runtime.connection_status(id).unwrap().state == ConnectionState::Closed).await;
-
-        // Actual replacement with the identical plan and key is a fresh
-        // session/writer/connection generation, not a revived old turn.
-        let next = runtime.acquire(plan).await.unwrap();
-        assert_ne!(next.connection(), id);
-        let reopened = confirmed_session(&runtime, next.connection(), dir.path()).await;
-        assert_eq!(reopened, key);
-        let later = begin(&runtime, &reopened, "hold");
-        until(|| dir.path().join("1").exists()).await;
-        let later_root = runtime.observe_session_connection_root(&later).unwrap();
-        assert!(!later_root.root.same_root_generation(&observed.root));
-        assert!(runtime.is_current_session_connection_root(&later_root));
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        runtime.shutdown().await;
-    }
-
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_connection_root_rejects_actual_transport_closure_and_absent_native_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = AgentRuntime::default();
-        let lease = runtime.acquire(peer(dir.path())).await.unwrap();
-        let key = confirmed_session(&runtime, lease.connection(), dir.path()).await;
-        let turn = begin(&runtime, &key, "close-wire");
-        until(|| dir.path().join("ready").exists()).await;
-        let observed = runtime.observe_session_connection_root(&turn).unwrap();
-        let connection = runtime.connection(lease.connection()).unwrap();
-        std::fs::write(dir.path().join("go"), b"").unwrap();
-        until(|| connection.rpc.while_open(|| ()).is_none()).await;
-        assert!(!runtime.is_current_session_connection_root(&observed));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        runtime.shutdown().await;
-
-        // An existing live canonical turn on an attach-only transport
-        // still cannot manufacture native process evidence.
-        let runtime = AgentRuntime::default();
-        let (id, key, mut agent) = session(&runtime).await;
-        confirm_session_writer(&runtime, id, &key, &mut agent).await;
-        let turn = begin(&runtime, &key, "hold");
-        agent.expect("session/prompt").await;
-        assert!(runtime.is_current_session_turn(&turn));
-        assert!(runtime.observe_session_connection_root(&turn).is_none());
-        runtime.shutdown().await;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
-    #[tokio::test]
-    async fn native_connection_root_scoped_live_turn_is_not_cessation_evidence() {
-        // Each case has its own actual initialized scoped connection.
-        // Contention at pre-sample leaves an accepted turn with unknown
-        // evidence, never a later substituted sample in its receipt.
-        for expect_root in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let runtime = AgentRuntime::default();
-            let claim = runtime
-                .writers()
-                .claim_launch("native-root-fixture", Writer::Acp)
-                .unwrap();
-            let lease = runtime
-                .connect_prepared(peer(dir.path()), ExecutionScopePlan::new(), |_| {
-                    std::future::ready(Ok(()))
-                })
-                .await
-                .unwrap();
-            let key = runtime
-                .new_launch_session(
-                    lease.connection(),
-                    dir.path(),
-                    &LaunchValues::default(),
-                    claim,
-                )
-                .await
-                .unwrap();
-            let connection = runtime.connection(lease.connection()).unwrap();
-            let contended = if expect_root {
-                None
-            } else {
-                Some(connection.process.lock().await)
-            };
-            let mut acceptance = None;
-            let prompt = runtime
-                .prompt_scoped_once_observed(
-                    &lease,
-                    &key,
-                    &[PromptPart::text("hold")],
-                    None,
-                    None,
-                    |receipt| {
-                        assert!(!receipt.is_exclusive());
-                        assert_eq!(receipt.native_root().is_some(), expect_root);
-                        acceptance = Some(receipt);
-                        Ok(())
-                    },
-                )
-                .map_err(|rejection| rejection.into_parts().0)
-                .unwrap();
-            drop(contended);
-            let acceptance = acceptance.unwrap();
-            let turn = acceptance.turn();
-            until(|| dir.path().join("1").exists()).await;
-            let scope = lease.execution_scope().unwrap();
-            assert_eq!(turn.execution_scope(), Some(scope.observation()));
-            assert!(runtime.is_current_session_turn(turn));
-            if let Some(root) = acceptance.native_root() {
-                assert!(root.is_for_turn(turn));
-                assert!(runtime.is_current_session_connection_root(root));
-            }
-            // The live initialized root may now be observed by the older
-            // evidence API, but never changes the accepted pre-sample.
-            assert!(runtime.observe_session_connection_root(turn).is_some());
-            assert_eq!(acceptance.native_root().is_some(), expect_root);
-            assert!(scope.confirmed_cessation().is_none());
-            runtime.cancel(&key).unwrap();
-            let receipt = scoped_terminal(prompt).await.unwrap();
-            assert_eq!(receipt.outcome(), StopReason::Cancelled);
-            assert!(receipt.scope().confirmed_cessation().is_none());
-            if let Some(root) = acceptance.native_root() {
-                assert!(!runtime.is_current_session_connection_root(root));
-            }
-            assert!(runtime.observe_session_connection_root(turn).is_none());
-            runtime.shutdown().await;
-        }
     }
 }
 

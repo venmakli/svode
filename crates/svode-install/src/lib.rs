@@ -71,7 +71,7 @@ pub use ownership::prepare_immutable_desktop_first_open;
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
     install_delivered, install_standalone, prepare_immutable_desktop_ownership, resolve_launch,
-    select_installed_server, take_desktop_ownership, uninstall_standalone,
+    select_installed_server, uninstall_standalone,
 };
 #[cfg(any(unix, windows))]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};

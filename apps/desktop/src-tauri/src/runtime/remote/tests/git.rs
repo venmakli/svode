@@ -96,6 +96,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert!(matches!(routes.try_prepared_host_git("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         assert!(matches!(routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
         assert!(matches!(routes.local_host(local::LocalHostIntent::JoinOnly).await, Err(RuntimeError::RuntimeUnavailable)));
+        ensure_protected_anchor(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
             "paths": [],
@@ -161,8 +162,8 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let second = routes.open_local_project("second",routes.local_host(local::LocalHostIntent::JoinOnly).await.unwrap(),second_path.clone()).await.unwrap();
         assert_eq!(first.address,same.address);
         assert_ne!(first.address,second.address);
-        assert_eq!(first.connect(None).await.unwrap().hello().instance_id,second.connect(None).await.unwrap().hello().instance_id);
-        let first_channel=first.connect(None).await.unwrap();
+        assert_eq!(first.connect().await.unwrap().hello().instance_id,second.connect().await.unwrap().hello().instance_id);
+        let first_channel=first.connect().await.unwrap();
         // A broken Home stream must restore both the global write route
         // and its signal subscription without reopening this project.
         let lost = routes.retained_local_home().await.unwrap();
@@ -174,7 +175,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let rejoined = routes.retained_local_home().await.unwrap();
         assert!(!Arc::ptr_eq(&lost, &rejoined));
         assert_eq!(lost.native_instance(), rejoined.native_instance());
-        assert!(Arc::ptr_eq(&first_channel, &first.connect(None).await.unwrap()));
+        assert!(Arc::ptr_eq(&first_channel, &first.connect().await.unwrap()));
         // Even if a project-level channel receives a host-wide invalidation,
         // that channel is not the prepared Desktop's own-Git signal relay.
         assert!(first.translate(&first_channel,svode_runtime::channel::SignalNotification::Changed{
@@ -310,7 +311,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert_eq!(paired.hello().instance_id,first_channel.hello().instance_id);
         let (key,_admitted)=routes.prepare_authenticated_copy(first.address.clone(),paired,Arc::new(||panic!("fixture channel unexpectedly reconnected")));
         let paired_route=routes.project_copy(&key).unwrap();
-        paired_route.connect(None).await.unwrap();
+        paired_route.connect().await.unwrap();
         routes.bind("paired",paired_route.clone());
         let availability=routes.try_prepared_host_git("paired","git_check_availability",&json!({}),paired_route.copy_session(),&package()).await.unwrap().unwrap();
         assert_eq!(availability["git"],true);
@@ -382,7 +383,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         let routes = RemoteRoutes::client_only(config.clone());
         let stopped = prepared_local_status(&routes).await;
         assert_eq!(stopped.phase, ConnectionPhase::RuntimeStopped);
-        assert!(stopped.local_client && !stopped.embedded && !stopped.connected);
+        assert!(stopped.local_client && !stopped.connected);
         assert!(stopped.version.is_none() && stopped.lifecycle.is_none());
         assert!(routes.local_git_profile_proposal().await.is_err());
         assert!(read_client_device(&config).is_err());
@@ -397,6 +398,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
         assert!(routes.join_local_channel().await.unwrap().is_none());
         let spawn = || async {
+            ensure_protected_anchor(&config);
             let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
             fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
                 "paths": [],

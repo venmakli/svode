@@ -21,12 +21,8 @@ pub const MARKER_ENV: &str = "SVODE_MCP_MANAGED";
 pub const MARKER: &str = "svode-connection-v1";
 /// Marker of the MCP-only entry a previous desktop app wrote.
 const PREVIOUS_MARKER: &str = "svode-desktop-bridge-v1";
-/// Caller token of a Routine launch (`SVODE_MCP_ROUTINE_CALLER_TOKEN` of
-/// `svode-tools`). Codex hands a stdio MCP server only a base environment
-/// and the variables its entry names in `env_vars`, so the Codex entry
-/// names it for the Routine origin of `svode-mcp`.
-const ROUTINE_CALLER_TOKEN_ENV: &str = "SVODE_MCP_ROUTINE_CALLER_TOKEN";
-const MANAGED_AGENT_TOKEN_ENV: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
+/// Runtime-bound token environment variable forwarded by Codex to `svode-mcp`.
+pub(crate) const MANAGED_AGENT_TOKEN_ENV: &str = "SVODE_MCP_MANAGED_AGENT_TOKEN";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Launch {
@@ -78,18 +74,8 @@ pub(crate) fn is_canonical(entry: &Entry, launcher: &Path) -> bool {
     canonical(entry, launcher, &[])
 }
 
-/// The canonical Codex entry forwards the originating runtime's token
-/// name, not the secret value (which exists only in the child environment).
-pub(crate) fn codex_token_env(server_agent_config: bool) -> &'static str {
-    if server_agent_config {
-        MANAGED_AGENT_TOKEN_ENV
-    } else {
-        ROUTINE_CALLER_TOKEN_ENV
-    }
-}
-
-pub(crate) fn is_canonical_codex(entry: &Entry, launcher: &Path, token_env: &str) -> bool {
-    canonical(entry, launcher, &[token_env])
+pub(crate) fn is_canonical_codex(entry: &Entry, launcher: &Path) -> bool {
+    canonical(entry, launcher, &[MANAGED_AGENT_TOKEN_ENV])
 }
 
 fn canonical(entry: &Entry, launcher: &Path, env_vars: &[&str]) -> bool {
@@ -99,21 +85,17 @@ fn canonical(entry: &Entry, launcher: &Path, env_vars: &[&str]) -> bool {
             && launch.env_vars == env_vars)
 }
 
-pub(crate) fn write_codex(
-    machine: &Machine,
-    launcher: &Path,
-    token_env: &str,
-) -> Result<(), ConnectError> {
+pub(crate) fn write_codex(machine: &Machine, launcher: &Path) -> Result<(), ConnectError> {
     let path = machine.codex_config();
     let before = read_text(&path)?;
     let cleaned = remove_toml_block(&before);
-    let block = codex_block(launcher, true, token_env);
+    let block = codex_block(launcher, true, MANAGED_AGENT_TOKEN_ENV);
     let after = if cleaned.trim().is_empty() {
         block
     } else {
         format!("{}\n\n{}", cleaned.trim_end(), block)
     };
-    if !is_canonical_codex(&codex_entry(&after), launcher, token_env) {
+    if !is_canonical_codex(&codex_entry(&after), launcher) {
         return Err(unsupported_form(&path));
     }
     write_if_unchanged(&path, &before, &after)
@@ -521,45 +503,36 @@ mod tests {
 
     #[test]
     fn the_codex_block_is_canonical_and_carries_no_approval_setting() {
-        let block = codex_block(Path::new(LAUNCHER), true, ROUTINE_CALLER_TOKEN_ENV);
+        let block = codex_block(Path::new(LAUNCHER), true, MANAGED_AGENT_TOKEN_ENV);
         assert!(is_canonical_codex(
             &codex_entry(&block),
             Path::new(LAUNCHER),
-            ROUTINE_CALLER_TOKEN_ENV,
         ));
         assert!(!block.contains("approval"));
         assert!(!block.contains("args"));
-        let manual = codex_block(Path::new(LAUNCHER), false, ROUTINE_CALLER_TOKEN_ENV);
-        assert!(!manual.contains(MARKER_ENV));
+        let manual = codex_block(Path::new(LAUNCHER), false, MANAGED_AGENT_TOKEN_ENV);
+        assert!(!manual.contains(&format!("{MARKER_ENV} =")));
+        assert!(!manual.contains("[mcp_servers.svode.env]"));
         assert_eq!(codex_entry(&manual), Entry::Custom);
     }
 
     #[test]
-    fn a_codex_entry_is_canonical_only_when_it_forwards_the_routine_caller_token() {
+    fn a_codex_entry_is_canonical_only_when_it_forwards_the_managed_agent_token() {
         let entry = |env_vars: &str| {
             codex_entry(&format!(
                 "[mcp_servers.svode]\ncommand = \"{LAUNCHER}\"\n{env_vars}[mcp_servers.svode.env]\n{MARKER_ENV} = \"{MARKER}\"\n"
             ))
         };
         let launcher = Path::new(LAUNCHER);
-        assert!(!is_canonical_codex(
-            &entry(""),
-            launcher,
-            ROUTINE_CALLER_TOKEN_ENV
-        ));
+        assert!(!is_canonical_codex(&entry(""), launcher));
         assert!(!is_canonical_codex(
             &entry("env_vars = [\"OTHER\"]\n"),
             launcher,
-            ROUTINE_CALLER_TOKEN_ENV,
         ));
         let forwarded = entry(&format!(
-            "env_vars = [{{ name = \"{ROUTINE_CALLER_TOKEN_ENV}\" }}]\n"
+            "env_vars = [{{ name = \"{MANAGED_AGENT_TOKEN_ENV}\" }}]\n"
         ));
-        assert!(is_canonical_codex(
-            &forwarded,
-            launcher,
-            ROUTINE_CALLER_TOKEN_ENV
-        ));
+        assert!(is_canonical_codex(&forwarded, launcher));
         assert!(!is_canonical(&forwarded, launcher));
     }
 
@@ -574,7 +547,7 @@ mod tests {
         let block = codex_block(
             Path::new(r#"C:\Svode "A"\svode-mcp.exe"#),
             true,
-            ROUTINE_CALLER_TOKEN_ENV,
+            MANAGED_AGENT_TOKEN_ENV,
         );
         match codex_entry(&block) {
             Entry::Managed(Some(launch)) => {

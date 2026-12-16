@@ -21,12 +21,9 @@ same-file = "1"
 cpal = "0.18.2"
 svode-agents = { path = "../../../crates/svode-agents" }
 svode-core = { path = "../../../crates/svode-core" }
-svode-connect = { path = "../../../crates/svode-connect" }
 svode-install = { path = "../../../crates/svode-install" }
-svode-mcp = { path = "../../../crates/svode-mcp" }
 svode-runtime = { path = "../../../crates/svode-runtime" }
 svode-speech = { path = "../../../crates/svode-speech", default-features = false }
-svode-tools = { path = "../../../crates/svode-tools" }
 tauri = { version = "2.12.5" }
 tauri-plugin-shell = "2.6.0"
 tauri-plugin-dialog = "2.8.4"
@@ -34,37 +31,22 @@ tauri-plugin-opener = "2.7.2"
 tauri-plugin-single-instance = "2.5.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jsonc-parser = { version = "0.34", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 thiserror = "2"
-serde_norway = "0.9.42"
 sha2 = "0.10"
-notify = "7"
 ulid = "1"
 uuid = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-croner = "3.0.1"
-iana-time-zone = "0.1"
-indexmap = { version = "2.13", features = ["serde"] }
-regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 which = "7"
-# Native status readers: whether the process a store records is alive and
-# when it started (Stage 10 `07` N4).
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-unicode-casefold = "0.2"
-unicode-normalization = "0.1"
-unicode-segmentation = "1.12"
 url = "2.5.8"
 base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
-# Non-blocking PTY masters: `fcntl` and `poll` (`terminal/pty_ready.rs`).
+# Identity-checked file staging and safe cleanup (`content_export.rs`).
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -81,6 +63,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 gtk = "0.18"
 
 [dev-dependencies]
+regex = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 svode-core = { path = "../../../crates/svode-core", features = ["test-support"] }
 svode-runtime = { path = "../../../crates/svode-runtime", features = ["test-support"] }
 svode-testkit = { path = "../../../crates/svode-testkit" }

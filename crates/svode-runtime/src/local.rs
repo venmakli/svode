@@ -16,25 +16,12 @@ use crate::Projection;
 use crate::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
 };
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    test,
-    feature = "test-support"
-))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::channel::{ChannelResources, serve_channel};
 use crate::identity::RuntimeHost;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::lifecycle::{AgentLifecycleWitness, Lifecycle};
 use crate::{ChannelRegistry, Connection};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::{
-    agent_sessions::operations_host::AcceptedExclusiveTurn,
-    lifecycle::AgentAcceptancePublications,
-    project_runtime::ProjectRuntime,
-    routine_execution::boot_witness::{RoutinePromptProducer, StartedLocalRoutineExecution},
-    terminal::{AcceptedTerminalPublication, PreparedTerminalHost, TerminalManager},
-};
 
 pub mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -165,8 +152,6 @@ struct PreparedAgentAcceptingOwner {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct AcceptedPeerEvidence {
     accepting: Arc<PreparedAgentAcceptingOwner>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    publications: AgentAcceptancePublications,
 }
 
 impl AgentListener {
@@ -207,21 +192,7 @@ impl AgentListener {
 
     pub async fn accept(&mut self) -> Result<AcceptedAgent, LocalError> {
         let stream = self.listener.accept().await?;
-        // Native peer authentication and immutable peer generation capture
-        // have completed. One synchronous observation of the original Work
-        // inventory at this actual accept; never refresh it while serving.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let evidence = self.prepared.as_ref().and_then(|accepting| {
-            if !accepting.owner.is_present() {
-                return None;
-            }
-            let publications = accepting.lifecycle.acceptance_snapshot()?;
-            accepting.owner.is_present().then(|| AcceptedPeerEvidence {
-                accepting: accepting.clone(),
-                publications,
-            })
-        });
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let evidence = self.prepared.as_ref().and_then(|accepting| {
             (accepting.owner.is_present() && accepting.lifecycle.is_present()).then(|| {
                 AcceptedPeerEvidence {
@@ -232,8 +203,6 @@ impl AgentListener {
         Ok(AcceptedAgent {
             stream: Some(stream),
             host: self.host.clone(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            probe: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             evidence,
         })
@@ -244,51 +213,9 @@ impl AgentListener {
 /// No caller can supply an identity or request the Interface projection.
 pub struct AcceptedAgent {
     stream: Option<platform::AgentStream>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    probe: Option<platform::AgentPeerProbe>,
     host: Arc<RuntimeHost>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     evidence: Option<AcceptedPeerEvidence>,
-}
-
-/// Weak, family-specific observation of an exact original publication on
-/// the accepted native peer. This is neither origin classification nor a
-/// caller credential. It cannot hold Work or refresh the accepting cut.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Clone, Copy)]
-pub enum AcceptedNativeCandidate<'a> {
-    Ordinary(&'a AcceptedExclusiveTurn),
-    Routine(&'a RoutinePromptProducer),
-    Terminal(&'a AcceptedTerminalPublication),
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-impl AcceptedNativeCandidate<'_> {
-    fn same_publication(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Ordinary(a), Self::Ordinary(b)) => a.same_publication(b),
-            (Self::Routine(a), Self::Routine(b)) => a.same_publication(b),
-            (Self::Terminal(a), Self::Terminal(b)) => a.same_publication(b),
-            _ => false,
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn unique_verified_candidate<'a>(
-    verified: &[AcceptedNativeCandidate<'a>],
-) -> Option<AcceptedNativeCandidate<'a>> {
-    match verified {
-        [candidate] => Some(*candidate),
-        _ => None,
-    }
-}
-
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn test_unique_verified_candidate<'a>(
-    verified: &[AcceptedNativeCandidate<'a>],
-) -> Option<AcceptedNativeCandidate<'a>> {
-    unique_verified_candidate(verified)
 }
 
 impl AcceptedAgent {
@@ -305,350 +232,6 @@ impl AcceptedAgent {
                     && evidence.accepting.owner.same_owner(owner)
                     && evidence.accepting.owner.is_present()
             })
-    }
-
-    /// Prepared local native evidence from this actual accept, not tool
-    /// admission or caller identity. Ordinary projection is unchanged.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn native_peer(
-        &self,
-        instance_id: Uuid,
-    ) -> Option<&svode_core::process::native_sources::NativeProcessObservation> {
-        if instance_id != self.host.identity().instance_id {
-            return None;
-        }
-        if let Some(stream) = &self.stream {
-            stream.native_peer()
-        } else {
-            self.probe.as_ref()?.native_peer()
-        }
-    }
-
-    /// Immutable accept-time ordinary publication candidates only. An
-    /// absent observation, or a present empty snapshot, cannot be replaced
-    /// with later Work. Neither is evidence of an unmanaged caller.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn ordinary_publications(&self) -> Option<&[AcceptedExclusiveTurn]> {
-        self.evidence
-            .as_ref()
-            .map(|evidence| evidence.publications.ordinary.as_slice())
-    }
-
-    /// Individual ordinary peer evidence. This does not establish unique
-    /// origin across other producers, authorization or dispatch. Use only
-    /// the original publication on this accepted stream and the placement's
-    /// actual current owner, claim and agent runtime. Repeat the physical,
-    /// turn/root and native peer checks around bounded native ancestry.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn matches_current_ordinary_peer(
-        &self,
-        publication: &AcceptedExclusiveTurn,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        claim: &ProjectLease,
-        runtime: &svode_agents::AgentRuntime,
-    ) -> bool {
-        let Some(evidence) = self.evidence.as_ref() else {
-            return false;
-        };
-        if !evidence.accepting.lifecycle.same_owner(lifecycle)
-            || !evidence.accepting.owner.same_owner(owner)
-            || !evidence
-                .publications
-                .ordinary
-                .iter()
-                .any(|original| original.same_publication(publication))
-        {
-            return false;
-        }
-        let instance = self.host.identity().instance_id;
-        let Some(peer) = self.native_peer(instance) else {
-            return false;
-        };
-        let validate =
-            || publication.validate_native_root(&self.host, lifecycle, owner, claim, runtime);
-        let Ok(root) = validate() else {
-            return false;
-        };
-        root.has_current_peer_ancestry(peer)
-            && self.native_peer(instance) == Some(peer)
-            && validate().is_ok()
-            && self.native_peer(instance) == Some(peer)
-    }
-
-    /// The scoped Routine candidates of the same immutable accept-time
-    /// Lifecycle cut. Unknown native root evidence is still a publication,
-    /// and neither an absent nor empty cut proves external origin.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn routine_publications(&self) -> Option<&[RoutinePromptProducer]> {
-        self.evidence
-            .as_ref()
-            .map(|evidence| evidence.publications.routine.as_slice())
-    }
-
-    /// Individual scoped peer evidence from the original accepted stream
-    /// and actual admitted execution. The terminal execution fence never
-    /// supplies producer proof, and no native sample is refreshed here.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) async fn matches_current_routine_peer(
-        &self,
-        publication: &RoutinePromptProducer,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        claim: &ProjectLease,
-        execution: &StartedLocalRoutineExecution,
-        project_runtime: &ProjectRuntime,
-    ) -> bool {
-        if !self.accepts_routine_publication(publication, lifecycle, owner) {
-            return false;
-        }
-        let instance = self.host.identity().instance_id;
-        let Some(peer) = self.native_peer(instance) else {
-            return false;
-        };
-        let validate = || {
-            publication.validate_native_root(execution, &self.host, owner, claim, project_runtime)
-        };
-        let Ok(root) = validate().await else {
-            return false;
-        };
-        if !root.has_current_peer_ancestry(peer) || self.native_peer(instance) != Some(peer) {
-            return false;
-        }
-        let Ok(root) = validate().await else {
-            return false;
-        };
-        self.native_peer(instance) == Some(peer)
-            && root.has_current_peer_ancestry(peer)
-            && self.native_peer(instance) == Some(peer)
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn accepts_routine_publication(
-        &self,
-        publication: &RoutinePromptProducer,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-    ) -> bool {
-        self.evidence.as_ref().is_some_and(|evidence| {
-            evidence.accepting.lifecycle.same_owner(lifecycle)
-                && evidence.accepting.owner.same_owner(owner)
-                && evidence
-                    .publications
-                    .routine
-                    .iter()
-                    .any(|original| original.same_publication(publication))
-        })
-    }
-
-    /// Individual current Routine observation from this actual accepting
-    /// Lifecycle and its original retained execution. A frozen publication
-    /// stays weak; only a matching live entry can supply the exact custody.
-    /// The synchronous Lifecycle lock has been released before waiting for
-    /// completion of acceptance, or checking native/row/source evidence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn matches_current_owned_routine_peer(
-        &self,
-        publication: &RoutinePromptProducer,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        project_runtime: &ProjectRuntime,
-    ) -> bool {
-        if !self.accepts_routine_publication(publication, lifecycle, owner) {
-            return false;
-        }
-        let Some((custody, claim)) = lifecycle.current_routine_custody(publication) else {
-            return false;
-        };
-        let custody = custody.lock().await;
-        self.matches_current_routine_peer(
-            publication,
-            lifecycle,
-            owner,
-            &claim,
-            &custody.execution,
-            project_runtime,
-        )
-        .await
-    }
-
-    /// The PTY candidates come from the same immutable accepting
-    /// Lifecycle cut as the ordinary publications. Pending/unknown native
-    /// command capture is not a publication. No later refresh of this
-    /// accepted request; absence is not unmanaged evidence.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn terminal_publications(&self) -> Option<&[AcceptedTerminalPublication]> {
-        self.evidence
-            .as_ref()
-            .map(|evidence| evidence.publications.terminal.as_slice())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn contains_terminal_publication(
-        &self,
-        publication: &AcceptedTerminalPublication,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-    ) -> bool {
-        self.evidence.as_ref().is_some_and(|evidence| {
-            evidence.accepting.lifecycle.same_owner(lifecycle)
-                && evidence.accepting.owner.same_owner(owner)
-                && evidence
-                    .publications
-                    .terminal
-                    .iter()
-                    .any(|original| original.same_publication(publication))
-        })
-    }
-
-    /// Individual current native direct PTY candidate evidence from this
-    /// actual accepted stream, not an authority grant or a producer
-    /// classification. Only the original terminal's actual owner may
-    /// recheck the physical Work/capture and current native peer.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn matches_current_terminal_peer(
-        &self,
-        publication: &AcceptedTerminalPublication,
-        manager: &TerminalManager,
-        host: PreparedTerminalHost<'_>,
-    ) -> bool {
-        manager.matches_accepted_terminal_publication(publication, host, self)
-    }
-
-    /// The whole frozen candidate union for the accepting placement's
-    /// original native peer. No family has priority. Failure or absence
-    /// of positive proof must not be interpreted as unmanaged origin.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) async fn unique_current_native_candidate(
-        &self,
-        host: &RuntimeHost,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        projects: &ProjectRuntime,
-        runtime: &svode_agents::AgentRuntime,
-        terminals: &TerminalManager,
-    ) -> Option<AcceptedNativeCandidate<'_>> {
-        let evidence = self.evidence.as_ref()?;
-        if !std::ptr::eq(self.host.as_ref(), host)
-            || !evidence.accepting.lifecycle.same_owner(lifecycle)
-            || !evidence.accepting.owner.same_owner(owner)
-        {
-            return None;
-        }
-        let instance = host.identity().instance_id;
-        let peer = self.native_peer(instance)?;
-        let matches = async |candidate| match candidate {
-            AcceptedNativeCandidate::Ordinary(publication) => {
-                // The canonical original Work, not the request or a
-                // nearby path, identifies the current registered claim.
-                let project = publication.canonical().work().project();
-                let root = || {
-                    host.resolve_project(project)
-                        .ok()
-                        .and_then(|entry| Path::new(&entry.path).canonicalize().ok())
-                };
-                let Some(path) = root() else { return false };
-                let Some(claim) = projects.hold_project(&path) else {
-                    return false;
-                };
-                claim.belongs_to(projects, &path)
-                    && self.matches_current_ordinary_peer(
-                        publication,
-                        lifecycle,
-                        owner,
-                        claim.lease(),
-                        runtime,
-                    )
-                    && root().as_ref() == Some(&path)
-                    && claim.belongs_to(projects, &path)
-            }
-            AcceptedNativeCandidate::Routine(publication) => {
-                self.matches_current_owned_routine_peer(publication, lifecycle, owner, projects)
-                    .await
-            }
-            AcceptedNativeCandidate::Terminal(publication) => {
-                let context = PreparedTerminalHost::new(host, owner, projects, lifecycle);
-                self.matches_current_terminal_peer(publication, terminals, context)
-            }
-        };
-        let verify = async || {
-            let mut verified = Vec::new();
-            let publications = &evidence.publications;
-            for candidate in publications
-                .ordinary
-                .iter()
-                .map(AcceptedNativeCandidate::Ordinary)
-                .chain(
-                    publications
-                        .routine
-                        .iter()
-                        .map(AcceptedNativeCandidate::Routine),
-                )
-                .chain(
-                    publications
-                        .terminal
-                        .iter()
-                        .map(AcceptedNativeCandidate::Terminal),
-                )
-            {
-                if matches(candidate).await {
-                    verified.push(candidate);
-                }
-            }
-            unique_verified_candidate(&verified)
-        };
-        let first = verify().await?;
-        if self.native_peer(instance) != Some(peer) {
-            return None;
-        }
-        let second = verify().await?;
-        (first.same_publication(second)
-            && self.native_peer(instance) == Some(peer)
-            && matches(second).await
-            && self.native_peer(instance) == Some(peer))
-        .then_some(first)
-    }
-
-    /// Serve the same authenticated local Agent stream using the shared
-    /// projection. The builder receives this exact accepted evidence and
-    /// cannot refresh the immutable native candidate cut. The peer probe
-    /// is revoked when the actual serving future ends.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn serve_prepared<F, P>(
-        mut self,
-        build: &str,
-        registry: impl FnOnce(Arc<Self>) -> F,
-    ) -> Result<(), ChannelError>
-    where
-        F: std::future::Future<Output = (ChannelRegistry, P)>,
-        P: Fn(
-                &Connection,
-                &crate::channel::RequestAddress,
-                &svode_core::project::registry::RegistryEntry,
-            ) -> bool
-            + Sync,
-    {
-        let stream = self.stream.take().expect("accepted stream");
-        // An unavailable sample is deliberately not unmanaged origin.
-        let serving = stream.peer_probe().ok().flatten().map(|(socket, probe)| {
-            self.probe = Some(probe);
-            socket
-        });
-        let host = self.host.clone();
-        let connection = Connection::authenticated(Projection::Agent, host.identity().owner());
-        let (registry, may_serve) = registry(Arc::new(self)).await;
-        let result = serve_channel(
-            stream,
-            &host,
-            &connection,
-            &registry,
-            build,
-            may_serve,
-            ChannelResources::default(),
-        )
-        .await;
-        drop(serving);
-        result
     }
 
     /// Serve a contextual Agent handshake over this already authenticated

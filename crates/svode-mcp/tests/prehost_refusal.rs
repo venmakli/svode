@@ -4,9 +4,7 @@
 mod fixture;
 
 use fixture::{Fixture, PENDING, UNKNOWN};
-use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::process::Stdio;
 
 use serde_json::{Value, json};
@@ -21,28 +19,10 @@ fn direct_mcp_refuses_every_mode_before_bridge_or_headless_effects() {
         (Fixture::retained_evidence, UNKNOWN),
     ] {
         let fixture = Fixture::ordinary();
-        // A real loopback listener proves the automatic/explicit bridge
-        // and doctor never even attempt a connection when blocked.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        fs::write(
-            fixture.root.join("discovery.json"),
-            json!({
-                "host": "127.0.0.1",
-                "port": listener.local_addr().unwrap().port(),
-                "token": "fixture-token",
-                "pid": std::process::id(),
-                "version": "0.0.9",
-                "bridgeProtocol": svode_mcp::MCP_BRIDGE_PROTOCOL,
-            })
-            .to_string(),
-        )
-        .unwrap();
         prepare(&fixture);
         let before = fixture.snapshot();
         for args in [
             &[][..],
-            &["--app", "desktop"],
             &["--app", "server"],
             &["--project", "."],
             &["--space", "root", "--project", "."],
@@ -67,9 +47,6 @@ fn direct_mcp_refuses_every_mode_before_bridge_or_headless_effects() {
                 String::from_utf8_lossy(&output.stderr).contains(expected),
                 "{args:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
             );
             assert_eq!(fixture.snapshot(), before, "{args:?}");
         }
@@ -119,7 +96,7 @@ fn ordinary_direct_mcp_diagnostics_and_config_operations_keep_their_shape() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["bridgeCompatible"], false); // installed fixture speaks only the legacy wire
+    assert_eq!(report["bridgeCompatible"], true);
     assert_eq!(report["agent"]["endpointReachable"], false);
     assert_eq!(report["agent"]["errorCode"], "RUNTIME_UNAVAILABLE");
     assert!(!report["messages"].to_string().contains("headless"));

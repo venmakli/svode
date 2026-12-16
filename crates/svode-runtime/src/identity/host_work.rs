@@ -154,11 +154,6 @@ impl AcceptedHostWorkWitness {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) struct AcceptedTerminalHostWorkWitness {
     work: TerminalWorkWitness,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    claim: ProjectLeaseWitness,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    source: WorkSource,
-    #[cfg(windows)]
     space_id: Option<String>,
 }
 
@@ -173,14 +168,7 @@ impl AcceptedTerminalHostWorkWitness {
     }
 
     pub(crate) fn space_id(&self) -> Option<&str> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            self.source.space_id.as_deref()
-        }
-        #[cfg(windows)]
-        {
-            self.space_id.as_deref()
-        }
+        self.space_id.as_deref()
     }
 }
 
@@ -282,39 +270,8 @@ impl RuntimeHost {
         }
         Ok(AcceptedTerminalHostWorkWitness {
             work: observed,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            claim: claim.observe_generation(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            source,
-            #[cfg(windows)]
             space_id: source.space_id,
         })
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn validate_accepted_terminal_work(
-        &self,
-        lifecycle: &Lifecycle,
-        owner: &LocalOwner,
-        work: &WorkLease,
-        claim: &ProjectLease,
-        cwd: &Path,
-        witness: &AcceptedTerminalHostWorkWitness,
-    ) -> Result<(), RuntimeError> {
-        if !lifecycle.matches_terminal_work(work, &witness.work)
-            || !claim.matches_generation(&witness.claim)
-            || self.observe_registered_work_source(
-                owner,
-                claim,
-                witness.work.instance_id,
-                &witness.work.project,
-                cwd,
-            )? != witness.source
-            || !lifecycle.matches_terminal_work(work, &witness.work)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
-        Ok(())
     }
 
     fn observe_work_source(

@@ -3631,7 +3631,7 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
         let (mut listener, reply, end, trace) =
             current_native_custody_fixture(&f, change_root).await;
         open_clean_current_fixture(&f).await;
-        let (mut accepted, record, early, producer, liveness) = {
+        let (mut accepted, record, producer, liveness) = {
             let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
             let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
                 actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
@@ -3643,8 +3643,7 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             let record = handoff.record().clone();
             let liveness = handoff.custody_liveness_for_test();
             assert!(liveness());
-            let early = accept_current_fixture_peer(&mut listener).await;
-            assert!(early.routine_publications().unwrap().is_empty());
+            let _early = accept_current_fixture_peer(&mut listener).await;
             let mut publication = None;
             let CurrentRoutinePromptResult::Accepted(accepted) = handoff
                 .accept_prompt(|p| {
@@ -3656,72 +3655,17 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             else {
                 panic!("actual prompt");
             };
-            (accepted, record, early, publication.unwrap(), liveness)
+            (accepted, record, publication.unwrap(), liveness)
             // Accepted must outlive the actual caller/preprompt borrows.
         };
         assert!(liveness());
-        let late = accept_current_fixture_peer(&mut listener).await;
-        assert_eq!(late.routine_publications().unwrap().len(), 1);
-        assert_eq!(producer.native_root().is_none(), change_root);
-        assert!(
-            !early
-                .matches_current_owned_routine_peer(
-                    &producer,
-                    &f.lifecycle,
-                    f.listener.owner(),
-                    f.placement.projects()
-                )
-                .await
-        );
-        let matches = || {
-            late.matches_current_owned_routine_peer(
-                &producer,
-                &f.lifecycle,
-                f.listener.owner(),
-                f.placement.projects(),
-            )
-        };
-        assert_eq!(matches().await, !change_root);
+        let _late = accept_current_fixture_peer(&mut listener).await;
         let wait = accepted.begin_terminal_wait().await.unwrap();
         let mut wait = Box::pin(wait.observe());
         tokio::select! {
             _ = &mut wait => panic!("actual provider reply still gated"),
             _ = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), matches())
-                .await
-                .unwrap(),
-            !change_root
-        );
-        let different_lifecycle = svode_runtime::lifecycle::Lifecycle::new(
-            f.host.identity().instance_id,
-            foreground_spec(vec![]).guarantees,
-        );
-        assert!(
-            !late
-                .matches_current_owned_routine_peer(
-                    &producer,
-                    &different_lifecycle,
-                    f.listener.owner(),
-                    f.placement.projects()
-                )
-                .await
-        );
-        let _foreign_stream = tokio::net::UnixStream::connect(f.config.join(".rt/as"))
-            .await
-            .unwrap();
-        let foreign = accept_current_fixture_peer(&mut listener).await;
-        assert!(
-            !foreign
-                .matches_current_owned_routine_peer(
-                    &producer,
-                    &f.lifecycle,
-                    f.listener.owner(),
-                    f.placement.projects()
-                )
-                .await
-        );
         let pool = f
             .placement
             .projects()
@@ -3734,14 +3678,6 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             .unwrap()
             .unwrap();
         assert!(before.terminal_status.is_none());
-        if !change_root {
-            fs::remove_file(&f.alias).unwrap();
-            std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
-            assert!(!matches().await);
-            fs::remove_file(&f.alias).unwrap();
-            std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
-            assert!(matches().await);
-        }
         assert_eq!(f.lifecycle.status().work[0].id, producer.work_id());
         let key = accepted.git_key().to_owned();
         assert!(turns::work_for_turn(&key).is_some());
@@ -3750,7 +3686,6 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
         let observation = tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .unwrap();
-        assert!(!matches().await);
         assert!(accepted.complete_terminal_wait(observation).await.is_err());
         assert_eq!(
             read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
@@ -3791,7 +3726,6 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
         })
         .await
         .unwrap();
-        assert!(!matches().await);
         drop(accepted);
         assert!(
             liveness(),
@@ -5018,7 +4952,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         drop((client, server, caller));
         (handoff, record, work_id)
     };
-    let early = accept_current_fixture_peer(&mut listener).await;
+    let _early = accept_current_fixture_peer(&mut listener).await;
     assert!(
         !fs::read_to_string(&trace)
             .unwrap()
@@ -5043,72 +4977,15 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         (publication, git_key)
         // No caller or JoinHandle owns the Work now.
     };
-    let late = accept_current_fixture_peer(&mut listener).await;
-    // The actual response is still gated: allow the executor to enter
-    // its waiter before requiring a live native peer check under timeout.
+    let _late = accept_current_fixture_peer(&mut listener).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let matches = || {
-        late.matches_current_owned_routine_peer(
-            &publication,
-            &f.lifecycle,
-            f.listener.owner(),
-            f.placement.projects(),
-        )
-    };
-    assert!(
-        !early
-            .matches_current_owned_routine_peer(
-                &publication,
-                &f.lifecycle,
-                f.listener.owner(),
-                f.placement.projects()
-            )
-            .await
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), matches())
-            .await
-            .unwrap()
-    );
-    let assert_unverified = |result| {
-        assert!(matches!(
-            result,
-            Err(RuntimeError::Operation { code, evidence })
-                if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
-                    && evidence == serde_json::json!({
-                        "message": "The origin of this automatic Agent call could not be verified."
-                    })
-        ));
-    };
-    assert_unverified(f.placement.classify_automatic_agent_origin(&early).await);
-    let late_cut = late.routine_publications().unwrap();
-    assert_eq!(late_cut.len(), 1);
-    let Ok(local::AcceptedNativeCandidate::Routine(selected)) =
-        f.placement.classify_automatic_agent_origin(&late).await
-    else {
-        panic!("actual protected Routine task must be the unique native candidate");
-    };
-    assert!(std::ptr::eq(selected, &late_cut[0]));
-    assert_eq!(selected.work_id(), publication.work_id());
-    let _foreign_stream = tokio::net::UnixStream::connect(f.config.join(".rt/as"))
-        .await
-        .unwrap();
-    let foreign = accept_current_fixture_peer(&mut listener).await;
-    assert_eq!(foreign.routine_publications().unwrap().len(), 1);
-    assert_unverified(f.placement.classify_automatic_agent_origin(&foreign).await);
     assert!(turns::work_for_turn(&key).is_some());
     assert!(matches!(
         f.placement.retry_current_routine_task_receipt(&publication).await,
         Err(svode_runtime::routine_execution::boot_witness::RoutineBootRecoveryError::TurnUnavailable)
     ));
-    assert!(
-        matches().await,
-        "retry cannot revoke or acquire the live prompt"
-    );
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
-    assert!(!matches().await);
-    assert_unverified(f.placement.classify_automatic_agent_origin(&late).await);
     assert!(unrelated.is_open());
     assert_eq!(
         fs::read_to_string(trace)
@@ -5170,16 +5047,7 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
         };
         (record, publication, git_key, completion, liveness)
     };
-    let late = accept_current_fixture_peer(&mut listener).await;
-    let matches = || {
-        late.matches_current_owned_routine_peer(
-            &publication,
-            &f.lifecycle,
-            f.listener.owner(),
-            f.placement.projects(),
-        )
-    };
-    assert!(matches().await);
+    let _late = accept_current_fixture_peer(&mut listener).await;
     let pool = f
         .placement
         .projects()
@@ -5204,7 +5072,6 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
     // holder is still in the retention fence, but no longer actionable.
     assert!(liveness());
     assert_eq!(f.lifecycle.status().work[0].id, publication.work_id());
-    assert!(!matches().await);
     assert!(f.lifecycle.accepted_routine_prompts().is_empty());
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
@@ -5342,7 +5209,6 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
     ));
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
     assert_current_task_scope_released(&f, &row);
-    assert!(!matches().await);
     assert!(
         f.placement
             .retry_current_routine_task_receipt(&publication)
@@ -6849,472 +6715,9 @@ async fn actual_protected_topology_native_orphan_prior_survives_new_project() {
     assert!(!lifecycle.stop_if_idle());
 }
 
-async fn managed_agent_fixture_frame(
-    fixture: &RecoveryClaimFixture,
-    n: u64,
-    payload: serde_json::Value,
-) -> serde_json::Value {
-    let request = fixture.config.join(format!("native-r2.{n}.request"));
-    let temporary = fixture.config.join(format!("native-r2.{n}.input"));
-    let response = fixture.config.join(format!("native-r2.{n}.response"));
-    fs::write(&temporary, serde_json::to_vec(&payload).unwrap()).unwrap();
-    fs::rename(temporary, request).unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Ok(bytes) = fs::read(&response) {
-                let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                // The native fixture consumes R2 flow frames for a large
-                // reply body and returns that Reply instead of its envelope.
-                return if reply.get("status").is_some() {
-                    serde_json::json!({"type":"reply", "id":n, "outcome":reply})
-                } else {
-                    reply
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("actual native Agent peer frame")
-}
-
 fn managed_agent_project(f: &RecoveryClaimFixture) -> svode_runtime::identity::ProjectAddress {
     let entry = svode_core::project::registry::find_by_path(&f.config, &f.project).unwrap();
     f.host.local_project_address(entry.id)
-}
-
-fn managed_agent_read_frame(f: &RecoveryClaimFixture, id: u64) -> serde_json::Value {
-    serde_json::json!({
-        "type": "request",
-        "id": id,
-        "address": {
-            "scope": "project",
-            "project": managed_agent_project(f)
-        },
-        "operation": "read_page",
-        "params": {"path":"bridge.md"}
-    })
-}
-
-async fn prepare_other_native_agent_source(f: &RecoveryClaimFixture) {
-    // Use a genuine registered physical copy, not an unknown ID that the
-    // generic address resolver would reject independently of the origin.
-    registry::add(
-        &f.config,
-        "other-native-agent-project",
-        f.replacement.to_str().unwrap(),
-    )
-    .unwrap();
-    fs::write(f.replacement.join("bridge.md"), "Other copy").unwrap();
-    let cli = f.placement.git_runtime().require_cli().unwrap();
-    assert_eq!(
-        cli.exec_redacted(&f.replacement, &["init"])
-            .await
-            .unwrap()
-            .exit_code,
-        0
-    );
-    let previous = RoutineStoreState::new();
-    previous
-        .get_or_create(&IndexKey::Root(f.replacement.clone()), &f.replacement)
-        .await
-        .unwrap();
-    previous.close_all().await;
-}
-
-async fn assert_native_agent_tool_route(f: &RecoveryClaimFixture) {
-    let hello = managed_agent_fixture_frame(
-        f,
-        1,
-        serde_json::json!({
-            "type":"hello", "generations":{"min":1,"max":1},
-            "clientClass":"agent_bridge", "build":"native-fixture"
-        }),
-    )
-    .await;
-    assert_eq!(hello["type"], "welcome", "{hello:?}");
-    assert_eq!(hello["projection"], "agent", "{hello:?}");
-    assert!(
-        hello["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "agent_tools"),
-        "{hello:?}"
-    );
-    let reply = managed_agent_fixture_frame(f, 2, managed_agent_read_frame(f, 2)).await;
-    assert_eq!(reply["outcome"]["status"], "ok", "{reply:?}");
-    let value = &reply["outcome"]["value"];
-    assert!(!value["isError"].as_bool().unwrap_or(false), "{value:?}");
-    assert_eq!(
-        value["structuredContent"]["page"]["body"], "Bridge fixture\n",
-        "{value:?}"
-    );
-    let version = value["structuredContent"]["sourceVersion"].clone();
-    let write = managed_agent_fixture_frame(f, 3, serde_json::json!({
-        "type":"request", "id":3,
-        "address":{"scope":"project","project":managed_agent_project(f)},
-        "operation":"write_page",
-        "params":{"path":"bridge.md","content":"Written by actual native Agent", "sourceVersion":version}
-    })).await;
-    assert_eq!(write["outcome"]["status"], "ok", "{write:?}");
-    assert!(
-        !write["outcome"]["value"]["isError"]
-            .as_bool()
-            .unwrap_or(false),
-        "{write:?}"
-    );
-    assert!(
-        fs::read_to_string(f.project.join("bridge.md"))
-            .unwrap()
-            .contains("Written by actual native Agent")
-    );
-    let wrong = managed_agent_fixture_frame(
-        f,
-        4,
-        serde_json::json!({
-            "type":"request", "id":4,
-            "address":{"scope":"project","project":{
-                "machineId": f.host.identity().machine.id,
-                "projectId":"other-native-agent-project"
-            }},
-            "operation":"read_page","params":{"path":"bridge.md"}
-        }),
-    )
-    .await;
-    assert_eq!(wrong["outcome"]["status"], "error", "{wrong:?}");
-    assert_eq!(wrong["outcome"]["error"]["class"], "address_denied");
-    assert_eq!(
-        fs::read_to_string(f.replacement.join("bridge.md")).unwrap(),
-        "Other copy"
-    );
-    let guidance = managed_agent_fixture_frame(
-        f,
-        5,
-        serde_json::json!({
-            "type":"request", "id":5,
-            "address":{"scope":"host"},
-            "operation":"get_svode_guide","params":{}
-        }),
-    )
-    .await;
-    assert_eq!(guidance["outcome"]["status"], "ok", "{guidance:?}");
-    assert!(
-        !guidance["outcome"]["value"]["isError"]
-            .as_bool()
-            .unwrap_or(false),
-        "{guidance:?}"
-    );
-    assert_eq!(
-        guidance["outcome"]["value"]["structuredContent"]["guide"],
-        svode_tools::catalog::guide_text()
-    );
-    let invalid_address = managed_agent_fixture_frame(
-        f,
-        6,
-        serde_json::json!({
-            "type":"request", "id":6,
-            "address":{"scope":"host"},
-            "operation":"list_spaces","params":{}
-        }),
-    )
-    .await;
-    assert_eq!(
-        invalid_address["outcome"]["status"], "error",
-        "{invalid_address:?}"
-    );
-    let manifest = managed_agent_fixture_frame(
-        f, 7, serde_json::json!({
-            "type":"request","id":7,"address":{"scope":"host"},
-            "operation":"validate_app_manifest","params":{"yaml":"runtime: { type: url, url: https://example.invalid }"}
-        })
-    ).await;
-    assert_eq!(manifest["outcome"]["status"], "ok", "{manifest:?}");
-    assert_eq!(
-        manifest["outcome"]["value"]["structuredContent"]["valid"], true,
-        "{manifest:?}"
-    );
-    let wrong_creation = managed_agent_fixture_frame(
-        f,
-        8,
-        serde_json::json!({
-            "type":"request","id":8,
-            "address":{"scope":"project","project":{
-                "machineId": f.host.identity().machine.id,
-                "projectId":"other-native-agent-project"
-            }},
-            "operation":"create_space","params":{"name":"Wrong project","folder":"wrong-tool-space"}
-        }),
-    )
-    .await;
-    assert_eq!(
-        wrong_creation["outcome"]["status"], "error",
-        "{wrong_creation:?}"
-    );
-    assert_eq!(
-        wrong_creation["outcome"]["error"]["class"],
-        "address_denied"
-    );
-    assert!(!f.replacement.join("wrong-tool-space").exists());
-}
-
-#[tokio::test]
-#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
-async fn actual_prepared_native_routine_agent_tool_route() {
-    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    let (_, _, routine_id) = seed_current_fixture(&f).await;
-    fs::write(
-        f.project.join("bridge.md"),
-        "---\ntitle: Bridge\n---\nBridge fixture\n",
-    )
-    .unwrap();
-    let (mut listener, reply, end, _) = current_native_custody_fixture(&f, false).await;
-    prepare_other_native_agent_source(&f).await;
-    open_clean_current_fixture(&f).await;
-    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
-    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
-        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
-            .await
-            .unwrap()
-    else {
-        panic!("original routine scope");
-    };
-    let early = accept_current_fixture_peer(&mut listener).await;
-    drop(early);
-    let CurrentRoutineTaskStart::Accepted { completion, .. } = f
-        .placement
-        .start_current_routine_task(handoff)
-        .await
-        .unwrap()
-    else {
-        panic!("actual prompt");
-    };
-    let late = accept_current_fixture_peer(&mut listener).await;
-    let placement = f.placement.clone();
-    let access = f.access.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late, access).await });
-    assert_native_agent_tool_route(&f).await;
-
-    // A same-account but unrelated actual peer must get the typed origin
-    // refusal before any project resolution/ToolHost effect.
-    let config = f.config.clone();
-    let foreign = tokio::spawn(async move {
-        svode_runtime::local::connect_agent(
-            &config,
-            svode_runtime::local::Placement::Standalone,
-            "foreign-fixture",
-        )
-        .await
-        .unwrap()
-    });
-    let foreign_peer = accept_current_fixture_peer(&mut listener).await;
-    let placement = f.placement.clone();
-    let access = f.access.clone();
-    let foreign_serving =
-        tokio::spawn(async move { placement.serve_prepared_agent(foreign_peer, access).await });
-    let foreign = foreign.await.unwrap();
-    assert!(foreign.hello().capabilities.is_empty());
-    let denied = foreign
-        .call(
-            RequestAddress::Project {
-                project: managed_agent_project(&f),
-            },
-            "read_page",
-            serde_json::json!({"path":"bridge.md"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .await;
-    assert!(
-        format!("{denied:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
-        "{denied:?}"
-    );
-    let denied_host = foreign
-        .call(
-            RequestAddress::Host,
-            "get_svode_guide",
-            serde_json::Map::new(),
-        )
-        .await;
-    assert!(
-        format!("{denied_host:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
-        "{denied_host:?}"
-    );
-    let unknown_target = f.project.parent().unwrap().join("unknown-agent-project");
-    let denied_creation = foreign
-        .call(
-            RequestAddress::Host,
-            "create_project",
-            serde_json::json!({"path":unknown_target})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .await;
-    assert!(
-        format!("{denied_creation:?}").contains("AGENT_CALLER_ORIGIN_UNVERIFIED"),
-        "{denied_creation:?}"
-    );
-    assert!(!unknown_target.exists());
-    drop(foreign);
-    foreign_serving.await.unwrap().unwrap();
-    fs::write(&end, "done").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), serving)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    fs::write(&reply, "done").unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(10), completion)
-        .await
-        .unwrap();
-    f.placement.agents().shutdown().await;
-}
-
-#[tokio::test]
-#[ignore = "requires native Unix compiler and same-account peer evidence"]
-async fn actual_prepared_native_ordinary_agent_tool_route() {
-    use svode_agents::prompt::PromptPart;
-    use svode_runtime::agent_sessions::operations_host::{
-        AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
-    };
-
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    seed_current_fixture(&f).await;
-    fs::write(
-        f.project.join("bridge.md"),
-        "---\ntitle: Bridge\n---\nBridge fixture\n",
-    )
-    .unwrap();
-    let (mut listener, reply, end, _) = current_native_custody_fixture(&f, false).await;
-    prepare_other_native_agent_source(&f).await;
-    open_clean_current_fixture(&f).await;
-    let default = f.placement.setup().default_agent().unwrap().unwrap();
-    let client = ClientPlacement::new(
-        f.placement.clone(),
-        None,
-        f.lifecycle.clone(),
-        None,
-        CallerAuthority::Local,
-        f.host.identity().owner().device_id.to_string(),
-        f.host.identity().owner(),
-    );
-    let work = f
-        .lifecycle
-        .admit_in_project(
-            Work::AgentTurn {
-                agent: default.agent.to_string(),
-                session: None,
-                cwd: f.project.clone(),
-            },
-            Some(managed_agent_project(&f)),
-        )
-        .unwrap();
-    let claim = f.listener.owner().claim_project(&f.project).unwrap();
-    let original = f.placement.git_service().local_turn_work().unwrap();
-    let AcceptedExclusiveManagedStart::Started(publication) = original
-        .scope(start_provisional_managed_exclusive(
-            &client,
-            f.host.clone(),
-            &f.lifecycle,
-            f.listener.owner(),
-            work,
-            claim,
-            &[],
-            &[PromptPart::text("actual native bridge fixture")],
-            None,
-            None,
-            None,
-        ))
-        .await
-        .unwrap()
-    else {
-        panic!("actual ordinary exclusive turn");
-    };
-    let early = accept_current_fixture_peer(&mut listener).await;
-    drop(early);
-    let late = accept_current_fixture_peer(&mut listener).await;
-    let placement = f.placement.clone();
-    let access = f.access.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(late, access).await });
-    assert_native_agent_tool_route(&f).await;
-    let space = managed_agent_fixture_frame(
-        &f,
-        9,
-        serde_json::json!({
-            "type":"request", "id":9,
-            "address":{"scope":"project","project":managed_agent_project(&f)},
-            "operation":"create_space",
-            "params":{"name":"Tool space","folder":"created-by-tool","gitType":"inline",
-                "icon":"tool-icon","description":"Tool description"}
-        }),
-    )
-    .await;
-    assert_eq!(space["outcome"]["status"], "ok", "{space:?}");
-    let created = &space["outcome"]["value"];
-    assert!(
-        !created["isError"].as_bool().unwrap_or(false),
-        "{created:?}"
-    );
-    assert_eq!(
-        created["structuredContent"]["space"]["description"],
-        "Tool description"
-    );
-    assert!(database_path(&f.project.join("created-by-tool")).exists());
-    assert!(
-        svode_core::routines::authority::storage_was_created(&f.project.join("created-by-tool"))
-            .unwrap()
-    );
-    let new_path = f.project.parent().unwrap().join("created-project-by-tool");
-    let project = managed_agent_fixture_frame(
-        &f,
-        10,
-        serde_json::json!({
-            "type":"request", "id":10, "address":{"scope":"host"},
-            "operation":"create_project",
-            "params":{"path":new_path,"description":"New Project"}
-        }),
-    )
-    .await;
-    assert_eq!(project["outcome"]["status"], "ok", "{project:?}");
-    let created = &project["outcome"]["value"];
-    assert!(
-        !created["isError"].as_bool().unwrap_or(false),
-        "{created:?}"
-    );
-    assert_eq!(
-        created["structuredContent"]["project"]["description"],
-        "New Project"
-    );
-    assert_eq!(
-        created["structuredContent"]["session"]["addressesCreatedProject"],
-        false
-    );
-    assert_eq!(
-        created["structuredContent"]["session"]["project"],
-        f.project.to_str().unwrap()
-    );
-    assert!(database_path(&new_path).exists());
-    assert!(registry::find_by_path(&f.config, &new_path).is_ok());
-    // The session's exact Work must remain the only producer; the tool
-    // request itself has completed and its temporary Work is gone.
-    assert!(
-        f.lifecycle
-            .status()
-            .work
-            .iter()
-            .any(|work| work.id == publication.canonical().work_id())
-    );
-    fs::write(&end, "done").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), serving)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    fs::write(reply, "done").unwrap();
-    f.placement.agents().shutdown().await;
 }
 
 #[tokio::test]
@@ -7740,7 +7143,6 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
             .env("SVODE_MCP_PROJECT_PATH", &f.project)
             .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
             .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
-            .env("SVODE_MCP_DISCOVERY", f.config.join("missing-old-wire"))
             .env("PATH", "")
             .stdin(fs::File::open(&input).unwrap())
             .stdout(std::process::Stdio::piped())
@@ -7785,7 +7187,6 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
         doctor["agent"]["errorCode"],
         "AGENT_CALLER_ORIGIN_UNVERIFIED"
     );
-    assert_eq!(doctor["desktopReachable"], false);
     assert!(!doctor["messages"].to_string().contains("headless"));
 
     let external = run(&["--app", "server"], false);
@@ -7806,299 +7207,6 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     );
 
     fs::write(reply, "done").unwrap();
-    f.placement.agents().shutdown().await;
-}
-
-#[tokio::test]
-#[ignore = "requires native Unix compiler, same-account peer evidence and a PTY"]
-async fn actual_prepared_native_terminal_agent_tool_route() {
-    use svode_runtime::terminal::{PreparedTerminalHost, TerminalPlacement};
-    let case = "SVODE_NATIVE_AGENT_BRIDGE_TERMINAL_FIXTURE";
-    // Isolate shell startup in a child test process; do not change the
-    // working user's HOME or other concurrent tests' environment.
-    if std::env::var(case).as_deref() != Ok("1") {
-        let home = tempfile::tempdir().unwrap();
-        fs::write(
-            home.path().join(".bash_profile"),
-            "printf ready > \"$SVODE_BRIDGE_SHELL_READY\"\n",
-        )
-        .unwrap();
-        let test = "server::project_host::tests::current_routine::actual_prepared_native_terminal_agent_tool_route";
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--ignored", "--nocapture"])
-            .env(case, "1")
-            .env("HOME", home.path())
-            .env("SHELL", "/bin/bash")
-            .env("SVODE_BRIDGE_SHELL_READY", home.path().join("ready"))
-            .env_remove("ENV")
-            .env_remove("BASH_ENV")
-            .env_remove("ZDOTDIR")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    seed_current_fixture(&f).await;
-    fs::write(
-        f.project.join("bridge.md"),
-        "---\ntitle: Bridge\n---\nBridge fixture\n",
-    )
-    .unwrap();
-    prepare_other_native_agent_source(&f).await;
-    open_clean_current_fixture(&f).await;
-    let program = f.config.join("native-terminal");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../svode-runtime/tests/fixtures/exclusive_first_host.c");
-    let compiler = if cfg!(target_os = "macos") {
-        "/usr/bin/clang"
-    } else {
-        "/usr/bin/cc"
-    };
-    assert!(
-        std::process::Command::new(compiler)
-            .args(["-O2", "-DNATIVE_TERMINAL_BRIDGE"])
-            .arg(source)
-            .arg("-o")
-            .arg(&program)
-            .status()
-            .unwrap()
-            .success()
-    );
-    #[cfg(target_os = "macos")]
-    assert!(
-        std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&program)
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    let mut listener = f
-        .placement
-        .projects()
-        .bind_prepared_agent_listener(&f.lifecycle)
-        .await
-        .unwrap();
-    let client = ClientPlacement::new(
-        f.placement.clone(),
-        None,
-        f.lifecycle.clone(),
-        None,
-        CallerAuthority::Local,
-        f.host.identity().owner().device_id.to_string(),
-        f.host.identity().owner(),
-    );
-    let hold = f.placement.projects().hold_project(&f.project).unwrap();
-    let work = f
-        .lifecycle
-        .admit(Work::Operation {
-            operation: "terminal".into(),
-            address: RequestAddress::Project {
-                project: managed_agent_project(&f),
-            },
-        })
-        .unwrap();
-    let end = f.config.join("native-terminal-end");
-    let gate = f.config.join("native-terminal-gate");
-    let args = [
-        f.config.join(".rt/as"),
-        f.config.join("native-r2"),
-        end.clone(),
-        gate.clone(),
-    ]
-    .into_iter()
-    .map(|p| p.to_string_lossy().into_owned())
-    .collect();
-    let (session, spawn) = f
-        .placement
-        .terminals()
-        .prepare_native_agent_bridge_fixture(
-            client.terminal_host(),
-            &f.host,
-            &f.project,
-            hold,
-            work,
-            program.to_string_lossy().into_owned(),
-            args,
-        )
-        .unwrap();
-    let ready = PathBuf::from(std::env::var_os("SVODE_BRIDGE_SHELL_READY").unwrap());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !ready.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let version = f.placement.git_service().local_turn_work().unwrap();
-    version
-        .scope(f.placement.git_service().begin_terminal_resume(
-            &f.project,
-            &session.pty_id,
-            "2000-01-01T00:00:00Z",
-        ))
-        .await
-        .unwrap();
-    f.placement
-        .terminals()
-        .start_agent_command_observed_with_host(
-            session.clone(),
-            spawn,
-            PreparedTerminalHost::new(
-                &f.host,
-                f.listener.owner(),
-                f.placement.projects(),
-                &f.lifecycle,
-            ),
-            |_| Ok(()),
-        )
-        .unwrap();
-    f.placement
-        .git_service()
-        .terminal_resume_command_delivered(&session.pty_id);
-    fs::write(gate, "connect").unwrap();
-    let peer = accept_current_fixture_peer(&mut listener).await;
-    assert_eq!(peer.terminal_publications().unwrap().len(), 1);
-    let placement = f.placement.clone();
-    let access = f.access.clone();
-    let serving = tokio::spawn(async move { placement.serve_prepared_agent(peer, access).await });
-    assert_native_agent_tool_route(&f).await;
-    fs::write(end, "done").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), serving)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    f.placement.terminals().kill(&session.pty_id).unwrap();
-    f.placement.agents().shutdown().await;
-}
-
-#[tokio::test]
-#[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
-async fn actual_prepared_native_agent_detach_preserves_admitted_source_custody() {
-    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    let (_, _, routine_id) = seed_current_fixture(&f).await;
-    let (mut listener, reply, end, _) = current_native_custody_fixture(&f, false).await;
-    open_clean_current_fixture(&f).await;
-    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
-    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
-        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
-            .await
-            .unwrap()
-    else {
-        panic!("original routine scope");
-    };
-    drop(accept_current_fixture_peer(&mut listener).await);
-    let CurrentRoutineTaskStart::Accepted {
-        completion,
-        publication,
-        ..
-    } = f
-        .placement
-        .start_current_routine_task(handoff)
-        .await
-        .unwrap()
-    else {
-        panic!("actual prompt");
-    };
-    let peer = accept_current_fixture_peer(&mut listener).await;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let placement = f.placement.clone();
-    let lifecycle = f.lifecycle.clone();
-    let binding = tokio::spawn(async move {
-        // Exercise the same pre-effect admission directly so the fixture
-        // can hold the actual accepted task's custody across reader EOF.
-        peer.serve_prepared("native-detach-fixture", move |accepted| async move {
-            let origin = placement
-                .projects()
-                .bind_managed_agent_origin(
-                    accepted,
-                    &lifecycle,
-                    placement.agents().runtime(),
-                    placement.terminals(),
-                )
-                .await
-                .unwrap();
-            let claim = placement
-                .projects()
-                .prepare_local_mcp_claim(origin.target())
-                .await
-                .unwrap();
-            let prepared = placement.prepare_local_mcp_request(claim).await.unwrap();
-            let mut request = placement.admit_local_mcp_request(prepared).await.unwrap();
-            let work = placement
-                .projects()
-                .bind_admitted_managed_agent(&lifecycle, &mut request, origin)
-                .await
-                .unwrap();
-            assert!(send.send((request, work)).is_ok());
-            (
-                svode_runtime::ChannelRegistry::new([]),
-                |_: &svode_runtime::Connection,
-                 _: &RequestAddress,
-                 _: &svode_core::project::registry::RegistryEntry| false,
-            )
-        })
-        .await
-    });
-    let (request, _work) = tokio::time::timeout(Duration::from_secs(10), receive)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(f.lifecycle.status().work.iter().any(|work| matches!(
-        &work.work, Work::Operation { operation, .. } if operation == "local_mcp_request"
-    )));
-    f.placement
-        .projects()
-        .recheck_admitted_managed_invocation(&f.lifecycle, &request)
-        .await
-        .unwrap();
-    let _hello = managed_agent_fixture_frame(
-        &f,
-        1,
-        serde_json::json!({
-            "type":"hello", "generations":{"min":1,"max":1},
-            "clientClass":"agent_bridge","build":"native-detach-fixture"
-        }),
-    )
-    .await;
-    fs::write(&end, "disconnect").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), binding)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        f.placement.projects().recheck_admitted_managed_invocation(&f.lifecycle, &request).await,
-        Err(svode_runtime::project_sessions::ProtectedSessionError::Work(
-            svode_runtime::RuntimeError::Operation { code, .. }
-        )) if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
-    ));
-    // No pre-effect authority, but the actual source/Work remains
-    // available to finish an already accepted source phase or rollback.
-    f.placement
-        .projects()
-        .recheck_admitted_local_mcp_request(&f.lifecycle, &request)
-        .await
-        .unwrap();
-    assert!(
-        f.lifecycle
-            .status()
-            .work
-            .iter()
-            .any(|work| work.id == publication.work_id())
-    );
-    drop(request);
-    assert!(!f.lifecycle.status().work.iter().any(|work| matches!(
-        &work.work, Work::Operation { operation, .. } if operation == "local_mcp_request"
-    )));
-    fs::write(reply, "done").unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(10), completion)
-        .await
-        .unwrap();
     f.placement.agents().shutdown().await;
 }
 
@@ -8167,7 +7275,6 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         data,
         foreground_spec(vec![project.clone()]),
         false,
-        true,
         &mut restart,
     );
 
@@ -9001,7 +8108,7 @@ done
         .unwrap();
     f.placement
         .terminals()
-        .start_agent_command_observed(session.clone(), spawn, |_| Ok(()))
+        .start_agent_command(session.clone(), spawn)
         .unwrap();
     f.placement
         .git_service()
@@ -10052,7 +9159,7 @@ done
         .unwrap();
     f.placement
         .terminals()
-        .start_agent_command_observed(pty_session.clone(), spawn, |_| Ok(()))
+        .start_agent_command(pty_session.clone(), spawn)
         .unwrap();
     f.placement
         .git_service()
@@ -10576,7 +9683,6 @@ async fn actual_prepared_mcp_stdio_run_routine_end_to_end() {
         .env("SVODE_MCP_PROJECT_PATH", &f.project)
         .env_remove("SVODE_MCP_MANAGED_AGENT_TOKEN")
         .env_remove("SVODE_MCP_ROUTINE_CALLER_TOKEN")
-        .env("SVODE_MCP_DISCOVERY", f.config.join("missing-old-wire"))
         .env("PATH", "")
         .stdin(fs::File::open(&input).unwrap())
         .stdout(std::process::Stdio::piped())

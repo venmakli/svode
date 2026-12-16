@@ -5,18 +5,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 use svode_agents::identity::SessionKey;
 use svode_runtime::{
     RuntimeError,
     agent_sessions::CatalogOwner,
-    content_source::{
-        ContentSourceOperations, ContentSourceState, range::ReadWindow,
-        session::SessionSourceReference,
-    },
-    identity::RuntimeHost,
+    content_source::{ContentSourceState, range::ReadWindow, session::SessionSourceReference},
 };
 use tauri::{AppHandle, Manager};
 use tokio::{io::AsyncWrite, sync::watch};
@@ -25,8 +21,7 @@ use uuid::Uuid;
 use super::{RemoteProject, RemoteRoutes, linked_sessions::Lease};
 use crate::{
     app_windows::AppWindowState,
-    content_export::{ExportExtent, copy_guarded, export_windows, source_changed},
-    runtime::{LocalRuntime, identity::EmbeddedHost},
+    content_export::{ExportExtent, source_changed},
 };
 
 #[derive(Debug, Deserialize)]
@@ -62,55 +57,34 @@ pub(crate) enum SessionContentRequest {
     Revoke { capability_token: String },
 }
 
-#[derive(Clone)]
-enum Placement {
-    Remote(Arc<RemoteProject>),
-    Embedded {
-        project: PathBuf,
-        consumer: String,
-        epoch: u64,
-        private: bool,
-    },
-}
-
 /// Reused by all session-source delivery profiles. It identifies the source
-/// placement and the originating window's current admission, even when
-/// the artifact window is bound to a different linked copy.
+/// route and the originating window's current admission, even when the
+/// artifact window is bound to a different linked copy.
 #[derive(Clone)]
 pub(crate) struct SessionSourceRoute {
-    // Only compatibility embedded/linked placement needs the old host.
-    legacy_host: Option<Arc<RuntimeHost>>,
     label: String,
     window: String,
     epoch: u64,
     owner: CatalogOwner,
     lease: Option<Arc<Lease>>,
-    placement: Placement,
+    route: Arc<RemoteProject>,
 }
 
-/// Select the exact window route before consulting any compatibility owner.
-/// A host-only window has no embedded fallback, including a degraded or
-/// retired binding. A linked lease uses its separately admitted route.
+/// Select the exact window route. A degraded or retired binding has no
+/// fallback; a linked lease uses its separately admitted route.
 pub(super) fn bound_session_source_route(
     routes: &RemoteRoutes,
     window: &str,
     copy_session: Option<u64>,
     project_path: &str,
-) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
+) -> Result<Arc<RemoteProject>, RuntimeError> {
     if let Some(route) = routes.window(window) {
         if route.root_key() != project_path || route.copy_session() != copy_session {
             return Err(RuntimeError::AddressDenied);
         }
-        return Ok(Some(route));
+        return Ok(route);
     }
-    if routes.is_client_only()
-        || copy_session.is_some()
-        || crate::runtime::copy_address::is_remote_key(project_path)
-        || routes.separate(Path::new(project_path))
-    {
-        return Err(RuntimeError::AddressDenied);
-    }
-    Ok(None)
+    Err(RuntimeError::AddressDenied)
 }
 
 impl SessionSourceRoute {
@@ -125,84 +99,35 @@ impl SessionSourceRoute {
         expected_participant: Option<Uuid>,
     ) -> Result<Self, RuntimeError> {
         let routes = app.state::<RemoteRoutes>();
-        let (placement, owner, lease, legacy_host) = if let Some(id) = lease {
+        let (route, owner, lease) = if let Some(id) = lease {
             let lease = routes
                 .linked
                 .admit_session_source(app, window, id, project_path)
                 .await?;
             let owner = lease.owner().ok_or(RuntimeError::AddressDenied)?;
-            let placement = if let Some(remote) = lease.remote() {
-                Placement::Remote(remote.clone())
-            } else {
-                let project = lease
-                    .embedded_root()
-                    .ok_or(RuntimeError::AddressDenied)?
-                    .to_owned();
-                let consumer = lease.consumer().to_owned();
-                let epoch = app.state::<ContentSourceState>().epoch(&consumer);
-                Placement::Embedded {
-                    project,
-                    consumer,
-                    epoch,
-                    private: false,
-                }
-            };
-            let legacy_host = lease
-                .embedded_root()
-                .and_then(|_| lease.legacy_host())
-                .cloned();
-            (placement, owner, Some(lease), legacy_host)
-        } else if let Some(remote) =
-            bound_session_source_route(&routes, window, copy_session, project_path)?
-        {
-            let client = remote.connect(None).await?;
-            let owner = remote.agent_owner(&client);
-            (Placement::Remote(remote), owner, None, None)
+            let remote = lease.remote().clone();
+            (remote, owner, Some(lease))
         } else {
-            let host = app.state::<EmbeddedHost>().get().await?.clone();
-            let project = Path::new(project_path)
-                .canonicalize()
-                .map_err(|_| RuntimeError::AddressDenied)?;
-            if !app
-                .state::<AppWindowState>()
-                .admits_content_project(&host, window, &project)
-            {
-                return Err(RuntimeError::AddressDenied);
-            }
-            let consumer = format!("session-source:{}", Uuid::new_v4());
-            let consumer_epoch = app.state::<ContentSourceState>().epoch(&consumer);
-            (
-                Placement::Embedded {
-                    project,
-                    consumer,
-                    epoch: consumer_epoch,
-                    private: true,
-                },
-                CatalogOwner::for_host(&host),
-                None,
-                Some(host),
-            )
+            let remote = bound_session_source_route(&routes, window, copy_session, project_path)?;
+            let client = remote.connect().await?;
+            let owner = remote.agent_owner(&client);
+            (remote, owner, None)
         };
         if (lease.is_some() && expected_participant.is_none())
             || expected_participant.is_some_and(|participant| participant != owner.participant_id)
         {
             return Err(RuntimeError::AddressDenied);
         }
-        let route = Self {
-            legacy_host,
+        let source = Self {
             label: label.into(),
             window: window.into(),
             epoch,
             owner,
             lease,
-            placement,
+            route,
         };
-        route.current(app)?;
-        Ok(route)
-    }
-
-    fn legacy_host(&self) -> Result<&Arc<RuntimeHost>, RuntimeError> {
-        self.legacy_host.as_ref().ok_or(RuntimeError::AddressDenied)
+        source.current(app)?;
+        Ok(source)
     }
 
     pub(crate) fn current(&self, app: &AppHandle) -> Result<(), RuntimeError> {
@@ -219,40 +144,21 @@ impl SessionSourceRoute {
                 Err(RuntimeError::AddressDenied)
             };
         }
-        match &self.placement {
-            Placement::Remote(route) => {
-                let id = if route.is_external() {
-                    route.root_key()
-                } else {
-                    route.address.project_id.clone()
-                };
-                if routes.current(&self.window, route)
-                    && app
-                        .state::<AppWindowState>()
-                        .bound_project_id(&self.window)
-                        .as_deref()
-                        == Some(id.as_str())
-                {
-                    route.live()
-                } else {
-                    Err(RuntimeError::AddressDenied)
-                }
-            }
-            Placement::Embedded { project, .. } => {
-                if !routes.is_client_only()
-                    && routes.window(&self.window).is_none()
-                    && app.state::<AppWindowState>().admits_content_project(
-                        self.legacy_host()?,
-                        &self.window,
-                        project,
-                    )
-                    && self.owner == CatalogOwner::for_host(self.legacy_host()?)
-                {
-                    Ok(())
-                } else {
-                    Err(RuntimeError::AddressDenied)
-                }
-            }
+        let id = if self.route.is_external() {
+            self.route.root_key()
+        } else {
+            self.route.address.project_id.clone()
+        };
+        if routes.current(&self.window, &self.route)
+            && app
+                .state::<AppWindowState>()
+                .bound_project_id(&self.window)
+                .as_deref()
+                == Some(id.as_str())
+        {
+            self.route.live()
+        } else {
+            Err(RuntimeError::AddressDenied)
         }
     }
 
@@ -263,44 +169,18 @@ impl SessionSourceRoute {
         reference: SessionSourceReference,
     ) -> Result<Value, RuntimeError> {
         self.current(app)?;
-        match &self.placement {
-            Placement::Remote(route) => {
-                route
-                    .call(
-                        "content_source_session_issue",
-                        json!({
-                            "projectPath":route.root_key(),"session":session,"reference":reference,
-                            "expectedParticipant":self.owner.participant_id
-                        }),
-                        None,
-                    )
-                    .await
-            }
-            Placement::Embedded {
-                project,
-                consumer,
-                epoch,
-                ..
-            } => {
-                let window = self
-                    .lease
-                    .as_ref()
-                    .map_or(self.window.as_str(), |lease| lease.consumer());
-                let host =
-                    LocalRuntime::for_import(app, self.legacy_host()?, consumer, window, *epoch);
-                let descriptor = host
-                    .content_source_session_issue(
-                        project.to_string_lossy().into_owned(),
-                        session,
-                        reference,
-                        self.owner.participant_id,
-                    )
-                    .await?;
-                serde_json::to_value(descriptor).map_err(|error| RuntimeError::ResponseEncoding {
-                    message: error.to_string(),
-                })
-            }
-        }
+        self.route
+            .call(
+                "content_source_session_issue",
+                json!({
+                    "projectPath": self.route.root_key(),
+                    "session": session,
+                    "reference": reference,
+                    "expectedParticipant": self.owner.participant_id
+                }),
+                None,
+            )
+            .await
     }
     async fn html_preview(
         &self,
@@ -309,14 +189,19 @@ impl SessionSourceRoute {
         reference: SessionSourceReference,
     ) -> Result<Value, RuntimeError> {
         self.current(app)?;
-        let value = match &self.placement {
-            Placement::Remote(route)=>route.call("content_source_session_html_preview",json!({"projectPath":route.root_key(),"session":session,"reference":reference,"expectedParticipant":self.owner.participant_id}),None).await?,
-            Placement::Embedded{project,consumer,epoch,..}=>{
-                let window=self.lease.as_ref().map_or(self.window.as_str(),|lease|lease.consumer());
-                let host=LocalRuntime::for_import(app,self.legacy_host()?,consumer,window,*epoch);
-                json!(host.content_source_session_html_preview(project.to_string_lossy().into_owned(),session,reference,self.owner.participant_id).await?)
-            }
-        };
+        let value = self
+            .route
+            .call(
+                "content_source_session_html_preview",
+                json!({
+                    "projectPath": self.route.root_key(),
+                    "session": session,
+                    "reference": reference,
+                    "expectedParticipant": self.owner.participant_id
+                }),
+                None,
+            )
+            .await?;
         self.current(app)?;
         Ok(value)
     }
@@ -331,10 +216,7 @@ impl SessionSourceRoute {
         reference: SessionSourceReference,
     ) -> Result<Value, RuntimeError> {
         self.current(app)?;
-        let Placement::Remote(route) = &self.placement else {
-            return Err(RuntimeError::AddressDenied);
-        };
-        route
+        self.route
             .native_observed_path(
                 svode_runtime::content_source::native::NativeSource::SessionFile {
                     session,
@@ -362,19 +244,8 @@ impl SessionSourceRoute {
             .await
     }
 
-    pub(crate) fn web_remote(&self) -> Option<Arc<RemoteProject>> {
-        match &self.placement {
-            Placement::Remote(route) => Some(route.clone()),
-            _ => None,
-        }
-    }
-    pub(crate) fn web_embedded(&self) -> Option<(&Path, &str)> {
-        match &self.placement {
-            Placement::Embedded {
-                project, consumer, ..
-            } => Some((project, consumer)),
-            _ => None,
-        }
+    pub(crate) fn web_remote(&self) -> Arc<RemoteProject> {
+        self.route.clone()
     }
 
     pub(crate) async fn issue_web(
@@ -383,59 +254,40 @@ impl SessionSourceRoute {
         session: SessionKey,
         reference: SessionSourceReference,
     ) -> Result<svode_runtime::content_source::web::WebSourceDescriptor, RuntimeError> {
-        use svode_runtime::content_source::{ContentSourceHost, session::SessionSourceProof};
         self.current(app)?;
-        let descriptor = match &self.placement {
-            Placement::Remote(route) => {
-                let result = route.call("content_source_session_web_issue", json!({"projectPath":route.root_key(),"session":session,"reference":reference,"expectedParticipant":self.owner.participant_id}), None).await;
-                let result = match result {
-                    Err(RuntimeError::InvalidParameters { .. }) => {
-                        Err(RuntimeError::CapabilityUnavailable)
-                    }
-                    result => result,
-                };
-                let value = route
-                    .describe_action_error(result, app.package_info())
-                    .await?;
-                let token = value["capabilityToken"]
-                    .as_str()
-                    .ok_or(RuntimeError::AddressDenied)?
-                    .to_owned();
-                let descriptor = serde_json::from_value(value).map_err(|_| {
-                    route.release_content_token(&token);
-                    RuntimeError::AddressDenied
-                })?;
-                if let Some(lease) = &self.lease {
-                    lease.follow_web_signals(app, &self.label, route.session_web_client(&token)?);
-                }
-                descriptor
-            }
-            Placement::Embedded {
-                project,
-                consumer,
-                epoch,
-                ..
-            } => {
-                let window = self
-                    .lease
-                    .as_ref()
-                    .map_or(self.window.as_str(), |lease| lease.consumer());
-                let host =
-                    LocalRuntime::for_import(app, self.legacy_host()?, consumer, window, *epoch);
-                // Same exact owner/provenance as ordinary session files; only
-                // delivery selects the isolated HTML profile.
-                let proof = SessionSourceProof::admit(&host, project, session, reference).await?;
-                if !host.admits_session_source_project(project) {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                app.state::<ContentSourceState>().issue_session_web(
-                    consumer,
-                    *epoch,
-                    proof,
-                    crate::runtime::web_viewport::notifier(app, &self.label),
-                )?
-            }
+        let result = self
+            .route
+            .call(
+                "content_source_session_web_issue",
+                json!({
+                    "projectPath": self.route.root_key(),
+                    "session": session,
+                    "reference": reference,
+                    "expectedParticipant": self.owner.participant_id
+                }),
+                None,
+            )
+            .await;
+        let result = match result {
+            Err(RuntimeError::InvalidParameters { .. }) => Err(RuntimeError::CapabilityUnavailable),
+            result => result,
         };
+        let value = self
+            .route
+            .describe_action_error(result, app.package_info())
+            .await?;
+        let token = value["capabilityToken"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?
+            .to_owned();
+        let descriptor: svode_runtime::content_source::web::WebSourceDescriptor =
+            serde_json::from_value(value).map_err(|_| {
+                self.route.release_content_token(&token);
+                RuntimeError::AddressDenied
+            })?;
+        if let Some(lease) = &self.lease {
+            lease.follow_web_signals(app, &self.label, self.route.session_web_client(&token)?);
+        }
         if let Err(error) = self.current(app) {
             self.release_web(app, &descriptor.capability_token);
             return Err(error);
@@ -457,49 +309,17 @@ impl SessionSourceRoute {
         web: &str,
     ) -> Result<Value, RuntimeError> {
         self.current(app)?;
-        let value = match &self.placement {
-            Placement::Remote(route) => route.session_web_raw(web).await?,
-            Placement::Embedded {
-                project,
-                consumer,
-                epoch,
-                ..
-            } => serde_json::to_value(
-                app.state::<ContentSourceState>()
-                    .issue_session_web_raw(consumer, project, web, *epoch)?,
-            )
-            .map_err(|_| RuntimeError::AddressDenied)?,
-        };
-        let mut route = self.clone();
-        // Raw siblings borrow the web opening. Revoking one raw revision
-        // must not retire its private consumer and the parent viewport.
-        if let Placement::Embedded { private, .. } = &mut route.placement {
-            *private = false;
-        }
+        let value = self.route.session_web_raw(web).await?;
         app.state::<RemoteRoutes>().session_content.register(
             app,
-            route,
+            self.clone(),
             value,
             Some(web.to_owned()),
         )
     }
 
-    fn release(&self, app: &AppHandle, token: &str) {
-        match &self.placement {
-            Placement::Remote(route) => route.release_content_token(token),
-            Placement::Embedded {
-                project,
-                consumer,
-                private,
-                ..
-            } => {
-                let sources = app.state::<ContentSourceState>();
-                sources.revoke(consumer, project, token);
-                if *private {
-                    sources.retire_channel(consumer);
-                }
-            }
-        }
+    fn release(&self, _app: &AppHandle, token: &str) {
+        self.route.release_content_token(token);
     }
 
     /// The actual linked membership/owner or window binding stays fixed
@@ -516,29 +336,15 @@ impl SessionSourceRoute {
                 .linked
                 .with_current_source(app, lease, self.owner, action);
         }
-        match &self.placement {
-            Placement::Remote(route) => {
-                let id = if route.is_external() {
-                    route.root_key()
-                } else {
-                    route.address.project_id.clone()
-                };
-                routes.publish_content_export(&self.window, Some(route), || {
-                    app.state::<AppWindowState>()
-                        .with_bound_project(&self.window, &id, action)
-                })
-            }
-            Placement::Embedded { project, .. } => {
-                routes.publish_content_export(&self.window, None, || {
-                    app.state::<AppWindowState>().with_content_project(
-                        self.legacy_host()?,
-                        &self.window,
-                        project,
-                        action,
-                    )
-                })
-            }
-        }
+        let id = if self.route.is_external() {
+            self.route.root_key()
+        } else {
+            self.route.address.project_id.clone()
+        };
+        routes.publish_content_export(&self.window, Some(&self.route), || {
+            app.state::<AppWindowState>()
+                .with_bound_project(&self.window, &id, action)
+        })
     }
 }
 
@@ -563,14 +369,7 @@ impl SessionContentBinding {
 
     pub(crate) async fn validate(&self, app: &AppHandle) -> Result<(), RuntimeError> {
         self.current(app)?;
-        let result = match &self.route.placement {
-            Placement::Remote(route) => route.validate_session_content(&self.token).await,
-            Placement::Embedded {
-                project, consumer, ..
-            } => app
-                .state::<ContentSourceState>()
-                .validate(consumer, project, &self.token),
-        };
+        let result = self.route.route.validate_session_content(&self.token).await;
         self.current(app)?;
         result
     }
@@ -583,26 +382,10 @@ impl SessionContentBinding {
     ) -> Result<(String, ReadWindow, Vec<u8>), RuntimeError> {
         self.current(app)?;
         let mut retired = self.retired.subscribe();
-        let read = async {
-            match &self.route.placement {
-                Placement::Remote(route) => {
-                    route.read_session_content(&self.token, head, range).await
-                }
-                Placement::Embedded {
-                    project, consumer, ..
-                } => {
-                    crate::content_bridge::read_embedded(
-                        &app.state::<ContentSourceState>(),
-                        consumer,
-                        project,
-                        &self.token,
-                        head,
-                        range,
-                    )
-                    .await
-                }
-            }
-        };
+        let read = self
+            .route
+            .route
+            .read_session_content(&self.token, head, range);
         let result = tokio::select! {biased;
             _=retired.wait_for(|retired|*retired)=>Err(RuntimeError::AddressDenied),
             result=read=>result,
@@ -620,20 +403,7 @@ impl SessionContentBinding {
                 .await?;
             self.current(app)?;
         }
-        let result = match &self.route.placement {
-            Placement::Remote(route) => route.session_export_extent(&self.token).await?,
-            Placement::Embedded {
-                project, consumer, ..
-            } => {
-                let facts =
-                    app.state::<ContentSourceState>()
-                        .metadata(consumer, project, &self.token)?;
-                ExportExtent {
-                    length: facts.size(),
-                    playback: facts.playback(),
-                }
-            }
-        };
+        let result = self.route.route.session_export_extent(&self.token).await?;
         self.current(app)?;
         Ok(result)
     }
@@ -648,46 +418,10 @@ impl SessionContentBinding {
             return Err(source_changed());
         }
         let mut retired = self.retired.subscribe();
-        let write = async {
-            match &self.route.placement {
-                Placement::Remote(route) => {
-                    route
-                        .write_session_export(&self.token, extent, writer)
-                        .await
-                }
-                Placement::Embedded {
-                    project, consumer, ..
-                } => {
-                    let state = app.state::<ContentSourceState>();
-                    for window in export_windows(extent) {
-                        self.current(app)?;
-                        let mut file = if window.partial {
-                            state.open_range(
-                                consumer,
-                                project,
-                                &self.token,
-                                window.offset,
-                                window.length,
-                            )?
-                        } else {
-                            state.open(consumer, project, &self.token)?
-                        };
-                        if file.length() != window.length {
-                            return Err(source_changed());
-                        }
-                        let cancelled = file.cancelled();
-                        let written = tokio::select! {biased;
-                            _=cancelled=>return Err(source_changed()),
-                            result=copy_guarded(&mut file,writer)=>result?,
-                        };
-                        if written != window.length {
-                            return Err(source_changed());
-                        }
-                    }
-                    Ok(())
-                }
-            }
-        };
+        let write = self
+            .route
+            .route
+            .write_session_export(&self.token, extent, writer);
         tokio::select! {biased;
             _=retired.wait_for(|retired|*retired)=>Err(RuntimeError::AddressDenied),
             result=write=>result,
@@ -704,10 +438,11 @@ impl SessionContentBinding {
         effect: impl FnOnce(&Path) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         self.current(app)?;
-        let Placement::Remote(route) = &self.route.placement else {
-            return Err(RuntimeError::AddressDenied);
-        };
-        let proof = route.native_issued_path(&self.token, true).await?;
+        let proof = self
+            .route
+            .route
+            .native_issued_path(&self.token, true)
+            .await?;
         self.publish_export(app, || effect(proof.require_current()?))
     }
 
@@ -719,24 +454,12 @@ impl SessionContentBinding {
         self.route.with_current(app, || {
             app.state::<RemoteRoutes>()
                 .session_content
-                .with_current(self, || match &self.route.placement {
-                    Placement::Remote(route) => app
-                        .state::<ContentSourceState>()
-                        .with_current_epoch(&self.route.label, self.route.epoch, || {
-                            route.publish_session_export(&self.token, action)
-                        }),
-                    Placement::Embedded {
-                        project,
-                        consumer,
-                        epoch,
-                        ..
-                    } => app.state::<ContentSourceState>().with_current_file_at(
-                        (consumer, *epoch),
-                        project,
-                        &self.token,
-                        Some((&self.route.label, self.route.epoch)),
-                        action,
-                    ),
+                .with_current(self, || {
+                    app.state::<ContentSourceState>().with_current_epoch(
+                        &self.route.label,
+                        self.route.epoch,
+                        || self.route.route.publish_session_export(&self.token, action),
+                    )
                 })
         })
     }
@@ -819,9 +542,7 @@ impl SessionContentRoutes {
             route.release(app, &token);
             return Err(error);
         }
-        value["nativeOpen"] = json!(
-            matches!(&route.placement, Placement::Remote(remote) if remote.is_prepared_local())
-        );
+        value["nativeOpen"] = json!(route.route.is_prepared_local());
         let binding = Arc::new(SessionContentBinding {
             route,
             token: token.clone(),

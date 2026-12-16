@@ -23,7 +23,6 @@ export function effectiveMode(report: MachineReportDto): RuntimeMode | null {
 }
 
 export function machineModeSummary(report: MachineReportDto | null) {
-  if (report?.embedded) return m.settings_machines_mode_embedded();
   const mode = report && effectiveMode(report);
   return mode ? machineModeLabel(mode) : m.settings_machines_unknown();
 }
@@ -40,7 +39,6 @@ export function lastLogoutLabel(guarantees: RuntimeGuaranteesDto | null) {
 }
 
 export function bootStartLabel(report: MachineReportDto) {
-  if (report.embedded) return m.settings_machines_unknown();
   if (effectiveMode(report) === "on_demand")
     return m.settings_machines_boot_not_started();
   switch (report.guarantees?.bootStart) {
