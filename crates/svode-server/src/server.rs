@@ -410,6 +410,8 @@ async fn run_placement(
     restart: &mut Option<update::Restart>,
 ) -> Result<()> {
     let replacing = restart.is_some();
+    #[cfg(target_os = "linux")]
+    update::enter_selected_generation(replacing).await?;
     #[cfg(unix)]
     prepare_server_start(config, !managed && !permanent && !replacing).await?;
     let runtime = Arc::new(RuntimeHost::open(config)?);

@@ -51,7 +51,7 @@ pub(super) async fn start(
     paths: Vec<PathBuf>,
 ) -> Result<()> {
     let environment = launch_environment();
-    let binary = super::update::supervisor_executable(std::env::current_exe()?);
+    let binary = super::update::supervisor_executable(std::env::current_exe()?).await?;
     let directory = lock.directory();
     let manager = Manager::detect().await?;
     let spec = LaunchSpec {

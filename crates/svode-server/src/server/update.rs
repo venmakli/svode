@@ -324,19 +324,39 @@ fn spawn_detached(command: &mut Command) -> Result<std::process::Child> {
 }
 
 #[cfg(unix)]
-pub(super) fn supervisor_executable(executable: PathBuf) -> PathBuf {
+pub(super) async fn supervisor_executable(executable: PathBuf) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(selected) =
+        svode_runtime::installed_source::select_packaged_linux_server(&executable).await?
+    {
+        return Ok(selected);
+    }
     let Ok(layout) = Layout::user() else {
-        return executable;
+        return Ok(executable);
     };
     let active = layout.active_server_binary();
     if active.is_file()
         && (executable.starts_with(layout.root().join("runtimes"))
             || fs::canonicalize(&active).ok() == executable.canonicalize().ok())
     {
-        active
+        Ok(active)
     } else {
-        executable
+        Ok(executable)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn enter_selected_generation(replacing: bool) -> Result<()> {
+    let executable = std::env::current_exe()?;
+    if let Some(selected) =
+        svode_runtime::installed_source::select_packaged_linux_server(&executable).await?
+    {
+        if replacing {
+            return Err("The packaged server cannot take an immutable restart handoff".into());
+        }
+        return Err(restart_command(&selected).exec().into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

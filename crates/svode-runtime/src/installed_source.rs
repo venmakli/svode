@@ -122,6 +122,39 @@ pub(crate) async fn observe_current_installed_desktop()
     observe_current_installed_component(DESKTOP_EXECUTABLE).await
 }
 
+/// A Debian package companion can request a launch, but only the selected
+/// immutable generation may serve an installed account.
+#[cfg(target_os = "linux")]
+pub async fn select_packaged_linux_server(
+    executable: &Path,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    use svode_core::runtime::device;
+
+    let package_server = Path::new("/")
+        .join(platform::BINARIES)
+        .join(SERVER_EXECUTABLE);
+    let image = executable.as_os_str().as_encoded_bytes();
+    let packaged = package_server.as_os_str().as_encoded_bytes();
+    if image != packaged && image.strip_suffix(b" (deleted)") != Some(packaged) {
+        return Ok(None);
+    }
+    let config = device::config_dir().ok_or(InstalledSourceError::UnverifiedSource)?;
+    if config.file_name() != Some(OsStr::new(device::PRODUCT_IDENTIFIER)) {
+        return Ok(None);
+    }
+    let home = svode_install::effective_home()?;
+    let layout = svode_install::Layout::user()?;
+    if device::installed_config_dir(&home).as_ref() != Some(&config)
+        || layout.root() != home.join(".svode")
+    {
+        return Err(InstalledSourceError::UnverifiedSource.into());
+    }
+    let source = observe_current_installed_component(SERVER_EXECUTABLE).await?;
+    let selected = svode_install::select_installed_server(&layout)?;
+    source.installation.require_current()?;
+    Ok(Some(selected))
+}
+
 async fn observe_current_installed_component(
     executable: &str,
 ) -> Result<VerifiedDesktopSource, InstalledSourceError> {
