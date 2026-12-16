@@ -112,15 +112,26 @@ fn linux_log_dir(data_home: &Path, identifier: &str) -> PathBuf {
     data_home.join(format!("{identifier}.logs"))
 }
 
-fn daily_log_files(
-    dir: &Path,
-) -> Result<RollingFileAppender, tracing_appender::rolling::InitError> {
+fn daily_log_files(dir: &Path) -> io::Result<RollingFileAppender> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // The log and WebKit profile share an XDG data parent. When logs
+        // create it first, keep the parent private even with umask 0002.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+
     RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(LOG_FILE_PREFIX)
         .filename_suffix(LOG_FILE_SUFFIX)
         .max_log_files(KEPT_LOG_FILES)
         .build(dir)
+        .map_err(io::Error::other)
 }
 
 /// Panics reach the log with their backtrace before the default hook prints
@@ -271,7 +282,37 @@ mod tests {
             assert!(!data_home.join(format!("{identifier}.webview")).exists());
             assert!(!config_home.exists());
         }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for path in [data_home.as_path(), data_home.parent().unwrap()] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
         assert!(!data_home.join(PRODUCT_IDENTIFIER).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_startup_logging_leaves_existing_data_parent_permissions_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let data_home = home.path().join(".local/share");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::set_permissions(&data_home, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let log_dir = linux_log_dir(&data_home, svode_core::runtime::device::PRODUCT_IDENTIFIER);
+        daily_log_files(&log_dir).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(data_home).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
     }
 
     #[test]
