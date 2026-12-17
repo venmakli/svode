@@ -102,15 +102,13 @@ impl VerifiedDesktopSource {
             payload: &self.payload,
             version: svode_install::VERSION,
         };
-        let ownership = if first_open {
-            svode_install::prepare_immutable_desktop_first_open(layout, &runtime, &self.image)?
-        } else {
-            svode_install::prepare_immutable_desktop_ownership(layout, &runtime, &self.image)?
-        };
-        Ok((
-            svode_install::select_installed_server(layout)?,
-            ownership.replaced_version(runtime.version),
-        ))
+        let (server, ownership) = svode_install::prepare_immutable_desktop_server(
+            layout,
+            &runtime,
+            &self.image,
+            first_open,
+        )?;
+        Ok((server, ownership.replaced_version(runtime.version)))
     }
 }
 

@@ -1796,6 +1796,36 @@ fn immutable_desktop_observed_image_must_match_before_any_installation_write() {
 }
 
 #[test]
+fn unchanged_desktop_launch_selects_the_exact_checked_server() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (binaries, payload) = machine.desktop("A");
+    let desktop = DesktopRuntime {
+        binaries: &binaries,
+        payload: &payload,
+        version: "1.0.0",
+    };
+    let image = desktop.immutable_image_sha256().unwrap();
+    prepare_image(&layout, &binaries, &payload).unwrap();
+
+    let (selected, ownership) =
+        svode_install::prepare_immutable_desktop_server(&layout, &desktop, &image, false).unwrap();
+    assert_eq!(ownership, Ownership::Unchanged);
+    assert_eq!(
+        selected,
+        svode_install::select_installed_server(&layout).unwrap()
+    );
+
+    fs::write(&selected, "changed installed bytes").unwrap();
+    assert_eq!(
+        svode_install::prepare_immutable_desktop_server(&layout, &desktop, &image, false)
+            .unwrap_err()
+            .code,
+        "INSTALL_IMAGE_CHANGED"
+    );
+}
+
+#[test]
 fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pending() {
     let machine = Machine::new();
     let layout = machine.layout();

@@ -57,7 +57,7 @@ pub fn prepare_immutable_desktop_ownership(
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, verified_image, false)
+    desktop_ownership(layout, desktop, verified_image, false, false).map(|(ownership, _)| ownership)
 }
 
 /// Explicit offline preparation for the first protected opening, after
@@ -70,7 +70,25 @@ pub fn prepare_immutable_desktop_first_open(
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
 ) -> Result<Ownership, InstallError> {
-    desktop_ownership(layout, desktop, verified_image, true)
+    desktop_ownership(layout, desktop, verified_image, true, false).map(|(ownership, _)| ownership)
+}
+
+/// Prepare the Desktop runtime and select the installed server for launch.
+/// An unchanged generation can be selected in the same installer transaction.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub fn prepare_immutable_desktop_server(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+    verified_image: &str,
+    first_open: bool,
+) -> Result<(PathBuf, Ownership), InstallError> {
+    let (ownership, selected) =
+        desktop_ownership(layout, desktop, verified_image, first_open, true)?;
+    let server = match selected {
+        Some(server) => server,
+        None => select_installed_server(layout)?,
+    };
+    Ok((server, ownership))
 }
 
 /// Select the exact physical generation, not a mutable package companion
@@ -87,6 +105,10 @@ pub fn select_installed_server(layout: &Layout) -> Result<PathBuf, InstallError>
     layout.guard_ordinary_pending()?;
     let runtime = prepared_previous(layout)?.ok_or_else(missing_active)?;
     layout::check_installed(&runtime)?;
+    owned_server_binary(&runtime)
+}
+
+fn owned_server_binary(runtime: &Runtime) -> Result<PathBuf, InstallError> {
     let binary = runtime.server_binary();
     if !layout::is_owned_executable(&binary) {
         return Err(missing_active());
@@ -101,7 +123,8 @@ fn desktop_ownership(
     desktop: &DesktopRuntime<'_>,
     verified_image: &str,
     first_open: bool,
-) -> Result<Ownership, InstallError> {
+    select_server: bool,
+) -> Result<(Ownership, Option<PathBuf>), InstallError> {
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
@@ -138,9 +161,12 @@ fn desktop_ownership(
     if let Some(active) = &previous
         && layout.reuse_waiting_desktop(&record, verified_image)?
     {
-        return Ok(Ownership::Pending {
-            active: active.record.clone(),
-        });
+        return Ok((
+            Ownership::Pending {
+                active: active.record.clone(),
+            },
+            None,
+        ));
     }
     if let Some(active) = &previous
         && desktop_matches(active, &record, Some(verified_image))
@@ -148,7 +174,16 @@ fn desktop_ownership(
     {
         let launcher = active.binary(LAUNCHER_BINARY);
         layout.install_launchers(&launcher, Launchers::Missing)?;
-        return Ok(Ownership::Unchanged);
+        let selected = if select_server {
+            layout.guard_ordinary_pending()?;
+            // This same immutable generation was verified above under the
+            // still-held installation lock.
+            layout::check_installed_files(active)?;
+            Some(owned_server_binary(active)?)
+        } else {
+            None
+        };
+        return Ok((Ownership::Unchanged, selected));
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -158,13 +193,19 @@ fn desktop_ownership(
     }
     let runtime = create_desktop_runtime(layout, desktop, &record, Some(verified_image))?;
     if layout.stage_update(&runtime)? {
-        Ok(Ownership::Taken {
-            previous: previous.map(|runtime| runtime.record),
-        })
+        Ok((
+            Ownership::Taken {
+                previous: previous.map(|runtime| runtime.record),
+            },
+            None,
+        ))
     } else {
-        Ok(Ownership::Pending {
-            active: previous.ok_or_else(missing_active)?.record,
-        })
+        Ok((
+            Ownership::Pending {
+                active: previous.ok_or_else(missing_active)?.record,
+            },
+            None,
+        ))
     }
 }
 

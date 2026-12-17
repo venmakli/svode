@@ -632,12 +632,16 @@ pub(crate) fn check_source(binaries: &Path, payload: &Path) -> Result<(), Instal
 }
 
 pub(crate) fn check_installed(runtime: &Runtime) -> Result<(), InstallError> {
+    check_installed_files(runtime)?;
+    runtime.verify_image()
+}
+
+pub(crate) fn check_installed_files(runtime: &Runtime) -> Result<(), InstallError> {
     check_bundle(
         &runtime.dir.join("bin"),
         &runtime.dir.join(PAYLOAD),
         runtime.server_binary(),
-    )?;
-    runtime.verify_image()
+    )
 }
 
 fn check_bundle(binaries: &Path, payload: &Path, server: PathBuf) -> Result<(), InstallError> {

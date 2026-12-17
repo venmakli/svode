@@ -65,14 +65,14 @@ pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use ownership::install_delivered_with_consent;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use ownership::prepare_immutable_desktop_first_open;
 #[cfg(any(unix, windows))]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
     install_delivered, install_standalone, prepare_immutable_desktop_ownership, resolve_launch,
     select_installed_server, uninstall_standalone,
 };
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use ownership::{prepare_immutable_desktop_first_open, prepare_immutable_desktop_server};
 #[cfg(any(unix, windows))]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
