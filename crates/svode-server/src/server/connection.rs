@@ -288,7 +288,7 @@ impl AddressResolver for ClientPlacement {
             }
             let search = svode_runtime::project_open::registered_search_operation(operation);
             if search && self.placement.serves(&path) {
-                return self.admit(address).await;
+                return Ok(());
             }
             let config = self.placement.identity().config_dir().to_owned();
             return tokio::task::spawn_blocking(move || {
