@@ -51,25 +51,34 @@ test("keeps title editing local until blur commits one rename intent", async () 
   }
 });
 
-test("canonical title update keeps Enter focus in the description", async () => {
+test("empty description remains mounted when a body click takes focus", async () => {
   const dom = new JSDOM(
     "<!doctype html><html><body><div id=app></div></body></html>",
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
   const root = createRoot(dom.window.document.getElementById("app")!);
-  const renderTitle = (title: string) =>
+  const descriptions: string[] = [];
+  const renderTitle = (title: string, description = "") =>
     root.render(
-      <TitleZone
-        title={title}
-        icon={null}
-        description=""
-        fallbackEmoji="📄"
-        onTitleChange={() => undefined}
-        onIconChange={() => undefined}
-        onDescriptionChange={() => undefined}
-        onBodyFocus={() => undefined}
-      />,
+      <>
+        <TitleZone
+          title={title}
+          icon={null}
+          description={description}
+          fallbackEmoji="📄"
+          onTitleChange={() => undefined}
+          onIconChange={() => undefined}
+          onDescriptionChange={(value) => descriptions.push(value)}
+          onBodyFocus={() => undefined}
+        />
+        <div
+          contentEditable
+          tabIndex={0}
+          aria-label="Page body"
+          onMouseDown={(event) => event.currentTarget.focus()}
+        />
+      </>,
     );
 
   try {
@@ -98,6 +107,43 @@ test("canonical title update keeps Enter focus in the description", async () => 
     await act(async () => renderTitle("Renamed"));
     expect(dom.window.document.querySelector("textarea")).toBe(description);
     expect(dom.window.document.activeElement).toBe(description);
+
+    const body = dom.window.document.querySelector<HTMLElement>(
+      '[aria-label="Page body"]',
+    )!;
+    // Model the browser's focus transfer during pointer-down. JSDOM does not
+    // move focus on its own for a dispatched mouse event.
+    await act(async () => {
+      body.dispatchEvent(
+        new dom.window.MouseEvent("mousedown", { bubbles: true }),
+      );
+    });
+    expect(dom.window.document.activeElement).toBe(body);
+    expect(dom.window.document.querySelector("textarea")).toBe(description);
+    expect(description.tabIndex).toBe(-1);
+    expect(description.getAttribute("aria-hidden")).toBe("true");
+    expect(descriptions).toEqual([]);
+
+    const add = [...dom.window.document.querySelectorAll("button")].find(
+      (button) => button.textContent === "+ Add description",
+    )!;
+    expect(add.tabIndex).toBe(0);
+    await act(async () => {
+      add.focus();
+      add.click();
+      await new Promise((resolve) =>
+        dom.window.requestAnimationFrame(() => resolve(undefined)),
+      );
+    });
+    expect(dom.window.document.activeElement).toBe(description);
+    expect(description.getAttribute("aria-hidden")).toBeNull();
+
+    await act(async () => body.focus());
+    await act(async () => renderTitle("Next Page", "Next description"));
+    expect(dom.window.document.activeElement).toBe(body);
+    expect(description.value).toBe("Next description");
+    expect(description.getAttribute("aria-hidden")).toBeNull();
+    expect(descriptions).toEqual([]);
   } finally {
     await act(async () => root.unmount());
     restoreGlobals();
@@ -263,7 +309,9 @@ test("a rename request selects the title, Enter applies it and Escape cancels", 
     expect(changes).toEqual(["Roadmap 2028"]);
     // A rename ends in the title instead of opening the description.
     expect(dom.window.document.activeElement === input).toBe(false);
-    expect(dom.window.document.querySelector("textarea")).toBeNull();
+    expect(
+      dom.window.document.querySelector("textarea")?.getAttribute("aria-hidden"),
+    ).toBe("true");
 
     await act(async () => renderTitle(2));
     expect(dom.window.document.activeElement).toBe(input);

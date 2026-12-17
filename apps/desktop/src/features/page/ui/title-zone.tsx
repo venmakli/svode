@@ -65,6 +65,8 @@ export function TitleZone({
   const [titleDraft, setTitleDraft] = useState(displayValue);
   const [descriptionDraft, setDescriptionDraft] = useState(description);
   const hasDescription = descriptionDraft.trim().length > 0;
+  const descriptionExpanded = hasDescription || isEditingDescription;
+  const canAddDescription = !readOnly || Boolean(onActivateIdentity);
   const hasIconPresentation = Boolean(
     icon || fallbackEmoji || FallbackIcon || !readOnly,
   );
@@ -130,7 +132,7 @@ export function TitleZone({
     setIsEditingDescription(true);
     requestAnimationFrame(() => {
       const node = descriptionRef.current;
-      if (!node) return;
+      if (!node || node.tabIndex < 0) return;
       node.focus();
       const end = node.value.length;
       node.setSelectionRange(end, end);
@@ -274,42 +276,53 @@ export function TitleZone({
             {titleError}
           </FieldError>
         </Field>
-        {canShowDescription && (hasDescription || isEditingDescription) ? (
-          <textarea
-            ref={descriptionRef}
-            value={descriptionDraft}
-            rows={1}
-            readOnly={readOnly}
-            onFocus={() => {
-              isDescriptionFocusedRef.current = true;
-            }}
-            onChange={(e) => {
-              if (readOnly) return;
-              const next = e.target.value.replace(/\n/g, " ");
-              setDescriptionDraft(next);
-              onDescriptionChange(next);
-              requestAnimationFrame(resizeDescription);
-            }}
-            onKeyDown={handleDescriptionKeyDown}
-            onBlur={() => {
-              isDescriptionFocusedRef.current = false;
-              if (!descriptionDraft.trim()) setIsEditingDescription(false);
-            }}
-            aria-label={m.editor_description_placeholder()}
-            placeholder={m.editor_description_placeholder()}
-            className={cn(
-              "min-h-5 resize-none overflow-hidden bg-transparent text-[13px] leading-5 text-muted-foreground outline-none",
-              "placeholder:text-muted-foreground/40",
-            )}
-          />
-        ) : canShowDescription && (!readOnly || onActivateIdentity) ? (
-          <button
-            type="button"
-            onClick={focusDescription}
-            className="flex h-5 w-fit items-center rounded-sm px-1 text-[13px] leading-5 text-muted-foreground/60 outline-none transition-colors hover:bg-muted hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            {m.editor_add_description()}
-          </button>
+        {canShowDescription && (descriptionExpanded || canAddDescription) ? (
+          <div className="relative min-h-5">
+            {/* Keep the textarea mounted when empty blur restores Add description.
+                Removing the blurred control can interrupt WebKit's pointer focus
+                transfer to the Page body. */}
+            {!readOnly || descriptionExpanded ? (
+              <textarea
+                ref={descriptionRef}
+                value={descriptionDraft}
+                rows={1}
+                readOnly={readOnly}
+                onFocus={() => {
+                  isDescriptionFocusedRef.current = true;
+                }}
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const next = e.target.value.replace(/\n/g, " ");
+                  setDescriptionDraft(next);
+                  onDescriptionChange(next);
+                  requestAnimationFrame(resizeDescription);
+                }}
+                onKeyDown={handleDescriptionKeyDown}
+                onBlur={() => {
+                  isDescriptionFocusedRef.current = false;
+                  if (!descriptionDraft.trim()) setIsEditingDescription(false);
+                }}
+                tabIndex={descriptionExpanded ? undefined : -1}
+                aria-hidden={descriptionExpanded ? undefined : true}
+                aria-label={m.editor_description_placeholder()}
+                placeholder={m.editor_description_placeholder()}
+                className={cn(
+                  "block min-h-5 w-full resize-none overflow-hidden bg-transparent text-[13px] leading-5 text-muted-foreground outline-none",
+                  "placeholder:text-muted-foreground/40",
+                  !descriptionExpanded && "pointer-events-none max-h-5 opacity-0",
+                )}
+              />
+            ) : null}
+            {!descriptionExpanded && canAddDescription ? (
+              <button
+                type="button"
+                onClick={focusDescription}
+                className="absolute start-0 top-0 flex h-5 w-fit items-center rounded-sm px-1 text-[13px] leading-5 text-muted-foreground/60 outline-none transition-colors hover:bg-muted hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {m.editor_add_description()}
+              </button>
+            ) : null}
+          </div>
         ) : null}
       </div>
     </div>
