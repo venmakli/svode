@@ -24,18 +24,19 @@ use svode_agents::{
 };
 use svode_core::agent_adapters::AgentId;
 
-use crate::{ChannelCallContext, RuntimeError};
 use crate::error::AppError;
 use crate::identity::{AcceptedHostWorkWitness, RuntimeHost};
 use crate::lifecycle::{Lifecycle, Work, WorkLease};
 use crate::local::{LocalOwner, ProjectLease};
 use crate::stream::Stream;
+use crate::{ChannelCallContext, RuntimeError};
 
 use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsListResult};
 use super::origins::begin_accepted_work_origin;
 use super::{
     AgentRuntimeOperations, AgentSessionCatalog, AgentSessionsOperations, CatalogTerminals,
-    RoutineCatalogTarget, StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
+    RoutineCatalogTarget, StartedSession, begin_session_origin, catalog_session_id,
+    normalize_project_path,
 };
 
 /// The existing host's exact physical claim and ordinary Work admission.
@@ -68,7 +69,9 @@ pub trait AgentHost: Sync {
         _project: &Path,
         _target: &RoutineCatalogTarget,
         _context: Option<&ChannelCallContext>,
-    ) -> impl Future<Output = Result<(SessionKey, crate::project_runtime::RoutineCatalogReadSource), AppError>> + Send {
+    ) -> impl Future<
+        Output = Result<(SessionKey, crate::project_runtime::RoutineCatalogReadSource), AppError>,
+    > + Send {
         std::future::ready(Err(AppError::RuntimeCapabilityUnavailable))
     }
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>>;
@@ -1432,15 +1435,20 @@ impl<T: AgentHost + crate::terminal::TerminalPlacement> AgentSessionsOperations 
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(target) = routine_target {
             let (key, source) = self.routine_catalog_target(&root, &target, context).await?;
-            catalog.require_routine_origin(&root, &target.space_id, &key).await?;
+            catalog
+                .require_routine_origin(&root, &target.space_id, &key)
+                .await?;
             let mut result = catalog
                 .refresh_routine_target(&root, &key, agents, self.catalog_terminals())
                 .await?;
-            let (current_key, current_source) = self.routine_catalog_target(&root, &target, context).await?;
+            let (current_key, current_source) =
+                self.routine_catalog_target(&root, &target, context).await?;
             if current_key != key || !source.same_source(&current_source) {
                 return Err(AppError::RuntimeCapabilityUnavailable);
             }
-            catalog.require_routine_origin(&root, &target.space_id, &key).await?;
+            catalog
+                .require_routine_origin(&root, &target.space_id, &key)
+                .await?;
             result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
             return Ok(result);
         }

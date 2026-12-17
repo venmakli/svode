@@ -216,7 +216,9 @@ impl AgentSessionCatalog {
         run_blocking(move || {
             let project_id = origins.project_id(&project)?.ok_or_else(denied)?;
             let origin = origins.lookup(&key)?.ok_or_else(denied)?;
-            if origin.project_id != project_id || origin.space_id.as_deref().unwrap_or("root") != space_id {
+            if origin.project_id != project_id
+                || origin.space_id.as_deref().unwrap_or("root") != space_id
+            {
                 return Err(denied());
             }
             Ok(())
@@ -234,22 +236,36 @@ impl AgentSessionCatalog {
         let denied = || AppError::RuntimeCapabilityUnavailable;
         let agent = AgentId::parse(&key.agent).map_err(|_| denied())?;
         let expected = super::catalog_session_id(&agent, key);
-        let mut result = self.list_saved(project.to_owned(), agents, terminals.clone()).await?;
-        if !result.sessions.iter().any(|session| session.is_addressed_by(&expected)) {
-            let _lease = agents.acquire_catalog_read(&key.agent).await?.ok_or_else(denied)?;
+        let mut result = self
+            .list_saved(project.to_owned(), agents, terminals.clone())
+            .await?;
+        if !result
+            .sessions
+            .iter()
+            .any(|session| session.is_addressed_by(&expected))
+        {
+            let _lease = agents
+                .acquire_catalog_read(&key.agent)
+                .await?
+                .ok_or_else(denied)?;
             self.acp_lists.add_folders(scope::project_folders(project));
             let reads = self.acp_lists.refresh_agent(agents.runtime(), &key.agent);
             if reads.is_empty() {
                 self.acp_lists.finish_current_read(&key.agent).await;
             }
             for read in reads {
-                read.await.map_err(|error| AppError::General(error.to_string()))?;
+                read.await
+                    .map_err(|error| AppError::General(error.to_string()))?;
             }
-            result = self.list_saved(project.to_owned(), agents, terminals).await?;
+            result = self
+                .list_saved(project.to_owned(), agents, terminals)
+                .await?;
         }
         // Unavailable, partial and concurrent catalogue reads do not prove
         // absence. Only return the exact proved target to this explicit read.
-        result.sessions.retain(|session| session.is_addressed_by(&expected));
+        result
+            .sessions
+            .retain(|session| session.is_addressed_by(&expected));
         if result.sessions.len() != 1 {
             return Err(denied());
         }

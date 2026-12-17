@@ -1805,7 +1805,11 @@ impl AgentSessionHost {
         &self,
         agent: &str,
     ) -> Result<Option<ConnectionLease>, AgentRuntimeError> {
-        if !self.listing_catalog_agents().iter().any(|known| known == agent) {
+        if !self
+            .listing_catalog_agents()
+            .iter()
+            .any(|known| known == agent)
+        {
             return Ok(None);
         }
         match self.acquire(agent).await {

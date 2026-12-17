@@ -44,11 +44,11 @@ pub use current_dispatch::{
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
-    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome, RoutineCatalogReadSource,
+    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
     CurrentSchedulerDispatches, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
-    PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
+    PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, RoutineCatalogReadSource,
 };
 pub(crate) use current_dispatch::{CurrentPropertySelection, CurrentRoutineExecutionCustody};
 mod driver;

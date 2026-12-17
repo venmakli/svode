@@ -777,8 +777,15 @@ impl AgentHost for ClientPlacement {
         project: &Path,
         target: &svode_runtime::agent_sessions::RoutineCatalogTarget,
         context: Option<&svode_runtime::ChannelCallContext>,
-    ) -> Result<(SessionKey, svode_runtime::project_runtime::RoutineCatalogReadSource), AppError> {
-        self.verify_routine_catalog_target(project, target, context).await
+    ) -> Result<
+        (
+            SessionKey,
+            svode_runtime::project_runtime::RoutineCatalogReadSource,
+        ),
+        AppError,
+    > {
+        self.verify_routine_catalog_target(project, target, context)
+            .await
     }
 
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {

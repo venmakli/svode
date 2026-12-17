@@ -6,15 +6,16 @@ use std::path::Path;
 use svode_agents::identity::{IdentityNamespace, SessionKey};
 use svode_core::{
     agent_adapters::AgentId,
-    index::IndexKey,
     git::path::{RootMode, normalize_repo_relative},
+    index::IndexKey,
     routines::{
         authority,
         model::{
-            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineHistoryCursor,
-            RoutineHistoryPage, RoutineLaunchLink, RoutineManualDispatchResult,
-            RoutineOwnerDescriptor, RoutineOwnerInputKind, RoutineOwnerKind, RoutineRunReasonCode,
-            RoutineExecutionAgent, RoutineRunLaunch, RoutineRunRecord, RoutineRunTerminalStatus,
+            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineExecutionAgent,
+            RoutineHistoryCursor, RoutineHistoryPage, RoutineLaunchLink,
+            RoutineManualDispatchResult, RoutineOwnerDescriptor, RoutineOwnerInputKind,
+            RoutineOwnerKind, RoutineRunLaunch, RoutineRunReasonCode, RoutineRunRecord,
+            RoutineRunTerminalStatus,
         },
         operational::RoutineRunAdmitResult,
         service,
@@ -157,7 +158,11 @@ impl ClientPlacement {
                 space_id: target.space_id.clone(),
             }
         };
-        let space = projects.index().dir_for_key(&key).await.map_err(|_| denied())?;
+        let space = projects
+            .index()
+            .dir_for_key(&key)
+            .await
+            .map_err(|_| denied())?;
         let descriptor = routine_descriptor(
             root.to_str().ok_or_else(denied)?,
             space.to_str().ok_or_else(denied)?,
@@ -177,24 +182,31 @@ impl ClientPlacement {
             .await
             .map_err(|_| denied())?
             .ok_or_else(denied)?;
-        let admission = record.admission.filter(|admission| {
-            admission.project_id == project.project_id
-                && admission.owner == descriptor
-                && admission.runtime.machine_id == project.machine_id
-                && admission.initiator.participant_id() == self.source_caller.participant_id
-        }).ok_or_else(denied)?;
+        let admission = record
+            .admission
+            .filter(|admission| {
+                admission.project_id == project.project_id
+                    && admission.owner == descriptor
+                    && admission.runtime.machine_id == project.machine_id
+                    && admission.initiator.participant_id() == self.source_caller.participant_id
+            })
+            .ok_or_else(denied)?;
         if record.launch != RoutineRunLaunch::Acp
             || record.launch_id != target.launch_id
             || record.agent_session_id != target.session_id
         {
             return Err(denied());
         }
-        let RoutineExecutionAgent::Agent { agent: Some(agent), .. } = admission.executor else {
+        let RoutineExecutionAgent::Agent {
+            agent: Some(agent), ..
+        } = admission.executor
+        else {
             return Err(denied());
         };
         let agent = AgentId::parse(&agent).map_err(|_| denied())?;
         let source_id = record.source_session_id.ok_or_else(denied)?;
-        [IdentityNamespace::Native, IdentityNamespace::Acp].into_iter()
+        [IdentityNamespace::Native, IdentityNamespace::Acp]
+            .into_iter()
             .map(|namespace| SessionKey {
                 agent: agent.as_str().to_owned(),
                 namespace,

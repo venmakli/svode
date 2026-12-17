@@ -2342,7 +2342,8 @@ impl ProjectRuntime {
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
         run_id: &str,
-    ) -> Result<Option<(RoutineRunRecord, RoutineCatalogReadSource)>, CurrentRoutinePreflightError> {
+    ) -> Result<Option<(RoutineRunRecord, RoutineCatalogReadSource)>, CurrentRoutinePreflightError>
+    {
         let denied = || CurrentRoutinePreflightError::SourceUnavailable;
         let gate = self
             .startup
@@ -2355,7 +2356,9 @@ impl ProjectRuntime {
         let source = CurrentRoutineReadSource::observe(gate, address, descriptor)?;
         let store = source.hold_store(self.routines()).await?;
         let run = store.read_run(run_id).await?;
-        if !source.matches(&CurrentRoutineReadSource::observe(gate, address, descriptor)?) {
+        if !source.matches(&CurrentRoutineReadSource::observe(
+            gate, address, descriptor,
+        )?) {
             return Err(denied());
         }
         drop(store);

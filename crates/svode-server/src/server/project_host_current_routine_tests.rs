@@ -2440,7 +2440,11 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     use svode_runtime::{channel::OperationOutcome, routine_execution::Operation};
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
-    fs::write(program.with_extension("catalog-root"), f.project.to_str().unwrap()).unwrap();
+    fs::write(
+        program.with_extension("catalog-root"),
+        f.project.to_str().unwrap(),
+    )
+    .unwrap();
     fs::write(program.with_extension("hold-prompt"), "").unwrap();
     open_clean_current_fixture(&f).await;
     f.placement.follow_agents();
@@ -2681,24 +2685,42 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     });
     let mut wrong = routine_target.clone();
     wrong["launchId"] = json!("another-launch");
-    assert!(reconnected.call(
-        project_target.clone(), catalogue, object(json!({"routineTarget": wrong})),
-    ).await.is_err());
+    assert!(
+        reconnected
+            .call(
+                project_target.clone(),
+                catalogue,
+                object(json!({"routineTarget": wrong})),
+            )
+            .await
+            .is_err()
+    );
     assert!(!program.with_extension("listed").exists());
 
     // The exclusive Routine process has ended. A transient failure of the
     // separate catalogue connection cannot fabricate an absent session.
     fs::write(program.with_extension("catalog-error"), "").unwrap();
     let params = object(json!({"routineTarget": routine_target}));
-    assert!(reconnected.call(project_target.clone(), catalogue, params.clone()).await.is_err());
+    assert!(
+        reconnected
+            .call(project_target.clone(), catalogue, params.clone())
+            .await
+            .is_err()
+    );
     fs::remove_file(program.with_extension("catalog-error")).unwrap();
-    let exact = reconnected.call(project_target, catalogue, params).await.unwrap();
+    let exact = reconnected
+        .call(project_target, catalogue, params)
+        .await
+        .unwrap();
     let rows = exact["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], run.agent_session_id);
     assert_eq!(rows[0]["title"], "Completed routine fixture");
     assert_eq!(
-        fs::read_to_string(program.with_extension("prompted")).unwrap().lines().count(),
+        fs::read_to_string(program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
         1,
     );
     drop(reconnected);

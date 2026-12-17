@@ -39,14 +39,14 @@ pub use startup::{
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
-    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome, RoutineCatalogReadSource,
+    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
     CurrentSchedulerDispatches, LocalMcpActiveContextUpdate, ManagedAgentOrigin,
     PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
     PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
-    ProtectedConfigRepair, ProtectedTopology, StartupRecoveryMarker, StartupRecoveryProject,
-    StartupRecoveryReport, StartupRecoveryState,
+    ProtectedConfigRepair, ProtectedTopology, RoutineCatalogReadSource, StartupRecoveryMarker,
+    StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};

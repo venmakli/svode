@@ -164,7 +164,9 @@ pub(crate) async fn runtime_request(
             }
             let full_session_catalog = operation == "agent_sessions_list"
                 || (operation == "agent_sessions_refresh"
-                    && params.get("routineTarget").is_none_or(serde_json::Value::is_null));
+                    && params
+                        .get("routineTarget")
+                        .is_none_or(serde_json::Value::is_null));
             let snapshot_proof = if full_session_catalog {
                 remote::linked_sessions::admit_active_snapshot(
                     app,
@@ -448,8 +450,7 @@ pub(crate) async fn runtime_request(
             {
                 return Err(RuntimeError::RuntimeRestarted);
             }
-            if full_session_catalog && let Ok(value) = &result
-            {
+            if full_session_catalog && let Ok(value) = &result {
                 remote::linked_sessions::capture_active_snapshot(
                     app,
                     window_label,
