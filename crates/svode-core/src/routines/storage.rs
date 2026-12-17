@@ -256,12 +256,25 @@ async fn verify_controlled_legacy_schema(pool: &SqlitePool) -> Result<(), Routin
     if actual != expected {
         return Err(unavailable());
     }
-    // Do not manufacture terminal evidence for legacy work. Old
-    // explicitly final session statuses are retained unchanged.
+    // The old managed terminal could record an observed shell exit
+    // without an agent outcome. Keep that manual run's unknown outcome
+    // as history after offline retirement, without inferring settlement.
+    // Do not accept an unknown transport or an outstanding session.
     if sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE typeof(routine_run_id) != 'text'
             OR (COALESCE(terminal_status, '') NOT IN ('done', 'failed', 'stopped')
-                AND COALESCE(session_status, '') NOT IN ('done', 'failed', 'stopped'))
+                AND COALESCE(session_status, '') NOT IN ('done', 'failed', 'stopped')
+                AND NOT (
+                    COALESCE(terminal_status, '') = 'unknown'
+                    AND trigger_type = 'manual'
+                    AND (launch_transport IS NULL OR launch_transport = 'terminal')
+                    AND typeof(pty_id) = 'text' AND pty_id != ''
+                    AND session_status IS NULL
+                    AND terminal_exit_code IS NULL
+                    AND launch_refusal IS NULL
+                    AND terminal_observed_at IS NOT NULL
+                    AND terminal_observed_at IS strftime('%Y-%m-%dT%H:%M:%SZ', terminal_observed_at, '+0 seconds')
+                ))
             OR (session_status IS NOT NULL AND session_status NOT IN ('done', 'failed', 'stopped')))"
     ).fetch_one(pool).await? != 0 {
         return Err(unavailable());
@@ -702,6 +715,147 @@ mod tests {
         );
         current.close().await;
         assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn insert_legacy_unknown_manual_terminal(pool: &SqlitePool, transport: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO routine_runs (
+                routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint,
+                definition_json, launch_id, pty_id, source, source_session_id, agent_session_id,
+                created_at, terminal_status, terminal_reason, terminal_observed_at, updated_at,
+                launch_transport
+            ) VALUES (
+                'old-run', 'r', '.', 'manual', 'fp', '{}', 'old-launch', 'old-pty', 'agent',
+                'source-session', 'session', '2026-09-01T10:00:00Z', 'unknown',
+                'original diagnostic', '2026-09-01T10:01:00Z', '2026-09-01T10:01:00Z', ?
+            )",
+        )
+        .bind(transport)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn controlled_legacy_preserves_observed_unknown_manual_terminal_history() {
+        use super::super::model::{
+            RoutineHistorySource, RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunLaunch,
+            RoutineRunTerminalStatus,
+        };
+        use super::super::operational::{
+            read_history_page, read_recovery_blockers, read_run_by_id,
+        };
+
+        for transport in [None, Some("terminal")] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("routines.db");
+            let old = controlled_legacy_fixture(&path).await;
+            insert_legacy_unknown_manual_terminal(&old, transport).await;
+            old.close().await;
+
+            inspect_controlled_legacy_pool(&path).await.unwrap();
+            migrate_controlled_legacy_pool(&path, async || Ok(()))
+                .await
+                .unwrap();
+
+            let current = reopen_existing_pool(&path).await.unwrap();
+            let run = read_run_by_id(&current, "old-run").await.unwrap().unwrap();
+            assert_eq!(run.terminal_status, Some(RoutineRunTerminalStatus::Unknown));
+            assert_eq!(run.terminal_reason.as_deref(), Some("original diagnostic"));
+            assert_eq!(
+                run.terminal_observed_at.as_deref(),
+                Some("2026-09-01T10:01:00Z")
+            );
+            assert_eq!(run.source_session_id.as_deref(), Some("source-session"));
+            assert_eq!(run.agent_session_id, "session");
+            assert_eq!(run.launch_id, "old-launch");
+            assert!(matches!(run.launch, RoutineRunLaunch::Terminal { .. }));
+            assert!(run.terminal_exit_code.is_none());
+            assert!(run.session_status.is_none());
+            assert!(run.admission.is_none());
+            assert!(run.operation_key.is_none());
+            let retained_transport = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT launch_transport FROM routine_runs WHERE routine_run_id = 'old-run'",
+            )
+            .fetch_one(&current)
+            .await
+            .unwrap();
+            assert_eq!(retained_transport.as_deref(), transport);
+            assert!(read_recovery_blockers(&current).await.unwrap().is_empty());
+            let history = read_history_page(
+                &current,
+                RoutineHistorySource {
+                    machine_id: uuid::Uuid::new_v4(),
+                    project_id: "project".into(),
+                    owner: RoutineOwnerDescriptor {
+                        kind: RoutineOwnerKind::Space,
+                        space_id: "space".into(),
+                        owner_path: ".".into(),
+                    },
+                    routine_id: "r".into(),
+                },
+                None,
+                1,
+                |_| false,
+            )
+            .await
+            .unwrap();
+            let [entry] = history.entries.as_slice() else {
+                panic!("expected exactly one historical run");
+            };
+            assert_eq!(entry.routine_run_id, "old-run");
+            assert_eq!(entry.outcome, Some(RoutineRunTerminalStatus::Unknown));
+            assert!(entry.live_state.is_none());
+            assert!(entry.runtime.is_none());
+            current.close().await;
+            assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn controlled_legacy_refuses_unverified_unknown_runs() {
+        for change in [
+            "terminal_status = NULL",
+            "terminal_observed_at = NULL",
+            "terminal_observed_at = 'not a timestamp'",
+            "terminal_observed_at = '2026-02-30T10:01:00Z'",
+            "terminal_observed_at = '2026-09-01T24:00:00Z'",
+            "launch_transport = 'acp'",
+            "launch_transport = 'unrecognized'",
+            "pty_id = NULL",
+            "pty_id = ''",
+            "session_status = 'active'",
+            "session_status = 'unknown'",
+            "trigger_type = 'schedule'",
+            "terminal_exit_code = 0",
+            "launch_refusal = '{}'",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("routines.db");
+            let old = controlled_legacy_fixture(&path).await;
+            insert_legacy_unknown_manual_terminal(&old, None).await;
+            sqlx::query(&format!("UPDATE routine_runs SET {change}"))
+                .execute(&old)
+                .await
+                .unwrap();
+            old.close().await;
+
+            let error = inspect_controlled_legacy_pool(&path).await.unwrap_err();
+            assert!(
+                matches!(error, RoutineStoreError::General(message) if message.contains("not an exact settled")),
+                "unexpected inspection result for {change}"
+            );
+            assert!(
+                migrate_controlled_legacy_pool(&path, async || Ok(()))
+                    .await
+                    .is_err(),
+                "migration accepted {change}"
+            );
+            assert!(reopen_existing_pool(&path).await.is_err());
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
