@@ -582,9 +582,20 @@ impl Server<'_> {
                     cancellable.store(false, Ordering::Relaxed);
                     return outcomes::wait(result).await.map(Response::Encoded);
                 }
-                let routine_context = (group.capability == Capability::Routines
-                    && (operation == crate::routine_execution::Operation::ReadHistory.name()
-                        || operation == crate::routine_execution::Operation::StopRun.name()))
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                let routine_catalog = group.capability == Capability::AgentSessions
+                    && operation == crate::agent_sessions::Operation::Refresh.name()
+                    && matches!(&address, RequestAddress::Project { .. })
+                    && params
+                        .get("routineTarget")
+                        .is_some_and(|value| !value.is_null())
+                    && self.caller.is_current_local_interface(self.runtime);
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+                let routine_catalog = false;
+                let routine_context = (routine_catalog
+                    || (group.capability == Capability::Routines
+                        && (operation == crate::routine_execution::Operation::ReadHistory.name()
+                            || operation == crate::routine_execution::Operation::StopRun.name())))
                 .then(|| Box::new(ChannelCallContext::new(self.caller, address.clone(), None)));
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the

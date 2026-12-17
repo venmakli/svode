@@ -2707,6 +2707,10 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
             .await
             .is_err()
     );
+    assert_eq!(
+        fs::read_to_string(program.with_extension("listed")).unwrap(),
+        "listed\n"
+    );
     fs::remove_file(program.with_extension("catalog-error")).unwrap();
     let exact = reconnected
         .call(project_target, catalogue, params)
@@ -2716,6 +2720,10 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], run.agent_session_id);
     assert_eq!(rows[0]["title"], "Completed routine fixture");
+    assert_eq!(
+        fs::read_to_string(program.with_extension("listed")).unwrap(),
+        "listed\nlisted\n"
+    );
     assert_eq!(
         fs::read_to_string(program.with_extension("prompted"))
             .unwrap()
