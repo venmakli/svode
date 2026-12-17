@@ -5,26 +5,15 @@
     {
       "kind": "ci-build",
       "version": "0.0.11",
-      "commit": "55035b599d265e792fa2a13e70fdf946c55a099b",
-      "sourceRef": "55035b599d265e792fa2a13e70fdf946c55a099b",
-      "runId": 45624084003,
-      "publishedAt": "2026-11-25T14:35:39.453Z",
-      "expiresAt": "2026-11-28T14:35:39.453Z",
-      "reason": "Отправка диктовки после смены сессии и исправления Windows",
+      "commit": "cefa4139a9a6427ee58f03a2e54091bf49fb1b8c",
+      "sourceRef": "cefa4139a9a6427ee58f03a2e54091bf49fb1b8c",
+      "runId": 50071845911,
+      "publishedAt": "2026-12-17T16:02:12.080Z",
+      "expiresAt": "2026-12-20T16:02:12.080Z",
       "platforms": {
-        "linux": {
-          "url": "https://github.com/venmakli/svode/actions/runs/45624084003/artifacts/15030405219",
-          "fallbackUrl": "https://github.com/venmakli/svode/actions/runs/45624084003",
-          "artifactName": "Svode-linux-deb"
-        },
-        "windows": {
-          "url": "https://github.com/venmakli/svode/actions/runs/45624084003/artifacts/15032091454",
-          "fallbackUrl": "https://github.com/venmakli/svode/actions/runs/45624084003",
-          "artifactName": "Svode-windows-nsis"
-        },
         "darwin": {
-          "url": "https://github.com/venmakli/svode/actions/runs/45624084003/artifacts/15032413658",
-          "fallbackUrl": "https://github.com/venmakli/svode/actions/runs/45624084003",
+          "url": "https://github.com/venmakli/svode/actions/runs/50071845911/artifacts/17135643859",
+          "fallbackUrl": "https://github.com/venmakli/svode/actions/runs/50071845911",
           "artifactName": "Svode-macos-dmg"
         }
       }
