@@ -18,7 +18,7 @@ use svode_agents::catalog::{CatalogConnection, ListedSession, SessionList};
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_agents::{AgentRuntime, AgentRuntimeError, ConnectionId};
 use svode_core::agent_adapters::AgentId;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, watch};
 use tokio::task::JoinHandle;
 
 use svode_agents::host::sessions::AgentSessionHost;
@@ -78,7 +78,7 @@ struct AgentList {
     last_good: Option<LastGood>,
     /// Why the last good list may be out of date.
     problem: Option<String>,
-    reading: bool,
+    reading: Option<watch::Receiver<()>>,
 }
 
 struct LastGood {
@@ -160,6 +160,20 @@ impl AcpListSources {
         self.start(lister, Some(agent))
     }
 
+    /// Join this provider’s ongoing read. Its task owns the sender, so a
+    /// cancelled read releases waiters without publishing a snapshot.
+    pub(super) async fn finish_current_read(&self, agent: &str) {
+        let read = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(agent)
+            .and_then(|list| list.reading.clone());
+        if let Some(mut read) = read {
+            let _ = read.changed().await;
+        }
+    }
+
     /// A removed agent's lists of this process are dropped and no longer
     /// read.
     pub(crate) fn forget(&self, agent: &str) {
@@ -195,10 +209,15 @@ impl AcpListSources {
                 continue;
             }
             let list = agents.entry(agent.clone()).or_default();
-            if list.reading {
+            if list
+                .reading
+                .as_ref()
+                .is_some_and(|read| read.has_changed().is_ok())
+            {
                 continue;
             }
-            list.reading = true;
+            let (completion, read) = watch::channel(());
+            list.reading = Some(read);
             let sources = self.clone();
             let lister = lister.clone();
             let folders = by_folder.then(|| folders.clone());
@@ -209,6 +228,7 @@ impl AcpListSources {
                     None => lister.list_sessions(connection).await,
                 };
                 sources.apply(&agent, result, started.elapsed().as_millis());
+                drop(completion);
             }));
         }
         reads
@@ -235,7 +255,6 @@ impl AcpListSources {
             return;
         }
         let list = agents.entry(agent.to_string()).or_default();
-        list.reading = false;
         match result {
             Ok(sessions) => {
                 list.last_good = Some(LastGood {
@@ -247,6 +266,7 @@ impl AcpListSources {
             }
             Err(error) => list.problem = Some(error.to_string()),
         }
+        list.reading = None;
     }
 
     /// The last good list of every agent read so far, with its source

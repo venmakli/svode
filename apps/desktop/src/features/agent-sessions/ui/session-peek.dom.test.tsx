@@ -139,6 +139,8 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
     agentSessionId: string;
     launch: Record<string, unknown>;
   }[] = [];
+  let routineRefresh: ((payload: Record<string, unknown>) => unknown) | null = null;
+  const routineOwner = { machineId: "test-machine", participantId: "test-owner" };
   /** The installed external applications, and what they were asked to open. */
   const externalApps = [
     {
@@ -172,9 +174,15 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
       command === "agent_sessions_list" ||
       command === "agent_sessions_refresh"
     ) {
-      return listGate
-        ? listGate.then(() => listResult(listed))
-        : listResult(listed);
+      if (payload.routineTarget) {
+        expect(routineRefresh).not.toBeNull();
+        return routineRefresh?.(payload);
+      }
+      const result = () => ({
+        ...listResult(listed),
+        ...(routineRefresh && { owner: routineOwner }),
+      });
+      return listGate ? listGate.then(result) : result();
     }
     if (command === "agent_sessions_hot_status") {
       return {
@@ -1658,6 +1666,53 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
       }
     },
   );
+
+  peekTest("a settled Routine can retry its exact cold target before Sessions opens", async () => {
+    const projectPath = "/p-routine-cold-target";
+    const sessionId = "codex:completed-routine";
+    const launchId = "launch-cold-routine";
+    const routine = {
+      projectPath,
+      routineRunId: "run-cold-routine",
+      ownerPath: ".",
+      ownerKind: "registered_space" as const,
+      spaceId: "root",
+    };
+    listed = [];
+    commands.length = 0;
+    let attempts = 0;
+    routineRefresh = (payload) => {
+      expect(payload.routineTarget).toEqual({
+        sessionId,
+        launchId,
+        routineRunId: routine.routineRunId,
+        ownerPath: ".",
+        ownerKind: "registered_space",
+        spaceId: "root",
+      });
+      attempts += 1;
+      if (attempts === 1) throw Error("Provider is temporarily unavailable");
+      return {
+        ...listResult([session({ id: sessionId, title: "Completed Routine" })]),
+        owner: routineOwner,
+      };
+    };
+    try {
+      await mountPeek(projectPath, { sessionId, launchId, routine });
+      expect(document.body.textContent).not.toContain(m.sessions_missing_title());
+      const retry = Array.from(document.querySelectorAll("button")).find(
+        (button) => button.textContent === m.sessions_source_retry(),
+      );
+      expect(retry).toBeDefined();
+      await act(async () => { retry?.click(); });
+      await settle();
+      expect(attempts).toBe(2);
+      expect(document.body.textContent).toContain("Completed Routine");
+      expect(commands).not.toContain("agent_sessions_hold_catalog");
+    } finally {
+      routineRefresh = null;
+    }
+  });
 
   peekTest(
     "a Routine link opens its ACP session in the chat, which names the Routine without a reason",

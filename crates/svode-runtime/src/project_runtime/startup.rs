@@ -44,7 +44,7 @@ pub use current_dispatch::{
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
-    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
+    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome, RoutineCatalogReadSource,
     CurrentSchedulerDispatches, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,

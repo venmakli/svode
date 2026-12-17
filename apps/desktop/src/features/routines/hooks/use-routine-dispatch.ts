@@ -55,6 +55,27 @@ export function useRoutineDispatch({
     [lastError],
   );
 
+  const openRunSession = useCallback(
+    ({ launchId, agentSessionId, routineRunId }: {
+      launchId: string;
+      agentSessionId: string;
+      routineRunId: string;
+    }) => onOpenSession({
+      launchId,
+      sessionId: agentSessionId,
+      ...(executionAvailable && {
+        routine: {
+          projectPath: owner.projectPath,
+          routineRunId,
+          ownerKind: owner.ownerKind,
+          ownerPath: owner.ownerPath,
+          spaceId: owner.spaceId,
+        },
+      }),
+    }),
+    [executionAvailable, onOpenSession, owner],
+  );
+
   const run = useCallback(
     async (item: RoutineItem) => {
       const disabledReason = executionAvailable
@@ -91,28 +112,21 @@ export function useRoutineDispatch({
             ? new RoutineLaunchRefusedError(message, refusal)
             : new Error(message);
         }
-        onOpenSession({
-          launchId: result.launchId,
-          sessionId: result.agentSessionId,
-        });
+        openRunSession(result);
       } finally {
         setPendingRoutineId((current) =>
           current === item.id ? null : current,
         );
       }
     },
-    [agents, executionAvailable, onOpenSession, owner],
+    [agents, executionAvailable, openRunSession, owner],
   );
 
   const openLastSession = useCallback(
     (item: RoutineItem) => {
-      if (!item.lastRun) return;
-      onOpenSession({
-        launchId: item.lastRun.launchId,
-        sessionId: item.lastRun.agentSessionId,
-      });
+      if (item.lastRun) openRunSession(item.lastRun);
     },
-    [onOpenSession],
+    [openRunSession],
   );
 
   return { getRunRefusal, getRunState, openLastSession, run };

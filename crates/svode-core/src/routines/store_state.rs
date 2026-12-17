@@ -205,6 +205,22 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(history)
     }
 
+    /// Read an exact historical run while retaining this physical store.
+    pub async fn read_run(
+        &self,
+        id: &str,
+    ) -> Result<Option<super::model::RoutineRunRecord>, RoutineStoreError> {
+        let _scope = if self.startup_scope.is_none() {
+            Some(self.store.hold_scope(&self.key, self.space_dir).await?)
+        } else {
+            None
+        };
+        self.recheck_incarnation()?;
+        let run = super::operational::read_run_by_id(&self.entry.pool, id).await?;
+        self.recheck_incarnation()?;
+        Ok(run)
+    }
+
     /// Read only an exact original scoped manual admission from this same
     /// verified store. Startup and ordinary holds both allow history; they
     /// retain their distinct scope checks. No row proves live execution,

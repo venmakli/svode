@@ -129,6 +129,13 @@ export interface RoutineLaunchRefusal {
 export interface RoutineSessionTarget {
   sessionId: string;
   launchId: string;
+  routine?: {
+    projectPath: string;
+    routineRunId: string;
+    spaceId: string;
+    ownerPath: string;
+    ownerKind: RoutineOwnerKind;
+  };
 }
 
 /**

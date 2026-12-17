@@ -1176,8 +1176,18 @@ impl CurrentRoutineDispatch {
     }
 }
 
-/// Exact read scope for both keyed readback and history. It may refer
-/// to an existing startup/recovery store without a current serving index.
+/// A short historical lookup retains the original physical read source
+/// while the catalogue provider answers. It grants no execution authority.
+pub struct RoutineCatalogReadSource(CurrentRoutineReadSource);
+
+impl RoutineCatalogReadSource {
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.0.matches(&other.0)
+    }
+}
+
+/// Exact read scope for keyed readback and history, including a retained
+/// startup/recovery store without a current serving index.
 struct CurrentRoutineReadSource {
     registration: Registration,
     lease: ProjectLease,
@@ -2322,6 +2332,34 @@ impl ProjectRuntime {
             .cancel_current(&custody.execution, &gate.host, &gate.owner, &claim, self)
             .await
             .map_err(|_| RuntimeError::AddressDenied)
+    }
+
+    /// Read an already linked run from its exact admitted physical source.
+    pub async fn read_current_routine_catalog_run(
+        &self,
+        lifecycle: &Lifecycle,
+        caller: &Connection,
+        address: &ProjectAddress,
+        descriptor: &RoutineOwnerDescriptor,
+        run_id: &str,
+    ) -> Result<Option<(RoutineRunRecord, RoutineCatalogReadSource)>, CurrentRoutinePreflightError> {
+        let denied = || CurrentRoutinePreflightError::SourceUnavailable;
+        let gate = self
+            .startup
+            .as_ref()
+            .filter(|gate| lifecycle.has_startup_gate(gate))
+            .ok_or_else(denied)?;
+        if !caller.is_current_local_interface(&gate.host) {
+            return Err(denied());
+        }
+        let source = CurrentRoutineReadSource::observe(gate, address, descriptor)?;
+        let store = source.hold_store(self.routines()).await?;
+        let run = store.read_run(run_id).await?;
+        if !source.matches(&CurrentRoutineReadSource::observe(gate, address, descriptor)?) {
+            return Err(denied());
+        }
+        drop(store);
+        Ok(run.map(|run| (run, RoutineCatalogReadSource(source))))
     }
 
     /// Read one exact machine-owned Routine history. Existing retained

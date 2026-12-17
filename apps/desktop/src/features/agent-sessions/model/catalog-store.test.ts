@@ -34,6 +34,112 @@ test("catalog coalesces concurrent full-list loads of one project", async () => 
   expect(store.getState().listedAt === null).toBe(false);
 });
 
+const routineTarget = {
+  sessionId: "codex:completed-routine",
+  launchId: "launch-routine",
+  routine: {
+    projectPath: "/project",
+    routineRunId: "run-routine",
+    ownerPath: ".",
+    ownerKind: "registered_space" as const,
+    spaceId: "root",
+  },
+};
+
+test("opening a completed Routine merges only the proved target into the catalogue", async () => {
+  const api = fakeCatalogApi();
+  const owner = { machineId: "machine", participantId: "owner" };
+  const sibling = listedSession({ id: "codex:other" });
+  api.list = async () => ({ ...listResult([sibling]), owner });
+  let calls = 0;
+  api.refresh = async (project, activateLinked, target) => {
+    expect(project).toBe("/project");
+    expect(activateLinked).toBe(false);
+    expect(target).toEqual({
+      sessionId: routineTarget.sessionId,
+      launchId: routineTarget.launchId,
+      routineRunId: routineTarget.routine.routineRunId,
+      ownerPath: ".",
+      ownerKind: "registered_space",
+      spaceId: "root",
+    });
+    calls += 1;
+    return { ...listResult([listedSession({ id: routineTarget.sessionId })]), owner };
+  };
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+
+  await store.getState().loadTarget(routineTarget);
+
+  expect(calls).toBe(1);
+  expect(store.getState().sessions.map((row) => row.id)).toEqual([
+    sibling.id, routineTarget.sessionId,
+  ]);
+});
+
+test("Routine target failure stays scoped and can be retried on an older listing", async () => {
+  const api = fakeCatalogApi();
+  const owner = { machineId: "machine", participantId: "owner" };
+  const exact = listedSession({ id: routineTarget.sessionId });
+  api.list = async () => ({ ...listResult([]), owner });
+  let calls = 0;
+  api.refresh = async () => {
+    calls += 1;
+    if (calls === 1) throw Error("previous peer refused the optional intent");
+    return { ...listResult([exact]), owner };
+  };
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+
+  await store.getState().loadTarget(routineTarget);
+  expect(store.getState().sessions).toEqual([]);
+  await store.getState().loadTarget(routineTarget);
+  expect(store.getState().sessions).toEqual([exact]);
+  expect(calls).toBe(2);
+});
+
+for (const supersession of ["new opener", "new copy"] as const) {
+  test(`Routine lookup completion cannot publish after a ${supersession}`, async () => {
+    const api = fakeCatalogApi();
+    const owner = { machineId: "machine", participantId: "owner" };
+    api.list = async () => ({ ...listResult([]), owner });
+    const exact = listedSession({ id: routineTarget.sessionId });
+    let unblock!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { unblock = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    api.refresh = async () => {
+      entered();
+      await waiting;
+      return { ...listResult([exact]), owner };
+    };
+    const store = createAgentSessionCatalogStore(api);
+    store.getState().setProject("/project");
+    const opener = new AbortController();
+    const loading = store.getState().loadTarget(routineTarget, opener.signal);
+    await started;
+    if (supersession === "new opener") opener.abort();
+    else store.getState().setProject("/another-copy");
+    unblock();
+    await loading;
+    expect(store.getState().sessions).toEqual([]);
+  });
+}
+
+test("a targeted Routine response cannot introduce a row from a foreign participant", async () => {
+  const api = fakeCatalogApi();
+  const owner = { machineId: "machine", participantId: "owner" };
+  api.list = async () => ({ ...listResult([]), owner });
+  api.refresh = async () => ({
+    ...listResult([listedSession({ id: routineTarget.sessionId })]),
+    owner: { ...owner, participantId: "foreign" },
+  });
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  await store.getState().loadTarget(routineTarget);
+  expect(store.getState().sessions).toEqual([]);
+});
+
 test("catalog drops a list response that arrives after a project switch", async () => {
   const api = fakeCatalogApi();
   let releaseFirst!: () => void;

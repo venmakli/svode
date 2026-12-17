@@ -39,6 +39,7 @@ import {
   type AgentSessionsListResult,
   type LinkedSessionSourceView,
   listAgentSessions,
+  type RoutineCatalogTarget,
   raiseAgentSessionCatalog,
   reenterAgentSession,
   refreshAgentSessions,
@@ -65,7 +66,9 @@ async function readCatalog(
   projectPath: string,
   force = false,
   activateLinked = false,
+  routineTarget?: RoutineCatalogTarget,
 ): Promise<AgentSessionsListResult> {
+  if (routineTarget) return refreshAgentSessions(projectPath, routineTarget);
   const owner = linkedGroup;
   const base = force
     ? refreshAgentSessions(projectPath)
@@ -145,7 +148,8 @@ function reenterSource(projectPath: string, id: string, row: AgentSession) {
 
 const agentSessionCatalog = createAgentSessionCatalogStore({
   list: readCatalog,
-  refresh: (projectPath, activateLinked) => readCatalog(projectPath, true, activateLinked),
+  refresh: (projectPath, activateLinked, routineTarget) =>
+    readCatalog(projectPath, true, activateLinked, routineTarget),
   raiseCatalog: async () => {
     await Promise.allSettled([
       raiseAgentSessionCatalog(),

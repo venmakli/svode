@@ -771,6 +771,16 @@ impl AgentHost for ClientPlacement {
         self.placement.catalog()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn routine_catalog_target(
+        &self,
+        project: &Path,
+        target: &svode_runtime::agent_sessions::RoutineCatalogTarget,
+        context: Option<&svode_runtime::ChannelCallContext>,
+    ) -> Result<(SessionKey, svode_runtime::project_runtime::RoutineCatalogReadSource), AppError> {
+        self.verify_routine_catalog_target(project, target, context).await
+    }
+
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
         Some(Arc::new(self.placement.terminals().clone()))
     }

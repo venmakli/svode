@@ -137,8 +137,7 @@ export function ScopeSurfacePage({
   const expandItem = useExpandScopeItem(owner);
   // A session opened from the routine detail is its child peek.
   const openRoutineSession = useCallback(
-    ({ sessionId, launchId }: { sessionId: string; launchId: string }) =>
-      openSessionPeek({ sessionId, launchId }),
+    (target: Parameters<typeof openSessionPeek>[0]) => openSessionPeek(target),
     [openSessionPeek],
   );
   const openPath = useCallback(

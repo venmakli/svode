@@ -2,6 +2,7 @@ import {
   isRemoteCopyKey,
   remoteRelatedId,
 } from "@/platform/runtime/copy-address";
+import type { RoutineCatalogScope } from "../api";
 import type { AgentSession } from "./types";
 import { NEW_SESSION_ID_PREFIX } from "./pending";
 
@@ -60,6 +61,7 @@ export function agentSessionHasLaunchId(
 export interface AgentSessionTarget {
   sessionId: string;
   launchId: string | null;
+  routine?: RoutineCatalogScope & { projectPath: string };
 }
 
 /**

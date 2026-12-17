@@ -5,6 +5,8 @@ use svode_agents::SettingValue;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::host::session_types::{OpenIntent, SessionOpening};
 use svode_agents::host::sessions::{AgentClientId, AgentSessionHost};
+use svode_agents::identity::SessionKey;
+use svode_core::agent_adapters::AgentId;
 use tokio::runtime::Handle;
 
 use super::StoreRoot;
@@ -198,6 +200,60 @@ impl AgentSessionCatalog {
             AgentSessionsReadKind::FullRefresh,
         )
         .await
+    }
+
+    pub(super) async fn require_routine_origin(
+        &self,
+        project: &Path,
+        space_id: &str,
+        key: &SessionKey,
+    ) -> Result<(), AppError> {
+        let denied = || AppError::RuntimeCapabilityUnavailable;
+        let origins = self.origins.clone().ok_or_else(denied)?;
+        let project = project.to_owned();
+        let space_id = space_id.to_owned();
+        let key = key.clone();
+        run_blocking(move || {
+            let project_id = origins.project_id(&project)?.ok_or_else(denied)?;
+            let origin = origins.lookup(&key)?.ok_or_else(denied)?;
+            if origin.project_id != project_id || origin.space_id.as_deref().unwrap_or("root") != space_id {
+                return Err(denied());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn refresh_routine_target(
+        &self,
+        project: &Path,
+        key: &SessionKey,
+        agents: &Arc<AgentSessionHost>,
+        terminals: Option<Arc<dyn CatalogTerminals>>,
+    ) -> Result<AgentSessionsListResult, AppError> {
+        let denied = || AppError::RuntimeCapabilityUnavailable;
+        let agent = AgentId::parse(&key.agent).map_err(|_| denied())?;
+        let expected = super::catalog_session_id(&agent, key);
+        let mut result = self.list_saved(project.to_owned(), agents, terminals.clone()).await?;
+        if !result.sessions.iter().any(|session| session.is_addressed_by(&expected)) {
+            let _lease = agents.acquire_catalog_read(&key.agent).await?.ok_or_else(denied)?;
+            self.acp_lists.add_folders(scope::project_folders(project));
+            let reads = self.acp_lists.refresh_agent(agents.runtime(), &key.agent);
+            if reads.is_empty() {
+                self.acp_lists.finish_current_read(&key.agent).await;
+            }
+            for read in reads {
+                read.await.map_err(|error| AppError::General(error.to_string()))?;
+            }
+            result = self.list_saved(project.to_owned(), agents, terminals).await?;
+        }
+        // Unavailable, partial and concurrent catalogue reads do not prove
+        // absence. Only return the exact proved target to this explicit read.
+        result.sessions.retain(|session| session.is_addressed_by(&expected));
+        if result.sessions.len() != 1 {
+            return Err(denied());
+        }
+        Ok(result)
     }
 
     async fn read_discovered(

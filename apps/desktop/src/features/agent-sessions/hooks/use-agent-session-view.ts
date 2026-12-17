@@ -29,6 +29,7 @@ export interface AgentSessionView {
   checking: boolean;
   missing: boolean;
   unavailable: boolean;
+  retryRoutineTarget?: () => void;
   /** The terminal shown for this session has ended while it was viewed. */
   terminalFinished: boolean;
   /** Focus belongs in the terminal: the user asked to continue there. */
@@ -47,7 +48,7 @@ export function useResolvedAgentSession(
   target: AgentSessionTarget | null,
 ): AgentSession | null {
   return useAgentSessionCatalog((state) => {
-    if (!target) return null;
+    if (!target || (target.routine && target.routine.projectPath !== state.projectPath)) return null;
     const sessionId = resolveAgentSessionId(
       target,
       state.sessions,
@@ -58,8 +59,8 @@ export function useResolvedAgentSession(
 }
 
 /**
- * One opened session over the project catalog. Viewing never starts the
- * agent: re-entry happens only through `continueInTerminal`.
+ * One opened session over the project catalog. An explicit Routine link
+ * may refresh its own provider catalogue; viewing does not re-enter a session.
  */
 export function useAgentSessionView(
   target: AgentSessionTarget,
@@ -87,30 +88,35 @@ export function useAgentSessionView(
     (state) => state.closeTerminal,
   );
 
-  const sessionId = resolveAgentSessionId(target, sessions, pendingHandoffs);
-  const session = sessions.find((item) => item.id === sessionId) ?? null;
+  const wrongRoutineProject = Boolean(target.routine && target.routine.projectPath !== projectPath);
+  const sessionId = wrongRoutineProject
+    ? target.sessionId
+    : resolveAgentSessionId(target, sessions, pendingHandoffs);
+  const session = wrongRoutineProject
+    ? null
+    : (sessions.find((item) => item.id === sessionId) ?? null);
   const runtime = useSessionRuntime(session?.linked);
-  const reentryResult = reentryResults[sessionId] ?? null;
+  const reentryResult = wrongRoutineProject ? null : (reentryResults[sessionId] ?? null);
   const ptyId = runtime.available
     ? (session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null)
     : null;
   const reentering = reenteringSessionIds.has(sessionId);
 
-  const { sessionId: targetSessionId, launchId: targetLaunchId } = target;
-  const targetKey = `${targetSessionId}\n${targetLaunchId ?? ""}`;
+  const { sessionId: targetSessionId, launchId: targetLaunchId, routine } = target;
+  const [retry, setRetry] = useState(0);
+  const targetKey = JSON.stringify([projectPath, targetSessionId, targetLaunchId, routine, retry]);
   const [checkedKey, setCheckedKey] = useState<string | null>(null);
   useEffect(() => {
-    let cancelled = false;
+    const opening = new AbortController();
     void loadTarget({
       sessionId: targetSessionId,
       launchId: targetLaunchId,
-    }).finally(() => {
-      if (!cancelled) setCheckedKey(targetKey);
+      routine,
+    }, opening.signal).finally(() => {
+      if (!opening.signal.aborted) setCheckedKey(targetKey);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadTarget, targetKey, targetLaunchId, targetSessionId]);
+    return () => opening.abort();
+  }, [loadTarget, targetKey, targetLaunchId, targetSessionId, routine]);
   const unresolved = !session && !ptyId;
   const checking = unresolved && (checkedKey !== targetKey || runtime.pending);
   const remoteAbsenceUnconfirmed =
@@ -128,7 +134,7 @@ export function useAgentSessionView(
     Boolean(
       session?.sourceUnavailable || (session?.linked && !runtime.available),
     ) ||
-    (unresolved && !checking && remoteAbsenceUnconfirmed);
+    (unresolved && !checking && (Boolean(routine) || remoteAbsenceUnconfirmed));
 
   const listed = session !== null;
   useEffect(() => {
@@ -182,6 +188,7 @@ export function useAgentSessionView(
     checking,
     missing: unresolved && !checking && !unavailable,
     unavailable,
+    retryRoutineTarget: routine && !wrongRoutineProject ? () => setRetry((current) => current + 1) : undefined,
     terminalFinished,
     focusTerminal,
     agentBusy: Boolean(session && isAgentTurnActive(session)),

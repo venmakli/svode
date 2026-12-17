@@ -1799,6 +1799,22 @@ impl AgentSessionHost {
             .collect()
     }
 
+    /// A short, explicit catalogue read for a previously proved session.
+    /// This does not hold a collection or attach to the session.
+    pub async fn acquire_catalog_read(
+        &self,
+        agent: &str,
+    ) -> Result<Option<ConnectionLease>, AgentRuntimeError> {
+        if !self.listing_catalog_agents().iter().any(|known| known == agent) {
+            return Ok(None);
+        }
+        match self.acquire(agent).await {
+            Ok(lease) => Ok(Some(lease)),
+            Err(ConnectRefusal::Unavailable(_)) => Ok(None),
+            Err(ConnectRefusal::Failed(error)) => Err(error),
+        }
+    }
+
     /// Starts the agent's catalogue connection unless it is open: `true`
     /// when it is open for an open collection or a terminal running the
     /// agent, `false` when nothing holds it or the agent is not available,

@@ -15,6 +15,10 @@ import {
   type ExternalAppDto,
 } from "@/platform/project-openers";
 
+import type { RoutineCatalogTarget } from "@/platform/agent-sessions/agent-sessions-api";
+
+export type { RoutineCatalogScope, RoutineCatalogTarget } from "@/platform/agent-sessions/agent-sessions-api";
+
 export type {
   AgentResumeCommand,
   AgentSession,
@@ -42,8 +46,11 @@ export function listSavedAgentSessions(projectPath: string) {
   return listSavedAgentSessionsCommand(projectPath);
 }
 
-export function refreshAgentSessions(projectPath: string) {
-  return refreshAgentSessionsCommand(projectPath);
+export function refreshAgentSessions(
+  projectPath: string,
+  routineTarget?: RoutineCatalogTarget,
+) {
+  return refreshAgentSessionsCommand(projectPath, routineTarget);
 }
 
 export function raiseAgentSessionCatalog(lease?: string) {

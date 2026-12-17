@@ -53,6 +53,19 @@ use crate::registry::operations;
 use crate::{Address, RuntimeError};
 use catalog::{AgentSessionsHotStatusResult, AgentSessionsListResult};
 
+/// A history link explicitly opened from a Routine. All identities are
+/// validated against the current physical source before any provider read.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutineCatalogTarget {
+    pub routine_run_id: String,
+    pub launch_id: String,
+    pub session_id: String,
+    pub space_id: String,
+    pub owner_path: String,
+    pub owner_kind: svode_core::routines::model::RoutineOwnerInputKind,
+}
+
 /// Roots of native stores may depend on the agent's environment.
 type StoreRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -168,9 +181,10 @@ operations! {
         ListSaved => agent_sessions_list_saved(project_path: String)
           -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
-        Refresh => agent_sessions_refresh(project_path: String)
+        Refresh => agent_sessions_refresh(project_path: String, routine_target: Option<RoutineCatalogTarget>)
           -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
+          @call_context context;
         HoldCatalog => agent_sessions_hold_catalog()
           -> u64, AppError; Host, Subscription; |_p| Address::Host;
           @channel [];

@@ -77,7 +77,17 @@ printf '%s\n' "$$" > "$0.pid"
 while IFS= read -r line; do
     id=${line#'{"id":'}; id=${id%%,*}
     case "$line" in
-        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+        *'"method":"initialize"'*)
+            caps='{}'
+            if [ -f "$0.catalog-root" ]; then caps='{"loadSession":true,"sessionCapabilities":{"list":{}}}'; fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s,"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id" "$caps";;
+        *'"method":"session/list"'*)
+            printf 'listed\n' >> "$0.listed"
+            if [ -f "$0.catalog-error" ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture unavailable"}}\n' "$id"
+            else
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[{"sessionId":"current-fixture-session","cwd":"%s","title":"Completed routine fixture","updatedAt":"2026-01-01T00:00:00Z"}]}}\n' "$id" "$(cat "$0.catalog-root")"
+            fi;;
         *'"method":"session/new"'*)
             if [ -f "$0.hold-new" ]; then
                 printf 'new\n' > "$0.new-waiting"
@@ -2430,6 +2440,7 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     use svode_runtime::{channel::OperationOutcome, routine_execution::Operation};
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
+    fs::write(program.with_extension("catalog-root"), f.project.to_str().unwrap()).unwrap();
     fs::write(program.with_extension("hold-prompt"), "").unwrap();
     open_clean_current_fixture(&f).await;
     f.placement.follow_agents();
@@ -2655,6 +2666,41 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
     );
     assert!(terminal.entries[0].live_state.is_none());
+
+    let project_target = RequestAddress::Project {
+        project: f.host.local_project_address("unopened".into()),
+    };
+    let catalogue = "agent_sessions_refresh";
+    let routine_target = json!({
+        "routineRunId": run.routine_run_id,
+        "launchId": run.launch_id,
+        "sessionId": run.agent_session_id,
+        "spaceId": "root",
+        "ownerPath": ".",
+        "ownerKind": "registered_space",
+    });
+    let mut wrong = routine_target.clone();
+    wrong["launchId"] = json!("another-launch");
+    assert!(reconnected.call(
+        project_target.clone(), catalogue, object(json!({"routineTarget": wrong})),
+    ).await.is_err());
+    assert!(!program.with_extension("listed").exists());
+
+    // The exclusive Routine process has ended. A transient failure of the
+    // separate catalogue connection cannot fabricate an absent session.
+    fs::write(program.with_extension("catalog-error"), "").unwrap();
+    let params = object(json!({"routineTarget": routine_target}));
+    assert!(reconnected.call(project_target.clone(), catalogue, params.clone()).await.is_err());
+    fs::remove_file(program.with_extension("catalog-error")).unwrap();
+    let exact = reconnected.call(project_target, catalogue, params).await.unwrap();
+    let rows = exact["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], run.agent_session_id);
+    assert_eq!(rows[0]["title"], "Completed routine fixture");
+    assert_eq!(
+        fs::read_to_string(program.with_extension("prompted")).unwrap().lines().count(),
+        1,
+    );
     drop(reconnected);
     reconnected_server.await.unwrap();
 }

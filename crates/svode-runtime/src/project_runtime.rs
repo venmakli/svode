@@ -39,7 +39,7 @@ pub use startup::{
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
     CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
-    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
+    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome, RoutineCatalogReadSource,
     CurrentSchedulerDispatches, LocalMcpActiveContextUpdate, ManagedAgentOrigin,
     PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,

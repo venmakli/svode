@@ -24,7 +24,7 @@ use svode_agents::{
 };
 use svode_core::agent_adapters::AgentId;
 
-use crate::RuntimeError;
+use crate::{ChannelCallContext, RuntimeError};
 use crate::error::AppError;
 use crate::identity::{AcceptedHostWorkWitness, RuntimeHost};
 use crate::lifecycle::{Lifecycle, Work, WorkLease};
@@ -35,7 +35,7 @@ use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsLi
 use super::origins::begin_accepted_work_origin;
 use super::{
     AgentRuntimeOperations, AgentSessionCatalog, AgentSessionsOperations, CatalogTerminals,
-    StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
+    RoutineCatalogTarget, StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
 };
 
 /// The existing host's exact physical claim and ordinary Work admission.
@@ -62,6 +62,15 @@ pub trait AgentHost: Sync {
     fn sessions(&self) -> &Arc<AgentSessionHost>;
     fn setup(&self) -> &AgentSetupHost;
     fn session_catalog(&self) -> AgentSessionCatalog;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn routine_catalog_target(
+        &self,
+        _project: &Path,
+        _target: &RoutineCatalogTarget,
+        _context: Option<&ChannelCallContext>,
+    ) -> impl Future<Output = Result<(SessionKey, crate::project_runtime::RoutineCatalogReadSource), AppError>> + Send {
+        std::future::ready(Err(AppError::RuntimeCapabilityUnavailable))
+    }
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>>;
     fn agent_client(&self) -> AgentClientId;
     fn activity_stream(&self) -> Option<Stream>;
@@ -1409,14 +1418,35 @@ impl<T: AgentHost + crate::terminal::TerminalPlacement> AgentSessionsOperations 
     async fn agent_sessions_refresh(
         &self,
         project_path: String,
+        routine_target: Option<RoutineCatalogTarget>,
+        context: Option<&ChannelCallContext>,
     ) -> Result<AgentSessionsListResult, AppError> {
         let catalog = self.session_catalog();
         let agents = self.sessions();
-        let setup = self.setup();
         let root = normalize_project_path(&project_path)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        if routine_target.is_some() {
+            let _ = context;
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(target) = routine_target {
+            let (key, source) = self.routine_catalog_target(&root, &target, context).await?;
+            catalog.require_routine_origin(&root, &target.space_id, &key).await?;
+            let mut result = catalog
+                .refresh_routine_target(&root, &key, agents, self.catalog_terminals())
+                .await?;
+            let (current_key, current_source) = self.routine_catalog_target(&root, &target, context).await?;
+            if current_key != key || !source.same_source(&current_source) {
+                return Err(AppError::RuntimeCapabilityUnavailable);
+            }
+            catalog.require_routine_origin(&root, &target.space_id, &key).await?;
+            result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
+            return Ok(result);
+        }
         self.repair_catalog_scope(&root).await;
         let mut result = catalog
-            .refresh(root, agents, setup, self.catalog_terminals())
+            .refresh(root, agents, self.setup(), self.catalog_terminals())
             .await?;
         result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
         let terminal_project =

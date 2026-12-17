@@ -287,11 +287,25 @@ export function listSavedAgentSessions(
   });
 }
 
+export interface RoutineCatalogScope {
+  routineRunId: string;
+  spaceId: string;
+  ownerPath: string;
+  ownerKind: "registered_space" | "collection_directory";
+}
+
+export interface RoutineCatalogTarget extends RoutineCatalogScope {
+  sessionId: string;
+  launchId: string;
+}
+
 export function refreshAgentSessions(
   projectPath: string,
+  routineTarget?: RoutineCatalogTarget,
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_refresh", {
     projectPath,
+    ...(routineTarget && { routineTarget }),
   }).then((result) => bindSessionTerminals(result, projectPath));
 }
 

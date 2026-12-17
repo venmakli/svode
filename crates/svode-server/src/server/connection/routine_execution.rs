@@ -3,8 +3,10 @@
 use super::super::project_host::CurrentRoutineTaskStart;
 use super::ClientPlacement;
 use std::path::Path;
+use svode_agents::identity::{IdentityNamespace, SessionKey};
 use svode_core::{
     agent_adapters::AgentId,
+    index::IndexKey,
     git::path::{RootMode, normalize_repo_relative},
     routines::{
         authority,
@@ -12,7 +14,7 @@ use svode_core::{
             ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineHistoryCursor,
             RoutineHistoryPage, RoutineLaunchLink, RoutineManualDispatchResult,
             RoutineOwnerDescriptor, RoutineOwnerInputKind, RoutineOwnerKind, RoutineRunReasonCode,
-            RoutineRunRecord, RoutineRunTerminalStatus,
+            RoutineExecutionAgent, RoutineRunLaunch, RoutineRunRecord, RoutineRunTerminalStatus,
         },
         operational::RoutineRunAdmitResult,
         service,
@@ -20,11 +22,12 @@ use svode_core::{
 };
 use svode_runtime::{
     ChannelCallContext, RuntimeError,
+    agent_sessions::{RoutineCatalogTarget, catalog_session_id},
     channel::{OperationOutcome, RequestAddress},
     error::AppError,
     project_runtime::{
         CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,
-        CurrentRoutinePreflightError, PreparedCurrentManualDispatch,
+        CurrentRoutinePreflightError, PreparedCurrentManualDispatch, RoutineCatalogReadSource,
     },
     routine_execution::RoutineExecutionOperations,
     routines::host::RoutineOwnerInput,
@@ -132,6 +135,74 @@ impl ClientPlacement {
         context
             .filter(|context| context.caller().identity() == self.source_caller)
             .ok_or(RuntimeError::ProjectionDenied)
+    }
+
+    pub(super) async fn verify_routine_catalog_target(
+        &self,
+        root: &Path,
+        target: &RoutineCatalogTarget,
+        context: Option<&ChannelCallContext>,
+    ) -> Result<(SessionKey, RoutineCatalogReadSource), AppError> {
+        let denied = || AppError::RuntimeCapabilityUnavailable;
+        let context = self.routine_context(context).map_err(|_| denied())?;
+        let RequestAddress::Project { project } = context.target() else {
+            return Err(denied());
+        };
+        let projects = self.placement.projects();
+        let key = if target.space_id == "root" {
+            IndexKey::Root(root.to_owned())
+        } else {
+            IndexKey::Space {
+                project: root.to_owned(),
+                space_id: target.space_id.clone(),
+            }
+        };
+        let space = projects.index().dir_for_key(&key).await.map_err(|_| denied())?;
+        let descriptor = routine_descriptor(
+            root.to_str().ok_or_else(denied)?,
+            space.to_str().ok_or_else(denied)?,
+            target.space_id.clone(),
+            target.owner_path.clone(),
+            target.owner_kind,
+        )
+        .map_err(|_| denied())?;
+        let (record, source) = projects
+            .read_current_routine_catalog_run(
+                &self.lifecycle,
+                context.caller(),
+                project,
+                &descriptor,
+                &target.routine_run_id,
+            )
+            .await
+            .map_err(|_| denied())?
+            .ok_or_else(denied)?;
+        let admission = record.admission.filter(|admission| {
+            admission.project_id == project.project_id
+                && admission.owner == descriptor
+                && admission.runtime.machine_id == project.machine_id
+                && admission.initiator.participant_id() == self.source_caller.participant_id
+        }).ok_or_else(denied)?;
+        if record.launch != RoutineRunLaunch::Acp
+            || record.launch_id != target.launch_id
+            || record.agent_session_id != target.session_id
+        {
+            return Err(denied());
+        }
+        let RoutineExecutionAgent::Agent { agent: Some(agent), .. } = admission.executor else {
+            return Err(denied());
+        };
+        let agent = AgentId::parse(&agent).map_err(|_| denied())?;
+        let source_id = record.source_session_id.ok_or_else(denied)?;
+        [IdentityNamespace::Native, IdentityNamespace::Acp].into_iter()
+            .map(|namespace| SessionKey {
+                agent: agent.as_str().to_owned(),
+                namespace,
+                session_id: source_id.clone(),
+            })
+            .find(|key| catalog_session_id(&agent, key) == target.session_id)
+            .map(|key| (key, source))
+            .ok_or_else(denied)
     }
 
     fn routine_fenced(&self) -> RuntimeError {

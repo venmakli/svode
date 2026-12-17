@@ -8,6 +8,7 @@ import type {
   AgentSessionReentryResult,
   AgentSessionsHotStatusResult,
   AgentSessionsListResult,
+  RoutineCatalogTarget,
 } from "../api";
 import {
   buildPendingAgentSession,
@@ -17,7 +18,7 @@ import {
   pendingSessionId,
   type PendingAgentSessionTerminal,
 } from "./pending";
-import { resolveAgentSessionId, type AgentSessionTarget } from "./target";
+import { agentSessionHasId, resolveAgentSessionId, type AgentSessionTarget } from "./target";
 import { liveTerminalPtyId } from "./terminal-follow";
 import type { AgentSession, AgentSessionScopeGroup } from "./types";
 
@@ -45,7 +46,11 @@ export interface AgentSessionTerminalRegistration {
 /** Backend and terminal effects the project session catalog depends on. */
 export interface AgentSessionCatalogApi {
   list: (projectPath: string) => Promise<AgentSessionsListResult>;
-  refresh: (projectPath: string, activateLinked?: boolean) => Promise<AgentSessionsListResult>;
+  refresh: (
+    projectPath: string,
+    activateLinked?: boolean,
+    routineTarget?: RoutineCatalogTarget,
+  ) => Promise<AgentSessionsListResult>;
   /** Starts the catalogue connections an open collection needs. */
   raiseCatalog: () => Promise<void>;
   hotStatus: (
@@ -140,7 +145,7 @@ export interface AgentSessionCatalogState {
    */
   raiseCatalog: () => void;
   /** Loads until a list that started after the call has been read for the target. */
-  loadTarget: (target: AgentSessionTarget) => Promise<void>;
+  loadTarget: (target: AgentSessionTarget, signal?: AbortSignal) => Promise<void>;
   loadHotStatus: (sessionIds: string[]) => Promise<void>;
   reenter: (session: AgentSession, expectedProject?: string) => Promise<void>;
   openNewSessionTerminal: (
@@ -631,15 +636,51 @@ export function createAgentSessionCatalogStore(
         });
       },
 
-      loadTarget: async (target) => {
+      loadTarget: async (target, signal) => {
+        const { projectPath } = get();
+        if (!projectPath || (target.routine && target.routine.projectPath !== projectPath)) return;
+        const token = generation;
+        const currentTarget = () => !signal?.aborted && isCurrentProject(token, projectPath);
+        const listed = () => {
+          const { sessions, pendingHandoffs } = get();
+          const sessionId = resolveAgentSessionId(target, sessions, pendingHandoffs);
+          return sessions.some((session) => session.id === sessionId);
+        };
         await load();
-        const { sessions, pendingHandoffs } = get();
-        const sessionId = resolveAgentSessionId(
-          target,
-          sessions,
-          pendingHandoffs,
-        );
-        if (sessions.some((session) => session.id === sessionId)) return;
+        if (!currentTarget() || listed()) return;
+        if (target.routine && target.launchId) {
+          const { routineRunId, spaceId, ownerPath, ownerKind } = target.routine;
+          try {
+            const exact = await api.refresh(projectPath, false, {
+              routineRunId,
+              spaceId,
+              ownerPath,
+              ownerKind,
+              launchId: target.launchId,
+              sessionId: target.sessionId,
+            });
+            if (!currentTarget()) return;
+            await listInFlight?.promise;
+            if (!currentTarget() || listed()) return;
+            const current = get().result;
+            const session = exact.sessions.find((row) => agentSessionHasId(row, target.sessionId));
+            if (current?.owner && exact.owner && session
+              && current.owner.machineId === exact.owner.machineId
+              && current.owner.participantId === exact.owner.participantId
+            ) {
+              // This is a one-row read, not a new complete catalogue. It
+              // cannot evict other rows or change a source's missing status.
+              update({
+                result: { ...current, sessions: [...current.sessions, session] },
+              });
+              return;
+            }
+          } catch {
+            // Previous peers can refuse the new intent. The ordinary route
+            // remains passive and cannot establish this target's absence.
+          }
+          if (!currentTarget() || listed()) return;
+        }
         await load();
       },
 
