@@ -92,6 +92,16 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
         fs::create_dir(path).unwrap();
     }
     let root_id = project.project_id.as_str();
+    let catalogue_target = |id| {
+        json!({
+            "routineRunId": "run",
+            "launchId": "launch",
+            "sessionId": "custom-fixture:acp:session",
+            "spaceId": id,
+            "ownerPath": ".",
+            "ownerKind": "registered_space",
+        })
+    };
     // Call the real project route. A child can itself be issued the literal
     // "root" as its ID. Its Space address must remain distinct from the root.
     let requests = [
@@ -122,6 +132,7 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 Capability::ProjectDetails,
                 Capability::Pages,
                 Capability::Routines,
+                Capability::AgentSessions,
             ],
             &["interest", "list_spaces"],
         )
@@ -157,6 +168,32 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 json!({
                     "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
                     "outcome":{"status":"ok", "value":null}
+                }),
+            )
+            .await;
+        }
+        // The catalogue is a typed Project call. Its nested owner keeps the
+        // issued id, including a child id, for server-side source admission.
+        for id in [root_id, "design", "root"] {
+            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(request["operation"], "agent_sessions_refresh");
+            assert_eq!(
+                request["address"],
+                json!(RequestAddress::Project {
+                    project: project.clone()
+                })
+            );
+            assert_eq!(
+                request["params"],
+                json!({ "routineTarget": catalogue_target(id) })
+            );
+            send(
+                &mut channel,
+                json!({
+                    "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
+                    "outcome":{"status":"ok", "value":{"projectPath":root,"sessions":[]}}
                 }),
             )
             .await;
@@ -206,6 +243,26 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 Err(RuntimeError::AddressDenied)
             ));
         }
+        for id in [root_id, "design", "root"] {
+            route
+                .call(
+                    "agent_sessions_refresh",
+                    json!({"projectPath":root,"routineTarget":catalogue_target(id)}),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            route
+                .call(
+                    "agent_sessions_refresh",
+                    json!({"projectPath":dir.path(),"routineTarget":catalogue_target(root_id)}),
+                    None,
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
         route.close();
     };
     tokio::time::timeout(Duration::from_secs(10), async {

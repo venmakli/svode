@@ -1436,7 +1436,7 @@ impl<T: AgentHost + crate::terminal::TerminalPlacement> AgentSessionsOperations 
         if let Some(target) = routine_target {
             let (key, source) = self.routine_catalog_target(&root, &target, context).await?;
             catalog
-                .require_routine_origin(&root, &target.space_id, &key)
+                .require_routine_origin(&root, source.space_id(), &key)
                 .await?;
             let mut result = catalog
                 .refresh_routine_target(&root, &key, agents, self.catalog_terminals())
@@ -1447,7 +1447,7 @@ impl<T: AgentHost + crate::terminal::TerminalPlacement> AgentSessionsOperations 
                 return Err(AppError::RuntimeCapabilityUnavailable);
             }
             catalog
-                .require_routine_origin(&root, &target.space_id, &key)
+                .require_routine_origin(&root, current_source.space_id(), &key)
                 .await?;
             result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
             return Ok(result);

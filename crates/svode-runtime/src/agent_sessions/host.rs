@@ -205,20 +205,18 @@ impl AgentSessionCatalog {
     pub(super) async fn require_routine_origin(
         &self,
         project: &Path,
-        space_id: &str,
+        space_id: Option<&str>,
         key: &SessionKey,
     ) -> Result<(), AppError> {
         let denied = || AppError::RuntimeCapabilityUnavailable;
         let origins = self.origins.clone().ok_or_else(denied)?;
         let project = project.to_owned();
-        let space_id = space_id.to_owned();
+        let space_id = space_id.map(str::to_owned);
         let key = key.clone();
         run_blocking(move || {
             let project_id = origins.project_id(&project)?.ok_or_else(denied)?;
             let origin = origins.lookup(&key)?.ok_or_else(denied)?;
-            if origin.project_id != project_id
-                || origin.space_id.as_deref().unwrap_or("root") != space_id
-            {
+            if origin.project_id != project_id || origin.space_id != space_id {
                 return Err(denied());
             }
             Ok(())

@@ -150,7 +150,13 @@ impl ClientPlacement {
             return Err(denied());
         };
         let projects = self.placement.projects();
-        let key = if target.space_id == "root" {
+        // The wire carries issued Space ids. The operational store's "root"
+        // sentinel is not a wire alias and cannot reinterpret a child id.
+        if target.space_id == "root" {
+            return Err(denied());
+        }
+        let project_root = target.space_id == project.project_id;
+        let key = if project_root {
             IndexKey::Root(root.to_owned())
         } else {
             IndexKey::Space {
@@ -166,7 +172,11 @@ impl ClientPlacement {
         let descriptor = routine_descriptor(
             root.to_str().ok_or_else(denied)?,
             space.to_str().ok_or_else(denied)?,
-            target.space_id.clone(),
+            if project_root {
+                "root".into()
+            } else {
+                target.space_id.clone()
+            },
             target.owner_path.clone(),
             target.owner_kind,
         )

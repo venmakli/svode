@@ -1181,6 +1181,13 @@ impl CurrentRoutineDispatch {
 pub struct RoutineCatalogReadSource(CurrentRoutineReadSource);
 
 impl RoutineCatalogReadSource {
+    pub fn space_id(&self) -> Option<&str> {
+        match &self.0.source.index_key {
+            IndexKey::Root(_) => None,
+            IndexKey::Space { space_id, .. } => Some(space_id),
+        }
+    }
+
     pub fn same_source(&self, other: &Self) -> bool {
         self.0.matches(&other.0)
     }

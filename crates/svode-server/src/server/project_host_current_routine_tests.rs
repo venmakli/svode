@@ -2671,30 +2671,37 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     );
     assert!(terminal.entries[0].live_state.is_none());
 
+    let project = f.host.local_project_address("unopened".into());
     let project_target = RequestAddress::Project {
-        project: f.host.local_project_address("unopened".into()),
+        project: project.clone(),
     };
     let catalogue = "agent_sessions_refresh";
     let routine_target = json!({
         "routineRunId": run.routine_run_id,
         "launchId": run.launch_id,
         "sessionId": run.agent_session_id,
-        "spaceId": "root",
+        "spaceId": project.project_id,
         "ownerPath": ".",
         "ownerKind": "registered_space",
     });
-    let mut wrong = routine_target.clone();
-    wrong["launchId"] = json!("another-launch");
-    assert!(
-        reconnected
-            .call(
-                project_target.clone(),
-                catalogue,
-                object(json!({"routineTarget": wrong})),
-            )
-            .await
-            .is_err()
-    );
+    for (field, value) in [
+        ("launchId", "another-launch"),
+        ("spaceId", "root"),
+        ("spaceId", "another-project"),
+    ] {
+        let mut wrong = routine_target.clone();
+        wrong[field] = json!(value);
+        assert!(
+            reconnected
+                .call(
+                    project_target.clone(),
+                    catalogue,
+                    object(json!({"routineTarget": wrong})),
+                )
+                .await
+                .is_err()
+        );
+    }
     assert!(!program.with_extension("listed").exists());
 
     // The exclusive Routine process has ended. A transient failure of the
