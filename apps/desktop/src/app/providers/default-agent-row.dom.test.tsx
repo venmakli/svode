@@ -66,7 +66,9 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
   let stored: unknown = null;
   let declarationsAnswer: () => unknown = () => [];
 
-  const { mockNativeIpc } = await import("@/platform/native/testing");
+  const { mockNativeIpc, mockNativeWindow } =
+    await import("@/platform/native/testing");
+  mockNativeWindow();
   mockNativeIpc((command, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
     calls.push({ command, payload });
