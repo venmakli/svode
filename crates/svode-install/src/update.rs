@@ -149,7 +149,11 @@ impl Layout {
     /// standalone fallback may participate in a controlled first-generation
     /// preparation; the actual native old-source proof remains separate.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn guard_offline_first_open_selection(&self) -> Result<(), InstallError> {
+    pub(crate) fn guard_offline_first_open_selection(
+        &self,
+        binaries: &Path,
+        payload: &Path,
+    ) -> Result<(), InstallError> {
         let refusal = || {
             InstallError::new(
                 "INSTALL_FIRST_OPEN_UNVERIFIED",
@@ -168,6 +172,7 @@ impl Layout {
             Ok(metadata) if metadata.is_dir() => {
                 let idle = self.try_idle_installation()?.ok_or_else(refusal)?;
                 self.verify_first_open_root(&idle)?;
+                self.collect_generations(true, Some((binaries, payload)))?;
                 self.verify_first_open_generations()
             }
             _ => Err(refusal()),
@@ -192,9 +197,16 @@ impl Layout {
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn first_open_lease(&self) -> Result<RuntimeLease, InstallError> {
-        self.try_idle_installation()?
+        let lease = self
+            .try_idle_installation()?
             .map(RuntimeLease)
-            .ok_or_else(update_in_progress)
+            .ok_or_else(update_in_progress)?;
+        // Both admission paths hold the installation transaction here. Later
+        // lease verification may run without it and must remain read-only.
+        self.verify_first_open_root(&lease.0)?;
+        self.check_not_project()?;
+        self.collect_generations(true, None)?;
+        Ok(lease)
     }
 
     /// The idle lease alone still permits an installer to stage a pending
@@ -625,9 +637,7 @@ impl Layout {
         has_work: impl FnOnce() -> bool,
     ) -> Result<Option<String>, InstallError> {
         if !self.root().join(PENDING).exists() {
-            // Retain the ordinary no-pending fast path and existing
-            // nonblocking lock behavior, but surviving legacy evidence is
-            // not a clean idle installation.
+            // Even the no-pending fast path must validate selectors and records.
             self.guard_ordinary_pending()?;
             return Ok(None);
         }
@@ -973,10 +983,7 @@ impl Layout {
         self.read_pending_journal()
     }
 
-    /// Refusal-only local installation classification. Ordinary writers
-    /// and launchers cannot bypass legacy pending, completed or orphaned
-    /// lineage evidence. No successful classification is serving proof;
-    /// use the existing installation owner and serving admission for that.
+    /// Validate the local selectors and installation records before serving.
     pub fn guard_ordinary_pending(&self) -> Result<(), InstallError> {
         self.read_pending()?;
         Ok(())

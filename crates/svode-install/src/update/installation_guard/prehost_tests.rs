@@ -12,7 +12,7 @@ fn create_root(layout: &Layout) {
     fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn ordinary_record(layout: &Layout, id: &str, lineage: Option<String>) -> PathBuf {
+fn ordinary_record(layout: &Layout, id: &str, invalid: bool) -> PathBuf {
     let generation = layout.runtime_dir(id);
     fs::create_dir_all(&generation).unwrap();
     let record = RuntimeRecord {
@@ -23,8 +23,8 @@ fn ordinary_record(layout: &Layout, id: &str, lineage: Option<String>) -> PathBu
     };
     let path = generation.join(layout::RECORD);
     let mut value = serde_json::to_value(&record).unwrap();
-    if let Some(lineage) = lineage {
-        value["legacyLineageSha256"] = lineage.into();
+    if invalid {
+        value["kind"] = false.into();
     }
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -32,7 +32,7 @@ fn ordinary_record(layout: &Layout, id: &str, lineage: Option<String>) -> PathBu
 }
 
 fn begin_pending(layout: &Layout) {
-    fs::write(layout.root().join(PENDING), br#"{"legacy_transition":{}}"#).unwrap();
+    fs::write(layout.root().join(PENDING), br#"{"phase":true}"#).unwrap();
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn prehost_ingress_actual_native_account_checks_alternate_home() {
         assert!(!ambient.root().exists());
 
         create_root(&ambient);
-        let record = ordinary_record(&ambient, "standalone-0.0.11-current", None);
+        let record = ordinary_record(&ambient, "standalone-0.0.11-current", false);
         assert_eq!(guard_effective_account_ingress(), native);
         let bytes = fs::read(&record).unwrap();
         begin_pending(&ambient);
@@ -71,14 +71,14 @@ fn prehost_ingress_actual_native_account_checks_alternate_home() {
         if native.is_ok() {
             assert_eq!(
                 guard_effective_account_ingress().unwrap_err().code,
-                crate::host_inspection::LEGACY_TRANSITION_PENDING
+                "INSTALL_UPDATE_INVALID"
             );
         }
         assert_eq!(fs::read(ambient.root().join(PENDING)).unwrap(), pending);
         assert_eq!(fs::read(&record).unwrap(), bytes);
         fs::remove_file(ambient.root().join(PENDING)).unwrap();
 
-        let orphan = ordinary_record(&ambient, "standalone-0.0.11-orphan", Some("e".repeat(64)));
+        let orphan = ordinary_record(&ambient, "standalone-0.0.11-orphan", true);
         let bytes = fs::read(&orphan).unwrap();
         assert!(guard_effective_account_ingress().is_err());
         assert_eq!(fs::read(&orphan).unwrap(), bytes);
@@ -144,7 +144,7 @@ fn prehost_ingress_absent_clean_ordinary_and_home_project_read_only() {
     assert_eq!(fs::read(&config).unwrap(), b"project metadata");
     assert_eq!(fs::read_dir(native.root()).unwrap().count(), 1);
 
-    let record = ordinary_record(&ambient, "standalone-0.0.11-current", None);
+    let record = ordinary_record(&ambient, "standalone-0.0.11-current", false);
     let target = Path::new("runtimes/standalone-0.0.11-current");
     symlink(target, ambient.root().join("current")).unwrap();
     symlink(target, ambient.root().join("standalone")).unwrap();
@@ -167,7 +167,7 @@ fn prehost_ingress_absent_clean_ordinary_and_home_project_read_only() {
         confirmation: None,
         error: None,
     };
-    ordinary_record(&ambient, &pending.candidate, None);
+    ordinary_record(&ambient, &pending.candidate, false);
     let journal = ambient.root().join(PENDING);
     let pending_bytes = serde_json::to_vec(&pending).unwrap();
     fs::write(&journal, &pending_bytes).unwrap();
@@ -177,7 +177,7 @@ fn prehost_ingress_absent_clean_ordinary_and_home_project_read_only() {
 }
 
 #[test]
-fn prehost_ingress_each_home_refuses_migration_evidence_without_effects() {
+fn prehost_ingress_each_home_refuses_invalid_records_without_effects() {
     let temp = tempfile::tempdir().unwrap();
     let native = fixture_layout(&temp.path().join("native"));
     let ambient = fixture_layout(&temp.path().join("ambient"));
@@ -189,27 +189,13 @@ fn prehost_ingress_each_home_refuses_migration_evidence_without_effects() {
         begin_pending(layout);
         let pending = layout.root().join(PENDING);
         let bytes = fs::read(&pending).unwrap();
-        assert_eq!(
-            check().unwrap_err().code,
-            crate::host_inspection::LEGACY_TRANSITION_PENDING
-        );
+        assert_eq!(check().unwrap_err().code, "INSTALL_UPDATE_INVALID");
         assert_eq!(fs::read(&pending).unwrap(), bytes);
 
-        let completed = layout.root().join(".legacy-completed.json");
-        fs::rename(&pending, &completed).unwrap();
-        assert!(check().is_err());
-        assert_eq!(fs::read(&completed).unwrap(), bytes);
-        fs::remove_file(&completed).unwrap();
-
-        let retained = layout.root().join(".legacy-retired");
-        fs::create_dir(&retained).unwrap();
-        assert_eq!(check().unwrap_err().code, unverified().code);
-        assert!(retained.exists());
-        fs::remove_dir(&retained).unwrap();
-
-        let orphan = ordinary_record(layout, "standalone-0.0.11-orphan", Some("e".repeat(64)));
+        fs::remove_file(pending).unwrap();
+        let orphan = ordinary_record(layout, "standalone-0.0.11-orphan", true);
         let bytes = fs::read(&orphan).unwrap();
-        assert_eq!(check().unwrap_err().code, unverified().code);
+        assert_eq!(check().unwrap_err().code, "INVALID_RUNTIME");
         assert_eq!(fs::read(&orphan).unwrap(), bytes);
         fs::remove_dir_all(layout.root().join(layout::RUNTIMES)).unwrap();
 
@@ -257,7 +243,7 @@ fn prehost_ingress_unknown_alias_and_contended_existing_lock_refuse() {
         assert_eq!(fs::read(&pending).unwrap(), b"{broken");
         fs::remove_file(&pending).unwrap();
 
-        let path = ordinary_record(layout, "standalone-0.0.11-orphan", None);
+        let path = ordinary_record(layout, "standalone-0.0.11-orphan", false);
         fs::write(&path, b"{broken").unwrap();
         assert!(check().is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{broken");

@@ -858,6 +858,14 @@ impl Drop for PrivateFileLock {
 /// Atomically write a private owner-only file via temp file + FlushFileBuffers
 /// + MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    publish_private_file(path, bytes, false)
+}
+
+pub(crate) fn replace_launcher(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    publish_private_file(path, bytes, true)
+}
+
+fn publish_private_file(path: &Path, bytes: &[u8], launcher: bool) -> Result<(), InstallError> {
     let parent = path.parent().ok_or_else(|| security_error(path))?;
     let name = path
         .file_name()
@@ -871,7 +879,13 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Inst
     let handle = unsafe {
         CreateFileW(
             wide_path(&temp).as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            GENERIC_READ
+                | GENERIC_WRITE
+                | if launcher {
+                    windows_sys::Win32::Storage::FileSystem::DELETE
+                } else {
+                    0
+                },
             0,
             &attrs,
             CREATE_NEW,
@@ -897,6 +911,11 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Inst
             return Err(error);
         }
     };
+    // NTFS can replace a mapped image without unmapping it. Keep the
+    // verified source handle through publication. Never unlink the old file.
+    if launcher && rename_mapped_image(&file, path) {
+        return Ok(());
+    }
     // Close our handle before MoveFileExW (source was opened with share=0).
     drop(file);
     // SAFETY: both paths are NUL-terminated UTF-16 paths in the same directory.
@@ -923,6 +942,42 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Inst
         return Err(InstallError::io(path, error));
     }
     Ok(())
+}
+
+fn rename_mapped_image(file: &File, path: &Path) -> bool {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle},
+        System::WindowsProgramming::{
+            FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+        },
+    };
+
+    let name = wide_path(path);
+    let bytes = size_of_val(&name[..name.len() - 1]);
+    let length = size_of::<FILE_RENAME_INFO>() + bytes;
+    let Ok(buffer_size) = u32::try_from(length) else {
+        return false;
+    };
+    let mut buffer = vec![0usize; length.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: pointer-sized alignment, zeroed RootDirectory, and enough
+    // trailing storage for the UTF-16 name including its terminator.
+    unsafe {
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            info.cast(),
+            buffer_size,
+        ) != 0
+    }
 }
 
 /// Bounded read of a regular single-link non-reparse file, verified before and

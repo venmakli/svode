@@ -19,6 +19,7 @@ pub(crate) const STANDALONE: &str = "standalone";
 pub(crate) const RUNTIMES: &str = "runtimes";
 pub(crate) const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
+const COPYING: &str = ".copying-";
 
 #[cfg(unix)]
 mod stable_leaf;
@@ -141,7 +142,7 @@ impl Runtime {
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix(&format!("standalone-{}-", crate::VERSION)))
             .is_some_and(generation_suffix)
-            && known_generation_contents(&self.dir, true).unwrap_or(false)
+            && known_generation_contents(&self.dir, true, None, None).unwrap_or(false)
     }
 }
 
@@ -354,11 +355,16 @@ impl Layout {
         fs::create_dir(&staging).map_err(|error| InstallError::io(&staging, error))?;
         let built = (|| {
             create_dir(&staging.join("bin"))?;
+            // A crash mid-copy leaves no runtime record. Bind this marker
+            // to the exact generation before copying any companion.
+            let marker = staging.join(format!("{COPYING}{id}"));
+            fs::create_dir(&marker).map_err(|error| InstallError::io(&marker, error))?;
             fill(&staging)?;
             write(
                 &staging.join(RECORD),
                 &runtime_record_bytes(record, image_sha256)?,
-            )
+            )?;
+            fs::remove_dir(&marker).map_err(|error| InstallError::io(&marker, error))
         })();
         if let Err(error) = built {
             let _ = fs::remove_dir_all(&staging);
@@ -427,10 +433,14 @@ impl Layout {
 
     /// Remove only generations produced by create_runtime. In particular
     /// a ".staging-" prefix or a copied manifest alone proves no ownership.
-    fn owns_generation(&self, path: &Path) -> bool {
+    fn owns_generation(&self, path: &Path, source: Option<(&Path, &Path)>) -> bool {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             return false;
         };
+        #[cfg(windows)]
+        if crate::image::metadata(path).is_err() {
+            return false;
+        }
         let stage = name.strip_prefix(STAGING);
         let Some((kind, rest)) = stage.unwrap_or(name).split_once('-') else {
             return false;
@@ -464,26 +474,65 @@ impl Layout {
             }
             _ => return false,
         };
-        known_generation_contents(path, recorded).unwrap_or(false)
+        let marker = stage.map(|id| format!("{COPYING}{id}")).filter(|name| {
+            let marker = path.join(name);
+            plain_directory(&marker)
+                && fs::read_dir(marker).is_ok_and(|mut entries| entries.next().is_none())
+        });
+        known_generation_contents(path, recorded, marker.as_deref(), source).unwrap_or(false)
     }
 
     /// Keep the active, standby, pending and rollback directories pinned.
     pub(crate) fn collect_garbage(&self) -> Result<(), InstallError> {
+        self.collect_generations(false, None)
+    }
+
+    pub(crate) fn collect_generations(
+        &self,
+        staging_only: bool,
+        source: Option<(&Path, &Path)>,
+    ) -> Result<(), InstallError> {
         let runtimes = self.root.join(RUNTIMES);
+        if !fs::symlink_metadata(&runtimes).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if crate::image::metadata(&runtimes).is_err() {
+            return Ok(());
+        }
         let Ok(entries) = fs::read_dir(&runtimes) else {
             return Ok(());
         };
-        let mut keep = [self.active(), self.standalone()]
+        let mut entries = entries
+            .flatten()
+            .filter(|entry| {
+                !staging_only || entry.file_name().to_string_lossy().starts_with(STAGING)
+            })
+            .peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let pending = self.pending_directories()?;
+        let active = self.active();
+        let installed = active
+            .as_ref()
+            .map(|runtime| (runtime.dir.join("bin"), runtime.dir.join(PAYLOAD)));
+        let source = source.or_else(|| {
+            installed
+                .as_ref()
+                .map(|(bin, payload)| (bin.as_path(), payload.as_path()))
+        });
+        let mut keep = [active, self.standalone()]
             .into_iter()
             .flatten()
             .map(|runtime| runtime.dir)
             .collect::<HashSet<_>>();
-        keep.extend(self.pending_directories()?);
-        for entry in entries.flatten() {
+        keep.extend(pending);
+        for entry in entries {
             let path = entry.path();
             if keep.contains(&path)
                 || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-                || !self.owns_generation(&path)
+                || !self.owns_generation(&path, source)
             {
                 continue;
             }
@@ -536,9 +585,68 @@ fn generation_suffix(value: &str) -> bool {
     (17..=24).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-// Without a matching record, only an empty stage or empty bin is known.
-// Even a file with the exact name of a companion can have unrelated bytes.
-fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<bool> {
+// Older stages predate the ownership marker. Never infer ownership from
+// a companion's name alone. Compare a partial copy to the supplied image.
+fn plain_directory(path: &Path) -> bool {
+    #[cfg(windows)]
+    if crate::image::metadata(path).is_err() {
+        return false;
+    }
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn copied_tree(path: &Path, source: &Path) -> std::io::Result<bool> {
+    if !plain_directory(path) || !plain_directory(source) {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let original = source.join(entry.file_name());
+        let matched = if entry.file_type()?.is_dir() {
+            copied_tree(&entry.path(), &original)?
+        } else {
+            copied_prefix(&entry.path(), &original)?
+        };
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn copied_prefix(path: &Path, source: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    #[cfg(windows)]
+    if !crate::image::metadata(path).is_ok_and(|meta| meta.is_file())
+        || !crate::image::metadata(source).is_ok_and(|meta| meta.is_file())
+    {
+        return Ok(false);
+    }
+    if !fs::symlink_metadata(path)?.is_file() || !fs::symlink_metadata(source)?.is_file() {
+        return Ok(false);
+    }
+    let mut partial = File::open(path)?;
+    let mut original = File::open(source)?;
+    let mut actual = [0; 8192];
+    let mut expected = [0; 8192];
+    loop {
+        let n = partial.read(&mut actual)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        original.read_exact(&mut expected[..n])?;
+        if actual[..n] != expected[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn known_generation_contents(
+    path: &Path,
+    recorded: bool,
+    marker: Option<&str>,
+    source: Option<(&Path, &Path)>,
+) -> std::io::Result<bool> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -547,6 +655,7 @@ fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<boo
             return Ok(false);
         }
         match entry.file_name().to_str() {
+            Some(name) if Some(name) == marker && kind.is_dir() => {}
             Some(RECORD) if recorded && kind.is_file() => {}
             Some("bin") if kind.is_dir() => {
                 for binary in fs::read_dir(entry.path())? {
@@ -560,7 +669,25 @@ fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<boo
                     let known = crate::RUNTIME_BINARIES
                         .iter()
                         .any(|file| name == exe_name(file).as_str());
-                    if !recorded || !known || !(kind.is_file() || kind.is_symlink()) {
+                    #[cfg(unix)]
+                    if !recorded
+                        && name == LEGACY_SERVER_BINARY
+                        && kind.is_symlink()
+                        && fs::read_link(binary.path())? == Path::new(SERVER_BINARY)
+                    {
+                        continue;
+                    }
+                    if !known || !(kind.is_file() || recorded && kind.is_symlink()) {
+                        return Ok(false);
+                    }
+                    if !recorded
+                        && marker.is_none()
+                        && !source.is_some_and(|(source, _)| {
+                            plain_directory(source)
+                                && copied_prefix(&binary.path(), &source.join(name))
+                                    .unwrap_or(false)
+                        })
+                    {
                         return Ok(false);
                     }
                     #[cfg(windows)]
@@ -569,10 +696,16 @@ fn known_generation_contents(path: &Path, recorded: bool) -> std::io::Result<boo
                     }
                 }
             }
-            Some("plugins") if recorded && kind.is_dir() => {
+            Some("plugins") if kind.is_dir() => {
                 for plugin in fs::read_dir(entry.path())? {
                     let plugin = plugin?;
-                    if plugin.path() != path.join(PAYLOAD) || !plugin.file_type()?.is_dir() {
+                    if plugin.path() != path.join(PAYLOAD)
+                        || !plain_directory(&plugin.path())
+                        || (!recorded
+                            && !source.is_some_and(|(_, payload)| {
+                                copied_tree(&plugin.path(), payload).unwrap_or(false)
+                            }))
+                    {
                         return Ok(false);
                     }
                 }

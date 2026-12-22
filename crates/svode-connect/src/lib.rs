@@ -36,7 +36,7 @@ pub use status::{
 /// Prehost refusal shared by the direct binaries and the manager. This is
 /// a fresh native/ambient account observation, not a serving credential.
 pub fn guard_runtime_ingress() -> Result<(), ConnectError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     svode_install::guard_effective_account_ingress().map_err(ConnectError::from)?;
     Ok(())
 }

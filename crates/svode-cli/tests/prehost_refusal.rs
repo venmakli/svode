@@ -28,8 +28,8 @@ fn json(fixture: &Fixture, args: &[&str], expected: i32) -> Value {
 fn direct_cli_refuses_prepared_and_unknown_before_any_effect() {
     for (prepare, expected) in [
         (Fixture::pending as fn(&Fixture), PENDING),
-        (Fixture::unsealed_completion, UNKNOWN),
-        (Fixture::retained_evidence, UNKNOWN),
+        (Fixture::invalid_selector, UNKNOWN),
+        (Fixture::missing_record, UNKNOWN),
     ] {
         let fixture = Fixture::ordinary();
         prepare(&fixture);

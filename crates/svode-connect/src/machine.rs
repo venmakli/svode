@@ -262,7 +262,7 @@ impl Machine {
     /// journal classifier; it is never an override of native refusal.
     pub(crate) fn guard_ingress(&self) -> Result<(), ConnectError> {
         crate::guard_runtime_ingress()?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         svode_install::Layout::at(self.home.join(".svode"))
             .guard_ordinary_pending()
             .map_err(ConnectError::from)?;

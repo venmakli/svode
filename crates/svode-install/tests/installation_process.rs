@@ -381,7 +381,7 @@ fn assert_portable_refusal(report: &HostInspection, code: &str) {
 }
 
 #[test]
-fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_bundle() {
+fn portable_ignores_unrelated_root_names_without_reading_artifacts_or_executing_bundle() {
     use svode_install::host_inspection::{can_deliver, consent_digest};
     let machine = Machine::new();
     let layout = machine.layout();
@@ -410,11 +410,9 @@ fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_b
     }
 
     for (name, form) in [
-        (".legacy-completed.json", "file"),
-        (".legacy-retired", "directory"),
-        (".legacy-completed.json.partial", "file"),
-        (".legacy-foreign", "symlink"),
-        (".legacy-", "directory"),
+        ("notes", "file"),
+        ("old", "directory"),
+        ("dangling", "symlink"),
     ] {
         let path = layout.root().join(name);
         match form {
@@ -425,7 +423,7 @@ fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_b
         }
         let before = fs::symlink_metadata(&path).unwrap();
         let report = machine.inspect_portable();
-        assert_portable_refusal(&report, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
+        assert_eq!(report, ordinary);
         let after = fs::symlink_metadata(&path).unwrap();
         assert_eq!(before.ino(), after.ino());
         assert_eq!(before.mode(), after.mode());
@@ -436,14 +434,6 @@ fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_b
             current
         );
         assert!(!machine.home.join("portable-probe-executed").exists());
-        // An earlier approved ordinary report cannot bypass the native
-        // writer's independent classifier under its installation lock.
-        let stale =
-            svode_install::install_delivered_with_consent(&layout, &archive, "1.1.0", &digest)
-                .expect_err("legacy evidence must invalidate prior consent");
-        assert_eq!(stale.code, "INSTALL_CONSENT_STALE");
-        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
-        assert!(!layout.root().join("pending-install.json").exists());
         if form == "directory" {
             fs::remove_dir(&path).unwrap();
         } else {
@@ -452,17 +442,6 @@ fn portable_refusal_reserved_root_names_without_reading_artifacts_or_executing_b
         assert_eq!(machine.inspect_portable(), ordinary);
         assert_eq!(consent_digest(&machine.inspect_portable()).unwrap(), digest);
     }
-
-    // A reserved namespace alone is not a clean installation.
-    let empty = Machine::new();
-    let root = empty.layout();
-    fs::create_dir(root.root()).unwrap();
-    symlink("missing", root.root().join(".legacy-retired")).unwrap();
-    assert_portable_refusal(
-        &empty.inspect_portable(),
-        "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-    );
-    assert_eq!(fs::read_dir(root.root()).unwrap().count(), 1);
 }
 
 #[test]
@@ -478,9 +457,9 @@ fn portable_refusal_every_actual_runtime_record_and_genuine_incomplete_ordinary_
     let runtimes = layout.root().join("runtimes");
     let record = layout.active().unwrap().record;
     let ordinary_bytes = serde_json::to_vec(&record).unwrap();
-    let mut lineaged = serde_json::to_value(&record).unwrap();
-    lineaged["legacyLineageSha256"] = "a".repeat(64).into();
-    let lineaged_bytes = serde_json::to_vec(&lineaged).unwrap();
+    let mut invalid = serde_json::to_value(&record).unwrap();
+    invalid["kind"] = false.into();
+    let invalid_bytes = serde_json::to_vec(&invalid).unwrap();
 
     for id in [
         "desktop-1.0.0-orphan",
@@ -499,25 +478,18 @@ fn portable_refusal_every_actual_runtime_record_and_genuine_incomplete_ordinary_
         fs::write(&manifest, &ordinary_bytes).unwrap();
         assert_eq!(machine.inspect_portable(), ordinary);
         assert_eq!(consent_digest(&machine.inspect_portable()).unwrap(), digest);
-        fs::write(&manifest, &lineaged_bytes).unwrap();
-        assert_portable_refusal(
-            &machine.inspect_portable(),
-            "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-        );
+        fs::write(&manifest, &invalid_bytes).unwrap();
+        assert_portable_refusal(&machine.inspect_portable(), "INVALID_RUNTIME");
         assert!(layout.guard_ordinary_pending().is_err());
-        assert_eq!(fs::read(&manifest).unwrap(), lineaged_bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), invalid_bytes);
         fs::remove_dir_all(path).unwrap();
     }
 
-    // A selected lineaged generation is equally refusal-only, even with
-    // neither a pending journal nor a surviving reserved root artifact.
+    // Selected records undergo the same validation as unselected ones.
     let active_manifest = layout.active().unwrap().dir.join("runtime.json");
     let active_bytes = fs::read(&active_manifest).unwrap();
-    fs::write(&active_manifest, &lineaged_bytes).unwrap();
-    assert_portable_refusal(
-        &machine.inspect_portable(),
-        "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-    );
+    fs::write(&active_manifest, &invalid_bytes).unwrap();
+    assert_portable_refusal(&machine.inspect_portable(), "INVALID_RUNTIME");
     assert!(layout.guard_ordinary_pending().is_err());
     fs::write(&active_manifest, active_bytes).unwrap();
 
@@ -538,18 +510,6 @@ fn portable_refusal_every_actual_runtime_record_and_genuine_incomplete_ordinary_
         fs::write(&manifest, &corrupt).unwrap();
         assert_portable_refusal(&machine.inspect_portable(), "INVALID_RUNTIME");
         assert_eq!(fs::read(&manifest).unwrap(), corrupt);
-    }
-    for reserved in [
-        br#"{"kind":"standalone","version":"1.0.0","legacyLineageSha256":null}"#.as_slice(),
-        br#"{"kind":"standalone","version":"1.0.0","legacyLineageSha256":"bogus"}"#.as_slice(),
-    ] {
-        fs::write(&manifest, reserved).unwrap();
-        assert_portable_refusal(
-            &machine.inspect_portable(),
-            "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
-        );
-        assert!(layout.guard_ordinary_pending().is_err());
-        assert_eq!(fs::read(&manifest).unwrap(), reserved);
     }
     fs::remove_file(&manifest).unwrap();
     symlink("missing", &manifest).unwrap();
@@ -579,7 +539,7 @@ fn portable_refusal_real_double_snapshot_mismatch_and_bounded_inventory() {
     let layout = machine.layout();
     install_standalone(&layout, &machine.archive("ordinary"), "1.0.0").unwrap();
     let ordinary = machine.portable_output();
-    let artifact = layout.root().join(".legacy-completed.json");
+    let artifact = layout.root().join("pending-install.json");
     fs::write(&artifact, b"partial").unwrap();
     let reserved = machine.portable_output();
     let second = |data: &[u8], marker: &[u8]| {
@@ -592,7 +552,7 @@ fn portable_refusal_real_double_snapshot_mismatch_and_bounded_inventory() {
             + 1
     };
     let ordinary_end = second(&ordinary, b"\0present\0");
-    let reserved_start = second(&reserved, b"\0present-legacy\0");
+    let reserved_start = second(&reserved, b"\0present\0");
     let mut mismatched = ordinary[..ordinary_end].to_vec();
     mismatched.extend(&reserved[reserved_start..]);
     assert_portable_refusal(&parse(&mismatched).unwrap(), "INSTALL_UPDATE_IN_PROGRESS");
@@ -601,7 +561,7 @@ fn portable_refusal_real_double_snapshot_mismatch_and_bounded_inventory() {
     assert_portable_refusal(&parse(&reversed).unwrap(), "INSTALL_UPDATE_IN_PROGRESS");
     fs::remove_file(artifact).unwrap();
 
-    // Do not infer lineage absence from an over-limit runtime inventory.
+    // An over-limit runtime inventory cannot establish a valid installation.
     let runtimes = layout.root().join("runtimes");
     for i in 0..129 {
         fs::create_dir(runtimes.join(format!(".staging-test-{i}"))).unwrap();
@@ -621,7 +581,7 @@ fn portable_refusal_real_double_snapshot_mismatch_and_bounded_inventory() {
 }
 
 #[test]
-fn reserved_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
+fn invalid_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
     let machine = Machine::new();
     let layout = machine.layout();
     install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
@@ -632,16 +592,8 @@ fn reserved_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
         "previous": null, "standalone": null, "phase": "waiting",
         "confirmation": null, "error": null
     });
-    for key in [
-        "legacy_transition",
-        "historical_restart_origin",
-        "historical_standby_adjustment",
-    ] {
-        for value in [
-            Value::Null,
-            serde_json::json!({}),
-            serde_json::json!("unsupported"),
-        ] {
+    for key in ["candidate", "phase"] {
+        for value in [Value::Null, serde_json::json!({}), serde_json::json!(false)] {
             let mut reserved = ordinary.clone();
             reserved[key] = value;
             let bytes = serde_json::to_vec(&reserved).unwrap();
@@ -657,7 +609,7 @@ fn reserved_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
             assert_eq!(fs::read(&journal).unwrap(), bytes);
         }
     }
-    for bytes in [b"{".as_slice(), br#"{"legacy_transition":"#] {
+    for bytes in [b"{".as_slice(), br#"{"candidate":"#] {
         fs::write(&journal, bytes).unwrap();
         assert!(layout.guard_ordinary_pending().is_err());
         assert!(!svode_install::host_inspection::can_deliver(
@@ -2431,6 +2383,10 @@ fn ordinary_gc_and_uninstall_only_remove_installer_owned_generations() {
     let root = layout.root().join("runtimes");
     let interrupted = root.join(".staging-desktop-1.0.0-1234567890abcdef123");
     fs::create_dir_all(interrupted.join("bin")).unwrap();
+    let copy = root.join(".staging-standalone-1.0.0-1234567890abcdef128");
+    fs::create_dir_all(copy.join("bin")).unwrap();
+    fs::create_dir(copy.join(".copying-standalone-1.0.0-1234567890abcdef128")).unwrap();
+    fs::write(copy.join("bin/svode"), b"partial").unwrap();
     let files = [
         "notes",
         ".staging-my-data",
@@ -2460,6 +2416,7 @@ fn ordinary_gc_and_uninstall_only_remove_installer_owned_generations() {
     install_standalone(&layout, &machine.archive("B"), "1.1.0").unwrap();
     assert!(!previous.dir.exists());
     assert!(!interrupted.exists());
+    assert!(!copy.exists());
     assert!(files.iter().chain(&unknown).all(|file| file.is_file()));
     assert_eq!(machine.svode(), "svode B --version\n");
     uninstall_standalone(&layout, |_| {}).unwrap();
@@ -2504,14 +2461,13 @@ fn immutable_desktop_repreparation_recovers_abandoned_damaged_candidate_before_s
 }
 
 #[test]
-fn legacy_completion_classifier_preserves_ordinary_pending_and_incomplete_stage_recovery() {
+fn installation_guard_preserves_ordinary_pending_and_incomplete_stage_recovery() {
     let machine = Machine::new();
     let layout = machine.layout();
     assert!(layout.guard_ordinary_pending().is_ok());
     install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
     let a = layout.active().unwrap();
     let bytes = fs::read(a.dir.join("runtime.json")).unwrap();
-    assert!(!String::from_utf8_lossy(&bytes).contains("legacyLineageSha256"));
     let orphan = layout
         .root()
         .join("runtimes/.staging-standalone-1.0.0-1234567890abcdef123");
@@ -2682,7 +2638,7 @@ fn ordinary_removal_refuses_changed_namespace_record_and_pending_cut() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn ordinary_removal_never_cleans_busy_or_migration_and_refuses_new_evidence() {
+fn ordinary_removal_never_cleans_busy_or_incomplete_and_refuses_new_evidence() {
     let machine = ordinary_removal_machine();
     let layout = machine.layout();
     let work = fs::File::open(layout.root()).unwrap();
@@ -2695,15 +2651,15 @@ fn ordinary_removal_never_cleans_busy_or_migration_and_refuses_new_evidence() {
     );
     drop(work);
     let error = uninstall_standalone(&layout, |_| {
-        fs::create_dir(layout.root().join(".legacy-retired")).unwrap();
+        fs::create_dir(layout.root().join("runtimes/incomplete")).unwrap();
     })
     .unwrap_err();
     assert_eq!(error.code, "INSTALL_LEGACY_COMPLETION_UNVERIFIED");
     assert!(layout.active_binary("svode").exists());
-    assert!(layout.root().join(".legacy-retired").exists());
+    assert!(layout.root().join("runtimes/incomplete").exists());
     assert_eq!(
         uninstall_standalone(&layout, |_| panic!(
-            "legacy evidence must not clean clients"
+            "incomplete generation must not clean clients"
         ))
         .unwrap_err()
         .code,
@@ -2915,7 +2871,14 @@ fn first_open_standalone_refuses_an_ambiguous_generation_or_changed_source() {
     let server = runtime.binary(SERVER_BINARY);
     let manifest = runtime.dir.join("runtime.json");
     let original = fs::read(&manifest).unwrap();
+    let stage = layout
+        .root()
+        .join("runtimes/.staging-standalone-1.0.0-1234567890abcdef123");
+    fs::create_dir_all(stage.join("bin")).unwrap();
+    let bytes = fs::read(runtime.binary("svode")).unwrap();
+    fs::write(stage.join("bin/svode"), &bytes[..bytes.len() / 2]).unwrap();
     let (lease, image) = layout.acquire_standalone_first_open_lease(&server).unwrap();
+    assert!(!stage.exists());
     let verify = || layout.verify_standalone_first_open_lease(&lease, &server);
     assert!(
         layout
@@ -3025,6 +2988,39 @@ fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generati
         svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).is_err()
     );
     drop(lease);
+
+    let orphan = layout
+        .root()
+        .join("runtimes/.staging-desktop-1.0.0-1234567890abcdef123");
+    fs::create_dir_all(orphan.join("bin")).unwrap();
+    let bytes = fs::read(bin.join("svode")).unwrap();
+    fs::write(orphan.join("bin/svode"), &bytes[..bytes.len() / 2]).unwrap();
+    let linked = orphan.join("bin/svode-mcp");
+    symlink(bin.join("svode-mcp"), &linked).unwrap();
+    assert!(
+        svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).is_err()
+    );
+    assert!(linked.is_symlink());
+    fs::remove_file(linked).unwrap();
+    let plugin = orphan.join("plugins/svode/.claude-plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    let manifest = fs::read(payload.join(".claude-plugin/plugin.json")).unwrap();
+    let marker = orphan.join(".copying-desktop-1.0.0-1234567890abcdef123");
+    fs::create_dir(&marker).unwrap();
+    fs::write(plugin.join("plugin.json"), b"foreign").unwrap();
+    assert!(
+        svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).is_err()
+    );
+    assert_eq!(fs::read(plugin.join("plugin.json")).unwrap(), b"foreign");
+    fs::remove_dir(marker).unwrap();
+    fs::write(plugin.join("plugin.json"), &manifest[..manifest.len() / 2]).unwrap();
+    symlink(
+        SERVER_BINARY,
+        orphan.join("bin").join(svode_install::LEGACY_SERVER_BINARY),
+    )
+    .unwrap();
+    svode_install::prepare_immutable_desktop_first_open(&layout, &desktop, &image).unwrap();
+    assert!(!orphan.exists());
 
     // Ordinary update recovery can collect incomplete staging dirs; first
     // admission must refuse rather than erasing unknown evidence.

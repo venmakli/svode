@@ -15,8 +15,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_svode-mcp");
 fn direct_mcp_refuses_every_mode_before_bridge_or_headless_effects() {
     for (prepare, expected) in [
         (Fixture::pending as fn(&Fixture), PENDING),
-        (Fixture::unsealed_completion, UNKNOWN),
-        (Fixture::retained_evidence, UNKNOWN),
+        (Fixture::invalid_selector, UNKNOWN),
+        (Fixture::missing_record, UNKNOWN),
     ] {
         let fixture = Fixture::ordinary();
         prepare(&fixture);

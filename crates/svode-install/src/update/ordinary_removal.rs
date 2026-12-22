@@ -70,8 +70,6 @@ impl RemovalCut {
         let parent_path = root.parent().ok_or_else(update_changed)?;
         let parent = physical_parent(parent_path, transaction)?;
         let root_identity = owned_directory(root, idle)?;
-        // The one existing classifier denies any legacy/missing/unknown
-        // receipt or lineage before selection or removal.
         let pending = ordinary_pending_bytes(layout, idle)?;
         // An external app may return to a previously broken linked Desktop
         // path without changing the stable link or its RuntimeRecord.
@@ -217,8 +215,6 @@ fn selector(
         .transpose()?
         .flatten();
     if let Some(record) = &record {
-        // The existing record decoder owns the ordinary schema. The
-        // surrounding classifier checks all generations for lineage.
         layout::decode_runtime_record(runtime_path.clone(), &record.bytes)?;
     }
     if read_local_runtime_link(root, leaf)?.as_ref() != Some(&runtime_id)

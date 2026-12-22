@@ -71,7 +71,7 @@ impl Layout {
             if skip {
                 continue;
             }
-            write_private_atomic(&path, &content)?;
+            crate::windows_native::replace_launcher(&path, &content)?;
         }
         Ok(())
     }

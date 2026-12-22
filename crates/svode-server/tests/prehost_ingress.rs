@@ -20,7 +20,7 @@ use tokio::time::timeout;
 const BINARY: &str = env!("CARGO_BIN_EXE_svode-server");
 const IDENTIFIER: &str = "svode-prehost";
 const RESTART: &str = "SVODE_INSTALL_RESTART";
-const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
+const PENDING: &str = "INSTALL_UPDATE_INVALID";
 const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
 const CONTENDED: &str = "INSTALL_UPDATE_IN_PROGRESS";
 
@@ -83,7 +83,7 @@ impl Fixture {
         device::create_config_dir(self.layout.root()).unwrap();
         fs::write(
             self.layout.root().join("pending-install.json"),
-            br#"{"legacy_transition":{}}"#,
+            br#"{"phase":true}"#,
         )
         .unwrap();
     }
@@ -200,33 +200,13 @@ async fn direct_prehost_refuses_pending_without_config_installation_or_project_e
     fixture.parse_only().await;
     assert!(!fixture.config.exists());
 
-    // Reserved root artifacts are refused by name, not reopened as a
-    // receipt. Neither their permissions nor old contents authorize work.
     let journal = fixture.layout.root().join("pending-install.json");
-    let completed = fixture.layout.root().join(".legacy-completed.json");
-    fs::rename(&journal, &completed).unwrap();
-    let before = fixture.snapshot();
-    assert_eq!(
-        fixture.layout.guard_ordinary_pending().unwrap_err().code,
-        UNKNOWN
-    );
-    assert_eq!(fixture.snapshot(), before);
-    fixture.all_routes_refused(UNKNOWN).await;
-    fs::remove_file(&completed).unwrap();
-
-    // Malformed bytes are equally unsupported at the reserved root name.
-    fs::write(&completed, b"{malformed").unwrap();
-    fs::set_permissions(&completed, Permissions::from_mode(0o600)).unwrap();
-    fixture.all_routes_refused(UNKNOWN).await;
-    fs::remove_file(completed).unwrap();
-
     // Malformed ordinary journal data is invalid, not an absent update.
     fs::write(&journal, b"{malformed").unwrap();
     fixture.all_routes_refused("INSTALL_UPDATE_INVALID").await;
     fs::remove_file(&journal).unwrap();
 
-    // Losing the journal while retirement evidence survives still refuses.
-    device::create_config_dir(&fixture.layout.root().join(".legacy-retired")).unwrap();
+    fs::write(fixture.layout.root().join("current"), b"not a link").unwrap();
     fixture.all_routes_refused(UNKNOWN).await;
     assert!(!fixture.config.exists());
 }

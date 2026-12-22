@@ -477,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn historical_failed_standby_schema_windows_fixture_refuses_reserved_field() {
+    fn windows_fixture_refuses_invalid_pending_phase() {
         let tmp = tempfile::tempdir().unwrap();
         let directory = tmp.path().join("svode-fixture-standby-schema").join(".rt");
         fs::create_dir_all(&directory).unwrap();
@@ -499,13 +499,13 @@ mod tests {
         let path = directory.join(STATE);
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        value["pending"]["historical_standby_adjustment"] = serde_json::json!({});
+        value["pending"]["phase"] = serde_json::json!({});
         let bytes = serde_json::to_vec(&value).unwrap();
         fs::write(&path, &bytes).unwrap();
         assert!(install.status().is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let mut malformed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        malformed["pending"]["historical_standby_adjustment"] = serde_json::Value::Null;
+        malformed["pending"]["phase"] = serde_json::Value::Null;
         let bytes = serde_json::to_vec(&malformed).unwrap();
         fs::write(&path, &bytes).unwrap();
         assert!(install.status().is_err());

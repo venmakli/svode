@@ -9,7 +9,7 @@ const MAX_ROOT_ENTRIES: usize = 256;
 const MAX_RUNTIME_ENTRIES: usize = 128;
 use crate::host_inspection::MAX_RUNTIME_RECORD_BYTES;
 pub(super) use crate::host_inspection::legacy_completion_unverified as unverified;
-/// Refuse prehost ingress on migration evidence or an unknown native
+/// Refuse prehost ingress on invalid metadata or an unknown native
 /// account/layout. Read-only and intentionally not a serving credential:
 /// actual admission must still use the existing installation/host owner.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -54,8 +54,6 @@ impl Layout {
         // the locked containing directory, not through another pathname.
         match open_optional_directory(&transaction, c".svode")? {
             Some(directory) => {
-                // Legacy pending/completed/historical and missing lineage
-                // evidence retain the existing ordinary refusal policy.
                 // Ordinary pending still follows the existing update owner.
                 // A Home project is not installation authority; no
                 // installation-specific project exclusion is imposed here.
@@ -86,21 +84,15 @@ impl Layout {
     ) -> Result<Option<Pending>, InstallError> {
         let before = owned_directory(self.root(), directory)?;
         let pending = self.read_journal_at(directory)?;
-        self.require_no_legacy_evidence(directory)?;
+        self.verify_installation_entries(directory)?;
         if owned_directory(self.root(), directory)? != before {
             return Err(unverified());
         }
         Ok(pending)
     }
 
-    fn require_no_legacy_evidence(&self, directory: &File) -> Result<(), InstallError> {
-        visit_directory_names(directory, MAX_ROOT_ENTRIES, |name| {
-            if name.to_bytes().starts_with(b".legacy-") {
-                return Err(unverified());
-            }
-            Ok(())
-        })
-        .map_err(|_| unverified())?;
+    fn verify_installation_entries(&self, directory: &File) -> Result<(), InstallError> {
+        visit_directory_names(directory, MAX_ROOT_ENTRIES, |_| Ok(())).map_err(|_| unverified())?;
         for name in [c"current", c"standalone"] {
             require_local_runtime_link(directory, name)?;
         }
@@ -212,9 +204,8 @@ fn read_runtime_metadata_at(
 }
 
 /// The ordinary selectors written by Layout are a single relative runtime
-/// leaf. Do not follow an arbitrary external path in order to decide that
-/// its lineage is absent. A missing or broken local ordinary link retains
-/// the existing recovery/fallback policy.
+/// leaf. Never follow an external path to validate a selector.
+/// A missing or broken local link retains the existing fallback policy.
 fn require_local_runtime_link(root: &File, name: &CStr) -> Result<(), InstallError> {
     read_local_runtime_link(root, name).map(|_| ())
 }

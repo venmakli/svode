@@ -235,7 +235,7 @@ pub(crate) struct Pending {
     pub error: Option<String>,
 }
 
-/// One ordinary pending codec. Reserved old fields are conflicts, even when null.
+/// Bound the journal before decoding it.
 pub(crate) const MAX_PENDING_JOURNAL_BYTES: usize = 64 * 1024;
 
 impl Pending {
@@ -249,16 +249,6 @@ impl Pending {
         let invalid = |error: serde_json::Error| {
             InstallError::new("INSTALL_UPDATE_INVALID", error.to_string())
         };
-        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
-        if value.get("legacy_transition").is_some() {
-            return Err(legacy_transition_pending());
-        }
-        if ["historical_restart_origin", "historical_standby_adjustment"]
-            .iter()
-            .any(|key| value.get(key).is_some())
-        {
-            return Err(legacy_completion_unverified());
-        }
         serde_json::from_slice(bytes).map_err(invalid)
     }
 }
@@ -273,21 +263,8 @@ impl StoredRuntime {
                 "The runtime record is too large",
             ));
         }
-        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
-        if value.get("legacyLineageSha256").is_some() {
-            return Err(legacy_completion_unverified());
-        }
         serde_json::from_slice(bytes).map_err(invalid)
     }
-}
-
-pub(crate) const LEGACY_TRANSITION_PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
-
-pub(crate) fn legacy_transition_pending() -> InstallError {
-    InstallError::new(
-        LEGACY_TRANSITION_PENDING,
-        "The installation contains unsupported legacy transition metadata.",
-    )
 }
 
 pub(crate) fn legacy_completion_unverified() -> InstallError {

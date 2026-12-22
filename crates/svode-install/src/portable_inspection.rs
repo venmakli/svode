@@ -6,8 +6,7 @@ use crate::InstallError;
 use crate::archive::StandaloneTarget;
 use crate::host_inspection::{
     HostInspection, HostInstallation, InspectionSource, MAX_RUNTIME_RECORD_BYTES, Pending,
-    RuntimeEvidence, RuntimeRecord, StoredRuntime, inspect_installation,
-    legacy_completion_unverified, update_in_progress,
+    RuntimeEvidence, RuntimeRecord, StoredRuntime, inspect_installation, update_in_progress,
 };
 
 pub const SCRIPT: &str = concat!(
@@ -51,7 +50,6 @@ enum Snapshot<'a> {
     Unknown,
     Present {
         root: &'a str,
-        reserved_legacy: bool,
         is_project: bool,
         current: &'a str,
         standalone: &'a str,
@@ -90,7 +88,7 @@ fn snapshot<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<Snapshot<'
     match next(fields)? {
         "absent" => Ok(Snapshot::Absent),
         "unknown" => Ok(Snapshot::Unknown),
-        status @ ("present" | "present-legacy") => {
+        "present" => {
             let root = next(fields)?;
             if !root.starts_with('/') {
                 return Err(malformed());
@@ -122,7 +120,6 @@ fn snapshot<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<Snapshot<'
             }
             Ok(Snapshot::Present {
                 root,
-                reserved_legacy: status == "present-legacy",
                 is_project,
                 current,
                 standalone,
@@ -186,15 +183,11 @@ impl InspectionSource for Snapshot<'_> {
 
     fn pending(&self) -> Result<Option<Pending>, InstallError> {
         let Self::Present {
-            pending,
-            reserved_legacy,
-            runtimes,
-            ..
+            pending, runtimes, ..
         } = self
         else {
             return Err(unreadable());
         };
-        // Preserve the existing typed refusal for a legacy pending journal.
         let pending = pending
             .map(|record| {
                 Pending::decode(record.as_bytes()).map_err(|error| {
@@ -206,13 +199,6 @@ impl InspectionSource for Snapshot<'_> {
                 })
             })
             .transpose()?;
-        // A portable snapshot can refuse delivery but cannot attest to
-        // native completion or authorize historical serving. Even metadata
-        // for an unselected or staged generation can retain migration
-        // lineage after the pending journal has disappeared.
-        if *reserved_legacy {
-            return Err(legacy_completion_unverified());
-        }
         for evidence in runtimes.values() {
             evidence.runtime_record()?;
         }

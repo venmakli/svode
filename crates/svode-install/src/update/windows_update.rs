@@ -27,7 +27,7 @@ const MAX_RUNTIME_ENTRIES: usize = 128;
 pub(crate) type InstallationLock = PrivateFileLock;
 pub(crate) type IdleLock = PrivateFileLock;
 
-/// Refuse prehost ingress on migration evidence or an unknown native
+/// Refuse prehost ingress on invalid metadata or an unknown native
 /// account/layout. Read-only and intentionally not a serving credential.
 pub fn guard_effective_account_ingress() -> Result<(), InstallError> {
     let home = crate::effective_home()?;
@@ -136,7 +136,7 @@ impl Layout {
             }
         };
         let pending = self.read_journal_file()?;
-        self.require_no_legacy_evidence(&owner)?;
+        self.verify_installation_entries(&owner)?;
         let after = require_same_open(self.root(), &root_handle, &owner, true, false)
             .map_err(|_| legacy_completion_unverified())?;
         if !before.same_incarnation(&after) {
@@ -161,7 +161,7 @@ impl Layout {
         Pending::decode(&bytes).map(Some)
     }
 
-    fn require_no_legacy_evidence(&self, owner: &str) -> Result<(), InstallError> {
+    fn verify_installation_entries(&self, owner: &str) -> Result<(), InstallError> {
         let unverified = legacy_completion_unverified;
         let entries = fs::read_dir(self.root()).map_err(|_| unverified())?;
         let mut count = 0usize;
@@ -170,14 +170,7 @@ impl Layout {
             if count > MAX_ROOT_ENTRIES {
                 return Err(unverified());
             }
-            let entry = entry.map_err(|_| unverified())?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".legacy-"))
-            {
-                return Err(unverified());
-            }
+            entry.map_err(|_| unverified())?;
         }
         for selector in [layout::CURRENT, layout::STANDALONE] {
             windows_leaf::read_selector_id(self.root(), selector).map_err(|_| unverified())?;

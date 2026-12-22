@@ -130,7 +130,7 @@ fn desktop_ownership(
     let _transaction = layout.installation_lock()?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
-        layout.guard_offline_first_open_selection()?;
+        layout.guard_offline_first_open_selection(desktop.binaries, desktop.payload)?;
         if let Some(active) = prepared_previous(layout)?
             && !desktop_matches(&active, &desktop_record(desktop), Some(verified_image))
         {
@@ -189,7 +189,7 @@ fn desktop_ownership(
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
         ensure_installation_root(layout)?;
-        layout.guard_offline_first_open_selection()?;
+        layout.guard_offline_first_open_selection(desktop.binaries, desktop.payload)?;
     }
     let runtime = create_desktop_runtime(layout, desktop, &record, Some(verified_image))?;
     if layout.stage_update(&runtime)? {
@@ -556,11 +556,7 @@ impl Unavailable {
     }
 
     pub fn from_error(error: &InstallError) -> Self {
-        let pending = matches!(
-            error.code,
-            crate::host_inspection::LEGACY_TRANSITION_PENDING
-                | "INSTALL_LEGACY_COMPLETION_UNVERIFIED"
-        );
+        let pending = error.code == "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
         Self {
             message: error.message.clone(),
             hint: if pending {

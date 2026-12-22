@@ -275,6 +275,11 @@ fn windows_gc_retries_a_mapped_image_without_losing_its_content_proof() {
         .join("runtimes/.staging-desktop-1.0.0-1234567890abcdef123/bin/svode.exe");
     fs::create_dir_all(unknown.parent().unwrap()).unwrap();
     fs::write(&unknown, "unverified").unwrap();
+    let interrupted = layout
+        .root()
+        .join("runtimes/.staging-desktop-1.0.0-1234567890abcdef125");
+    fs::create_dir_all(interrupted.join("bin")).unwrap();
+    fs::write(interrupted.join("bin/svode.exe"), b"MZ").unwrap();
     // A junction can be created without Windows developer mode. In
     // particular an empty target must not make its parent look disposable.
     let junction = temp
@@ -299,6 +304,7 @@ fn windows_gc_retries_a_mapped_image_without_losing_its_content_proof() {
         select_installed_server(&layout).unwrap(),
         current.server_binary().canonicalize().unwrap()
     );
+    assert!(!interrupted.exists());
     assert_eq!(fs::read_to_string(unknown).unwrap(), "unverified");
     assert_eq!(fs::read_link(junction.join("bin")).unwrap(), target);
 }
@@ -345,7 +351,7 @@ fn windows_ordinary_removal_refuses_busy_and_cleans_root_when_idle() {
 }
 
 #[test]
-fn windows_owned_app_config_is_exclusive_and_rejects_legacy_markers() {
+fn windows_owned_app_config_is_exclusive_and_rejects_invalid_selector() {
     let temp = TempDir::new().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let config = base.join("app.svode.desktop");
@@ -357,12 +363,56 @@ fn windows_owned_app_config_is_exclusive_and_rejects_legacy_markers() {
     assert_eq!(opened.verify().unwrap(), 0o700);
     opened.normalize_controlled_legacy().unwrap();
 
-    // Refusal-only legacy marker check on Windows layout.
+    // Refusal-only selector check on Windows layout.
     let layout = Layout::at(base.join(".svode"));
     fs::create_dir_all(layout.root()).unwrap();
-    fs::write(layout.root().join(".legacy-transition.json"), b"{}").unwrap();
+    fs::write(layout.root().join("current"), b"{}").unwrap();
     assert_eq!(
         layout.guard_ordinary_pending().unwrap_err().code,
         "INSTALL_LEGACY_COMPLETION_UNVERIFIED"
     );
+}
+
+#[test]
+fn windows_replaces_a_mapped_launcher_without_stopping_the_caller() {
+    const CHILD: &str = "SVODE_TEST_MAPPED_LAUNCHER";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let layout = Layout::at(temp.path().canonicalize().unwrap().join(".svode"));
+    let prepare = |marker| {
+        let (binaries, payload) = write_bundle(&temp.path().join("source"), marker);
+        let desktop = DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: svode_install::VERSION,
+        };
+        prepare_immutable_desktop_ownership(
+            &layout,
+            &desktop,
+            &desktop.immutable_image_sha256().unwrap(),
+        )
+        .unwrap();
+    };
+    prepare("first");
+    for name in ["svode", "svode-mcp"] {
+        let path = layout.launcher(name);
+        let original = fs::read(&path).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let mut mapped = Command::new(&path)
+            .args([
+                "--exact",
+                "windows_replaces_a_mapped_launcher_without_stopping_the_caller",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        prepare(name);
+        assert!(mapped.try_wait().unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(mapped.wait().unwrap().success());
+    }
 }

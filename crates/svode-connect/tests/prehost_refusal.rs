@@ -16,7 +16,7 @@ fn assert_refused(machine: &Machine, expected: &str) {
     assert!(runtime.message.unwrap().contains(expected));
 
     // Even a stale bridge probe may not advertise a route or invoke the
-    // active candidate's binary after migration is observed.
+    // active candidate's binary after detecting invalid local metadata.
     let bridge = BridgeProbe {
         protocol: "svode-agent-r2-generation-1".into(),
         agent: Some(svode_connect::AgentBridgeProbe {
@@ -57,8 +57,8 @@ fn assert_refused(machine: &Machine, expected: &str) {
 fn retained_machine_cannot_authorize_candidate_or_mutate_after_local_state_changes() {
     for (prepare, expected) in [
         (Fixture::pending as fn(&Fixture), PENDING),
-        (Fixture::unsealed_completion, UNKNOWN),
-        (Fixture::retained_evidence, UNKNOWN),
+        (Fixture::invalid_selector, UNKNOWN),
+        (Fixture::missing_record, UNKNOWN),
     ] {
         let fixture = Fixture::ordinary();
         let machine = Machine::at(fixture.home.clone());
@@ -79,7 +79,7 @@ fn retained_machine_rechecks_actual_ambient_account_even_with_other_ordinary_hom
         let user = Machine::user().unwrap();
         assert_eq!(svode_connect::runtime_info(&machine).status, "installed");
         let home = std::env::var_os("HOME").unwrap();
-        std::fs::create_dir(PathBuf::from(home).join(".svode/.legacy-retired")).unwrap();
+        std::fs::create_dir(PathBuf::from(home).join(".svode/runtimes/incomplete")).unwrap();
         assert_refused(&machine, UNKNOWN);
         assert_refused(&user, UNKNOWN);
         assert_eq!(Machine::user().unwrap_err().code, UNKNOWN);
@@ -91,9 +91,9 @@ fn retained_machine_rechecks_actual_ambient_account_even_with_other_ordinary_hom
     let explicit_before = explicit.snapshot();
     let mut ambient_expected = ambient.snapshot();
     // Compare the entire fixture with just the intended test evidence.
-    ambient.retained_evidence();
+    ambient.missing_record();
     let expected = ambient.snapshot();
-    std::fs::remove_dir(ambient.home.join(".svode/.legacy-retired")).unwrap();
+    std::fs::remove_dir(ambient.home.join(".svode/runtimes/incomplete")).unwrap();
     assert_eq!(ambient.snapshot(), ambient_expected);
     ambient_expected = expected;
     let output = ambient

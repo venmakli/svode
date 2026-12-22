@@ -32,7 +32,6 @@ snapshot() {
     if [ "$HOME"/.svod[e] != "$root" ] && ! exists "$root"; then field absent; return; fi
     if [ -L "$root" ] || [ ! -d "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; then field unknown; return; fi
     root_count=0
-    reserved=no
     have_runtimes=no
     is_project=no
     have_pending=no
@@ -45,7 +44,6 @@ snapshot() {
         root_count=$((root_count + 1))
         if [ "$root_count" -gt 256 ]; then field unknown; return; fi
         case "${entry##*/}" in
-            .legacy-*) reserved=yes;;
             runtimes) have_runtimes=yes;;
             config.json) is_project=yes;;
             pending-install.json) have_pending=yes;;
@@ -65,9 +63,7 @@ snapshot() {
         runtime_count=$((runtime_count + 1))
         if [ "$runtime_count" -gt 128 ]; then field unknown; return; fi
     done
-    # Preserve the ordinary snapshot shape. A reserved root name is a
-    # refusal signal, not a request to open or interpret legacy artifacts.
-    if [ "$reserved" = yes ]; then field present-legacy; else field present; fi
+    field present
     field "$root"
     if [ "$is_project" = yes ] || exists "$root/config.json"; then field yes; else field no; fi
     link "$root/current"

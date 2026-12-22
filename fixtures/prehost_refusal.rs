@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 use svode_install::{DesktopRuntime, Layout, prepare_immutable_desktop_ownership};
 
-pub const PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
+pub const PENDING: &str = "INSTALL_UPDATE_INVALID";
 pub const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
 
 pub struct Fixture {
@@ -89,22 +89,17 @@ impl Fixture {
         fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             layout.root().join("pending-install.json"),
-            br#"{"legacy_transition":{}}"#,
+            br#"{"phase":true}"#,
         )
         .unwrap();
     }
 
-    pub fn unsealed_completion(&self) {
-        self.pending();
-        fs::rename(
-            self.home.join(".svode/pending-install.json"),
-            self.home.join(".svode/.legacy-completed.json"),
-        )
-        .unwrap();
+    pub fn invalid_selector(&self) {
+        fs::write(self.home.join(".svode/standalone"), b"not a link").unwrap();
     }
 
-    pub fn retained_evidence(&self) {
-        fs::create_dir(self.home.join(".svode/.legacy-retired")).unwrap();
+    pub fn missing_record(&self) {
+        fs::create_dir(self.home.join(".svode/runtimes/incomplete")).unwrap();
     }
 
     pub fn command(&self, executable: &str) -> Command {
