@@ -6,6 +6,10 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import {
+  HomeCatalogueError,
+  useMainCatalogueError,
+} from "./home-catalogue-error";
 import * as m from "@/paraglide/messages.js";
 import { useHomeProjects } from "../hooks/use-home-projects";
 
@@ -15,14 +19,26 @@ import { useHomeProjects } from "../hooks/use-home-projects";
  */
 export function HomeChatUnavailable() {
   const { projects, availability } = useHomeProjects();
+  const mainError = useMainCatalogueError();
   const inOtherWindows = projects.filter(
     (project) => availability(project) === "otherWindow",
   ).length;
-  const description = projects.some(
-    (project) => availability(project) === "unverified",
-  )
-    ? m.home_projects_recheck()
-    : inOtherWindows === projects.length
+  if (mainError) {
+    return (
+      <div className="flex h-full flex-col items-center overflow-y-auto p-4">
+        <div className="my-auto w-full max-w-lg">
+          <HomeCatalogueError />
+          {inOtherWindows > 0 && (
+            <p className="text-sm text-muted-foreground">
+              {m.home_chat_no_project_mixed()}
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+  const description =
+    inOtherWindows === projects.length
       ? m.home_chat_no_project_other_windows()
       : inOtherWindows === 0
         ? m.home_chat_no_project_unavailable()

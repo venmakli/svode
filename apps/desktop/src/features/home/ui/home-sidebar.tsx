@@ -121,8 +121,11 @@ export function HomeSidebar({
           </SidebarMenuItem>
         </SidebarMenu>
 
-        <NavigationSidebarGroup id="home-projects" label={m.home_projects()}>
-          <HomeCatalogueError sidebar />
+        <NavigationSidebarGroup
+          id="home-projects"
+          label={m.home_projects()}
+          action={<HomeCatalogueError sidebar />}
+        >
           {workflow.cloningProject && (
             <CloningProjectRow project={workflow.cloningProject} />
           )}

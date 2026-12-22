@@ -45,6 +45,7 @@ export interface SpaceState extends SpaceTreeState {
   rootSpaces: SpaceInfo[];
   rootsLoaded: boolean;
   rootListError: string | null;
+  rootListRetry: "checking" | "checked" | null;
   activeRootDegradedRoute: boolean;
   activeRootId: string | null;
   activeRootName: string | null;
@@ -192,7 +193,7 @@ let rootCatalogueRequest = 0;
 let rootCataloguePublished = 0;
 let rootCatalogueLoad: number | undefined;
 let rootCatalogueRetry = 0;
-let rootCatalogueRetryPending = false;
+
 // The active opening changes even when returning to an identical root id.
 let rootOpeningEpoch = 0;
 export function getRootOpeningEpoch(): number {
@@ -230,6 +231,32 @@ function retainActiveCopy(
   )
     return projects;
   return upsertSpaceSnapshot(projects, copy);
+}
+
+// A registry notification can repeat the very snapshot just checked.
+function catalogueSnapshot(projects: SpaceInfo[], current: SpaceState) {
+  const rootSpaces = retainActiveCopy(projects, current);
+  const unchanged =
+    current.rootListRetry === "checked" &&
+    current.rootListError === null &&
+    rootSpaces.length === current.rootSpaces.length &&
+    rootSpaces.every((row, index) => {
+      const previous = current.rootSpaces[index];
+      return (
+        row.id === previous.id &&
+        row.status === previous.status &&
+        row.projectRestriction === previous.projectRestriction
+      );
+    });
+  return {
+    rootSpaces,
+    rootsLoaded: true,
+    rootListError: null,
+    rootListRetry:
+      current.rootListRetry === "checking" || unchanged
+        ? current.rootListRetry
+        : null,
+  };
 }
 
 function rootCatalogueOwner() {
@@ -294,6 +321,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   rootSpaces: [],
   rootsLoaded: false,
   rootListError: null,
+  rootListRetry: null,
   activeRootDegradedRoute: false,
   activeRootId: null,
   activeRootName: null,
@@ -316,17 +344,17 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     try {
       const projects = await spaceActions.listRootSpaces();
       if (!publish()) return get().rootSpaces;
-      set({
-        rootSpaces: retainActiveCopy(projects, get()),
-        rootsLoaded: true,
-        rootListError: null,
-      });
+      set(catalogueSnapshot(projects, get()));
       return projects;
     } catch (err) {
       console.error("Failed to load projects:", err);
       if (!publish()) return get().rootSpaces;
-      if (err instanceof LocalHomeConnectionError) {
-        set({ rootsLoaded: true, rootListError: err.message });
+      if (get().rootListRetry || err instanceof LocalHomeConnectionError) {
+        set({
+          rootsLoaded: true,
+          rootListError: getNativeErrorMessage(err),
+          rootListRetry: get().rootListRetry === "checking" ? "checking" : null,
+        });
         return get().rootSpaces;
       }
       set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
@@ -334,26 +362,34 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     } finally {
       if (load === rootCatalogueLoad) {
         rootCatalogueLoad = undefined;
-        set({ isLoadingRoots: rootCatalogueRetryPending });
+        set({ isLoadingRoots: get().rootListRetry === "checking" });
       }
     }
   },
 
   retryRootSpaces: async () => {
-    if (rootCatalogueRetryPending) return;
+    if (get().rootListRetry === "checking") return;
     const ownsCatalogue = rootCatalogueOwner();
     rootCatalogueRetry++;
-    rootCataloguePublished = ++rootCatalogueRequest;
-    rootCatalogueRetryPending = true;
-    set({ isLoadingRoots: true });
+    let publish = beginRootCatalogueRead(ownsCatalogue);
+    publish();
+    rootCatalogueLoad = undefined;
+    set({ isLoadingRoots: true, rootListRetry: "checking" });
     try {
       await spaceActions.retryRootCatalogue();
-      if (ownsCatalogue()) await get().loadRootSpaces();
+      if (!ownsCatalogue()) return;
+      publish = beginRootCatalogueRead(ownsCatalogue);
+      const projects = await spaceActions.listRootSpaces();
+      if (publish()) set(catalogueSnapshot(projects, get()));
     } catch (err) {
-      if (ownsCatalogue()) set({ rootListError: getNativeErrorMessage(err) });
+      if (publish()) set({ rootListError: getNativeErrorMessage(err) });
     } finally {
-      rootCatalogueRetryPending = false;
-      set({ isLoadingRoots: rootCatalogueLoad !== undefined });
+      set({
+        rootListRetry: ownsCatalogue() ? "checked" : null,
+        isLoadingRoots:
+          rootCatalogueLoad !== undefined &&
+          rootCatalogueLoad > rootCataloguePublished,
+      });
     }
   },
 
@@ -363,16 +399,15 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     const publish = beginRootCatalogueRead(ownsCatalogue);
     try {
       const projects = await spaceActions.listRootSpaces();
-      if (publish())
-        set({
-          rootSpaces: retainActiveCopy(projects, get()),
-          rootsLoaded: true,
-          rootListError: null,
-        });
+      if (publish()) set(catalogueSnapshot(projects, get()));
     } catch (err) {
       console.warn("Failed to read the project list again:", err);
       if (err instanceof LocalHomeConnectionError && publish())
-        set({ rootsLoaded: true, rootListError: err.message });
+        set({
+          rootsLoaded: true,
+          rootListError: err.message,
+          rootListRetry: get().rootListRetry === "checking" ? "checking" : null,
+        });
     }
   },
 
