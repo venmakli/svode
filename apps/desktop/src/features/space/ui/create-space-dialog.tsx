@@ -8,6 +8,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
+import { FieldError } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -35,6 +36,8 @@ export function CreateSpaceDialog({
   onOpenChange,
 }: CreateSpaceDialogProps) {
   const {
+    creating,
+    creationError,
     cloneAuthChallenge,
     cloneAuthTarget,
     cloneAuthError,
@@ -72,7 +75,7 @@ export function CreateSpaceDialog({
     <>
       <Dialog open={isOpen} onOpenChange={handleOpenChange}>
         <DialogContent className="sm:max-w-[420px]">
-          <form onSubmit={handleSubmit}>
+          <form onSubmit={handleSubmit} aria-busy={creating}>
             <DialogHeader>
               <DialogTitle>{m.space_new_title()}</DialogTitle>
               <DialogDescription className="text-sm text-muted-foreground">
@@ -89,7 +92,11 @@ export function CreateSpaceDialog({
                 <TabsTrigger value="create" className="flex-1">
                   {m.space_tab_create()}
                 </TabsTrigger>
-                <TabsTrigger value="clone" className="flex-1">
+                <TabsTrigger
+                  value="clone"
+                  disabled={creating}
+                  className="flex-1"
+                >
                   {m.space_tab_clone()}
                 </TabsTrigger>
               </TabsList>
@@ -99,9 +106,15 @@ export function CreateSpaceDialog({
                   <div className="grid gap-2">
                     <Label htmlFor="space-name">{m.space_name_label()}</Label>
                     <div className="flex gap-2">
-                      <EmojiPicker value={icon} onChange={setIcon} size="sm" />
+                      <EmojiPicker
+                        disabled={creating}
+                        value={icon}
+                        onChange={setIcon}
+                        size="sm"
+                      />
                       <Input
                         id="space-name"
+                        readOnly={creating}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                         placeholder={m.space_name_placeholder()}
@@ -117,6 +130,7 @@ export function CreateSpaceDialog({
                         <InputGroupText>{projectFolderName}/</InputGroupText>
                       </InputGroupAddon>
                       <InputGroupInput
+                        readOnly={creating}
                         value={folderInputValue}
                         onChange={handleFolderChange}
                         placeholder="folder-name"
@@ -143,6 +157,7 @@ export function CreateSpaceDialog({
                   <div className="grid gap-2">
                     <Label>{m.space_type_label()}</Label>
                     <RadioGroup
+                      disabled={creating}
                       value={gitType}
                       onValueChange={(v) => setGitType(v as SpaceGitType)}
                     >
@@ -289,16 +304,23 @@ export function CreateSpaceDialog({
               </div>
             )}
 
+            {creationError && (
+              <FieldError className="mt-4">{creationError}</FieldError>
+            )}
             <DialogFooter className="mt-4">
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => handleOpenChange(false)}
-                disabled={!!cloneProgress}
+                disabled={creating || !!cloneProgress}
               >
                 {m.project_cancel()}
               </Button>
-              <Button type="submit" disabled={!isValid || !!cloneProgress}>
+              <Button
+                type="submit"
+                aria-disabled={creating || undefined}
+                disabled={!isValid || !!cloneProgress}
+              >
                 {submitLabel}
               </Button>
             </DialogFooter>

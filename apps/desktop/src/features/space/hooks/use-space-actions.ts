@@ -118,7 +118,13 @@ export function useSpaceActions() {
         folderName,
         gitType,
       );
-      openScopeHomeSelection(space.id);
+      try {
+        await useSpaceStore.getState().openSpace(space.id);
+        openScopeHomeSelection(space.id);
+      } catch {
+        spaceNotifications.notifyCreatedSpaceOpenFailure();
+        return space;
+      }
       spaceNotifications.notifySpaceCreated();
       return space;
     },

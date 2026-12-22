@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useState,
+  useRef,
   type ChangeEvent,
   type FormEvent,
 } from "react";
@@ -29,6 +30,7 @@ import {
   slugPreview,
   type CreateSpaceTab,
 } from "../lib/space-folder-rules";
+import { spaceCreationProblem } from "../api/space-creation";
 import { useSpaceActions } from "./use-space-actions";
 import { useSpacePathCollision } from "./use-space-path-collision";
 
@@ -42,6 +44,9 @@ export function useCreateSpaceDialog({
   const { activeRootPath, activeRootName, loadSpaces } = useSpaceStore();
   const { createSpace } = useSpaceActions();
 
+  const submitting = useRef(false);
+  const [creating, setCreating] = useState(false);
+  const [creationError, setCreationError] = useState<string | null>(null);
   const [tab, setTab] = useState<CreateSpaceTab>("create");
   const [name, setName] = useState("");
   const [icon, setIcon] = useState("\u{1F4C2}");
@@ -62,6 +67,7 @@ export function useCreateSpaceDialog({
   >(null);
 
   const resetForm = useCallback(() => {
+    setCreationError(null);
     setTab("create");
     setName("");
     setIcon("\u{1F4C2}");
@@ -125,6 +131,8 @@ export function useCreateSpaceDialog({
 
   const handleFolderChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
+      if (submitting.current) return;
+      setCreationError(null);
       setFolder(event.target.value);
       setFolderEdited(true);
     },
@@ -224,9 +232,12 @@ export function useCreateSpaceDialog({
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault();
-      if (!activeRootPath || !isValid) return;
+      if (!activeRootPath || !isValid || submitting.current) return;
 
       if (tab === "create") {
+        submitting.current = true;
+        setCreating(true);
+        setCreationError(null);
         try {
           await createSpace(
             activeRootPath,
@@ -243,12 +254,14 @@ export function useCreateSpaceDialog({
             resetForm();
             return;
           }
-          console.error("Failed to create space:", err);
-          toast.error(
-            err instanceof RemoteRuntimeActionError
-              ? err.message
-              : m.toast_error(),
-          );
+          if (err instanceof RemoteRuntimeActionError) {
+            toast.error(err.message);
+          } else {
+            setCreationError(spaceCreationProblem(err));
+          }
+        } finally {
+          submitting.current = false;
+          setCreating(false);
         }
         return;
       }
@@ -283,6 +296,7 @@ export function useCreateSpaceDialog({
 
   const handleOpenChange = useCallback(
     (value: boolean) => {
+      if (submitting.current) return;
       if (!value) resetForm();
       onOpenChange(value);
     },
@@ -300,6 +314,8 @@ export function useCreateSpaceDialog({
         }
       : null;
   return {
+    creating,
+    creationError,
     cloneAuthChallenge,
     cloneAuthTarget,
     cloneAuthError,
@@ -317,12 +333,28 @@ export function useCreateSpaceDialog({
     isValid,
     name,
     projectFolderName,
-    setGitType,
-    setIcon,
-    setName,
+    setGitType: (value: SpaceGitType) => {
+      if (submitting.current) return;
+      setCreationError(null);
+      setGitType(value);
+    },
+    setIcon: (value: string) => {
+      if (submitting.current) return;
+      setCreationError(null);
+      setIcon(value);
+    },
+    setName: (value: string) => {
+      if (submitting.current) return;
+      setCreationError(null);
+      setName(value);
+    },
     saveCloneAuthAndRetry,
     setCloneAuthDialogOpen,
-    setTab,
+    setTab: (value: CreateSpaceTab) => {
+      if (submitting.current) return;
+      setCreationError(null);
+      setTab(value);
+    },
     setUrl,
     slugCollision,
     slugError,

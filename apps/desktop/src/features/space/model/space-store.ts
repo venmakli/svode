@@ -580,7 +580,6 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     });
     // The list may hold it already: the window follows its own creation.
     set((s) => ({ spaces: upsertSpaceSnapshot(s.spaces, ws) }));
-    await get().openSpace(ws.id);
     return ws;
   },
 

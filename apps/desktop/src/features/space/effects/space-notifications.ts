@@ -23,6 +23,10 @@ export function notifyProjectDeleted() {
   toast.success(m.toast_project_deleted());
 }
 
+export function notifyCreatedSpaceOpenFailure() {
+  toast.warning(m.space_create_open());
+}
+
 export function notifySpaceCreated() {
   toast.success(m.toast_space_created());
 }

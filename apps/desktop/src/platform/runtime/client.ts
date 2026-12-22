@@ -421,6 +421,17 @@ async function invokeRuntimeRequest<T>(
               cause: error,
             });
           }
+          // Some AppError variants carry only a private diagnostic string.
+          // Keep the operation code for both initial and checked creation.
+          if (
+            request.operation === "create_space" &&
+            "code" in error &&
+            typeof error.code === "string" &&
+            "evidence" in error &&
+            typeof error.evidence === "string"
+          ) {
+            throw { kind: error.code, message: error.evidence };
+          }
           if ("evidence" in error) throw error.evidence;
           break;
         case "runtime_unavailable":
