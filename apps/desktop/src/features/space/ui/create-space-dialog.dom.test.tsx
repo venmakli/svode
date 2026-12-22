@@ -1,11 +1,29 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createTestDom } from "@/shared/testing/dom";
+import { typeIntoInput } from "@/shared/testing/dom-query";
 import { ThemeProvider } from "@/components/ui/theme-provider";
 import * as m from "@/paraglide/messages.js";
 import { toast } from "sonner";
 
 test("local Space errors, unconfirmed creation and failed opening are separate outcomes", async () => {
+  // Radix selects its layout effect at import time. Load it after JSDOM,
+  // even when an earlier test imported the UI for server rendering.
+  if (process.env.SVODE_CREATE_SPACE_DOM !== "1") {
+    const child = spawnSync(
+      process.execPath,
+      ["test", fileURLToPath(import.meta.url)],
+      {
+        env: { ...process.env, SVODE_CREATE_SPACE_DOM: "1" },
+        encoding: "utf8",
+      },
+    );
+    if (child.status !== 0) throw new Error(child.stdout + child.stderr);
+    expect(child.status).toBe(0);
+    return;
+  }
   const dom = await createTestDom();
   const { mockNativeIpc, clearNativeMocks } =
     await import("@/platform/native/testing");
@@ -68,13 +86,7 @@ test("local Space errors, unconfirmed creation and failed opening are separate o
       'button[type="submit"]',
     )!;
     const edit = async (value: string) => {
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(
-          HTMLInputElement.prototype,
-          "value",
-        )!.set!.call(input, value);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
+      await typeIntoInput(input, value);
       await act(async () => {
         await new Promise((r) => setTimeout(r, 260));
       });
