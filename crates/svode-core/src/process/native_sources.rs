@@ -14,6 +14,8 @@ pub enum NativeSourceProcessError {
     CurrentImageUnverified,
     #[error("Another process from a supported installation source is live")]
     KnownLiveSource,
+    #[error("A supported installation process is still live: {process} (PID {pid})")]
+    KnownLiveBinary { process: &'static str, pid: u32 },
     /// The account scan was complete and the only unresolved observations
     /// were repeatable procfs denials for stable, live same-account processes.
     /// This is still a refusal, never evidence of a retired source.
@@ -22,6 +24,29 @@ pub enum NativeSourceProcessError {
     ExecutableAccessDenied,
     #[error("An observed installation process generation cannot be verified")]
     GenerationUnverified,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn live_process(path: &Path, pid: u32) -> NativeSourceProcessError {
+    // Never expose process arguments or an arbitrary path from the account scan.
+    let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+        return NativeSourceProcessError::KnownLiveSource;
+    };
+    for process in [
+        "svode-mcp",
+        "svode",
+        "svode-launcher",
+        "svode-server",
+        "svode-desktop",
+        "svode-speech",
+        "svode-lfs",
+        "svode-remote-agent",
+    ] {
+        if name.eq_ignore_ascii_case(process) {
+            return NativeSourceProcessError::KnownLiveBinary { process, pid };
+        }
+    }
+    NativeSourceProcessError::KnownLiveSource
 }
 
 /// An exact observation of the actual current process image. This does not

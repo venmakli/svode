@@ -1204,6 +1204,12 @@ impl ProjectRuntime {
         startup: &crate::local::LocalStartup,
         recheck_installation: &(dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
     ) -> Result<(), RoutineDiscoveryError> {
+        let source_error = |path: &Path, reason: &str| {
+            RoutineDiscoveryError::Store(RoutineStoreError::General(format!(
+                "Cannot prepare v0.0.11 source {}: {reason}",
+                path.display()
+            )))
+        };
         let gate = self
             .startup
             .as_ref()
@@ -1218,21 +1224,27 @@ impl ProjectRuntime {
             recheck_installation()?;
             let address = gate.host.local_project_address(registration.id.clone());
             gate.retain_registered_claim_locked(&address, registration.clone())
-                .await?;
+                .await
+                .map_err(|error| source_error(&registration.root, &error.to_string()))?;
             let lease = gate
                 .recovery_claim(registration)
-                .ok_or(RoutineDiscoveryError::Unverified)?;
-            let target = gate.target(&address, &registrations, &lease)?;
-            if target
+                .ok_or_else(|| source_error(&registration.root, "missing project claim"))?;
+            let target = gate
+                .target(&address, &registrations, &lease)
+                .map_err(|error| source_error(&registration.root, &error.to_string()))?;
+            if let Some(space) = target
                 .spaces
                 .iter()
-                .any(|space| space.readiness == SpaceReadiness::Broken)
+                .find(|space| space.readiness == SpaceReadiness::Broken)
             {
-                return Err(RoutineDiscoveryError::Unverified);
+                return Err(source_error(
+                    &registration.root.join(&space.path),
+                    "broken Space",
+                ));
             }
             for source in &target.stores {
                 if !physical.insert(LocalOwner::physical_directory_key(&source.dir)?) {
-                    return Err(RoutineDiscoveryError::Unverified);
+                    return Err(source_error(&source.dir, "duplicate physical Space"));
                 }
             }
             targets.push((address, lease, target));
@@ -1248,7 +1260,10 @@ impl ProjectRuntime {
                     .is_some_and(|current| current.matches_generation(&lease.observe_generation()))
                     || gate.target(address, &registrations, lease)? != *target
                 {
-                    return Err(RoutineDiscoveryError::Unverified);
+                    return Err(source_error(
+                        &target.registration.root,
+                        "project claim or sources changed",
+                    ));
                 }
             }
             Ok(())
@@ -1268,7 +1283,8 @@ impl ProjectRuntime {
                     source,
                     self.routines()
                         .inspect_controlled_legacy_existing(&guard)
-                        .await?,
+                        .await
+                        .map_err(|error| source_error(&source.dir, &error.to_string()))?,
                 ));
             }
         }
@@ -1281,14 +1297,15 @@ impl ProjectRuntime {
             };
             self.routines()
                 .migrate_controlled_legacy_existing(&guard, *identity)
-                .await?;
+                .await
+                .map_err(|error| source_error(&source.dir, &error.to_string()))?;
         }
         recheck()?;
-        if inspected
+        if let Some((source, _)) = inspected
             .iter()
-            .any(|(source, identity)| !identity.matches_existing_recovery_store(&source.dir))
+            .find(|(source, identity)| !identity.matches_existing_recovery_store(&source.dir))
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(source_error(&source.dir, "database identity changed"));
         }
         gate.owner.initialize_first_owned_discovery(
             &gate.host,

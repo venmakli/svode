@@ -256,16 +256,6 @@ async fn verify_controlled_legacy_schema(pool: &SqlitePool) -> Result<(), Routin
     if actual != expected {
         return Err(unavailable());
     }
-    // Do not manufacture terminal evidence for legacy work. Old
-    // explicitly final session statuses are retained unchanged.
-    if sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE typeof(routine_run_id) != 'text'
-            OR (COALESCE(terminal_status, '') NOT IN ('done', 'failed', 'stopped')
-                AND COALESCE(session_status, '') NOT IN ('done', 'failed', 'stopped'))
-            OR (session_status IS NOT NULL AND session_status NOT IN ('done', 'failed', 'stopped')))"
-    ).fetch_one(pool).await? != 0 {
-        return Err(unavailable());
-    }
     super::operational::verify_controlled_legacy_run_inventory(pool).await
 }
 
@@ -274,7 +264,9 @@ pub(super) async fn inspect_controlled_legacy_pool(
     db_path: &Path,
 ) -> Result<(), RoutineStoreError> {
     let pool = connect_with(connect_options(db_path, false).read_only(true)).await?;
-    let result = verify_controlled_legacy_schema(&pool).await;
+    let result = verify_controlled_legacy_schema(&pool)
+        .await
+        .map_err(|error| RoutineStoreError::General(format!("{}: {error}", db_path.display())));
     pool.close().await;
     result
 }
@@ -293,7 +285,11 @@ pub(super) async fn migrate_controlled_legacy_pool(
         recheck().await?;
         // Re-observe after the actual writer lock wait. The write
         // transaction excludes any other schema-changing connection.
-        verify_controlled_legacy_schema(&pool).await?;
+        verify_controlled_legacy_schema(&pool)
+            .await
+            .map_err(|error| {
+                RoutineStoreError::General(format!("{}: {error}", db_path.display()))
+            })?;
         recheck().await?;
         add_run_columns_in(&mut transaction).await?;
         recheck().await?;
@@ -702,6 +698,143 @@ mod tests {
         );
         current.close().await;
         assert!(inspect_controlled_legacy_pool(&path).await.is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn controlled_legacy_preserves_observed_unknown_manual_terminal_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let old = controlled_legacy_fixture(&path).await;
+        for trigger in ["manual", "schedule", "event"] {
+            for transport in [None, Some("acp"), Some("terminal")] {
+                sqlx::query("INSERT INTO routine_runs VALUES (?, 'r', '.', ?, 'fp', '{}', ?, 'pty', 'agent', 'source-session', 'session', 'old', 'unknown', 9, 'prior diagnostic', '2026-09-01T10:01:00Z', NULL, 'old', ?, 'choice', 'detail', 'prior refusal')")
+                    .bind(format!("{trigger}-{transport:?}")).bind(trigger).bind(uuid::Uuid::new_v4().to_string()).bind(transport).execute(&old).await.unwrap();
+            }
+        }
+        for status in ["done", "stopped", "failed"] {
+            for (terminal, session) in [
+                (Some(status), None),
+                (None, Some(status)),
+                (Some("unknown"), Some(status)),
+            ] {
+                sqlx::query("INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,terminal_status,session_status,updated_at) VALUES (?, 'r', '.', 'manual', 'fp', '{}', ?, 'agent', 'session', 'old', ?, ?, 'old')")
+                    .bind(format!("{terminal:?}-{session:?}")).bind(uuid::Uuid::new_v4().to_string()).bind(terminal).bind(session).execute(&old).await.unwrap();
+            }
+        }
+        let columns = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM pragma_table_info('routine_runs') ORDER BY cid",
+        )
+        .fetch_all(&old)
+        .await
+        .unwrap()
+        .join(",");
+        let snapshot =
+            format!("SELECT json_array({columns}) FROM routine_runs ORDER BY routine_run_id");
+        let before = sqlx::query_scalar::<_, String>(&snapshot)
+            .fetch_all(&old)
+            .await
+            .unwrap();
+        old.close().await;
+        inspect_controlled_legacy_pool(&path).await.unwrap();
+        migrate_controlled_legacy_pool(&path, async || Ok(()))
+            .await
+            .unwrap();
+        let current = reopen_existing_pool(&path).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(&snapshot)
+                .fetch_all(&current)
+                .await
+                .unwrap(),
+            before
+        );
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs WHERE admission_json IS NULL AND operation_key IS NULL AND execution_scope_json IS NULL").fetch_one(&current).await.unwrap(),18);
+        assert!(
+            super::super::operational::read_recovery_blockers(&current)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        use crate::routines::model::{
+            RoutineHistorySource, RoutineOwnerDescriptor, RoutineOwnerKind,
+            RoutineRunTerminalStatus,
+        };
+        let history = super::super::operational::read_history_page(
+            &current,
+            RoutineHistorySource {
+                machine_id: uuid::Uuid::new_v4(),
+                project_id: "project".into(),
+                owner: RoutineOwnerDescriptor {
+                    kind: RoutineOwnerKind::Space,
+                    space_id: "space".into(),
+                    owner_path: ".".into(),
+                },
+                routine_id: "r".into(),
+            },
+            None,
+            18,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.entries.len(), 18);
+        for entry in history.entries {
+            assert!(entry.live_state.is_none() && entry.runtime.is_none());
+            if entry.routine_run_id.starts_with("manual-")
+                || entry.routine_run_id.starts_with("schedule-")
+                || entry.routine_run_id.starts_with("event-")
+            {
+                assert_eq!(entry.outcome, Some(RoutineRunTerminalStatus::Unknown));
+            }
+        }
+        current.close().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn controlled_legacy_refuses_unverified_unknown_runs() {
+        for change in [
+            "terminal_status=NULL",
+            "session_status='active', terminal_status='done'",
+            "session_status='unknown'",
+            "terminal_observed_at=NULL",
+            "terminal_observed_at='not a timestamp'",
+            "terminal_observed_at='2026-09-01T24:00:00Z'",
+            "terminal_observed_at='2026-02-29T10:01:00Z'",
+            "terminal_observed_at='2026-09-01T10:01:00.001Z'",
+            "terminal_observed_at='2026-09-01T10:01:00+00:00'",
+            "terminal_observed_at='2026-09-01 10:01:00Z'",
+            "trigger_type='other'",
+            "launch_transport='runtime'",
+            "routine_run_id=x'ff'",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("routines.db");
+            let old = controlled_legacy_fixture(&path).await;
+            sqlx::query("INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,terminal_status,terminal_observed_at,updated_at) VALUES ('old-run','r','.','manual','fp','{}','launch','agent','session','old','unknown','2026-09-01T10:01:00Z','old')")
+                .execute(&old).await.unwrap();
+            sqlx::query(&format!("UPDATE routine_runs SET {change}"))
+                .execute(&old)
+                .await
+                .unwrap();
+            old.close().await;
+            for error in [
+                inspect_controlled_legacy_pool(&path).await.unwrap_err(),
+                migrate_controlled_legacy_pool(&path, async || Ok(()))
+                    .await
+                    .unwrap_err(),
+            ] {
+                let message = error.to_string();
+                assert!(
+                    message.contains(path.to_str().unwrap()) && message.contains("routine_run_id="),
+                    "{change}: {message}"
+                );
+                if !change.starts_with("routine_run_id") {
+                    assert!(message.contains("old-run"), "{message}");
+                }
+            }
+            assert!(reopen_existing_pool(&path).await.is_err());
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

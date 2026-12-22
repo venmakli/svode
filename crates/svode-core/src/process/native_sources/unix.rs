@@ -93,6 +93,7 @@ enum Occupant {
     Relevant {
         generation: Generation,
         image: ImageMatch,
+        blocker: NativeSourceProcessError,
     },
     Unverified,
 }
@@ -172,6 +173,7 @@ fn probe(pid: libc::pid_t, uid: libc::uid_t, locations: &HashSet<&Path>) -> Occu
             Some(image) => Occupant::Relevant {
                 generation: before,
                 image,
+                blocker: live_process(&loaded.path, pid as u32),
             },
             None => Occupant::AbsentOrUnrelated,
         },
@@ -192,6 +194,7 @@ fn verify_current(
         Occupant::Relevant {
             generation,
             image: ImageMatch::Current,
+            ..
         } if FileIdentity::read(path).as_ref() == Some(identity) => Ok(generation),
         _ => Err(NativeSourceProcessError::CurrentImageUnverified),
     }
@@ -362,8 +365,9 @@ pub(super) fn observe(
             }
             Occupant::Relevant {
                 image: ImageMatch::Current | ImageMatch::Stale,
+                blocker,
                 ..
-            } => return Err(KnownLiveSource),
+            } => return Err(blocker),
             Occupant::Relevant {
                 image: ImageMatch::Unknown,
                 ..

@@ -1273,12 +1273,17 @@ pub async fn read_run_by_id(
 pub async fn read_recovery_blockers(
     pool: &SqlitePool,
 ) -> Result<Vec<RoutineRunRecord>, RoutineStoreError> {
-    read_recovery_blockers_with_projection(pool, &recovery_inventory_projection()).await
+    read_recovery_blockers_with_projection(
+        pool,
+        &recovery_inventory_projection(),
+        decode_inventory_row,
+    )
+    .await
 }
 
 /// Decode the original v0.0.11 run inventory through the existing bounded
 /// historical row decoder before any additive schema write. The caller has
-/// already checked the exact predecessor schema and settled old status.
+/// already checked the exact predecessor schema.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) async fn verify_controlled_legacy_run_inventory(
     pool: &SqlitePool,
@@ -1289,7 +1294,7 @@ pub(super) async fn verify_controlled_legacy_run_inventory(
     let projection = format!(
         "{legacy}, NULL AS admission_json, NULL AS operation_key, NULL AS first_prompt_at, NULL AS reason_code_json, NULL AS execution_scope_json, NULL AS scope_cessation_at, typeof(routine_run_id) AS recovery_key_type, 0 AS recovery_blocker"
     );
-    if !read_recovery_blockers_with_projection(pool, &projection)
+    if !read_recovery_blockers_with_projection(pool, &projection, decode_legacy_row)
         .await?
         .is_empty()
     {
@@ -1300,9 +1305,58 @@ pub(super) async fn verify_controlled_legacy_run_inventory(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn decode_legacy_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<(RoutineRunRecord, bool), RoutineStoreError> {
+    use RoutineRunTerminalStatus::{Done, Failed, Stopped, Unknown};
+
+    let id = row
+        .try_get::<String, _>("routine_run_id")
+        .unwrap_or_else(|_| "<non-text>".into());
+    let refused =
+        |cause: &str| RoutineStoreError::General(format!("routine_run_id={id:?}: {cause}"));
+    // The historical decoder defaults unknown launch transports to Terminal.
+    // Require an explicit known value (or the original NULL) for this exception.
+    let known_transport = matches!(
+        row.try_get::<Option<String>, _>("launch_transport")
+            .as_ref()
+            .map(|value| value.as_deref()),
+        Ok(None | Some("terminal" | "acp"))
+    );
+    let (run, blocked) =
+        decode_inventory_row(row).map_err(|_| refused("invalid v0.0.11 run or non-text key"))?;
+    match (run.session_status.as_deref(), run.terminal_status) {
+        (Some("done" | "stopped" | "failed"), _) | (None, Some(Done | Failed | Stopped)) => {}
+        (Some(_), _) => return Err(refused("non-final session_status")),
+        (None, Some(Unknown)) => {
+            if !known_transport
+                || !matches!(run.trigger_type.as_str(), "manual" | "schedule" | "event")
+            {
+                return Err(refused("unrecognized launch_transport or trigger_type"));
+            }
+            if !run.terminal_observed_at.as_deref().is_some_and(|time| {
+                DateTime::parse_from_rfc3339(time).is_ok_and(|parsed| {
+                    parsed
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true)
+                        == time
+                })
+            }) {
+                return Err(refused(
+                    "missing or invalid terminal_observed_at for unknown outcome",
+                ));
+            }
+        }
+        _ => return Err(refused("no final session or observed terminal outcome")),
+    }
+    Ok((run, blocked))
+}
+
 async fn read_recovery_blockers_with_projection(
     pool: &SqlitePool,
     projection: &str,
+    decode: impl Fn(sqlx::sqlite::SqliteRow) -> Result<(RoutineRunRecord, bool), RoutineStoreError>,
 ) -> Result<Vec<RoutineRunRecord>, RoutineStoreError> {
     // Decode the complete snapshot, not just SQL-selected blockers: malformed
     // admission or orphaned/invalid scope evidence on a row that superficially
@@ -1326,7 +1380,7 @@ async fn read_recovery_blockers_with_projection(
         .await?;
         let count = rows.len();
         for row in rows {
-            let (record, blocked) = decode_inventory_row(row)?;
+            let (record, blocked) = decode(row)?;
             if after
                 .as_ref()
                 .is_some_and(|previous| previous >= &record.routine_run_id)

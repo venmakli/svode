@@ -134,7 +134,7 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
         &source,
         b"#include <stdio.h>\nint main(void) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; while (fgetc(stdin) != EOF) {} return 0; }\n",
     ).unwrap();
-    let active = root.join("active");
+    let active = root.join("svode-mcp");
     let candidate = root.join("candidate");
     let unrelated_path = root.join("unrelated");
     make_fixture(&source, &active, b'A');
@@ -154,6 +154,7 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
         Occupant::Relevant {
             generation,
             image: ImageMatch::Current,
+            ..
         } => generation,
         observed => panic!("expected current fixture generation: {observed:?}"),
     };
@@ -165,7 +166,8 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
         probe(old.pid(), uid, &locations),
         Occupant::Relevant {
             generation: before,
-            image: ImageMatch::Stale
+            image: ImageMatch::Stale,
+            blocker: live_process(&active, old.pid() as u32),
         }
     );
 
@@ -185,10 +187,13 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
         probe(unrelated.pid(), uid, &locations),
         Occupant::AbsentOrUnrelated
     );
-    assert_eq!(
-        observe_known_live_sources(&current, std::slice::from_ref(&active)),
-        Err(NativeSourceProcessError::KnownLiveSource)
+    let error = observe_known_live_sources(&current, std::slice::from_ref(&active)).unwrap_err();
+    assert!(
+        matches!(error, NativeSourceProcessError::KnownLiveBinary { process: "svode-mcp", pid }
+        if pid == old.pid() as u32 || pid == new.pid() as u32)
     );
+    assert!(error.to_string().contains("svode-mcp"));
+    assert!(!error.to_string().contains(root.to_str().unwrap()));
     assert!(old.still_live());
     assert!(new.still_live());
     assert!(unrelated.still_live());

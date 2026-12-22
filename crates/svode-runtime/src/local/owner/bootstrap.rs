@@ -228,7 +228,7 @@ pub async fn prepare_installed_first_open(
         }
         installed
             .require_no_known_live_source()
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+            .map_err(|error| RoutineDiscoveryError::Io(io::Error::other(error.to_string())))?;
         Ok(())
     };
     let (host, projects, lifecycle) =
@@ -325,7 +325,7 @@ fn require_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(_) => Err(RoutineDiscoveryError::Unverified.into()),
+        Ok(_) => Err(format!("Unexpected existing runtime state at {}", path.display()).into()),
     }
 }
 
@@ -768,6 +768,15 @@ mod tests {
 
     #[tokio::test]
     async fn controlled_legacy_registered_source_uses_actual_claim_store_and_recovery_driver() {
+        prepare_registered_legacy_source(true).await;
+    }
+
+    #[tokio::test]
+    async fn controlled_legacy_rejects_unobserved_history_with_database_and_run() {
+        prepare_registered_legacy_source(false).await;
+    }
+
+    async fn prepare_registered_legacy_source(observed: bool) {
         use svode_core::routines::{authority, operational, storage};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -811,6 +820,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("INSERT INTO routine_runs(routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, terminal_status, terminal_observed_at, launch_transport, updated_at) VALUES ('old-run','r','.','schedule','fp','{}','launch','agent','session','old','unknown','2026-09-01T10:01:00Z','acp','old')")
+            .execute(&pool).await.unwrap();
+        if !observed {
+            sqlx::query("UPDATE routine_runs SET terminal_observed_at=NULL, terminal_reason='secret detail'").execute(&pool).await.unwrap();
+        }
         pool.close().await;
         authority::mark_storage_ready(&project).unwrap();
         #[cfg(unix)]
@@ -830,15 +844,29 @@ mod tests {
                 .map_err(|_| RoutineDiscoveryError::Unverified)?;
             Ok(())
         };
-        let (host, projects, _lifecycle) = prepare_first_owned_namespace(
+        let prepared = prepare_first_owned_namespace(
             &config,
             &startup,
             FirstOpenMode::ControlledLegacyAfterOfflineVerification,
             guarantees(),
             &check,
         )
-        .await
-        .unwrap();
+        .await;
+        if !observed {
+            let error = prepared
+                .err()
+                .expect("unobserved legacy outcome")
+                .to_string();
+            assert!(error.contains(db.to_str().unwrap()), "{error}");
+            assert!(
+                error.contains("old-run") && error.contains("terminal_observed_at"),
+                "{error}"
+            );
+            assert!(!error.contains("secret detail"));
+            LocalOwner::require_initial_anchor_absent(&config).unwrap();
+            return;
+        }
+        let (host, projects, _lifecycle) = prepared.unwrap();
         let report = projects
             .recover_complete_startup(
                 &svode_core::git::access::RepositoryAccessState::default(),
@@ -875,6 +903,15 @@ mod tests {
             )
             .await
             .unwrap();
+        let old_run = operational::read_run_by_id(&pool, "old-run")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            old_run.terminal_status,
+            Some(svode_core::routines::model::RoutineRunTerminalStatus::Unknown)
+        );
+        assert!(old_run.admission.is_none());
         assert!(
             operational::read_recovery_blockers(&pool)
                 .await

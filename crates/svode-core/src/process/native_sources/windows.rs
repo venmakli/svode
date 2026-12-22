@@ -505,7 +505,7 @@ pub(super) fn observe(
             {
                 continue;
             }
-            return Err(NativeSourceProcessError::KnownLiveSource);
+            return Err(super::live_process(&image, entry.pid));
         }
     }
 
