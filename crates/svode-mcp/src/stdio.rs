@@ -16,6 +16,17 @@ where
     Request: Fn(String, Value) -> Future,
     Future: std::future::Future<Output = Result<IpcResponse, ToolError>>,
 {
+    serve_with_changes(
+        async |method, params, _| request(method, params).await,
+        typed_errors,
+    )
+    .await
+}
+
+pub(crate) async fn serve_with_changes(
+    mut request: impl AsyncFnMut(String, Value, &mut bool) -> Result<IpcResponse, ToolError>,
+    typed_errors: bool,
+) -> Result<(), ToolError> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     let shutdown = shutdown_signal();
@@ -29,7 +40,18 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_jsonrpc_line_with(&line, &request, typed_errors).await {
+        let mut changed = false;
+        let dispatch = async |method, params| request(method, params, &mut changed).await;
+        if let Some(response) =
+            Box::pin(handle_jsonrpc_line_with(&line, dispatch, typed_errors)).await
+        {
+            if changed {
+                stdout
+                    .write_all(
+                        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n",
+                    )
+                    .await?;
+            }
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
             stdout.write_all(&bytes).await?;
@@ -62,15 +84,11 @@ async fn shutdown_signal() {
     }
 }
 
-async fn handle_jsonrpc_line_with<Request, Future>(
+async fn handle_jsonrpc_line_with(
     line: &str,
-    desktop_request: Request,
+    mut desktop_request: impl AsyncFnMut(String, Value) -> Result<IpcResponse, ToolError>,
     typed_errors: bool,
-) -> Option<Value>
-where
-    Request: Fn(String, Value) -> Future,
-    Future: std::future::Future<Output = Result<IpcResponse, ToolError>>,
-{
+) -> Option<Value> {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
@@ -201,7 +219,7 @@ mod tests {
 
         let response = handle_jsonrpc_line_with(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"abc"}}"#,
-            |method, params| async move {
+            |method, params: Value| async move {
                 assert_eq!(method, "tools/list");
                 assert_eq!(params["cursor"], "abc");
                 Ok(IpcResponse {
@@ -222,7 +240,7 @@ mod tests {
     async fn stale_tool_is_rejected_by_active_desktop_without_side_effects() {
         let response = handle_jsonrpc_line_with(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"legacy_tool","arguments":{}}}"#,
-            |method, params| async move {
+            |method, params: Value| async move {
                 assert_eq!(method, "tools/call");
                 assert_eq!(params["name"], "legacy_tool");
                 Ok(IpcResponse {

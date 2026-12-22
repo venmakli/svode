@@ -527,3 +527,203 @@ fn help_names_the_automatic_mode_next_to_the_explicit_ones() {
     }
     assert!(!usage.contains("--app desktop"), "{usage}");
 }
+
+#[cfg(unix)]
+mod reconnect {
+    use super::*;
+    use std::sync::Arc;
+    use svode_runtime::{
+        ChannelCapability, ChannelRegistry,
+        identity::RuntimeHost,
+        local::{AgentListener, LocalOwner, Placement},
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    async fn exercise(args: &[&str], token: Option<&str>, phase: Option<&str>) {
+        let (_temp, project) = fixture();
+        let dir = tempfile::Builder::new()
+            .prefix("re-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        #[cfg(target_os = "macos")]
+        let config = home.join("Library/Application Support/test-r2");
+        #[cfg(not(target_os = "macos"))]
+        let config = home.join("test-r2");
+        fs::create_dir_all(&config).unwrap();
+        let journal = home.join(".svode/pending-install.json");
+        if let Some(phase) = phase {
+            write(
+                &journal,
+                &json!({"candidate":"desktop-new","previous":"desktop-old","phase":phase})
+                    .to_string(),
+            );
+        }
+        let serve = |tool: &'static str| {
+            let project = project.clone();
+            let config = config.clone();
+            let managed = token.is_some();
+            async move {
+                let host = Arc::new(RuntimeHost::open(&config).unwrap());
+                let owner = LocalOwner::elect_for_test(&host).unwrap();
+                let machine = host.identity().machine.id;
+                let mut listener = AgentListener::bind(host, Placement::Standalone)
+                    .await
+                    .unwrap();
+                let seen = Arc::new(tokio::sync::Notify::new());
+                let invoked = seen.clone();
+                let task = tokio::spawn(async move {
+                    let _owner = owner;
+                    let client = listener.accept().await.unwrap();
+                    client
+                        .serve_contextual("server", move |context| async move {
+                            if managed {
+                                assert_eq!(context.managed_token.as_deref(), Some("bound"));
+                            } else {
+                                assert_eq!(
+                                    context.caller_cwd.as_deref(),
+                                    project.join("child").to_str()
+                                );
+                                assert_eq!(context.project_path.as_deref(), project.to_str());
+                            }
+                            let tools = ChannelCapability::bind_prepared_agent_tools(
+                                |name| name == tool,
+                                move |name, _, _| {
+                                    let invoked = invoked.clone();
+                                    async move {
+                                        if name == "write_page" {
+                                            invoked.notify_one();
+                                            std::future::pending::<()>().await;
+                                        }
+                                        Ok(json!({"content":[{"type":"text","text":"read"}]}))
+                                    }
+                                },
+                            );
+                            ChannelRegistry::new(tools)
+                                .with_agent_local_target(machine, Some(project))
+                        })
+                        .await
+                        .unwrap();
+                });
+                (task, seen)
+            }
+        };
+        let mut first = if phase.is_none() {
+            Some(serve("write_page").await)
+        } else {
+            None
+        };
+        let mut command = tokio::process::Command::new(BIN);
+        command
+            .args(args)
+            .current_dir(project.join("child"))
+            .env("SVODE_PRODUCT_IDENTIFIER", "test-r2")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("SVODE_MCP_PROJECT_PATH", &project)
+            .env_remove(ROUTINE_CALLER_TOKEN)
+            .env_remove(MANAGED_AGENT_TOKEN)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(key) = token {
+            command.env(key, "bound");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut send = async |message: Value| {
+            input
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let mut receive = async || {
+            let line = timeout(Duration::from_secs(5), output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        send(method(1, "initialize")).await;
+        if phase.is_some() {
+            assert!(
+                timeout(Duration::from_millis(250), receive())
+                    .await
+                    .is_err()
+            );
+            first = Some(serve("write_page").await);
+            fs::remove_file(journal).unwrap();
+        }
+        let (task, seen) = first.unwrap();
+        let initialized = receive().await;
+        assert_eq!(
+            initialized["result"]["serverInfo"]["version"], "server",
+            "{initialized}"
+        );
+        assert_eq!(
+            initialized["result"]["capabilities"]["tools"]["listChanged"] == true,
+            token.is_none()
+        );
+        send(call(2, "write_page", json!({}))).await;
+        timeout(Duration::from_secs(5), seen.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let lost = receive().await;
+        assert_eq!(
+            lost["result"]["structuredContent"]["error"]["code"], "OPERATION_OUTCOME_UNKNOWN",
+            "{lost}"
+        );
+        send(method(3, "ping")).await;
+        assert_eq!(
+            receive().await["error"]["data"]["code"],
+            "RUNTIME_UNAVAILABLE"
+        );
+        let (next, _) = serve("read_page").await;
+        send(method(4, "tools/list")).await;
+        if token.is_some() {
+            assert_eq!(
+                receive().await["error"]["data"]["code"],
+                "RUNTIME_UNAVAILABLE"
+            );
+            next.abort();
+        } else {
+            assert_eq!(
+                receive().await,
+                json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
+            );
+            assert_eq!(tool_names(&receive().await), ["read_page"]);
+            send(call(5, "read_page", json!({}))).await;
+            assert_eq!(receive().await["result"]["content"][0]["text"], "read");
+        }
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+        if token.is_none() {
+            next.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn external_agent_reconnects_without_replaying_a_write() {
+        exercise(&[], None, None).await;
+        exercise(&["--app", "server"], None, None).await;
+    }
+
+    #[tokio::test]
+    async fn automatic_selection_waits_for_the_handoff_without_a_lease() {
+        for phase in ["retiring", "booting"] {
+            exercise(&[], None, Some(phase)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_managed_origin_can_reconnect() {
+        for token in [MANAGED_AGENT_TOKEN, ROUTINE_CALLER_TOKEN] {
+            exercise(&[], Some(token), None).await;
+        }
+    }
+}

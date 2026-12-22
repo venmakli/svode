@@ -1,13 +1,12 @@
 //! Stdio adapter for the existing native R2 Agent channel. The accepting
 //! owner issues the catalogue and addresses; this process forwards the
-//! launch's context once and never reconnects or falls back to another runtime.
-use std::sync::Arc;
+//! frozen launch context and reconnects only external, tokenless callers.
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use svode_runtime::{
     channel::{AgentTool, ChannelClient, ChannelError},
-    mcp::agent::{call_error, channel_error, connect},
+    mcp::agent::{AgentLaunch, call_error, channel_error, installation_changing},
 };
 use svode_tools::error::ToolError;
 
@@ -15,31 +14,71 @@ use crate::{MCP_VERSION, control, protocol::IpcResponse, stdio};
 
 const SESSION_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) async fn run() -> Result<(), ToolError> {
-    let session = Arc::new(
-        tokio::time::timeout(SESSION_CONNECT_TIMEOUT, async {
-            let client = connect(MCP_VERSION).await?;
-            // A refused origin is a typed failure, not a successful empty catalogue.
-            let catalogue = client.agent_catalogue().await.map_err(channel_error)?;
-            Ok::<_, ToolError>((client, catalogue))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(ToolError::new(
-                "RUNTIME_UNAVAILABLE",
-                "Server Agent connection timed out",
-            ))
-        }),
-    );
-    stdio::serve(
-        |method, params| {
-            let session = session.clone();
-            async move {
-                match session.as_ref() {
-                    Ok((client, catalogue)) => request(client, catalogue, &method, params).await,
-                    Err(error) => Err(error.clone()),
-                }
+async fn open(launch: &AgentLaunch) -> Result<(ChannelClient, Vec<AgentTool>), ToolError> {
+    tokio::time::timeout(SESSION_CONNECT_TIMEOUT, async {
+        loop {
+            while !launch.managed() && installation_changing() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let result = async {
+                let client = launch.connect(MCP_VERSION).await?;
+                let tools = client.agent_catalogue().await.map_err(channel_error)?;
+                Ok::<_, ToolError>((client, tools))
+            }
+            .await;
+            match result {
+                Err(error)
+                    if !launch.managed()
+                        && (error.code == "INSTALL_UPDATE_IN_PROGRESS"
+                            || (error.code == "RUNTIME_UNAVAILABLE"
+                                && installation_changing())) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ToolError::new(
+            "RUNTIME_UNAVAILABLE",
+            "Server Agent connection timed out",
+        ))
+    })
+}
+
+fn same_definitions(previous: &[AgentTool], current: &[AgentTool]) -> bool {
+    previous.len() == current.len()
+        && previous
+            .iter()
+            .all(|old| current.iter().any(|new| old.definition == new.definition))
+}
+
+pub(crate) async fn run() -> Result<(), ToolError> {
+    let launch = AgentLaunch::capture();
+    let mut session = match &launch {
+        Ok(launch) => open(launch).await,
+        Err(error) => Err(error.clone()),
+    };
+    let mut first = true;
+    stdio::serve_with_changes(
+        async |method, params, changed: &mut bool| {
+            let launch = launch.as_ref().map_err(Clone::clone)?;
+            let previous_request = !std::mem::take(&mut first);
+            if !launch.managed()
+                && (session.as_ref().is_ok_and(|(client, _)| client.is_closed())
+                    || (session.is_err() && previous_request))
+            {
+                // Keep the last published definitions through failed attempts.
+                let next = open(launch).await?;
+                if let Ok((_, old)) = &session {
+                    *changed = !same_definitions(old, &next.1);
+                }
+                session = Ok(next);
+            }
+            let (client, catalogue) = session.as_ref().map_err(Clone::clone)?;
+            request(client, catalogue, &method, params, !launch.managed()).await
         },
         true,
     )
@@ -51,6 +90,7 @@ async fn request(
     catalogue: &[AgentTool],
     method: &str,
     params: Value,
+    reconnectable: bool,
 ) -> Result<IpcResponse, ToolError> {
     let mut response = IpcResponse {
         result: None,
@@ -61,7 +101,12 @@ async fn request(
         return Err(channel_error(ChannelError::Closed));
     }
     match method {
-        "initialize" => response.result = Some(control::initialize_agent(&client.hello().build)),
+        "initialize" => {
+            response.result = Some(control::initialize_agent(
+                &client.hello().build,
+                reconnectable,
+            ))
+        }
         "ping" => response.result = Some(json!({"ok": true})),
         "tools/list" => {
             response.result = Some(json!({
@@ -115,6 +160,35 @@ async fn request(
 mod tests {
     use super::*;
     use svode_runtime::RuntimeError;
+
+    #[test]
+    fn only_definition_changes_invalidate_the_list() {
+        let tool = |name: &str, description: &str| AgentTool {
+            definition: json!({"name":name,"description":description}),
+            address: svode_runtime::channel::RequestAddress::Host,
+        };
+        let old = [tool("a", "first"), tool("b", "second")];
+        assert!(same_definitions(
+            &old,
+            &[tool("b", "second"), tool("a", "first")]
+        ));
+        assert!(!same_definitions(
+            &old,
+            &[tool("a", "changed"), tool("b", "second")]
+        ));
+        assert!(!same_definitions(&old, &[tool("a", "first")]));
+    }
+
+    #[test]
+    fn incompatible_handshake_instructs_the_caller_to_restart() {
+        use svode_runtime::channel::{Generations, Rejection};
+        let error = channel_error(ChannelError::Rejected(Rejection::IncompatibleGenerations {
+            client: Generations { min: 1, max: 1 },
+            runtime: Generations { min: 2, max: 2 },
+        }));
+        assert_eq!(error.code, "INCOMPATIBLE_RUNTIME");
+        assert!(error.message.contains("Restart the agent session"));
+    }
 
     #[test]
     fn preserves_business_error_evidence_and_transport_class() {

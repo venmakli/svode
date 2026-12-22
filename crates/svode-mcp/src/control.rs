@@ -17,15 +17,19 @@ pub fn initialize(host_version: &str) -> Value {
     initialize_with(host_version, MCP_INSTRUCTIONS)
 }
 
-pub(crate) fn initialize_agent(host_version: &str) -> Value {
+pub(crate) fn initialize_agent(host_version: &str, reconnectable: bool) -> Value {
     // Use the actual served catalogue, including its launch availability.
-    initialize_with(
+    let mut result = initialize_with(
         host_version,
         &MCP_INSTRUCTIONS.replace(
             "run_routine, served by the local Svode server,",
             "run_routine, when served by the runtime,",
         ),
-    )
+    );
+    if reconnectable {
+        result["capabilities"]["tools"]["listChanged"] = json!(true);
+    }
+    result
 }
 
 fn initialize_with(host_version: &str, instructions: &str) -> Value {

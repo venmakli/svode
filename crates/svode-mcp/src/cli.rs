@@ -18,14 +18,16 @@ pub async fn run() -> i32 {
 async fn run_args(args: &[String]) -> Result<(), ToolError> {
     match args.first().map(String::as_str) {
         None => {
-            guard_runtime_ingress()?;
+            if guard_agent_ingress()? {
+                return agent::run().await;
+            }
             automatic().await
         }
         Some("--app") => {
             if args.len() != 2 || args[1] != "server" {
                 return Err(ToolError::new("INVALID_ARGS", "expected --app server"));
             }
-            guard_runtime_ingress()?;
+            guard_agent_ingress()?;
             agent::run().await
         }
         Some("--project" | "--space") => {
@@ -89,8 +91,10 @@ async fn run_args(args: &[String]) -> Result<(), ToolError> {
 /// the local Svode server lease is held, otherwise headless for the Project
 /// containing the launch directory.
 fn has_managed_token() -> bool {
-    std::env::var_os(svode_tools::host::MANAGED_AGENT_TOKEN_ENV)
-        .is_some_and(|token| !token.is_empty())
+    use svode_tools::host::{MANAGED_AGENT_TOKEN_ENV, ROUTINE_CALLER_TOKEN_ENV};
+    [MANAGED_AGENT_TOKEN_ENV, ROUTINE_CALLER_TOKEN_ENV]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|token| !token.is_empty()))
 }
 
 async fn automatic() -> Result<(), ToolError> {
@@ -108,7 +112,7 @@ async fn automatic() -> Result<(), ToolError> {
                 format!("Could not check local Svode server lease: {error}"),
             )
         })?;
-    if server_running {
+    if server_running || svode_runtime::mcp::agent::installation_changing() {
         agent::run().await
     } else {
         headless::run_in_cwd().await
@@ -162,6 +166,17 @@ fn change(
 
 fn machine() -> Result<Machine, ToolError> {
     Machine::user().map_err(connect_error)
+}
+
+// A busy transaction commits the session to the server. AgentLaunch
+// repeats the ingress guard before any connection, even across a handoff.
+fn guard_agent_ingress() -> Result<bool, ToolError> {
+    match guard_runtime_ingress() {
+        Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS" && !has_managed_token() => {
+            Ok(true)
+        }
+        result => result.map(|()| false),
+    }
 }
 
 fn guard_runtime_ingress() -> Result<(), ToolError> {

@@ -24,18 +24,46 @@ pub fn protocol() -> String {
     format!("svode-agent-r2-generation-{}", crate::channel::GENERATION)
 }
 
+/// Launch inputs must not be re-resolved after a server replacement.
+pub struct AgentLaunch {
+    config: std::path::PathBuf,
+    context: AgentHelloContext,
+}
+
+impl AgentLaunch {
+    pub fn capture() -> Result<Self, ToolError> {
+        let config = svode_core::runtime::device::config_dir().ok_or_else(|| {
+            ToolError::new(
+                "RUNTIME_UNAVAILABLE",
+                "Svode config directory is unavailable",
+            )
+        })?;
+        Ok(Self {
+            config,
+            context: process_context()?,
+        })
+    }
+
+    pub fn managed(&self) -> bool {
+        self.context.managed_token.is_some()
+    }
+
+    pub async fn connect(&self, build: &str) -> Result<ChannelClient, ToolError> {
+        svode_connect::guard_runtime_ingress()
+            .map_err(|error| ToolError::new(error.code, error.message))?;
+        connect_context(&self.config, build, self.context.clone()).await
+    }
+}
+
+/// Observe a transition without recovering it or activating a runtime.
+pub fn installation_changing() -> bool {
+    svode_install::Layout::user()
+        .and_then(|layout| layout.inspect_installation())
+        .is_err_and(|error| error.code == "INSTALL_UPDATE_IN_PROGRESS")
+}
+
 pub async fn connect(build: &str) -> Result<ChannelClient, ToolError> {
-    // Also guard direct diagnostic consumers (doctor/status), not just the
-    // stdio entry point. A probe never joins pending legacy retirement.
-    svode_connect::guard_runtime_ingress()
-        .map_err(|error| ToolError::new(error.code, error.message))?;
-    let config = svode_core::runtime::device::config_dir().ok_or_else(|| {
-        ToolError::new(
-            "RUNTIME_UNAVAILABLE",
-            "Svode config directory is unavailable",
-        )
-    })?;
-    connect_context(&config, build, process_context()?).await
+    AgentLaunch::capture()?.connect(build).await
 }
 
 async fn connect_context(
@@ -438,20 +466,25 @@ pub fn channel_error(error: ChannelError) -> ToolError {
             }
             error
         }
+        ChannelError::Rejected(Rejection::IncompatibleGenerations { .. }) => ToolError::new(
+            "INCOMPATIBLE_RUNTIME",
+            format!("{error}. Restart the agent session."),
+        ),
         ChannelError::Operation(error) => {
             let evidence = serde_json::to_value(&error).expect("runtime errors are serializable");
             let code = evidence["class"]
                 .as_str()
                 .unwrap_or("runtime_error")
                 .to_ascii_uppercase();
-            let message = evidence
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or(&code);
+            let message = if matches!(error, RuntimeError::IncompatibleRuntime { .. }) {
+                "Incompatible runtime. Restart the agent session."
+            } else {
+                evidence
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&code)
+            };
             ToolError::new(code.clone(), message).with_evidence("runtimeError", evidence)
-        }
-        ChannelError::Rejected(Rejection::IncompatibleGenerations { .. }) => {
-            ToolError::new("INCOMPATIBLE_RUNTIME", error.to_string())
         }
         ChannelError::Closed | ChannelError::Frame(FrameError::Io(_) | FrameError::Truncated) => {
             ToolError::new("RUNTIME_UNAVAILABLE", error.to_string())
