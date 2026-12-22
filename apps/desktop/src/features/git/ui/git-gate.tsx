@@ -3,8 +3,7 @@ import { useGitAvailability } from "../hooks/use-git-availability";
 import { GitMissingDialog } from "./git-missing-dialog";
 
 interface GitGateProps {
-  /** Shown while Git is checked and behind the dialog when it is unusable. */
-  fallback: ReactNode;
+  blocked: ReactNode;
   /**
    * The screens that need Git, mounted only once a supported Git is found.
    * `recheckGit` lets them hand a Git refusal back to this check.
@@ -16,7 +15,7 @@ interface GitGateProps {
  * Git is checked before anything that needs it: a missing or too old Git
  * blocks the window with its dialog until "Check again" finds a supported one.
  */
-export function GitGate({ fallback, children }: GitGateProps) {
+export function GitGate({ blocked, children }: GitGateProps) {
   const { available, availability, connectionError, recheck, retryConnection } =
     useGitAvailability();
 
@@ -24,7 +23,7 @@ export function GitGate({ fallback, children }: GitGateProps) {
 
   return (
     <>
-      {fallback}
+      {available === false && blocked}
       <GitMissingDialog
         open={available === false}
         availability={availability}

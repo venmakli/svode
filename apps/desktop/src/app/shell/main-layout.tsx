@@ -17,6 +17,7 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
+import { StartupTarget } from "../startup";
 import { useKeyboardShortcuts } from "./hooks/use-keyboard-shortcuts";
 import { useVersionGroupClosing } from "./hooks/use-version-group-closing";
 import { ShellChrome, WindowHeader } from "./window-header";
@@ -225,6 +226,7 @@ function MainLayoutRuntime({ view }: { view: ShellView }) {
       style={sidebarProviderStyle}
       className="relative min-h-0 h-dvh overflow-hidden bg-sidebar"
     >
+      <StartupTarget />
       <ChatAttachmentPeekProvider>
         <ChatChangesWindowProvider>
           <ShellLayoutContent

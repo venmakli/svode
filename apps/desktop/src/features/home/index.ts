@@ -1,5 +1,5 @@
 export { homeShortcuts } from "./model/shortcuts";
-export { EmptyHome, HomeBootstrapScreen } from "./ui/empty-home";
+export { EmptyHome } from "./ui/empty-home";
 export { HomeChatUnavailable } from "./ui/home-chat-unavailable";
 export { HomeSidebar } from "./ui/home-sidebar";
 export { HomeSidebarHeader } from "./ui/home-sidebar-header";

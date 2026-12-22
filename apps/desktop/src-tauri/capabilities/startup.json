@@ -1,0 +1,6 @@
+{
+  "identifier": "startup",
+  "description": "Reveal the initial window after its startup content is mounted.",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-show"]
+}

@@ -15,35 +15,36 @@
       }
 
       .svode-initial-loader {
-        box-sizing: border-box;
-        display: flex;
+        position: fixed;
+        inset: 0;
+        display: grid;
+        grid-template-rows: 44px 1fr;
+        place-items: center;
+        background: white;
+      }
+
+      .svode-initial-loader [data-tauri-drag-region] {
         width: 100%;
         height: 100%;
-        align-items: center;
-        justify-content: center;
-        padding-top: 44px;
       }
 
-      .svode-initial-loader img {
-        width: 48px;
-        height: 48px;
+      /* Branding mounts before the application stylesheet. */
+      .svode-initial-loader [aria-hidden] {
+        position: relative;
       }
 
-      @media (prefers-color-scheme: dark) {
-        html,
-        body,
-        #root {
-          background: var(--background, #261f1c);
-        }
+      .svode-initial-loader span {
+        position: absolute;
+      }
+
+      .svode-initial-loader[data-dark] {
+        background: #100e0d;
+        background: oklch(0.147 0.004 49.25);
       }
     </style>
   </head>
   <body>
-    <div id="root">
-      <div class="svode-initial-loader">
-        <img src="/logo.png" alt="" aria-hidden="true" />
-      </div>
-    </div>
+    <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

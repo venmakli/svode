@@ -13,7 +13,8 @@ import { DogfoodUpdatesProvider } from "@/features/updates";
 import { getBuildCommit } from "@/platform/build-info";
 import { useWindowCloseGuard } from "./window-close-guard";
 import { useWindowQuitGuard } from "./window-quit-guard";
-import { AppBootstrapScreen, IdentityGate } from "./identity-gate";
+import { StartupTarget } from "../startup";
+import { IdentityGate } from "./identity-gate";
 
 /**
  * The one tooltip provider of the window sits above the routed screen, the
@@ -24,7 +25,7 @@ export function AppProviders() {
   useWindowQuitGuard();
   return (
     <TooltipProvider delayDuration={300}>
-      <AppPreferencesProvider fallback={<AppBootstrapScreen />}>
+      <AppPreferencesProvider fallback={null}>
         <LocalizedAppProviders />
       </AppPreferencesProvider>
     </TooltipProvider>
@@ -41,7 +42,7 @@ function LocalizedAppProviders() {
     <DogfoodUpdatesProvider version={version} buildCommit={buildCommit}>
       <RootProjectMenuBridge />
       <RootSpacesFollower />
-      <GitGate fallback={<AppBootstrapScreen />}>
+      <GitGate blocked={<StartupTarget action />}>
         {(recheckGit) => <IdentityGate onGitUnavailable={recheckGit} />}
       </GitGate>
       <Toaster />

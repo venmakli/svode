@@ -10,13 +10,12 @@ export function useHomeBootstrap() {
   const { explicitHome, initializeHome } = useRootProjectWorkflow();
   const hasProjects = useSpace((state) => state.rootSpaces.length > 0);
   const [ready, setReady] = useState(explicitHome);
-  const attempted = useRef(false);
+  const initial = useRef<Promise<boolean> | null>(null);
 
   useEffect(() => {
-    if (attempted.current) return;
-    attempted.current = true;
+    initial.current ??= initializeHome();
     let cancelled = false;
-    void initializeHome().then((openedProject) => {
+    void initial.current.then((openedProject) => {
       if (!cancelled && !openedProject) setReady(true);
     });
     return () => {

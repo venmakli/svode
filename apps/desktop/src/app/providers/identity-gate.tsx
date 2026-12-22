@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { Outlet } from "@tanstack/react-router";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
-import { ProjectLoadingLogo } from "@/features/branding";
+import { StartupTarget } from "../startup";
 import { IdentityDialog } from "@/features/identity";
 import { useIdentityCheck } from "@/features/identity";
 import { useIdentityGateState } from "@/features/identity";
@@ -30,23 +30,31 @@ export function IdentityGate({
 
   if (loadError && !gitUnavailable) {
     return (
-      <IdentityLoadError
-        loading={loading}
-        onRetry={() => {
-          void retryLoad().catch((err) => {
-            console.error("load global identity failed:", err);
-          });
-        }}
-      />
+      <>
+        <StartupTarget action />
+        <IdentityLoadError
+          loading={loading}
+          onRetry={() => {
+            void retryLoad().catch((err) => {
+              console.error("load global identity failed:", err);
+            });
+          }}
+        />
+      </>
     );
   }
 
   if (!loaded || gitUnavailable) {
-    return <AppBootstrapScreen />;
+    return null;
   }
 
   if (source === "missing") {
-    return <IdentityDialog open={true} />;
+    return (
+      <>
+        <StartupTarget action />
+        <IdentityDialog open={true} />
+      </>
+    );
   }
 
   return (
@@ -55,17 +63,6 @@ export function IdentityGate({
       <SettingsDialogs />
       <PageFilenameWarningDialog />
     </>
-  );
-}
-
-export function AppBootstrapScreen() {
-  return (
-    <div className="flex h-screen flex-col bg-background">
-      <div data-tauri-drag-region className="h-[44px] w-full shrink-0" />
-      <div className="flex flex-1 items-center justify-center">
-        <ProjectLoadingLogo />
-      </div>
-    </div>
   );
 }
 

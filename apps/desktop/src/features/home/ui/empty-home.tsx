@@ -2,7 +2,6 @@ import { useCallback } from "react";
 import * as m from "@/paraglide/messages.js";
 import { FolderPlus, FolderOpen, FolderGit2 } from "lucide-react";
 import { Card } from "@/components/ui/card";
-import { ProjectLoadingLogo } from "@/features/branding";
 import { useAppVersion } from "@/features/settings";
 import { HomeCatalogueError } from "./home-catalogue-error";
 import { EmptyState } from "./empty-state";
@@ -105,17 +104,6 @@ export function EmptyHome() {
         onCreateOpenChange={setCreateDialogOpen}
         onCreateProject={handleCreateProject}
       />
-    </div>
-  );
-}
-
-export function HomeBootstrapScreen() {
-  return (
-    <div className="flex h-screen flex-col bg-background">
-      <div data-tauri-drag-region className="h-[44px] w-full shrink-0" />
-      <div className="flex flex-1 items-center justify-center">
-        <ProjectLoadingLogo />
-      </div>
     </div>
   );
 }

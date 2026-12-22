@@ -11,6 +11,7 @@ const scenario = process.env.SVODE_APP_PROVIDERS_GIT_DOM;
 if (!scenario) {
   for (const name of [
     "startup",
+    "delayed",
     "runtime-unavailable",
     "identity-refusal",
     "version-mismatch",
@@ -27,17 +28,23 @@ if (!scenario) {
       );
       if (child.status !== 0) throw new Error(child.stdout + child.stderr);
       expect(child.status).toBe(0);
-    });
+    }, 20_000);
   }
 } else {
   const bunMock = bunTest.mock;
   const passThrough = ({ children }: { children: ReactNode }) => children;
+  const { Startup, StartupTarget } = await import("../startup");
   const router = await import("@tanstack/react-router");
   // The routed screens behind the gates: the home without projects on a
   // first start.
   bunMock.module("@tanstack/react-router", () => ({
     ...router,
-    Outlet: () => <div data-empty-home />,
+    Outlet: () => (
+      <>
+        <StartupTarget />
+        <div data-empty-home />
+      </>
+    ),
   }));
   bunMock.module("@/features/settings", () => ({
     AppPreferencesProvider: passThrough,
@@ -118,6 +125,7 @@ if (!scenario) {
     const dom = await createTestDom();
     mockNativeIpc(
       async (command) => {
+        if (command === "list_projects") return [];
         if (command === "git_check_availability") {
           gitChecks += 1;
           // A real IPC answer arrives in a later task, so state set before
@@ -142,6 +150,12 @@ if (!scenario) {
     );
     const { AppProviders } = await import("./app-providers");
 
+    const app = (
+      <Startup>
+        <AppProviders />
+      </Startup>
+    );
+    const logo = () => dom.document.querySelector(".svode-initial-loader span");
     const dialog = () =>
       dom.document.querySelector<HTMLElement>("[role=dialog]");
     const shows = (text: string) =>
@@ -162,11 +176,33 @@ if (!scenario) {
       );
 
     try {
+      if (scenario === "delayed") {
+        let resolveIdentity!: (value: typeof identity) => void;
+        identityAnswer = () =>
+          new Promise<typeof identity>((resolve) => {
+            resolveIdentity = resolve;
+          });
+        await dom.render(<Startup />);
+        const first = logo();
+        expect(first).not.toBeNull();
+        await dom.render(app);
+        await settle();
+        expect(identityReads).toBe(1);
+        expect(logo()).toBe(first);
+        expect(home()).toBeNull();
+        await act(async () => resolveIdentity(identity));
+        expect(home()).not.toBeNull();
+        expect(logo()).toBeNull();
+        await dom.render(<Startup />);
+        expect(logo()).toBeNull();
+      }
+
       if (scenario === "startup") {
         // No Git: the install dialog, before Git Identity is read.
         gitAvailability = missing;
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await settle();
+        expect(logo()).toBeNull();
         expect(shows(m.git_missing_title())).toBe(true);
         expect(shows(m.git_missing_description())).toBe(true);
         expect(identityReads).toBe(0);
@@ -177,7 +213,7 @@ if (!scenario) {
         // Git older than the minimum: the update dialog with both versions,
         // over the start screen instead of the empty home.
         gitAvailability = outdated;
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await settle();
         expect(outdatedShown()).toBe(true);
         expect(identityReads).toBe(0);
@@ -194,7 +230,7 @@ if (!scenario) {
       }
 
       if (scenario === "runtime-unavailable") {
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await settle();
         expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
           true,
@@ -205,12 +241,14 @@ if (!scenario) {
         expect(localRetries).toBe(0);
         expect(gitChecks).toBe(1);
         await recheck();
+        expect(logo()).toBeNull();
         expect(localRetries).toBe(1);
         expect(gitChecks).toBe(1);
         expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
           true,
         );
         await recheck();
+        expect(logo()).toBeNull();
         expect(localRetries).toBe(2);
         expect(gitChecks).toBe(2);
         expect(dialog()).toBeNull();
@@ -230,7 +268,7 @@ if (!scenario) {
             minimumVersion: "2.31.0",
           };
         };
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await settle();
         await settle();
         expect(identityReads > 0).toBe(true);
@@ -258,7 +296,7 @@ if (!scenario) {
             minimumVersion: "2.31.0",
           };
         };
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await act(async () => {
           await new Promise((resolve) => setTimeout(resolve, 300));
         });
@@ -278,9 +316,10 @@ if (!scenario) {
         identityAnswer = () => {
           throw { kind: "git_command_failed", message: "bad config line 3" };
         };
-        await dom.render(<AppProviders />);
+        await dom.render(app);
         await settle();
         await settle();
+        expect(logo()).toBeNull();
         expect(text().includes(m.identity_load_error_title())).toBe(true);
         expect(dialog()).toBeNull();
         expect(home()).toBeNull();
