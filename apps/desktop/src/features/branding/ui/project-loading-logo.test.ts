@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { petalScaleForProgress } from "./project-loading-logo";
+import { petalMotion, petalScaleForProgress } from "./project-loading-logo";
 
 const PETAL_SIZES = [175, 210, 230, 240];
 
@@ -24,3 +24,21 @@ function roundedTargetSize(baseSize: number, progress: number) {
     (baseSize * petalScaleForProgress(baseSize, progress)).toFixed(6),
   );
 }
+
+test("petals scale from the inner corners in staggered, seamless loops", () => {
+  const phases = PETAL_SIZES.map((baseSize, index) => {
+    const { keyframes, timing } = petalMotion(baseSize, index);
+    expect(timing.iterations).toBe(Infinity);
+    expect(keyframes[0]).toEqual(keyframes[2]);
+    for (const frame of keyframes) {
+      expect(Object.keys(frame).sort()).toEqual(["easing", "transform"]);
+    }
+    expect(keyframes.map(({ transform }) => transform)).toEqual([
+      `scale(${175 / baseSize})`,
+      `scale(${240 / baseSize})`,
+      `scale(${175 / baseSize})`,
+    ]);
+    return Math.abs(timing.delay) / timing.duration;
+  });
+  expect(phases).toEqual([0, 0.25, 0.5, 0.75]);
+});

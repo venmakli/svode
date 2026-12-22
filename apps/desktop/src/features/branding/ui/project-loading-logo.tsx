@@ -3,8 +3,7 @@ import { useLayoutEffect, useRef, type CSSProperties } from "react";
 const LOGO_SOURCE_SIZE = 490;
 const LOGO_SIZE_REM = 3;
 const LOGO_FILL = "#ffbf00";
-const HORIZONTAL_NEIGHBORS = [1, 0, 3, 2] as const;
-const VERTICAL_NEIGHBORS = [3, 2, 1, 0] as const;
+const CYCLE_MS = 3_200;
 
 type CornerRadii = [number, number, number, number];
 
@@ -17,13 +16,6 @@ interface PetalConfig {
   anchorY: "top" | "bottom";
   anchorYOffset: number;
   radii: CornerRadii;
-  outerCorner: 0 | 1 | 2 | 3;
-}
-
-interface PetalGeometry {
-  width: string;
-  height: string;
-  borderRadius: string;
 }
 
 const PETALS: PetalConfig[] = [
@@ -36,7 +28,6 @@ const PETALS: PetalConfig[] = [
     anchorY: "bottom",
     anchorYOffset: 250,
     radii: [182, 42, 42, 42],
-    outerCorner: 0,
   },
   {
     id: "bottom-left",
@@ -47,7 +38,6 @@ const PETALS: PetalConfig[] = [
     anchorY: "top",
     anchorYOffset: 250,
     radii: [42, 42, 42, 166],
-    outerCorner: 3,
   },
   {
     id: "bottom-right",
@@ -58,7 +48,6 @@ const PETALS: PetalConfig[] = [
     anchorY: "top",
     anchorYOffset: 250,
     radii: [42, 42, 190, 42],
-    outerCorner: 2,
   },
   {
     id: "top-right",
@@ -68,8 +57,7 @@ const PETALS: PetalConfig[] = [
     anchorXOffset: 250,
     anchorY: "bottom",
     anchorYOffset: 250,
-    radii: [42, 138, 42, 42],
-    outerCorner: 1,
+    radii: [42, 133, 42, 42],
   },
 ];
 
@@ -89,20 +77,27 @@ export function ProjectLoadingLogo({
       className="relative shrink-0"
       style={{ width: `${size}rem`, height: `${size}rem` }}
     >
-      {PETALS.map((petal) => (
-        <Petal key={petal.id} config={petal} size={size} />
+      {PETALS.map((petal, index) => (
+        <Petal key={petal.id} config={petal} size={size} index={index} />
       ))}
     </div>
   );
 }
 
-function Petal({ config, size }: { config: PetalConfig; size: number }) {
+function Petal({
+  config,
+  size,
+  index,
+}: {
+  config: PetalConfig;
+  size: number;
+  index: number;
+}) {
   const elementRef = useRef<HTMLSpanElement>(null);
   const position: CSSProperties = {
     [config.anchorX]: toRem(config.anchorXOffset, size),
     [config.anchorY]: toRem(config.anchorYOffset, size),
   };
-  const initialGeometry = petalGeometry(config, 1, size);
 
   useLayoutEffect(() => {
     const element = elementRef.current;
@@ -116,31 +111,10 @@ function Petal({ config, size }: { config: PetalConfig; size: number }) {
       return;
     }
 
-    const duration = 7_200 + Math.random() * 2_800;
-    const firstScale = randomScale(config);
-    const scales = [
-      firstScale,
-      randomScale(config),
-      randomScale(config),
-      randomScale(config),
-      randomScale(config),
-      randomScale(config),
-      firstScale,
-    ];
-    const keyframes = scales.map((scale) => ({
-      ...petalGeometry(config, scale, size),
-      easing: "cubic-bezier(0.45, 0, 0.55, 1)",
-    }));
-    const animation = element.animate(keyframes, {
-      duration,
-      iterations: Infinity,
-      fill: "both",
-    });
-
-    animation.currentTime = Math.random() * duration;
-
+    const { keyframes, timing } = petalMotion(config.width, index);
+    const animation = element.animate(keyframes, timing);
     return () => animation.cancel();
-  }, [config, size]);
+  }, [config, index]);
 
   return (
     <span
@@ -149,57 +123,34 @@ function Petal({ config, size }: { config: PetalConfig; size: number }) {
       style={{
         ...position,
         backgroundColor: LOGO_FILL,
-        ...initialGeometry,
+        width: toRem(config.width, size),
+        height: toRem(config.height, size),
+        borderRadius: config.radii
+          .map((radius) => toRem(radius, size))
+          .join(" "),
+        transformOrigin: `${config.anchorX} ${config.anchorY}`,
       }}
     />
   );
 }
 
-function petalGeometry(
-  config: PetalConfig,
-  scale: number,
-  size: number,
-): PetalGeometry {
-  const width = config.width * scale;
-  const height = config.height * scale;
-  const radii = fixedCenterRadii(config, width, height, scale);
-
+export function petalMotion(baseSize: number, index: number) {
+  // Adjacent petals are a quarter cycle apart so they never all reverse at once.
   return {
-    width: toRem(width, size),
-    height: toRem(height, size),
-    borderRadius: radii.map((radius) => toRem(radius, size)).join(" "),
+    keyframes: [0, 1, 0].map((progress) => ({
+      transform: `scale(${petalScaleForProgress(baseSize, progress)})`,
+      easing: "cubic-bezier(0.45, 0, 0.55, 1)",
+    })),
+    timing: {
+      delay: -(index * CYCLE_MS) / PETALS.length,
+      duration: CYCLE_MS,
+      iterations: Infinity,
+    },
   };
-}
-
-function fixedCenterRadii(
-  config: PetalConfig,
-  width: number,
-  height: number,
-  scale: number,
-): CornerRadii {
-  const radii = [...config.radii] as CornerRadii;
-  const horizontalNeighbor = HORIZONTAL_NEIGHBORS[config.outerCorner];
-  const verticalNeighbor = VERTICAL_NEIGHBORS[config.outerCorner];
-  const maxOuterRadius =
-    Math.min(
-      width - radii[horizontalNeighbor],
-      height - radii[verticalNeighbor],
-    ) - 0.001;
-
-  radii[config.outerCorner] = Math.min(
-    config.radii[config.outerCorner] * scale,
-    maxOuterRadius,
-  );
-
-  return radii;
 }
 
 function toRem(value: number, size: number) {
   return `${(value / LOGO_SOURCE_SIZE) * size}rem`;
-}
-
-function randomScale(config: PetalConfig) {
-  return petalScaleForProgress(config.width, Math.random());
 }
 
 export function petalScaleForProgress(baseSize: number, progress: number) {
