@@ -82,6 +82,7 @@ if (process.env.SVODE_ROUTINES_OWNERSHIP_DOM !== "1") {
               getDefinitionEditState: () => idle,
               getEnabledState: () => idle,
               getRunState: () => idle,
+              onOpenSession: () => undefined,
               onAdd: () => {
                 writes.push("add");
               },

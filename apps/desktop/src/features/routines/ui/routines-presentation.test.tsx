@@ -166,6 +166,7 @@ function actions(calls: string[]): RoutinePresentationActions {
     getDefinitionEditState: () => ({ status: "idle" }),
     getEnabledState: () => ({ status: "idle" }),
     getRunState: () => ({ status: "idle" }),
+    onOpenSession: () => undefined,
     onAdd: () => {
       calls.push("add");
     },
@@ -207,6 +208,7 @@ function RoutineDetailTestView({
             getDefinitionEditState: () => idle,
             getEnabledState: () => idle,
             getRunState: () => idle,
+            onOpenSession: () => undefined,
             onAdd: () => undefined,
             onDelete: () => undefined,
             onEnabledChange: async () => undefined,
@@ -297,14 +299,20 @@ test("routines expose one fixed All list with the complete fixed schema", () => 
   expect("refresh" in descriptor).toBe(false);
   expect(descriptor.itemActions?.map((action) => action.id)).toEqual([
     "run-routine",
+    "open-routine-session",
     "delete-routine",
   ]);
   const runAction = descriptor.itemActions?.[0];
-  expect(runAction?.getLabel?.(review)).toBe("Run now");
+  expect(runAction?.label).toBe("Run now");
   expect(runAction?.isVisible?.(review)).toBe(true);
   expect(runAction?.isVisible?.(scheduled)).toBe(true);
-  expect(
-    runAction?.getLabel?.({
+  expect(runAction?.isVisible?.(eventRoutine)).toBe(false);
+});
+
+for (const readOnly of [false, true]) {
+  test(`opening the displayed session never dispatches (readOnly=${readOnly})`, async () => {
+    const calls: string[] = [];
+    const active: RoutineItem = {
       ...review,
       lastRun: {
         active: true,
@@ -314,9 +322,39 @@ test("routines expose one fixed All list with the complete fixed schema", () => 
         routineRunId: "run-one",
         sourceSessionId: null,
       },
-    }),
-  ).toBe("Open session");
-});
+    };
+    const descriptor = createRoutinesPresentationDescriptor({
+      ownership: PROJECT_OWNERSHIP,
+      executors,
+      actions: {
+        ...actions(calls),
+        getRunState: () =>
+          readOnly
+            ? { status: "disabled", reason: "read only" }
+            : { status: "idle" },
+        onOpenSession: (item) => {
+          calls.push(item.lastRun!.agentSessionId);
+          if (calls.length > 1) throw new Error("Session unavailable");
+        },
+      },
+      items: [active],
+    });
+    const [run, open] = descriptor.itemActions!;
+    expect(run!.isVisible!(active)).toBe(false);
+    expect(open!.label).toBe("Open session");
+    expect(open!.isVisible!(active)).toBe(true);
+    expect(open!.getState(active)).toEqual({ status: "idle" });
+    await open!.run(active);
+    const finished = {
+      ...active,
+      lastRun: { ...active.lastRun!, active: false },
+    };
+    expect(open!.isVisible!(finished)).toBe(false);
+    expect(run!.getState(finished).status).toBe(readOnly ? "disabled" : "idle");
+    expect(() => open!.run(finished)).toThrow("Session unavailable");
+    expect(calls).toEqual(["codex:launch:launch-one", "codex:launch:launch-one"]);
+  });
+}
 
 test("Space and Collection name the owner of the Routines of the project, a Space and a Collection", () => {
   const ownershipOf = (ownership: RoutineOwnership) => {

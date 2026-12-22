@@ -80,6 +80,7 @@ test("routine enabled Switch is single-flight and does not open the item", async
     getDefinitionEditState: () => ({ status: "idle" }),
     getEnabledState: () => ({ status: "idle" }),
     getRunState: () => ({ status: "idle" }),
+    onOpenSession: () => undefined,
     onAdd: () => undefined,
     onDelete: () => undefined,
     onEnabledChange: async (item, enabled) => {

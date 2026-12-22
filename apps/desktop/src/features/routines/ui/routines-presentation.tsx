@@ -68,6 +68,7 @@ export interface RoutinePresentationActions {
   onAdd(): void | Promise<void>;
   onDelete(item: RoutineItem): void;
   onEnabledChange(item: RoutineItem, enabled: boolean): Promise<void>;
+  onOpenSession(item: RoutineItem): void;
   onRun(item: RoutineItem): Promise<void>;
   /**
    * Saves one property: the definition whole with the one changed field;
@@ -460,16 +461,19 @@ export function createRoutinesPresentationDescriptor({
     },
     itemActions: [
       {
-        getLabel: (item) =>
-          item.lastRun?.active
-            ? m.routines_open_session()
-            : m.routines_run_now(),
         getState: actions.getRunState,
         id: "run-routine",
         isVisible: (item) =>
-          item.definition?.trigger.type !== "event" || !item.definition,
+          !item.lastRun?.active && item.definition?.trigger.type !== "event",
         label: m.routines_run_now(),
         run: actions.onRun,
+      },
+      {
+        getState: () => ({ status: "idle" }),
+        id: "open-routine-session",
+        isVisible: (item) => item.lastRun?.active === true,
+        label: m.routines_open_session(),
+        run: actions.onOpenSession,
       },
       {
         getState: actions.getDeleteState,

@@ -198,6 +198,7 @@ if (process.env.SVODE_ROUTINE_PEEK_DOM !== "1") {
           getDefinitionEditState: () => idle,
           getEnabledState: () => idle,
           getRunState: () => runState,
+          onOpenSession: () => undefined,
           onAdd: () => undefined,
           onDelete: () => undefined,
           onEnabledChange: async (item, enabled) => {

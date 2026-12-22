@@ -225,7 +225,6 @@ export function useRoutinesController(
           },
     getRunState: (item) => {
       if (!readOnly) return dispatch.getRunState(item);
-      if (item.lastRun?.active) return { status: "idle" };
       return {
         reason: m.repository_work_status_read_only(),
         status: "disabled",
@@ -246,12 +245,9 @@ export function useRoutinesController(
         enabled,
       }));
     },
+    onOpenSession: dispatch.openLastSession,
     onRun: async (item) => {
-      if (readOnly) {
-        if (item.lastRun?.active) dispatch.openLastSession(item);
-        else throw new Error(m.repository_work_status_read_only());
-        return;
-      }
+      if (readOnly) throw new Error(m.repository_work_status_read_only());
       await dispatch.run(item);
     },
     writeDefinition: async (item, change) => {

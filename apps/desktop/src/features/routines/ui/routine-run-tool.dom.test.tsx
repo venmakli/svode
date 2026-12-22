@@ -118,9 +118,26 @@ if (process.env.SVODE_ROUTINE_RUN_TOOL_DOM !== "1") {
         await act(async () => {
           open.click();
         });
-        expect(tool.opened).toEqual([activeRun.id]);
+        expect(tool.opened).toEqual([activeRun.lastRun!.agentSessionId]);
+        expect(tool.runs).toEqual([]);
       },
     );
+  });
+
+  test("opening a previous session never invokes Run now", async () => {
+    const m = await messages();
+    const finished = {
+      ...activeRun,
+      lastRun: { ...activeRun.lastRun!, active: false },
+    };
+    await withTool(finished, { status: "idle" }, async (tool) => {
+      expect(tool.button(m.routines_run_now()).disabled).toBe(false);
+      await act(async () => {
+        tool.button(m.routines_open_session()).click();
+      });
+      expect(tool.opened).toEqual([finished.lastRun.agentSessionId]);
+      expect(tool.runs).toEqual([]);
+    });
   });
 
   async function messages() {
@@ -148,7 +165,7 @@ if (process.env.SVODE_ROUTINE_RUN_TOOL_DOM !== "1") {
         <RoutineRunTool
           item={item}
           runState={runState}
-          onOpenSession={(target) => opened.push(target.id)}
+          onOpenSession={(target) => opened.push(target.lastRun!.agentSessionId)}
           onRun={async (target) => {
             runs.push(target.id);
           }}

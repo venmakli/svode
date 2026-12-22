@@ -94,6 +94,7 @@ if (process.env.SVODE_ROUTINES_STATE_DOM !== "1") {
             getEnabledState: (item) =>
               item.valid ? idle : { reason: "invalid", status: "disabled" },
             getRunState: () => idle,
+            onOpenSession: () => undefined,
             onAdd: () => undefined,
             onDelete: () => undefined,
             onEnabledChange: async (_item, enabled) => {

@@ -183,6 +183,7 @@ function RoutineDetailTestView({
             getDefinitionEditState: () => idle,
             getEnabledState: () => idle,
             getRunState: () => idle,
+            onOpenSession: () => undefined,
             onAdd: () => undefined,
             onDelete: () => undefined,
             onEnabledChange: async () => undefined,
