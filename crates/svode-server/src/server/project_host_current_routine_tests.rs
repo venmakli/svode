@@ -6165,14 +6165,49 @@ async fn contextual_managed_mcp_reuses_connection_across_ordinary_turns() {
     f.placement.agents().shutdown().await;
 }
 
-#[tokio::test]
-#[ignore = "requires native Unix compiler, exact built svode-mcp binary and same-account peer evidence"]
-async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
-    use svode_agents::prompt::PromptPart;
-    use svode_runtime::agent_sessions::operations_host::{
-        AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
-    };
+const SPACE_KINDS: [&str; 3] = ["inline", "independent", "submodule"];
 
+// A duplicate request must report the occupied directory, never publish twice.
+fn space_requests() -> impl Iterator<Item = Value> {
+    SPACE_KINDS.into_iter().chain(["inline"]).enumerate().map(|(index, kind)| {
+        json!({
+            "jsonrpc":"2.0", "id": 8 + index, "method":"tools/call",
+            "params":{"name":"create_space","arguments":{"name":kind,"folder":kind,"gitType":kind}}
+        })
+    })
+}
+
+fn assert_created_spaces(f: &RecoveryClaimFixture, responses: &[Value]) {
+    assert_eq!(responses.len(), 4, "{responses:?}");
+    let spaces = svode_core::page::registered_spaces(&f.project).unwrap();
+    for (response, kind) in responses.iter().zip(SPACE_KINDS) {
+        let result = &response["result"]["structuredContent"]["space"];
+        assert_eq!(result["gitType"], kind, "{response}");
+        assert_eq!(result["folder"], kind);
+        let id = result["id"].as_str().unwrap();
+        assert!(
+            spaces
+                .iter()
+                .any(|space| space.id == id && space.path == kind)
+        );
+        let root = f.project.join(kind);
+        assert!(database_path(&root).is_file());
+        assert_eq!(root.join(".git").exists(), kind != "inline");
+        assert!(!f.replacement.join(kind).exists());
+    }
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["error"]["code"], "FILE_ALREADY_EXISTS",
+        "{responses:?}"
+    );
+    assert_eq!(spaces.len(), SPACE_KINDS.len());
+    assert!(
+        fs::read_to_string(f.project.join(".gitmodules"))
+            .unwrap()
+            .contains("path = submodule")
+    );
+}
+
+async fn managed_space_fixture() -> (RecoveryClaimFixture, PathBuf, String) {
     let binary = PathBuf::from(
         std::env::var_os("SVODE_TEST_MCP_BIN").expect("exact built svode-mcp binary"),
     );
@@ -6187,8 +6222,162 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
         config,
     )
     .await;
+    let (_, _, routine_id) = seed_current_fixture(&f).await;
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::write(&anchor, "stale").unwrap();
+    (f, binary, routine_id)
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, exact built svode-mcp binary and same-account peer evidence"]
+async fn actual_prepared_native_managed_mcp_creates_spaces_from_routine() {
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
+    let (f, binary, routine_id) = managed_space_fixture().await;
+    let mut input = json!({"jsonrpc":"2.0","id":1,"method":"initialize"}).to_string();
+    for request in space_requests() {
+        input.push('\n');
+        input.push_str(&request.to_string());
+    }
+    fs::write(f.config.join("native-r2.stdin"), input + "\n").unwrap();
+
+    let (mut listener, reply, _end, trace) =
+        current_native_custody_fixture_with_mcp(&f, false, Some(&binary)).await;
+    open_clean_current_fixture(&f).await;
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("expected prepared Routine scope")
+    };
+    let record = handoff.record().clone();
+    drop(accept_current_fixture_peer(&mut listener).await);
+    let CurrentRoutineTaskStart::Accepted {
+        publication,
+        git_key,
+        completion,
+    } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted Routine prompt")
+    };
+
+    let peer = accept_current_fixture_peer(&mut listener).await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        f.placement
+            .serve_contextual_prepared_agent(peer, f.access.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let responses = wait_for_nonempty_lines(&f.config.join("native-r2.stdout"), 5)
+        .await
+        .into_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .collect::<Vec<_>>();
+    assert_created_spaces(&f, &responses[1..]);
+    assert!(svode_core::git::versions::turns::work_for_turn(&git_key).is_some());
+    assert_eq!(f.lifecycle.accepted_routine_prompts().len(), 1);
+    fs::write(reply, "done").unwrap();
+    tokio::time::timeout(Duration::from_secs(30), completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let row = await_current_task_close(&f, &pool, &record, &publication, &git_key).await;
+    assert_current_task_settled(&f, &row);
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count(),
+        1
+    );
+    f.placement.agents().shutdown().await;
+    drop(pool);
+    f.placement
+        .projects()
+        .close_project(&f.placement, &f.project, false)
+        .await;
+    assert!(!f.placement.serves(&f.project));
+    let claim = f.listener.owner().claim_project(&f.project).unwrap();
+    f.placement
+        .projects()
+        .open_claimed_project(&f.placement, &f.project, claim)
+        .await
+        .unwrap();
+    assert_created_spaces(&f, &responses[1..]);
+    let (client, server) =
+        external_agent_client(&f, &mut listener, Some(&f.project), &f.project).await;
+    for kind in SPACE_KINDS {
+        let folder = format!("after-{kind}");
+        let created = external_tool(
+            &client,
+            "create_space",
+            json!({
+                "name":folder,"folder":folder,"gitType":kind
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created["structuredContent"]["space"]["folder"], folder,
+            "{created}"
+        );
+        assert!(database_path(&f.project.join(folder)).is_file());
+    }
+    client.close().await.unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        svode_core::page::registered_spaces(&f.project)
+            .unwrap()
+            .len(),
+        SPACE_KINDS.len() * 2
+    );
+    assert_eq!(
+        fs::read_to_string(f.config.join("routine-discovery-integrity-v1")).unwrap(),
+        "stale"
+    );
+    let reopened = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let stored =
+        svode_core::routines::operational::read_run_by_id(&reopened, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(stored.terminal_status, row.terminal_status);
+    assert_eq!(stored.admission, row.admission);
+}
+
+#[tokio::test]
+#[ignore = "requires native Unix compiler, exact built svode-mcp binary and same-account peer evidence"]
+async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
+    use svode_agents::prompt::PromptPart;
+    use svode_runtime::agent_sessions::operations_host::{
+        AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
+    };
+
+    let (f, binary, _) = managed_space_fixture().await;
     let home = f.project.parent().unwrap();
-    seed_current_fixture(&f).await;
     fs::write(
         f.project.join("bridge.md"),
         "---\ntitle: Bridge\n---\nBridge fixture\n",
@@ -6225,7 +6414,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
             serde_json::json!({"path":"bridge.md","content":"Must not write","sourceVersion":"stale"}),
         ),
         call(7, "get_svode_guide", serde_json::json!({})),
-    ];
+    ].into_iter().chain(space_requests()).collect::<Vec<_>>();
     let input = f.config.join("native-r2.stdin");
     fs::write(
         &input,
@@ -6302,6 +6491,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     let stderr = fs::read_to_string(f.config.join("native-r2.stderr")).unwrap();
     let responses_mcp = responses(&stdout);
     assert_eq!(responses_mcp.len(), requests.len(), "{stdout}\n{stderr}");
+    assert_created_spaces(&f, &responses_mcp[7..]);
     assert_eq!(
         responses_mcp[0]["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
@@ -6405,6 +6595,10 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     );
     assert_eq!(
         denied[3]["result"]["structuredContent"]["error"]["code"],
+        "AGENT_CALLER_ORIGIN_UNVERIFIED"
+    );
+    assert_eq!(
+        denied[7]["result"]["structuredContent"]["error"]["code"],
         "AGENT_CALLER_ORIGIN_UNVERIFIED"
     );
 
