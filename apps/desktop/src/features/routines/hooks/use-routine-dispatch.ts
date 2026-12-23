@@ -19,12 +19,14 @@ import type {
 } from "../model/types";
 
 export function useRoutineDispatch({
+  items,
   onOpenSession,
   owner,
   executionAvailable = true,
   readOnly = false,
   refresh,
 }: {
+  items?: readonly RoutineItem[] | null;
   onOpenSession(target: RoutineSessionTarget): void;
   owner: RoutineOwnerInput;
   executionAvailable?: boolean;
@@ -41,6 +43,27 @@ export function useRoutineDispatch({
   }, [ownerKey]);
   const inFlight = useRef(new Set<string>());
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const [restart, setRestart] = useState<{
+    ownerKey: string;
+    item: RoutineItem;
+    previousRunId: string;
+    initiator: HTMLElement | null;
+  } | null>(null);
+  const latest = restart && items?.find((item) => item.id === restart.item.id);
+  // Never revive an old warning when navigating back to a previous owner.
+  if (
+    restart &&
+    (restart.ownerKey !== ownerKey ||
+      readOnly ||
+      !executionAvailable ||
+      !latest ||
+      latest.fingerprint !== restart.item.fingerprint ||
+      latest.routineId !== restart.item.routineId ||
+      latest.lastRun?.routineRunId !== restart.previousRunId ||
+      latest.lastRun.active ||
+      routineRunDisabledReason(latest))
+  )
+    setRestart(null);
   const agents = useAgentAdapterDictionary();
   const [lastError, setLastError] = useState<{
     key: string;
@@ -108,8 +131,8 @@ export function useRoutineDispatch({
     [executionAvailable, onOpenSession, owner],
   );
 
-  const run = useCallback(
-    async (item: RoutineItem) => {
+  const submit = useCallback(
+    async (item: RoutineItem, confirmedPreviousRunId?: string) => {
       const key = ownerKey + item.id;
       const state = getRunState(item);
       if (state.status === "disabled") throw new Error(state.reason);
@@ -123,10 +146,15 @@ export function useRoutineDispatch({
       setPending(new Set(inFlight.current));
       setLastError((current) => (current?.key === key ? null : current));
       const previousRunId = item.lastRun?.routineRunId;
+      const initiator = document.activeElement;
       try {
         let result: Awaited<ReturnType<typeof dispatchManualRoutine>>;
         try {
-          result = await dispatchManualRoutine(owner, item);
+          result = await dispatchManualRoutine(
+            owner,
+            item,
+            confirmedPreviousRunId,
+          );
         } catch (cause) {
           if (currentOwner.current !== ownerKey) return;
           await refresh?.();
@@ -145,19 +173,42 @@ export function useRoutineDispatch({
         if (currentOwner.current !== ownerKey) return;
         const snapshot = await refresh?.();
         if (currentOwner.current !== ownerKey) return;
+        const current = snapshot?.items.find((entry) => entry.id === item.id);
+        if (
+          result.status === "blocked" &&
+          result.code === "confirmation_required" &&
+          !confirmedPreviousRunId &&
+          result.previousRunId &&
+          result.previousRunId === previousRunId &&
+          result.routineId === item.routineId &&
+          current?.fingerprint === item.fingerprint &&
+          current.routineId === item.routineId &&
+          current.lastRun?.routineRunId === result.previousRunId
+        ) {
+          setRestart({
+            ownerKey,
+            item: current,
+            previousRunId: result.previousRunId,
+            initiator: initiator instanceof HTMLElement ? initiator : null,
+          });
+          return;
+        }
         if (result.status === "blocked" || result.status === "failed") {
           const refusal = result.refusal;
           const message = refusal
             ? routineLaunchRefusalText(refusal, agents.label)
             : result.status === "failed"
               ? m.routines_launch_failed()
-              : result.message;
+              : result.code === "confirmation_required" ||
+                  (confirmedPreviousRunId &&
+                    result.code === "fingerprint_conflict")
+                ? m.routines_restart_changed()
+                : result.message;
           setLastError({ message, refusal, key, previousRunId });
           throw refusal
             ? new RoutineLaunchRefusedError(message, refusal)
             : new Error(message);
         }
-        const current = snapshot?.items.find((entry) => entry.id === item.id);
         if (snapshot && current?.lastRun?.routineRunId !== result.routineRunId)
           return;
         if (result.sourceSessionId && result.agentSessionId)
@@ -178,7 +229,23 @@ export function useRoutineDispatch({
     [openRunSession],
   );
 
-  return { getRunRefusal, getRunState, openLastSession, run };
+  const run = useCallback((item: RoutineItem) => submit(item), [submit]);
+  const confirmation = restart && {
+    itemId: restart.item.id,
+    name: restart.item.name,
+    initiator: restart.initiator,
+    pending: pending.has(ownerKey + restart.item.id),
+    cancel: () => setRestart(null),
+    confirm: async () => {
+      if (inFlight.current.has(ownerKey + restart.item.id)) return;
+      try {
+        await submit(restart.item, restart.previousRunId);
+      } finally {
+        setRestart((current) => (current === restart ? null : current));
+      }
+    },
+  };
+  return { confirmation, getRunRefusal, getRunState, openLastSession, run };
 }
 
 function routineRunDisabledReason(item: RoutineItem) {

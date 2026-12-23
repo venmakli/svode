@@ -164,6 +164,8 @@ export type RoutineMutationResultDto =
   | { status: "blocked"; message: string };
 
 export type RoutineDispatchBlockedCodeDto =
+  | "confirmation_required"
+  | "fingerprint_conflict"
   | "invalid_routine"
   | "non_manual_trigger"
   | "unsupported_action"
@@ -186,6 +188,7 @@ export type RoutineManualDispatchResultDto =
       status: "blocked";
       routineId: string;
       code: RoutineDispatchBlockedCodeDto;
+      previousRunId?: string;
       message: string;
       refusal?: RoutineLaunchRefusalDto | null;
     }
@@ -308,6 +311,7 @@ export function dispatchManualRoutine(
   input: RoutineOwnerCommandInput & {
     routineId: string;
     expectedFingerprint: string;
+    confirmedPreviousRunId?: string;
   },
 ) {
   return invokeRuntime<RoutineManualDispatchResultDto>(

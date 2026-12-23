@@ -119,11 +119,13 @@ export async function deleteRoutine(
 export async function dispatchManualRoutine(
   owner: RoutineOwnerInput,
   item: RoutineItem,
+  confirmedPreviousRunId?: string,
 ): Promise<RoutineManualDispatchResult> {
   const result = await dispatchManualRoutineCommand({
     ...owner,
     routineId: requireRoutineId(item),
     expectedFingerprint: item.fingerprint,
+    ...(confirmedPreviousRunId && { confirmedPreviousRunId }),
   });
   if (result.status === "blocked" || result.status === "failed") {
     return { ...result, refusal: normalizeRefusal(result.refusal) };

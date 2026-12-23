@@ -1400,6 +1400,22 @@ impl RemoteProject {
             return Err(RuntimeError::CapabilityUnavailable);
         }
 
+        if operation == "routines_dispatch_manual" {
+            // Negotiate on the channel carrying this attempt. A reconnect
+            // may have replaced the server that returned the warning.
+            if client
+                .hello()
+                .capabilities
+                .contains(&Capability::RoutineRestartConfirmation)
+            {
+                params.insert("supportsConfirmation".into(), json!(true));
+            } else if params.contains_key("confirmedPreviousRunId") {
+                return Err(RuntimeError::CapabilityUnavailable);
+            } else {
+                params.remove("supportsConfirmation");
+            }
+        }
+
         // The local same-device query overlay stays in the renderer's
         // existing preference store. This explicit owner response follows
         // exact Space admission and a live authenticated server channel,

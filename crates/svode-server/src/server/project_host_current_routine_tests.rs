@@ -2312,6 +2312,16 @@ async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
         .unwrap();
     assert_eq!(blocked["status"], "blocked", "{blocked:?}");
     assert!(blocked.get("previousRunId").is_none());
+    let legacy = client
+        .call_keyed(
+            target.clone(),
+            operation,
+            params.clone(),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy, blocked);
     params.insert("supportsConfirmation".into(), json!(true));
     let warning = client
         .call_keyed(
@@ -2344,13 +2354,34 @@ async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
         "second-fixture-session",
     )
     .unwrap();
-    let confirmed_key = client.operation_key();
-    let second = client
-        .call_keyed(target.clone(), operation, params.clone(), confirmed_key)
-        .await
-        .unwrap();
+    let (other, other_server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let keys = [client.operation_key(), other.operation_key()];
+    let (left, right) = tokio::join!(
+        client.call_keyed(target.clone(), operation, params.clone(), keys[0]),
+        other.call_keyed(target.clone(), operation, params.clone(), keys[1]),
+    );
+    let (confirmed_key, second, losing) = match (left, right) {
+        (Ok(v), loser) if v["status"] == "started" => (keys[0], v, loser),
+        (loser, Ok(v)) if v["status"] == "started" => (keys[1], v, loser),
+        attempts => panic!("No confirmed start: {attempts:?}"),
+    };
+    match losing {
+        Ok(v) => assert!(
+            matches!(v["status"].as_str(), Some("focused" | "blocked")),
+            "{v:?}"
+        ),
+        Err(ChannelError::Operation(RuntimeError::OperationOutcomeUnknown)) => {}
+        other => panic!("Unexpected second confirmation: {other:?}"),
+    }
     assert_eq!(second["status"], "started", "{second:?}");
     wait_for_work_empty(&f.lifecycle).await;
+    assert!(matches!(
+        other.operation_outcome(target.clone(), operation, confirmed_key).await.unwrap(),
+        svode_runtime::channel::OperationOutcome::Completed { value } if value == second
+    ));
+    drop(other);
+    other_server.await.unwrap();
     assert_eq!(
         client
             .call_keyed(target.clone(), operation, params.clone(), confirmed_key)
@@ -2363,6 +2394,18 @@ async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
         .await
         .unwrap();
     assert_eq!(stale["code"], "fingerprint_conflict", "{stale:?}");
+    let pool = f
+        .placement
+        .projects()
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+        .await
+        .unwrap();
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 2);
     assert_eq!(
         fs::read_to_string(program.with_extension("prompted"))
             .unwrap()

@@ -153,6 +153,8 @@ export interface RoutineOwnership {
 }
 
 export type RoutineDispatchBlockedCode =
+  | "confirmation_required"
+  | "fingerprint_conflict"
   | "invalid_routine"
   | "non_manual_trigger"
   | "unsupported_action"
@@ -175,6 +177,7 @@ export type RoutineManualDispatchResult =
       status: "blocked";
       routineId: string;
       code: RoutineDispatchBlockedCode;
+      previousRunId?: string;
       message: string;
       refusal: RoutineLaunchRefusal | null;
     }

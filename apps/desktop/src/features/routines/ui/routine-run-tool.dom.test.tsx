@@ -153,6 +153,177 @@ if (process.env.SVODE_ROUTINE_RUN_TOOL_DOM !== "1") {
     });
   });
 
+  test("restart warning follows only the matching server decision and consumes one explicit confirmation", async () => {
+    const m = await messages();
+    const dom = await createTestDom();
+    const { mockNativeIpc, clearNativeMocks } =
+      await import("@/platform/native/testing");
+    const { useRoutineDispatch } =
+      await import("../hooks/use-routine-dispatch");
+    const { RoutineRestartDialog } = await import("./routine-restart-dialog");
+    const { RoutineRunTool } = await import("./routine-run-tool");
+    const { setLocale } = await import("@/paraglide/runtime");
+    const item = {
+      ...activeRun,
+      definition: {
+        ...activeRun.definition!,
+        action: { type: "run_agent" as const, executor: "agent:host" },
+      },
+      lastRun: { ...activeRun.lastRun!, active: false },
+    };
+    const calls: Record<string, unknown>[] = [];
+    const previous = item.lastRun.routineRunId;
+    let code = "invalid_routine";
+    mockNativeIpc((operation, args) => {
+      if (operation !== "routines_dispatch_manual") return [];
+      const request = args as Record<string, unknown>;
+      calls.push(request);
+      if (request.confirmedPreviousRunId) {
+        return {
+          status: "blocked",
+          code: "fingerprint_conflict",
+          message: "stale",
+        };
+      }
+      return {
+        status: "blocked",
+        code,
+        message: "Confirmation required",
+        previousRunId: previous,
+        routineId: item.routineId,
+      };
+    });
+    function Harness({ current }: { current: RoutineItem }) {
+      const dispatch = useRoutineDispatch({
+        items: [current],
+        owner: {
+          ownerKind: "registered_space",
+          ownerPath: ".",
+          projectPath: "/repo",
+          spaceId: "root",
+          spacePath: "/repo",
+        },
+        onOpenSession: () => {
+          throw new Error("unexpected navigation");
+        },
+        refresh: async () => ({
+          catalogFingerprint: "catalog",
+          refreshedAt: "",
+          resolvedOwnerKind: "project",
+          ownerPath: ".",
+          spaceId: "root",
+          diagnostics: [],
+          items: [current],
+        }),
+      });
+      const state = dispatch.getRunState(current);
+      return (
+        <>
+          <RoutineRunTool
+            item={current}
+            runState={state}
+            onOpenSession={dispatch.openLastSession}
+            onRun={dispatch.run}
+          />
+          {state.status === "error" && <span>{state.message}</span>}
+          {dispatch.confirmation && (
+            <RoutineRestartDialog {...dispatch.confirmation} />
+          )}
+        </>
+      );
+    }
+    const button = (label: string) =>
+      Array.from(dom.document.querySelectorAll("button")).find(
+        (node) => node.textContent === label,
+      )!;
+    const dialog = () => dom.document.querySelector('[role="alertdialog"]');
+    const click = async (label: string) => {
+      const action = button(label);
+      await act(async () => {
+        action.focus();
+        action.click();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      return action;
+    };
+    try {
+      await dom.render(<Harness current={item} />);
+      await click(m.routines_run_now());
+      expect(dialog()).toBeNull();
+      code = "confirmation_required";
+      const trigger = await click(m.routines_run_now());
+      expect(dialog()?.textContent).toContain(m.routines_restart_warning());
+      expect(dom.document.activeElement).toBe(button(m.routines_cancel()));
+      await act(async () => {
+        dom.document.dispatchEvent(
+          new dom.document.defaultView!.KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(dialog()).toBeNull();
+      expect(dom.document.activeElement).toBe(trigger);
+      await click(m.routines_run_now());
+      await click(m.routines_cancel());
+      expect(dialog()).toBeNull();
+      await click(m.routines_run_now());
+      expect(dialog()).not.toBeNull();
+      await dom.render(
+        <Harness
+          current={{
+            ...item,
+            lastRun: { ...item.lastRun, routineRunId: "newer", active: true },
+          }}
+        />,
+      );
+      expect(dialog()).toBeNull();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(dom.document.activeElement).toBe(
+        button(m.routines_open_session()),
+      );
+      expect(calls).toHaveLength(4);
+      await setLocale("ru", { reload: false });
+      await dom.render(<Harness current={item} />);
+      expect(dialog()).toBeNull();
+      await click("Запустить сейчас");
+      expect(dialog()?.textContent).toContain(
+        "Прежний агент может ещё работать.",
+      );
+      expect(dom.document.activeElement).toBe(button("Отмена"));
+      const confirm = button("Запустить ещё раз");
+      await act(async () => {
+        confirm.click();
+        confirm.click();
+      });
+      expect(dialog()).toBeNull();
+      expect(calls).toHaveLength(6);
+      expect(
+        calls
+          .slice(0, 5)
+          .every((request) => !("confirmedPreviousRunId" in request)),
+      ).toBe(true);
+      expect(calls[5]).toEqual({
+        ...calls[4],
+        confirmedPreviousRunId: previous,
+      });
+      expect(dom.document.body.textContent).toContain(
+        m.routines_restart_changed(),
+      );
+    } finally {
+      await setLocale("en", { reload: false });
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
+
   async function messages() {
     const { setLocale } = await import("@/paraglide/runtime");
     await setLocale("en", { reload: false });

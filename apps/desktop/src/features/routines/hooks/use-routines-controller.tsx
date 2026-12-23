@@ -31,6 +31,7 @@ import type {
   RoutineSessionTarget,
 } from "../model/types";
 import { RoutineDeleteDialog } from "../ui/routine-delete-dialog";
+import { RoutineRestartDialog } from "../ui/routine-restart-dialog";
 import {
   createRoutinesPresentation,
   toRoutinePresentationState,
@@ -107,7 +108,9 @@ export function useRoutinesController(
     refresh,
     replaceSnapshot,
   });
+  const catalogItems = state.phase === "ready" ? state.snapshot.items : null;
   const dispatch = useRoutineDispatch({
+    items: catalogItems,
     onOpenSession,
     readOnly,
     refresh,
@@ -125,7 +128,6 @@ export function useRoutinesController(
     }),
     [onOpenAgentActor, onOpenAgentSettings, owner.spaceId],
   );
-  const catalogItems = state.phase === "ready" ? state.snapshot.items : null;
   // A new Routine opens in the peek with its name focused.
   const [titleFocus, setTitleFocus] = useState<RoutineTitleFocus | null>(null);
   const routinePeek = useRoutinePeek({
@@ -300,6 +302,9 @@ export function useRoutinesController(
           render={(item) => routinePeek.render(item, presentation)}
           expand={expand}
         />
+      )}
+      {dispatch.confirmation && (
+        <RoutineRestartDialog {...dispatch.confirmation} />
       )}
       <RoutineDeleteDialog
         error={mutations.deleteTarget ? mutations.error : null}

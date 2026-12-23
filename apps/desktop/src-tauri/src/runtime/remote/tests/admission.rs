@@ -69,6 +69,12 @@ async fn accept_requests(
 
 #[tokio::test]
 async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
+    for supports_confirmation in [false, true] {
+        local_routine_execution(supports_confirmation).await;
+    }
+}
+
+async fn local_routine_execution(supports_confirmation: bool) {
     let dir = tempfile::Builder::new()
         .prefix("sv-routine-owner-")
         .tempdir_in("/tmp")
@@ -124,46 +130,56 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
             Some("root"),
         ),
     ];
-    let peer = async {
-        let mut channel = accept_requests(
-            &listener,
-            &host,
-            &[
+    let peer =
+        async {
+            let mut capabilities = vec![
                 Capability::ProjectDetails,
                 Capability::Pages,
                 Capability::Routines,
                 Capability::AgentSessions,
-            ],
-            &["interest", "list_spaces"],
-        )
-        .await;
-        for (operation, _, _, child) in requests {
-            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
-                panic!()
-            };
-            assert_eq!(request["operation"], operation);
-            let address = RequestAddress::Space {
-                project: project.clone(),
-                space_id: child.map(str::to_owned),
-            };
-            assert_eq!(request["address"], json!(address));
-            let params = &request["params"];
-            assert_eq!(params["spaceId"], child.unwrap_or("root"));
-            assert!(params.get("projectPath").is_none() && params.get("spacePath").is_none());
-            if operation == "routines_dispatch_manual" {
-                assert!(request["key"]["key"].is_string());
-                assert_eq!(params["routineId"], "routine:abc");
-                assert_eq!(params["expectedFingerprint"], "same-definition");
-                assert_eq!(params["ownerPath"], ".");
-                assert_eq!(params["ownerKind"], "registered_space");
-            } else {
-                assert_eq!(params["ownerPath"], "Tasks");
-                assert_eq!(params["ownerKind"], "collection_directory");
-                if operation == "routines_set_automatic_consent" {
-                    assert_eq!(params["enabled"], true);
-                }
+            ];
+            if supports_confirmation {
+                capabilities.push(Capability::RoutineRestartConfirmation);
             }
-            send(
+            let mut channel = accept_requests(
+                &listener,
+                &host,
+                &capabilities,
+                &["interest", "list_spaces"],
+            )
+            .await;
+            for (operation, _, _, child) in requests {
+                let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request["operation"], operation);
+                let address = RequestAddress::Space {
+                    project: project.clone(),
+                    space_id: child.map(str::to_owned),
+                };
+                assert_eq!(request["address"], json!(address));
+                let params = &request["params"];
+                assert_eq!(params["spaceId"], child.unwrap_or("root"));
+                assert!(params.get("projectPath").is_none() && params.get("spacePath").is_none());
+                if operation == "routines_dispatch_manual" {
+                    assert!(request["key"]["key"].is_string());
+                    assert_eq!(params["routineId"], "routine:abc");
+                    assert_eq!(
+                        params.get("supportsConfirmation"),
+                        supports_confirmation.then_some(&json!(true))
+                    );
+                    assert!(params.get("confirmedPreviousRunId").is_none());
+                    assert_eq!(params["expectedFingerprint"], "same-definition");
+                    assert_eq!(params["ownerPath"], ".");
+                    assert_eq!(params["ownerKind"], "registered_space");
+                } else {
+                    assert_eq!(params["ownerPath"], "Tasks");
+                    assert_eq!(params["ownerKind"], "collection_directory");
+                    if operation == "routines_set_automatic_consent" {
+                        assert_eq!(params["enabled"], true);
+                    }
+                }
+                send(
                 &mut channel,
                 json!({
                     "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
@@ -171,25 +187,37 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 }),
             )
             .await;
-        }
-        // The catalogue is a typed Project call. Its nested owner keeps the
-        // issued id, including a child id, for server-side source admission.
-        for id in [root_id, "design", "root"] {
-            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
-                panic!()
-            };
-            assert_eq!(request["operation"], "agent_sessions_refresh");
-            assert_eq!(
-                request["address"],
-                json!(RequestAddress::Project {
-                    project: project.clone()
-                })
-            );
-            assert_eq!(
-                request["params"],
-                json!({ "routineTarget": catalogue_target(id) })
-            );
-            send(
+            }
+            if supports_confirmation {
+                let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request["operation"], "routines_dispatch_manual");
+                assert_eq!(request["params"]["confirmedPreviousRunId"], "previous");
+                assert_eq!(request["params"]["supportsConfirmation"], true);
+                send(&mut channel, json!({
+                "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
+                "outcome":{"status":"ok", "value":null}
+            })).await;
+            }
+            // The catalogue is a typed Project call. Its nested owner keeps the
+            // issued id, including a child id, for server-side source admission.
+            for id in [root_id, "design", "root"] {
+                let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request["operation"], "agent_sessions_refresh");
+                assert_eq!(
+                    request["address"],
+                    json!(RequestAddress::Project {
+                        project: project.clone()
+                    })
+                );
+                assert_eq!(
+                    request["params"],
+                    json!({ "routineTarget": catalogue_target(id) })
+                );
+                send(
                 &mut channel,
                 json!({
                     "type":"reply", "id":request["id"], "instance_id":host.identity().instance_id,
@@ -197,9 +225,9 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 }),
             )
             .await;
-        }
-        assert_eq!(read_frame(&mut channel).await.unwrap(), None);
-    };
+            }
+            assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+        };
     let window = async {
         let mut run = json!({
             "projectPath":root, "spacePath":root, "spaceId":root_id,
@@ -227,6 +255,16 @@ async fn local_routine_execution_uses_the_issued_root_id_for_run_and_history() {
                 spaces.insert("design".into(), design.to_str().unwrap().into());
                 spaces.insert("root".into(), other.to_str().unwrap().into());
             }
+        }
+        let mut confirmed = run.clone();
+        confirmed["confirmedPreviousRunId"] = json!("previous");
+        let response = route
+            .call("routines_dispatch_manual", confirmed, None)
+            .await;
+        if supports_confirmation {
+            response.unwrap();
+        } else {
+            assert!(matches!(response, Err(RuntimeError::CapabilityUnavailable)));
         }
         for (path, id) in [
             (&root, "different-project"),
