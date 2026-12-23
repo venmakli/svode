@@ -1697,11 +1697,57 @@ impl Lifecycle {
         })
     }
 
+    /// Read the same admission state as idle retirement. A detached read and
+    /// the startup fence are reasons to stay alive, never interruptible jobs.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn passive_snapshot(
+        &self,
+        clients: usize,
+        inventory: bool,
+    ) -> crate::local::observation::Observation {
+        use crate::local::observation::{Observation, WorkCounts};
+        let state = self.0.state.lock().unwrap();
+        let mut counts = WorkCounts::default();
+        for entry in state.work.values() {
+            if entry.manual_operation.is_some()
+                || entry.automatic_operation.is_some()
+                || entry.protection.is_some()
+                || entry.routine_custody.is_some()
+            {
+                counts.routines += 1;
+            } else {
+                match &entry.work {
+                    Work::AgentTurn { .. } => counts.agents += 1,
+                    Work::Operation { operation, .. } if operation == "terminal" => {
+                        counts.terminals += 1
+                    }
+                    Work::Operation { .. } => counts.other += 1,
+                }
+            }
+        }
+        let recovery = self.startup_blocks_shutdown();
+        let status = inventory.then(|| self.snapshot_with_recovery(&state, recovery));
+        Observation {
+            instance_id: self.0.instance_id,
+            guarantees: self.0.guarantees,
+            clients,
+            counts,
+            stopping: state.stopping,
+            reading: !state.observations.is_empty(),
+            recovery,
+            inventory: status,
+        }
+    }
+
     pub fn status(&self) -> LifecycleStatus {
         self.snapshot(&self.0.state.lock().unwrap())
     }
 
     fn snapshot(&self, state: &State) -> LifecycleStatus {
+        self.snapshot_with_recovery(state, self.startup_blocks_shutdown())
+    }
+
+    fn snapshot_with_recovery(&self, state: &State, recovery: bool) -> LifecycleStatus {
         LifecycleStatus {
             instance_id: self.0.instance_id,
             guarantees: self.0.guarantees,
@@ -1715,7 +1761,7 @@ impl Lifecycle {
                 })
                 .collect(),
             confirmation: self.confirmation(state),
-            shutdown_fence: self.shutdown_fence(state).map(str::to_owned),
+            shutdown_fence: Self::shutdown_fence(state, recovery).map(str::to_owned),
         }
     }
 
@@ -1769,8 +1815,8 @@ impl Lifecycle {
             .await;
     }
 
-    fn shutdown_fence(&self, state: &State) -> Option<&'static str> {
-        if self.startup_blocks_shutdown() {
+    fn shutdown_fence(state: &State, recovery: bool) -> Option<&'static str> {
+        if recovery {
             Some("routine_startup_recovery_fenced")
         } else if state.work.values().any(|entry| entry.protection.is_some()) {
             Some("routine_execution_fenced")
@@ -1799,7 +1845,7 @@ impl Lifecycle {
                 None,
             ));
         }
-        if let Some(reason) = self.shutdown_fence(&state) {
+        if let Some(reason) = Self::shutdown_fence(&state, self.startup_blocks_shutdown()) {
             return Err(RuntimeError::operation(reason, self.snapshot(&state)));
         }
 

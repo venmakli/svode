@@ -499,6 +499,35 @@ pub async fn start_or_connect(host: Arc<RuntimeHost>) -> Result<LocalStart, Loca
     }
 }
 
+pub(super) struct ObservationListener(PrivateListener);
+pub(super) type ObservationStream = LocalChannel;
+
+impl ObservationListener {
+    pub(super) async fn bind(server: &LocalListener) -> Result<Self, LocalError> {
+        Ok(Self(PrivateListener::bind(
+            Endpoint::new(server.interface.host.config_dir(), "o", 4).await?,
+        )?))
+    }
+
+    pub(super) async fn accept(&mut self) -> Result<ObservationStream, LocalError> {
+        self.0.accept().await
+    }
+}
+
+pub(super) async fn connect_observer(
+    config: &Path,
+) -> Result<
+    (
+        NamedPipeClient,
+        svode_core::process::native_sources::NativeProcessObservation,
+    ),
+    LocalError,
+> {
+    let io = connect_private(Endpoint::new(config, "o", 4).await?).await?;
+    let peer = observe_native_server_peer(&io).ok_or(LocalError::WrongPeer)?;
+    Ok((io, peer))
+}
+
 pub(super) struct AgentListener(PrivateListener);
 pub(super) type AgentStream = LocalChannel;
 

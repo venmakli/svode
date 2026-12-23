@@ -71,7 +71,7 @@ async fn installed_peer_child() {
     assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
 }
 
-fn install(root: &Path) -> Layout {
+pub(in crate::local) fn install(root: &Path) -> Layout {
     let layout = Layout::at(root.join(".svode"));
     let generation = Path::new("runtimes/standalone-test-peer");
     let installed = layout.root().join(generation);

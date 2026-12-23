@@ -3062,3 +3062,57 @@ fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generati
         executable
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn passive_observation_never_creates_recovers_or_guesses_an_update() {
+    use svode_install::ObservationSelection;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    assert_eq!(
+        layout.observation_selection().unwrap(),
+        ObservationSelection::Absent
+    );
+    assert!(!layout.root().exists());
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let selected = layout.active().unwrap();
+    let generation = selected
+        .dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let selection = |waiting| ObservationSelection::Active {
+        generation: generation.clone(),
+        supports_observation: true,
+        waiting,
+    };
+    assert_eq!(layout.observation_selection().unwrap(), selection(false));
+    let writer = File::open(layout.root().parent().unwrap()).unwrap();
+    writer.lock().unwrap();
+    assert!(layout.observation_selection().is_err());
+    drop(writer);
+    let executable = selected.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("no serving lease");
+    };
+    let (replacement, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &replacement);
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let journal = layout.root().join("pending-install.json");
+    let before = fs::read(&journal).unwrap();
+    assert_eq!(layout.observation_selection().unwrap(), selection(true));
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    drop(lease);
+    let retiring = fs::read(&journal).unwrap();
+    assert_ne!(before, retiring);
+    assert_eq!(
+        layout.observation_selection().unwrap(),
+        ObservationSelection::Switching
+    );
+    assert_eq!(fs::read(&journal).unwrap(), retiring);
+    assert_eq!(layout.active().unwrap().dir, selected.dir);
+}

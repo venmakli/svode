@@ -49,6 +49,18 @@ pub struct InstallStatus {
     pub pending: Option<PendingUpdate>,
 }
 
+/// A passive observer never asks the launcher to recover an abandoned update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservationSelection {
+    Absent,
+    Switching,
+    Active {
+        generation: String,
+        supports_observation: bool,
+        waiting: bool,
+    },
+}
+
 /// Prevents a launcher from switching the serving installation under a process.
 pub struct RuntimeLease(
     #[cfg(unix)] File,
@@ -530,6 +542,44 @@ impl Layout {
     pub fn inspect_installation(&self) -> Result<HostInstallation, InstallError> {
         let _transaction = self.try_shared_installation_lock()?;
         inspect_installation(self)
+    }
+
+    /// Report a transition only from its journal under the shared lock.
+    /// A busy writer, invalid selection or broken image remains unknown.
+    pub fn observation_selection(&self) -> Result<ObservationSelection, InstallError> {
+        let _transaction = self.try_shared_installation_lock()?;
+        if self.is_empty()? {
+            return Ok(ObservationSelection::Absent);
+        }
+        #[cfg(windows)]
+        let _transaction = _transaction.ok_or_else(update_changed)?;
+        self.check_not_project()?;
+        if let Some(pending) = self.read_pending()?
+            && matches!(pending.phase, Phase::Retiring | Phase::Booting)
+        {
+            let current = self.link("current")?;
+            if !crate::host_inspection::is_runtime_id(&pending.candidate)
+                || !crate::host_inspection::is_runtime_id(&current)
+                || !(pending.previous.as_ref() == Some(&current)
+                    || (pending.phase == Phase::Booting && pending.candidate == current))
+            {
+                return Err(invalid_pending());
+            }
+            self.pending_runtime(&pending.candidate)?;
+            return Ok(ObservationSelection::Switching);
+        }
+        let HostInstallation::Installed { active, pending } = inspect_installation(self)? else {
+            return Err(update_changed());
+        };
+        let selected = self.active().ok_or_else(update_changed)?;
+        if selected.record != active {
+            return Err(update_changed());
+        }
+        Ok(ObservationSelection::Active {
+            generation: runtime_id(&selected)?.to_owned(),
+            supports_observation: selected.local_observation,
+            waiting: pending.is_some_and(|update| update.error.is_none()),
+        })
     }
 
     /// An explicit start or update can recover a pending operation after the

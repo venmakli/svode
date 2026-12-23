@@ -503,7 +503,7 @@ impl LocalControl {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn installed_layout(&self) -> Result<svode_install::Layout, ControlError> {
+    pub(super) fn installed_layout(&self) -> Result<svode_install::Layout, ControlError> {
         let home = svode_install::effective_home()?;
         let layout = svode_install::Layout::user()?;
         if !self.installed
@@ -1310,4 +1310,4 @@ mod tests {
 
 #[cfg(all(test, unix))]
 #[path = "control_tests.rs"]
-mod control_tests;
+pub(super) mod control_tests;

@@ -377,6 +377,43 @@ async fn accept_owner(listener: &UnixListener, uid: u32) -> Result<UnixStream, L
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) struct ObservationListener {
+    listener: UnixListener,
+    _socket: SocketFile,
+    uid: u32,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) type ObservationStream = UnixStream;
+
+#[cfg(target_os = "macos")]
+impl ObservationListener {
+    pub(super) async fn bind(server: &LocalListener) -> Result<Self, LocalError> {
+        let dir = StateDir::existing(server.host.config_dir())?;
+        let (listener, socket) = bind_socket(&dir, "o")?;
+        Ok(Self {
+            listener: UnixListener::from_std(listener)?,
+            _socket: socket,
+            uid: server.owner.uid(),
+        })
+    }
+
+    pub(super) async fn accept(&mut self) -> Result<ObservationStream, LocalError> {
+        accept_owner(&self.listener, self.uid).await
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn connect_observer(
+    config: &Path,
+) -> Result<(UnixStream, NativeProcessObservation), LocalError> {
+    let dir = StateDir::existing(config)?;
+    let io = dir.connect("o").await?;
+    let peer = observe_native_peer(&io, dir.uid).ok_or(LocalError::WrongPeer)?;
+    Ok((io, peer))
+}
+
 /// Each dormant Agent endpoint has its own lease; an accepted stream retains
 /// it until its connection drains, exactly as the standalone interface owner
 /// does. The two placements may coexist while serving distinct projects.

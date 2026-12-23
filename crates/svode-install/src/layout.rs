@@ -40,6 +40,7 @@ pub struct Runtime {
     pub dir: PathBuf,
     pub record: RuntimeRecord,
     pub(crate) image_sha256: Option<String>,
+    pub(crate) local_observation: bool,
 }
 
 impl Runtime {
@@ -387,6 +388,7 @@ impl Layout {
             dir,
             record: record.clone(),
             image_sha256: image_sha256.map(str::to_owned),
+            local_observation: local_observation(record, image_sha256),
         })
     }
 
@@ -939,7 +941,14 @@ pub(crate) fn decode_runtime_record(dir: PathBuf, bytes: &[u8]) -> Result<Runtim
         dir,
         record: stored.record,
         image_sha256: stored.image_sha256,
+        local_observation: stored.local_observation,
     })
+}
+
+fn local_observation(record: &RuntimeRecord, image: Option<&str>) -> bool {
+    cfg!(any(target_os = "macos", windows))
+        && record.kind == RuntimeKind::Desktop
+        && image.is_some()
 }
 
 pub(crate) fn runtime_record_bytes(
@@ -949,6 +958,7 @@ pub(crate) fn runtime_record_bytes(
     serde_json::to_vec_pretty(&StoredRuntime {
         record: record.clone(),
         image_sha256: image_sha256.map(str::to_owned),
+        local_observation: local_observation(record, image_sha256),
     })
     .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))
 }

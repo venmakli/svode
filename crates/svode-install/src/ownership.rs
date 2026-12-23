@@ -106,11 +106,23 @@ pub struct InstalledPeerImage {
 }
 
 impl InstalledPeerImage {
+    /// Only read immutable bytes outside the selection lock. The observation
+    /// is usable only after the original generation has been revalidated.
+    pub fn for_observation(layout: &Layout) -> Result<Self, InstallError> {
+        select_peer(layout, Selection::Observe)?.recheck_for_observation(layout)
+    }
+
     pub fn executable(&self) -> &Path {
         &self.executable
     }
     pub fn recheck(self, layout: &Layout) -> Result<(), InstallError> {
-        select_peer(layout, Selection::Recheck(Box::new(self))).map(|_| ())
+        self.recheck_for_observation(layout).map(|_| ())
+    }
+
+    /// Reuse the same verified immutable image for the lifetime of a single
+    /// authenticated stream. No transaction or runtime lease is retained.
+    pub fn recheck_for_observation(self, layout: &Layout) -> Result<Self, InstallError> {
+        select_peer(layout, Selection::Recheck(Box::new(self)))
     }
 }
 
@@ -121,6 +133,7 @@ pub fn observe_installed_peer(layout: &Layout) -> Result<InstalledPeerImage, Ins
 enum Selection {
     Launch,
     Join,
+    Observe,
     Recheck(Box<InstalledPeerImage>),
 }
 
@@ -145,6 +158,7 @@ fn select_peer(layout: &Layout, selection: Selection) -> Result<InstalledPeerIma
         }
         if previous.executable != executable
             || previous.runtime.record != runtime.record
+            || previous.runtime.local_observation != runtime.local_observation
             || previous.runtime.image_sha256 != runtime.image_sha256
         {
             return Err(missing_active());
@@ -156,6 +170,9 @@ fn select_peer(layout: &Layout, selection: Selection) -> Result<InstalledPeerIma
             image.recheck()?;
         }
         return Ok(*previous);
+    }
+    if matches!(selection, Selection::Observe) {
+        drop(_transaction);
     }
     let image = runtime.observe_image()?;
     Ok(InstalledPeerImage {

@@ -420,7 +420,10 @@ pub(super) async fn verify_server_instance(
             LockedFile::new(election).release()?;
             return Ok(false);
         }
-        instance_alive(&dir, instance)
+        // Peer checks, including passive observation, must not recreate
+        // a missing transaction file in a running owner's namespace.
+        let _transaction = lock_ownership_transaction(dir.lock_file("p", false)?)?;
+        instance_alive_locked(&dir, instance)
     })
     .await?
 }

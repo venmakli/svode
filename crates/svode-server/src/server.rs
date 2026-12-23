@@ -941,9 +941,19 @@ async fn serve(
     #[cfg(windows)]
     let mut listener = listener;
 
+    #[cfg(any(target_os = "macos", windows))]
+    let mut observers = if installed.is_some() || (cfg!(windows) && permanent) || cfg!(test) {
+        svode_runtime::local::observation::ObservationServer::bind(&listener)
+            .await
+            .ok()
+    } else {
+        None
+    };
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let mut result: Result<()> = loop {
+        #[cfg(any(target_os = "macos", windows))]
+        let connected = clients.len();
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
@@ -1102,8 +1112,20 @@ async fn serve(
                     }
                 }
             },
+            _ = async {
+                #[cfg(any(target_os = "macos", windows))]
+                if let Some(observer) = &mut observers {
+                    if observer.step(&lifecycle, connected).await.is_err() {
+                        observers = None;
+                    }
+                    return;
+                }
+                std::future::pending::<()>().await;
+            } => {}
         }
     };
+    #[cfg(any(target_os = "macos", windows))]
+    drop(observers);
     drop(agent_listener);
     // Close scheduler intake before draining clients. On Windows the scheduler
     // can keep making progress independently of this loop.

@@ -29,6 +29,7 @@ plist = "1"
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 svode-runtime = { path = "../svode-runtime", features = ["test-support"] }
 tempfile = "3"
 url = "2.5.8"

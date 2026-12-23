@@ -65,3 +65,164 @@ async fn passive_join_keeps_its_short_welcome_deadline() {
         .expect("passive join used the startup deadline");
     assert!(matches!(result, Err(error) if error.is::<Elapsed>()));
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn passive_observation_never_restarts_the_real_idle_clock() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use svode_runtime::local::{LocalOwner, observation::Observation};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::time::{advance, pause, resume};
+
+    async fn read(io: &mut UnixStream) -> Observation {
+        io.write_u8(1).await.unwrap();
+        let size = io.read_u32().await.unwrap();
+        assert!(size < 1024);
+        let mut bytes = vec![0; size as usize];
+        io.read_exact(&mut bytes).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    for observe in [false, true] {
+        let root = tempfile::Builder::new()
+            .prefix("sv-o-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("data");
+        svode_core::runtime::device::create_config_dir(&data).unwrap();
+        let config = root.path().canonicalize().unwrap().join("config");
+        let project = root.path().canonicalize().unwrap().join("project");
+        svode_core::runtime::device::create_config_dir(&config).unwrap();
+        svode_core::project::scaffold::scaffold(
+            &project,
+            "Passive",
+            "",
+            "",
+            svode_core::project::scaffold::Storage::Own,
+        )
+        .unwrap();
+        fs::set_permissions(project.join(".svode"), fs::Permissions::from_mode(0o700)).unwrap();
+        registry::add(&config, "registered", project.to_str().unwrap()).unwrap();
+        {
+            let previous = RuntimeHost::open(&config).unwrap();
+            let owner = LocalOwner::elect_for_test(&previous).unwrap();
+            owner
+                .initialize_fresh_routine_discovery_for_test(&previous)
+                .unwrap();
+        }
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+            panic!("fixture did not win the election");
+        };
+        let probe = LocalOwner::embedded(&RuntimeHost::open(&config).unwrap()).unwrap();
+        let mut restart = None;
+        let mut server = Box::pin(serve(
+            listener,
+            host.clone(),
+            data,
+            foreground_spec(vec![project.clone()]),
+            true,
+            &mut restart,
+        ));
+        let client = tokio::select! {
+            result = &mut server => panic!("unexpected early return: {result:?}"),
+            result = join_after_launch(&config) => result.unwrap(),
+        };
+        assert!(probe.claim_project(&project).is_err());
+        let socket = config.join(".rt/o");
+        let mut active = None;
+        let mut stalled = None;
+        if observe {
+            let mut channel = UnixStream::connect(&socket).await.unwrap();
+            let first = tokio::select! {
+                result = &mut server => panic!("server left: {result:?}"),
+                value = read(&mut channel) => value,
+            };
+            assert_eq!(first.instance_id, host.identity().instance_id);
+            assert_eq!(first.clients, 1);
+            assert!(first.inventory.is_none());
+            active = Some(channel);
+            let mut slow = UnixStream::connect(&socket).await.unwrap();
+            slow.write_all(&[1; 1024]).await.unwrap();
+            stalled = Some(slow);
+        }
+        // Exercise the same project admission used by an ordinary client
+        // while the slow observer is not consuming responses.
+        tokio::select! {
+            result = &mut server => panic!("unexpected early return: {result:?}"),
+            result = verify_projects(&client, &host, std::slice::from_ref(&project)) => result.unwrap(),
+        }
+        // The real Interface disconnect starts the only idle deadline. Keep
+        // yielding to serve and its socket tasks without advancing test time.
+        pause();
+        // Keep the test clock under explicit control while the OS delivers IO.
+        let driver = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        client.close().await.unwrap();
+        for _ in 0..100 {
+            tokio::select! {
+                result = &mut server => panic!("early exit: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        for tick in 1..=29 {
+            advance(Duration::from_millis(100)).await;
+            if let Some(io) = active.as_mut() {
+                let snapshot = tokio::select! {
+                    result = &mut server => panic!("early exit: {result:?}"),
+                    value = read(io) => value,
+                };
+                assert_eq!(snapshot.clients, 0);
+                assert!(!snapshot.stopping && !snapshot.recovery);
+                if tick == 15 {
+                    drop(stalled.take());
+                    stalled = Some(UnixStream::connect(&socket).await.unwrap());
+                }
+            } else {
+                tokio::select! {
+                    result = &mut server => panic!("early exit: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        }
+        assert!(probe.claim_project(&project).is_err());
+        // The socket closes at retirement, before async project shutdown.
+        // Bound native IO by wall time without moving the idle deadline.
+        assert!(socket.exists());
+        advance(Duration::from_millis(101)).await;
+        let wall = std::time::Instant::now();
+        let finished = loop {
+            tokio::select! {
+                result = &mut server => {
+                    result.unwrap();
+                    break true;
+                }
+                _ = tokio::task::yield_now() => {
+                    if !socket.exists() {
+                        break false;
+                    }
+                    assert!(wall.elapsed() < Duration::from_secs(5), "observer extended idle: {observe}");
+                }
+            }
+        };
+        driver.abort();
+        resume();
+        if !finished {
+            timeout(Duration::from_secs(10), &mut server)
+                .await
+                .expect("project shutdown")
+                .unwrap();
+        }
+        drop(server);
+        // A process-wide Tokio runtime can retain the placement until
+        // process exit. Project ownership must end in serve itself.
+        assert!(probe.claim_project(&project).is_ok());
+        assert!(!socket.exists());
+        drop((active, stalled));
+    }
+}

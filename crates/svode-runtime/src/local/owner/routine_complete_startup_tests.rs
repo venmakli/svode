@@ -2080,3 +2080,18 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
     assert!(served_pool.is_closed());
     assert!(startup.lifecycle.status().work.is_empty());
 }
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn passive_observation_cannot_clear_the_recovery_fence() {
+    let startup = GlobalFixture::restart(Fixture::new().await).await;
+    for inventory in [false, true] {
+        let snapshot = startup.lifecycle.passive_snapshot(0, inventory);
+        assert!(snapshot.recovery);
+        assert_eq!(snapshot.counts, Default::default());
+        assert!(!startup.lifecycle.stop_if_idle());
+    }
+    startup.assert_no_ordinary_open().await;
+    startup.runtime.prove_clean_startup().await.unwrap();
+    assert!(!startup.lifecycle.passive_snapshot(0, false).recovery);
+}

@@ -37,6 +37,14 @@ pub(crate) struct StoredRuntime {
         rename = "imageSha256"
     )]
     pub(crate) image_sha256: Option<String>,
+    /// Capability of an immutable Desktop generation, independent of the
+    /// release version. A missing endpoint alone never proves legacy support.
+    #[serde(
+        default,
+        rename = "localObservation",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) local_observation: bool,
 }
 
 pub(crate) const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
