@@ -336,6 +336,14 @@ jobs:
           Get-ChildItem $dir | Select-Object -ExpandProperty Name
           node scripts/desktop-runtime-bundle.mjs check $dir runtime-evidence/runtime-binaries.sha256
           if ($LASTEXITCODE -ne 0) { throw "installed runtime binary check failed" }
+          $programs = [Environment]::GetFolderPath('Programs')
+          $checks = @('Check Svode Server.lnk', 'Проверить сервер Svode.lnk') |
+            ForEach-Object { Join-Path $programs $_ } | Where-Object { Test-Path -LiteralPath $_ }
+          if (@($checks).Count -ne 1) { throw "Expected a single server check shortcut" }
+          $check = (New-Object -ComObject WScript.Shell).CreateShortcut([string]$checks)
+          if ($check.TargetPath -ne (Join-Path $dir 'svode-server.exe') -or $check.Arguments -ne '--check-server') {
+            throw "Start menu server check must invoke only the installed passive indicator"
+          }
           Write-Output "Vulkan loader present: $(Test-Path "$env:SystemRoot\System32\vulkan-1.dll")"
           $speech = Join-Path $dir 'svode-speech.exe'
           if (-not (Test-Path $speech)) { throw "the installed package has no svode-speech.exe" }

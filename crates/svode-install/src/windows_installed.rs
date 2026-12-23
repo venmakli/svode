@@ -95,6 +95,7 @@ impl Key {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Registration {
+    version: OsString,
     root: PathBuf,
     uninstaller: PathBuf,
     root_identity: image::Metadata,
@@ -103,6 +104,14 @@ struct Registration {
 
 impl Registration {
     fn read() -> Result<Self, InstallError> {
+        let package = Self::desktop()?;
+        if package.version != VERSION {
+            return Err(unverified());
+        }
+        Ok(package)
+    }
+
+    fn desktop() -> Result<Self, InstallError> {
         // The shipped NSIS target is current-user. System-wide or multiple
         // distinct package records are not silently chosen instead.
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
@@ -125,10 +134,7 @@ impl Registration {
 
     fn read_user(user: Key) -> Result<Self, InstallError> {
         // Exact names/quoted paths from the pinned Tauri NSIS template.
-        if user.read(w!("DisplayName"))? != "Svode"
-            || user.read(w!("MainBinaryName"))? != DESKTOP
-            || user.read(w!("DisplayVersion"))? != VERSION
-        {
+        if user.read(w!("DisplayName"))? != "Svode" || user.read(w!("MainBinaryName"))? != DESKTOP {
             return Err(unverified());
         }
         let root = ordinary_path(&quoted_path(&user.read(w!("InstallLocation"))?)?, true)?;
@@ -139,12 +145,31 @@ impl Registration {
         let root_identity = image::metadata(&root)?;
         let uninstaller_identity = image::metadata(&uninstaller)?;
         Ok(Self {
+            version: user.read(w!("DisplayVersion"))?,
             root,
             uninstaller,
             root_identity,
             uninstaller_identity,
         })
     }
+}
+
+/// An old running indicator can open a newer Desktop during a staged update.
+/// This grants no runtime admission. Verify the current user's actual package
+/// and launch only its fixed Desktop binary, never a command from the registry.
+pub fn registered_desktop_executable() -> Result<PathBuf, InstallError> {
+    let registration = Registration::desktop()?;
+    let owner = crate::windows_native::owner_sid()?;
+    let (root, _) = crate::windows_native::open_dir_handle(&registration.root, &owner, false)?;
+    let executable = ordinary_path(&registration.root.join(DESKTOP), false)?;
+    let file = image::open_file(&executable)?;
+    crate::windows_native::verify_handle(&file, &executable, &owner, false, false)?;
+    if Registration::desktop()? != registration {
+        return Err(unverified());
+    }
+    crate::windows_native::require_same_open(&registration.root, &root, &owner, true, false)?;
+    crate::windows_native::require_same_open(&executable, &file, &owner, false, false)?;
+    Ok(executable)
 }
 
 /// Tauri NSIS writes a single explicitly quoted absolute path, not a

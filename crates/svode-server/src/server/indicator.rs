@@ -11,15 +11,12 @@ use std::time::Duration;
 use svode_core::process::native_sources::observe_current_native_source;
 use svode_install::{InstalledPeerImage, Layout};
 use svode_runtime::lifecycle::Supervisor;
-#[cfg(windows)]
-#[path = "indicator/check_only.rs"]
-mod check_only;
-#[cfg(target_os = "macos")]
 mod controller;
-#[cfg(target_os = "macos")]
 mod ui;
 #[cfg(windows)]
-pub(super) use check_only::run;
+mod windows;
+#[cfg(windows)]
+use windows as native;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -41,7 +38,6 @@ const BACKOFF: [Duration; 3] = [
 
 type Requests = mpsc::Receiver<oneshot::Sender<()>>;
 
-#[cfg(target_os = "macos")]
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     update::refuse_preparation_restart()?;
     let args = args.collect::<Vec<_>>();

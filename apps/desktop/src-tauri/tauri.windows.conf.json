@@ -1,5 +1,10 @@
 {
   "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "server-check.nsh"
+      }
+    },
     "externalBin": [
       "binaries/svode-lfs",
       "binaries/svode-mcp",

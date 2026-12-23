@@ -334,7 +334,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|command| command.to_str());
     match command {
-        Some("--check-server" | "--server-indicator") => return indicator::run(args),
+        Some("--check-server") => {
+            // SAFETY: detach only this one-shot Start menu process before
+            // checking installation state. The resident child uses pipes.
+            unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+            return indicator::run(args);
+        }
+        Some("--server-indicator") => return indicator::run(args),
         Some("--help" | "-h") => println!(
             "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --installed-on-demand\n  svode-server status\n  svode-server update [--confirm <token>]\n  svode-server prepare-protected-startup [--confirm-offline-retirement]\n  svode-server prepare-protected-generation --confirm-offline-retirement\n  svode-server --version"
         ),
