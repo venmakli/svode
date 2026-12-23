@@ -496,9 +496,18 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_MACHINE_CHANGED");
         fs::write(&config_file, &device_file).unwrap();
         assert!(!prepared_local_status(&routes).await.lifecycle.unwrap().stopping);
-        assert_eq!(prepared_local_stop(&routes, next_instance, next_status.confirmation).await.unwrap(), StopOutcome::Stopping);
+        // The menu stops the server from another process. A live Desktop
+        // loses its retained Home and may rejoin, but cannot start a server.
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, &crate::mcp::active::ActiveProjectState::new(), |_| {}).await.unwrap();
+        assert!(prepared_local_status(&routes).await.connected);
+        assert_eq!(svode_runtime::local::control::request_stop(&next_observer, Some(next_status.confirmation)).await.unwrap(), StopOutcome::Stopping);
         assert!(tokio::time::timeout(Duration::from_secs(8),next.wait()).await.unwrap().unwrap().success());
         drop(next_observer);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while routes.retained_local_home().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
         assert!(routes.join_local_channel().await.unwrap().is_none());
     }).await.expect("prepared local machine fixture");

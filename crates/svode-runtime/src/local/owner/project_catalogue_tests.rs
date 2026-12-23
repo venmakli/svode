@@ -1062,7 +1062,10 @@ async fn passive_observation_cannot_clear_the_recovery_fence() {
     for inventory in [false, true] {
         let snapshot = startup.lifecycle.passive_snapshot(0, inventory);
         assert!(snapshot.recovery);
-        assert_eq!(snapshot.counts, Default::default());
+        assert_eq!(
+            snapshot.counts,
+            crate::local::observation::WorkSummary::Detailed(Default::default())
+        );
         assert!(!startup.lifecycle.stop_if_idle());
     }
     startup.assert_no_ordinary_open().await;

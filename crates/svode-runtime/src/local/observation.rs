@@ -23,6 +23,8 @@ use super::platform::{ObservationListener, ObservationStream, connect_observer};
 use super::{LocalError, LocalListener, owner::verify_server_instance, server_lease_held};
 use crate::lifecycle::{Guarantees, Lifecycle, LifecycleStatus};
 
+pub mod menu;
+
 const SUMMARY: u8 = 1;
 const INVENTORY: u8 = 2;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -38,16 +40,23 @@ pub struct WorkCounts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkSummary {
+    Detailed(WorkCounts),
+    Total { total: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     pub instance_id: Uuid,
     pub guarantees: Guarantees,
     pub clients: usize,
-    pub counts: WorkCounts,
+    pub counts: WorkSummary,
     pub reading: bool,
     pub recovery: bool,
     pub stopping: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub inventory: Option<LifecycleStatus>,
+    pub inventory: Option<Box<LifecycleStatus>>,
 }
 
 /// A disabled or broken observer endpoint must not prevent normal service.
@@ -130,7 +139,7 @@ pub enum ServerState {
 /// Serial ownership prevents an old response from overwriting a newer one.
 /// A cancelled read drops the stream, including any queued response bytes.
 pub struct ServerObserver {
-    config: PathBuf,
+    control: LocalControl,
     stream: Option<Subscription>,
 }
 
@@ -143,9 +152,9 @@ struct Subscription {
 }
 
 impl ServerObserver {
-    pub fn new(config: PathBuf) -> Self {
+    pub fn new(config: PathBuf, build: &str) -> Self {
         Self {
-            config,
+            control: LocalControl::installed(config, build),
             stream: None,
         }
     }
@@ -172,8 +181,7 @@ impl ServerObserver {
 
     async fn sample(&mut self, inventory: bool) -> ServerState {
         let stream = self.stream.take();
-        let control = LocalControl::installed(&self.config, "");
-        let Ok(layout) = control.installed_layout() else {
+        let Ok(layout) = self.control.installed_layout() else {
             return ServerState::Unknown;
         };
         let result = timeout(
@@ -194,8 +202,10 @@ impl ServerObserver {
         if before == ObservationSelection::Switching {
             return Some(ServerState::Switching);
         }
-        if !server_lease_held(&self.config).await.ok()? {
-            if selection(&layout).await? != before || server_lease_held(&self.config).await.ok()? {
+        if !server_lease_held(&self.control.config).await.ok()? {
+            if selection(&layout).await? != before
+                || server_lease_held(&self.control.config).await.ok()?
+            {
                 return None;
             }
             return match before {
@@ -213,18 +223,20 @@ impl ServerObserver {
         };
         if !supports_observation {
             return (selection(&layout).await? == before
-                && server_lease_held(&self.config).await.ok()?)
+                && server_lease_held(&self.control.config).await.ok()?)
             .then_some(ServerState::Unsupported);
         }
         let mut subscription = match stream.filter(|old| &old.generation == generation) {
             Some(stream) => stream,
-            None => Subscription::connect(&self.config, &layout, generation.clone()).await?,
+            None => {
+                Subscription::connect(&self.control.config, &layout, generation.clone()).await?
+            }
         };
         let start = SystemTime::now();
         let snapshot = timeout(REQUEST_TIMEOUT, subscription.request(inventory))
             .await
             .ok()??;
-        if !verify_server_instance(&self.config, snapshot.instance_id)
+        if !verify_server_instance(&self.control.config, snapshot.instance_id)
             .await
             .ok()?
         {

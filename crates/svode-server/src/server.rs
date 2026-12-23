@@ -4,6 +4,8 @@ mod bridge;
 mod connection;
 #[cfg(unix)]
 mod launch;
+#[cfg(any(target_os = "macos", windows))]
+mod menu;
 mod project_host;
 #[cfg(unix)]
 mod service;

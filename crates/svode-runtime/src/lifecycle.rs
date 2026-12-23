@@ -1587,7 +1587,7 @@ impl Lifecycle {
         clients: usize,
         inventory: bool,
     ) -> crate::local::observation::Observation {
-        use crate::local::observation::{Observation, WorkCounts};
+        use crate::local::observation::{Observation, WorkCounts, WorkSummary};
         let state = self.0.state.lock().unwrap();
         let mut counts = WorkCounts::default();
         for entry in state.work.values() {
@@ -1608,12 +1608,12 @@ impl Lifecycle {
             }
         }
         let recovery = self.startup_blocks_shutdown();
-        let status = inventory.then(|| self.snapshot_with_recovery(&state, recovery));
+        let status = inventory.then(|| Box::new(self.snapshot_with_recovery(&state, recovery)));
         Observation {
             instance_id: self.0.instance_id,
             guarantees: self.0.guarantees,
             clients,
-            counts,
+            counts: WorkSummary::Detailed(counts),
             stopping: state.stopping,
             reading: !state.observations.is_empty(),
             recovery,

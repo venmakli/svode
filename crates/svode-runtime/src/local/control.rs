@@ -151,7 +151,9 @@ pub async fn request_stop(
 /// A client does not own or initialize a RuntimeHost. A returned channel
 /// retains the server's client interest until the consumer detaches.
 pub struct LocalControl {
-    config: PathBuf,
+    pub(super) config: PathBuf,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fixture_layout: Option<svode_install::Layout>,
     build: String,
     // The restart notice belongs to this Desktop launch. It must not be
     // overwritten by another window or broadcast to other server clients.
@@ -247,6 +249,8 @@ impl LocalControl {
     pub fn new(config: impl Into<PathBuf>, build: impl Into<String>) -> Self {
         Self {
             config: config.into(),
+            #[cfg(all(test, target_os = "macos"))]
+            fixture_layout: None,
             build: build.into(),
             updated_from: std::sync::OnceLock::new(),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -504,6 +508,10 @@ impl LocalControl {
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn installed_layout(&self) -> Result<svode_install::Layout, ControlError> {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(layout) = &self.fixture_layout {
+            return Ok(layout.clone());
+        }
         let home = svode_install::effective_home()?;
         let layout = svode_install::Layout::user()?;
         if !self.installed
