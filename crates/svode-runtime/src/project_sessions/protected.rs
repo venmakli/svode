@@ -12,14 +12,14 @@ use tokio::sync::watch;
 use crate::RuntimeError;
 use crate::identity::ProjectAddress;
 use crate::lifecycle::{Lifecycle, WorkLease};
-use crate::local::RoutineDiscoveryError;
+use crate::local::ProjectStartupError;
 use crate::mcp::context::ActiveProjectContext;
 use crate::project_runtime::{PreparedLocalMcpClaim, ProjectRuntime, StartupGate};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectedSessionError {
     #[error(transparent)]
-    Source(#[from] RoutineDiscoveryError),
+    Source(#[from] ProjectStartupError),
     #[error("The exact protected short-session owner is unavailable")]
     Unavailable,
     #[error("The local MCP operation was not admitted: {0:?}")]

@@ -99,12 +99,22 @@ impl StateDir {
     }
 
     pub(super) fn lock_file(&self, name: &str, create: bool) -> Result<File, LocalError> {
+        self.open_lock(name, create, false)
+    }
+
+    pub(super) fn publish_election(&self) -> Result<(), LocalError> {
+        self.open_lock("d", false, true)?;
+        Ok(())
+    }
+
+    fn open_lock(&self, name: &str, create: bool, exclusive: bool) -> Result<File, LocalError> {
         let path = self.path.join(name);
         // Refuse symlinks and don't block on an unexpected FIFO.
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(create)
+            .create_new(exclusive)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

@@ -47,9 +47,6 @@ impl Fixture {
         let host = svode_runtime::identity::RuntimeHost::open(&config).unwrap();
         registry::initialize_new_registry(&config).unwrap();
         let owner = local::LocalOwner::elect_for_test(&host).unwrap();
-        owner
-            .initialize_fresh_routine_discovery_for_test(&host)
-            .unwrap();
         drop(owner);
         let executable = home.path().join("svode-server");
         fs::copy(BINARY, &executable).unwrap();

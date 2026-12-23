@@ -395,7 +395,7 @@ async function invokeRuntimeRequest<T>(
           }
           if (
             "code" in error &&
-            error.code === "routine_startup_recovery_fenced" &&
+            error.code === "project_startup_unverified" &&
             "evidence" in error &&
             error.evidence === null
           ) {

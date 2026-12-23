@@ -38,9 +38,6 @@ impl Fixture {
         let host = Arc::new(RuntimeHost::open(&base.join("config")).unwrap());
         registry::write(host.config_dir(), &registry::ProjectRegistry::default()).unwrap();
         let owner = LocalOwner::elect_for_test(&host).unwrap();
-        owner
-            .initialize_fresh_routine_discovery_for_test(&host)
-            .unwrap();
         let (runtime, lifecycle) =
             ProjectRuntime::prepared_startup_recovery(host.clone(), owner.clone(), guarantees())
                 .unwrap();
@@ -55,10 +52,7 @@ impl Fixture {
     }
 
     async fn startup(&self) -> StartupRecoveryReport {
-        self.runtime
-            .recover_complete_startup_with_test_observation(None, &|| panic!("no marker"))
-            .await
-            .unwrap()
+        self.runtime.refresh_project_catalogue().await.unwrap()
     }
 
     fn target(&self, root: &Path, cwd: Option<&Path>) -> ActiveProjectContext {
@@ -75,6 +69,10 @@ impl Fixture {
     }
 
     async fn assert_no_effects(&self, roots: &[&Path]) {
+        self.assert_no_open(roots, None).await;
+    }
+
+    async fn assert_no_open(&self, roots: &[&Path], registered: Option<&Path>) {
         assert!(self.lifecycle.status().work.is_empty());
         assert!(self.runtime.served_roots.lock().unwrap().is_empty());
         assert!(self.runtime.index().project_roots().await.is_empty());
@@ -89,8 +87,14 @@ impl Fixture {
                     .await
                     .is_empty()
             );
-            assert!(self.runtime.claimed_project_for_path(root).is_none());
-            assert!(self.runtime.hold_project(root).is_none());
+            assert_eq!(
+                self.runtime.claimed_project_for_path(root).as_deref(),
+                registered
+            );
+            assert_eq!(
+                self.runtime.hold_project(root).is_some(),
+                registered == Some(*root)
+            );
         }
     }
 }
@@ -204,10 +208,9 @@ async fn ephemeral_native_registered_root_and_ready_child_alias_use_same_existin
     project(&nested, None);
     symlink(&root, &alias).unwrap();
     registry::add(f.host.config_dir(), "saved", alias.to_str().unwrap()).unwrap();
-    let report = f.startup().await;
-    // Complete registry/anchor publication is known, but no operational
-    // store was fabricated; claim-only is not a clean/open credential.
-    assert_eq!(report.prior, Some(vec![]));
+    assert_ne!(f.startup().await.state, StartupRecoveryState::Unknown);
+    // The verified registration supplies one claim without opening a store.
+
     let registered_lease = f.runtime.claims.lock().unwrap()[&root]
         .lease
         .observe_generation();
@@ -255,7 +258,8 @@ async fn ephemeral_native_registered_root_and_ready_child_alias_use_same_existin
             .lease
             .matches_generation(&registered_lease)
     );
-    f.assert_no_effects(&[&root, &child, &nested]).await;
+    f.assert_no_open(&[&root, &child, &nested], Some(&root))
+        .await;
     assert_eq!(registry::read(f.host.config_dir()).unwrap().spaces.len(), 1);
 }
 
@@ -334,7 +338,7 @@ async fn ephemeral_native_foreign_owner_and_changed_complete_registry_are_refuse
     let foreign = LocalOwner::embedded(&foreign_host).unwrap();
     let lease = foreign.claim_project(&root).unwrap();
     assert!(
-        matches!(f.runtime.prepare_local_mcp_claim(&target).await, Err(RoutineDiscoveryError::Ownership(crate::local::LocalError::ProjectOwned(owner))) if owner == foreign.identity())
+        matches!(f.runtime.prepare_local_mcp_claim(&target).await, Err(ProjectStartupError::Ownership(crate::local::LocalError::ProjectOwned(owner))) if owner == foreign.identity())
     );
     assert!(f.runtime.claims.lock().unwrap().is_empty());
     assert_eq!(
@@ -368,8 +372,8 @@ async fn ephemeral_native_unknown_complete_inventory_and_ambiguous_ready_overlap
     // The candidate is a different project that contains a registered
     // root as a ready direct source; no unique owner for both.
     registry::add(f.host.config_dir(), "child", child.to_str().unwrap()).unwrap();
-    let report = f.startup().await;
-    assert_eq!(report.prior, Some(vec![]));
+    assert_ne!(f.startup().await.state, StartupRecoveryState::Unknown);
+
     assert!(
         f.runtime
             .prepare_local_mcp_claim(&f.target(&root, None))
@@ -391,7 +395,7 @@ async fn ephemeral_native_unknown_complete_inventory_and_ambiguous_ready_overlap
             .await
             .is_err()
     );
-    assert_eq!(f.startup().await.prior, None);
+    assert_eq!(f.startup().await.state, StartupRecoveryState::Unknown);
     assert!(
         f.runtime
             .prepare_local_mcp_claim(&f.target(&root, None))

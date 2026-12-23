@@ -248,7 +248,7 @@ pub(super) async fn clean_open_project(f: &RecoveryClaimFixture) -> PathBuf {
 #[tokio::test]
 async fn actual_native_local_active_projection_survives_unchanged_unavailable_retry() {
     use svode_runtime::project_open::LOCAL_RECHECK_OPERATION;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let absent = f.project.with_file_name("absent");
     registry::add(&f.config, "disk", absent.to_str().unwrap()).unwrap();
     let previous = RoutineStoreState::new();
@@ -286,6 +286,7 @@ async fn actual_native_local_active_projection_survives_unchanged_unavailable_re
 
     // Replacing an old Routine anchor cannot invalidate a live project lease.
     let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::write(&anchor, b"retired").unwrap();
     let old = anchor.with_extension("old");
     fs::rename(&anchor, &old).unwrap();
     fs::copy(&old, &anchor).unwrap();
@@ -300,7 +301,7 @@ async fn actual_native_local_active_projection_survives_unchanged_unavailable_re
 
 #[tokio::test]
 async fn actual_native_local_active_projection_generation_and_revision() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let child = clean_open_project(&f).await;
     let address = f.host.local_project_address("unopened".into());
     let registry_before = fs::read(registry::file(&f.config)).unwrap();
@@ -448,7 +449,7 @@ async fn actual_native_local_active_projection_generation_and_revision() {
 
 #[tokio::test]
 async fn actual_native_local_active_projection_refuses_nonlocal_unserved_and_retargeted_source() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let child = clean_open_project(&f).await;
     let address = f.host.local_project_address("unopened".into());
     let (local_client, local_server) = connect_interface(&f).await;

@@ -277,15 +277,6 @@ impl WindowsProtectedFixture {
             .routine_id
             .unwrap();
 
-        // Initialize the real Windows discovery anchor under the startup lock
-        // with exact registered sources and existing DB, then close setup handles.
-        let startup = local::lock_startup(&config).await.unwrap();
-        setup_placement
-            .projects()
-            .initialize_fresh_routine_discovery_for_test(&setup_lifecycle, &startup)
-            .await
-            .unwrap();
-        drop(startup);
         setup_placement.shutdown().await;
         drop((setup_placement, setup_lifecycle));
 
@@ -596,13 +587,6 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
     assert!(lifecycle.accepted_routine_prompts().is_empty());
     assert!(!lifecycle.has_pending_work());
-    assert!(
-        listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     placement.shutdown().await;
 }
 

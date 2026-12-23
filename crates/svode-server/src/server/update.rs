@@ -478,10 +478,7 @@ mod tests {
             state["updateConfirmation"],
             format!("update:{}", status.confirmation)
         );
-        for cause in [
-            "routine_execution_fenced",
-            "routine_startup_recovery_fenced",
-        ] {
+        for cause in ["routine_attempt_unverified", "project_startup_unverified"] {
             status.shutdown_fence = Some(cause.into());
             let state = report(installation(), Some(&status)).unwrap();
             assert_eq!(state["shutdownFence"], cause);

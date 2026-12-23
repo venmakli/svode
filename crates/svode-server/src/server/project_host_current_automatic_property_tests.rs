@@ -63,10 +63,6 @@ impl AutomaticRoutineFixture {
             metadata.trigger,
             neutral.admission_intent().run().unwrap().admission.trigger
         );
-        assert!(metadata.property_owner_boot_witness.is_none());
-        assert!(metadata.boot_witness.is_none());
-        assert!(metadata.execution_scope_id.is_none());
-        assert!(record.execution_scope.is_none());
         assert!(record.first_prompt_at.is_none());
         assert!(record.terminal_status.is_none());
         assert_eq!(
@@ -135,7 +131,6 @@ impl AutomaticRoutineFixture {
                 },
             }
         );
-        assert_eq!(self.marker_count(), 0);
         // The actual original Work must still be actionable; simply
         // dropping its lease and retaining a blocked fence is not a handoff.
         handoff
@@ -159,15 +154,6 @@ impl AutomaticRoutineFixture {
             0
         );
         self.assert_no_property_effect().await;
-    }
-
-    fn marker_count(&self) -> usize {
-        self.f
-            .listener
-            .owner()
-            .routine_discovery_inventory(&self.f.host)
-            .unwrap()
-            .len()
     }
 }
 
@@ -202,7 +188,6 @@ async fn actual_prepared_server_property_local_event_holds_original_operation_wi
     assert_eq!(x.f.lifecycle.status(), before);
     drop(handoff);
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
-    assert_eq!(x.marker_count(), 0);
     assert_eq!(x.run_count().await, 1);
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
@@ -233,7 +218,7 @@ async fn actual_prepared_server_property_remote_winner_loss_and_no_local_fallbac
     );
     assert!(remote_refs(&winner, &bare).await.is_empty());
     let PropertyDispatch::Admitted(handoff) = winner.property_dispatch().await.unwrap() else {
-        panic!("actual marked remote property winner");
+        panic!("actual remote property winner");
     };
     winner
         .assert_property_winner(&handoff, &neutral, true)
@@ -244,7 +229,6 @@ async fn actual_prepared_server_property_remote_winner_loss_and_no_local_fallbac
         loser.property_dispatch().await.unwrap(),
         PropertyDispatch::RemoteRefused {
             refusal: PreparedRemoteRefusal::ResolvedLoss,
-            never_started_cleared: true,
         }
     ));
     loser.assert_property_no_admission().await;
@@ -256,7 +240,6 @@ async fn actual_prepared_server_property_remote_winner_loss_and_no_local_fallbac
             .unwrap(),
         "lost"
     );
-    assert_eq!(loser.marker_count(), 0);
     assert!(!loser.f.lifecycle.has_pending_work());
     assert!(matches!(
         loser.property_dispatch().await.unwrap(),
@@ -269,7 +252,6 @@ async fn actual_prepared_server_property_remote_winner_loss_and_no_local_fallbac
     assert_eq!(remote_refs(&winner, &bare).await, refs);
     drop(handoff);
     assert_eq!(winner.f.lifecycle.status().work.len(), 0);
-    assert_eq!(winner.marker_count(), 0);
     winner.assert_no_property_effect().await;
 }
 
@@ -304,14 +286,12 @@ done
                 result,
                 Ok(PropertyDispatch::RemoteRefused {
                     refusal: PreparedRemoteRefusal::Unresolved(_),
-                    never_started_cleared: true,
                 }) | Err(CurrentAutomaticDispatchError::PropertyAdmission(_))
             ));
         }
         let pending = pending_remote_claims(&x.pool).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].may_have_submitted, !before_cas);
-        assert_eq!(x.marker_count(), 0);
         assert_eq!(x.f.lifecycle.status().work.len(), 0);
         x.assert_property_no_admission().await;
         x.assert_original_coordination().await;
@@ -328,8 +308,8 @@ done
         } else {
             assert!(matches!(
                 x.property_dispatch().await.unwrap(),
-                PropertyDispatch::NotReady(CurrentRoutineDispatch::Fenced(
-                    CurrentRoutineFence::PendingAutomaticIntent
+                PropertyDispatch::NotReady(CurrentRoutineDispatch::Unavailable(
+                    CurrentRoutineUnavailable::PendingAutomaticIntent
                 ))
             ));
         }
@@ -343,7 +323,6 @@ done
             );
         }
         assert_eq!(x.f.lifecycle.status().work.len(), 0);
-        assert_eq!(x.marker_count(), 0);
         assert!(remote_refs(&x, &bare).await.is_empty());
         x.assert_no_property_effect().await;
     }
@@ -365,13 +344,11 @@ async fn actual_prepared_server_property_changed_event_during_admission_is_defin
         result.unwrap(),
         PropertyDispatch::LocalRefused {
             refusal: CurrentLocalAutomaticRefusal::Ordinary(AutomaticAdmitResult::Stale),
-            never_started_cleared: true,
         }
     ));
     x.assert_property_no_admission().await;
     assert_eq!(x.event_state().await, ("pending".into(), None));
     assert!(!x.f.lifecycle.has_pending_work());
-    assert_eq!(x.marker_count(), 0);
 }
 
 #[tokio::test]
@@ -397,7 +374,6 @@ async fn actual_prepared_server_property_pre_row_consent_loss_releases_provision
     ));
     let retained = x.f.lifecycle.status();
     assert_eq!(retained.work.len(), 0);
-    assert_eq!(x.marker_count(), 0);
     x.assert_original_coordination().await;
     x.assert_property_no_admission().await;
     authority::set_key(&x.f.project, &x.owner.identity(), true).unwrap();
@@ -408,7 +384,6 @@ async fn actual_prepared_server_property_pre_row_consent_loss_releases_provision
     assert_eq!(x.run_count().await, 1);
     drop(handoff);
     assert_eq!(x.f.lifecycle.status().work, retained.work);
-    assert_eq!(x.marker_count(), 0);
     x.assert_no_property_effect().await;
 }
 
@@ -466,7 +441,6 @@ async fn actual_prepared_server_property_changed_source_repository_and_access_ge
         );
         x.assert_original_coordination().await;
         x.assert_property_no_admission().await;
-        assert_eq!(x.marker_count(), 0);
         assert_eq!(x.f.lifecycle.status().work.len(), 0);
         assert!(pending_remote_claims(&x.pool).await.unwrap().is_empty());
         assert!(remote_refs(&x, &bare).await.is_empty());
@@ -498,7 +472,6 @@ async fn actual_prepared_server_property_replaced_database_during_admission_reta
     fs::rename(&original, &database).unwrap();
     x.assert_property_no_admission().await;
     x.assert_original_coordination().await;
-    assert_eq!(x.marker_count(), 0);
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
 }
 
@@ -515,7 +488,6 @@ async fn actual_prepared_server_property_rejects_schedule_agent_and_wrong_event_
         ));
         assert_eq!(x.run_count().await, 0);
         assert!(!x.f.lifecycle.has_pending_work());
-        assert_eq!(x.marker_count(), 0);
         assert!(!x.program.with_extension("started").exists());
     }
     let x = AutomaticRoutineFixture::new_property().await;
@@ -542,7 +514,6 @@ async fn actual_prepared_server_property_rejects_schedule_agent_and_wrong_event_
     x.assert_property_no_admission().await;
     x.assert_original_coordination().await;
     assert!(!x.f.lifecycle.has_pending_work());
-    assert_eq!(x.marker_count(), 0);
 }
 
 #[tokio::test]
@@ -588,7 +559,6 @@ async fn actual_prepared_server_property_local_repository_witness_survives_hando
         "admitted"
     );
     assert!(remote_refs(&x, &bare).await.is_empty());
-    assert_eq!(x.marker_count(), 0);
     x.assert_no_property_effect().await;
     drop(handoff);
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
@@ -632,7 +602,7 @@ impl AutomaticRoutineFixture {
 
     async fn actual_property_handoff(&self) -> Box<AdmittedPreparedPropertyExecution<'_>> {
         let PropertyDispatch::Admitted(handoff) = self.property_dispatch().await.unwrap() else {
-            panic!("original marked property admission");
+            panic!("original property admission");
         };
         handoff
     }
@@ -646,18 +616,9 @@ impl AutomaticRoutineFixture {
         let row = read_run_by_id(&self.pool, id).await.unwrap().unwrap();
         assert_eq!(row.terminal_status, Some(status));
         assert!(row.terminal_observed_at.is_some());
-        assert!(row.execution_scope.is_none());
         assert!(row.first_prompt_at.is_none());
         assert!(row.agent_session_id.is_empty());
         assert!(row.source_session_id.is_none());
-        assert!(
-            row.admission
-                .as_ref()
-                .unwrap()
-                .property_owner_boot_witness
-                .is_none()
-        );
-        assert_eq!(self.marker_count(), 0);
         assert_eq!(self.f.lifecycle.status().work.len(), usize::from(!cleared));
         assert_eq!(self.run_count().await, 1);
         assert_eq!(
@@ -732,9 +693,7 @@ impl AutomaticRoutineFixture {
         let row = read_run_by_id(&self.pool, id).await.unwrap().unwrap();
         assert!(row.terminal_status.is_none());
         assert!(row.first_prompt_at.is_none());
-        assert!(row.execution_scope.is_none());
         assert_eq!(self.event_state().await, ("active".into(), Some(id.into())));
-        assert_eq!(self.marker_count(), 0);
         let status = self.f.lifecycle.status();
         assert_eq!(status.work.len(), 0);
 
@@ -750,7 +709,6 @@ impl AutomaticRoutineFixture {
             Ok(PropertyDispatch::NotReady(_)) | Err(_)
         ));
         assert_eq!(self.run_count().await, 1);
-        assert_eq!(self.marker_count(), 0);
         assert_eq!(self.f.lifecycle.status(), status);
     }
 }

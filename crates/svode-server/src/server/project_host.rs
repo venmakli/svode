@@ -35,7 +35,7 @@ use svode_runtime::{
         CurrentRoutinePromptRefusal, CurrentRoutinePromptResult, CurrentRoutineTaskOutcome,
         PreparedCurrentRoutineExecution,
     },
-    routine_execution::boot_witness::{RoutineBootRecoveryError, RoutinePromptProducer},
+    routine_execution::attempt::{RoutineAttemptError, RoutinePromptProducer},
 };
 
 /// Internal result of actual accepted prompt transfer to the existing host
@@ -49,8 +49,7 @@ pub(super) enum CurrentRoutineTaskStart<'a> {
     Accepted {
         publication: Box<RoutinePromptProducer>,
         git_key: String,
-        completion:
-            tokio::task::JoinHandle<Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError>>,
+        completion: tokio::task::JoinHandle<Result<CurrentRoutineTaskOutcome, RoutineAttemptError>>,
     },
     Refused(Box<CurrentRoutinePromptRefusal<'a>>),
 }
@@ -99,7 +98,7 @@ impl ProjectPlacement {
         guarantees: svode_runtime::lifecycle::Guarantees,
     ) -> Result<
         (Self, svode_runtime::lifecycle::Lifecycle),
-        svode_runtime::local::RoutineDiscoveryError,
+        svode_runtime::local::ProjectStartupError,
     > {
         let (projects, lifecycle) = ProjectRuntime::prepared_startup_recovery(
             identity.clone(),
@@ -116,7 +115,7 @@ impl ProjectPlacement {
         &self,
     ) -> Result<
         svode_runtime::project_runtime::StartupRecoveryReport,
-        svode_runtime::local::RoutineDiscoveryError,
+        svode_runtime::local::ProjectStartupError,
     > {
         self.projects().refresh_project_catalogue().await
     }
@@ -383,7 +382,7 @@ impl ProjectPlacement {
     pub(super) async fn start_current_routine_task<'a>(
         &self,
         handoff: Box<PreparedCurrentRoutineExecution<'a>>,
-    ) -> Result<CurrentRoutineTaskStart<'a>, RoutineBootRecoveryError> {
+    ) -> Result<CurrentRoutineTaskStart<'a>, RoutineAttemptError> {
         if !handoff.belongs_to_placement(
             &self.0.projects,
             &self.0.lifecycle,
@@ -391,7 +390,7 @@ impl ProjectPlacement {
             self.actor_access(),
             self.setup(),
         ) {
-            return Err(RoutineBootRecoveryError::WrongScope);
+            return Err(RoutineAttemptError::WrongScope);
         }
         let invalidation =
             svode_core::routines::model::RoutineInvalidationPayload::from_owner(handoff.owner());

@@ -25,7 +25,7 @@ pub(crate) async fn reconcile_run(
     current: impl FnOnce(&RoutineRunRecord) -> ExecutionEvidence,
 ) -> Result<(RoutineRunRecord, RunState), RoutineStoreError> {
     let store = stores
-        .hold_verified_discovery_store(&source.index_key, &source.space_path)
+        .hold_verified_store(&source.index_key, &source.space_path)
         .await?;
     reconcile_held_run(host, owner, lease, &store, source, id, observed_at, current).await
 }
@@ -34,7 +34,7 @@ pub(crate) async fn reconcile_held_run(
     host: &RuntimeHost,
     owner: &LocalOwner,
     lease: &ProjectLease,
-    store: &svode_core::routines::store_state::VerifiedDiscoveryStore<'_>,
+    store: &svode_core::routines::store_state::VerifiedRoutineStore<'_>,
     source: &ResolvedRoutineOwner,
     id: &str,
     observed_at: DateTime<Utc>,

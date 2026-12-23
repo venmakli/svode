@@ -235,9 +235,9 @@ impl ClientPlacement {
             .ok_or_else(denied)
     }
 
-    fn routine_fenced(&self) -> RuntimeError {
+    fn routine_attempt_unverified(&self) -> RuntimeError {
         RuntimeError::Operation {
-            code: "routine_execution_fenced".into(),
+            code: "routine_attempt_unverified".into(),
             evidence: serde_json::to_value(self.lifecycle.status()).unwrap_or_default(),
         }
     }
@@ -253,7 +253,7 @@ impl ClientPlacement {
             .placement
             .projects()
             .routines()
-            .hold_verified_discovery_store(&owner.index_key, &owner.space_path)
+            .hold_verified_store(&owner.index_key, &owner.space_path)
             .await?;
         store.recheck_incarnation()?;
         let current = service::resolve_owner(
@@ -428,7 +428,7 @@ impl RoutineExecutionOperations for ClientPlacement {
             .placement
             .projects()
             .routines()
-            .hold_verified_discovery_store(&key, space)
+            .hold_verified_store(&key, space)
             .await?;
         store.recheck_incarnation()?;
         authority::acknowledge_recovery(space)?;
@@ -527,16 +527,12 @@ impl RoutineExecutionOperations for ClientPlacement {
                     source_session_id: record.source_session_id,
                 })
             }
-            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(_)) => {
-                Err(self.routine_fenced())
+            PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Unavailable(_)) => {
+                Err(self.routine_attempt_unverified())
             }
             PreparedCurrentManualDispatch::Refused {
                 refusal,
-                never_started_cleared,
             } => {
-                if !never_started_cleared {
-                    return Err(RuntimeError::OperationOutcomeUnknown);
-                }
                 match refusal {
                     CurrentManualAdmissionRefusal::Ordinary(result) => match *result {
                         RoutineRunAdmitResult::ConfirmationRequired(id) => {
@@ -565,14 +561,11 @@ impl RoutineExecutionOperations for ClientPlacement {
                         RoutineRunAdmitResult::KeyMismatch => {
                             Err(RuntimeError::OperationKeyMismatch)
                         }
-                        RoutineRunAdmitResult::Fenced(_) | RoutineRunAdmitResult::Unsettled(_) => {
-                            Err(self.routine_fenced())
+                        RoutineRunAdmitResult::Unsettled(_) => {
+                            Err(self.routine_attempt_unverified())
                         }
                         _ => Err(RuntimeError::OperationOutcomeUnknown),
                     },
-                    CurrentManualAdmissionRefusal::ClearancePending(_) => {
-                        Err(self.routine_fenced())
-                    }
                 }
             }
             PreparedCurrentManualDispatch::ScopePrepared(handoff) => {

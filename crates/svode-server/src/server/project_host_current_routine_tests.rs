@@ -12,7 +12,7 @@ use svode_core::routines::{
 };
 use svode_runtime::project_runtime::{
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
-    CurrentRoutineFence, CurrentRoutinePreflightError, StartupRecoveryState,
+    CurrentRoutinePreflightError, CurrentRoutineUnavailable, StartupRecoveryState,
 };
 
 fn current_descriptor() -> RoutineOwnerDescriptor {
@@ -195,7 +195,7 @@ done
 
 async fn open_clean_current_fixture(f: &RecoveryClaimFixture) {
     // Explicit fixture preparation, separate from neutral dispatch. The
-    // complete startup driver retains the actual claim and existing store.
+    // catalogue keeps the claim without opening the store.
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.state, StartupRecoveryState::Clean);
     assert!(
@@ -228,12 +228,12 @@ async fn open_clean_current_fixture(f: &RecoveryClaimFixture) {
 
 #[tokio::test]
 async fn actual_prepared_server_current_routine_neutral_preflight_refuses_without_effects() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     // Neither the refusal nor a foreign address may acquire a project.
     assert!(matches!(
         current_preflight(&f, current_manual(CURRENT_ROUTINE_PORTABLE_ID, None)).await,
         Err(CurrentRoutinePreflightError::Admission(RuntimeError::Operation { code, .. }))
-            if code == "routine_startup_recovery_fenced"
+            if code == "project_startup_unverified"
     ));
     assert!(!f.placement.projects().owns_project(&f.project));
     f.assert_unopened(&f.project).await;
@@ -255,11 +255,6 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
         .remove(0);
     let before = fs::read(f.project.join(".routines/review.md")).unwrap();
     let registry_before = fs::read(registry::file(&f.config)).unwrap();
-    let markers_before = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     let work_before = f.lifecycle.status();
     let CurrentRoutineDispatch::Ready(ready) =
         current_preflight(&f, current_manual(&routine_id, Some(&first.fingerprint)))
@@ -425,18 +420,16 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
         .placement
         .projects()
         .routines()
-        .hold_verified_discovery_store(&IndexKey::Root(f.project.clone()), &f.project)
+        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
         .await
         .unwrap();
-    assert!(!store.has_recovery_blockers().await.unwrap());
-    drop(store);
     assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
+        svode_core::routines::operational::read_recovery_blockers(&store)
+            .await
             .unwrap()
-            == markers_before
+            .is_empty()
     );
+    drop(store);
     assert_eq!(f.lifecycle.status(), work_before);
     assert_eq!(
         fs::read(registry::file(&f.config)).unwrap(),
@@ -487,9 +480,6 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
                 instance_id: f.host.identity().instance_id,
             },
             manual_request: None,
-            boot_witness: None,
-            execution_scope_id: None,
-            property_owner_boot_witness: None,
         };
         let RoutineRunAdmitResult::Admitted(row) = admit_run(
             &pool,
@@ -517,13 +507,6 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
             Some(row)
         );
         assert_eq!(f.lifecycle.status(), work_before);
-        assert!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                == markers_before
-        );
     }
 
     // Same logical registration now points elsewhere. No stale clean
@@ -533,7 +516,7 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
     assert!(matches!(
         current_preflight(&f, current_manual(&routine_id, None)).await,
         Err(CurrentRoutinePreflightError::Admission(RuntimeError::Operation { code, .. }))
-            if code == "routine_startup_recovery_fenced"
+            if code == "project_startup_unverified"
     ));
     assert!(!f.placement.projects().owns_project(&f.replacement));
     assert!(!database_path(&f.replacement).exists());
@@ -541,228 +524,8 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
     assert_eq!(f.lifecycle.status().work, work_before.work);
     assert_eq!(
         f.lifecycle.status().shutdown_fence.as_deref(),
-        Some("routine_startup_recovery_fenced")
+        Some("project_startup_unverified")
     );
-}
-
-#[tokio::test]
-async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_terminal() {
-    use svode_core::routines::{
-        boot_witness::RoutineBootScope,
-        model::{
-            RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
-            RoutineRunAdmission, RoutineRunInitiator,
-        },
-        operational::NewAdmittedRoutineRun,
-    };
-    use svode_runtime::routine_execution::boot_witness::{
-        PreparedLocalRoutineExecution, PreparedManualAdmissionResult,
-    };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    let (_, program, routine_id) = seed_current_fixture(&f).await;
-    open_clean_current_fixture(&f).await;
-    let CurrentRoutineDispatch::Ready(ready) =
-        current_preflight(&f, current_manual(&routine_id, None))
-            .await
-            .unwrap()
-    else {
-        panic!("actual ready");
-    };
-    let descriptor = ready.owner().descriptor.clone();
-    let CurrentRoutineAction::RunAgent(action) = ready.action else {
-        panic!("agent action");
-    };
-    let address = ready.address;
-    let owner = f.listener.owner();
-    let lease = owner.claim_project(&f.project).unwrap();
-    let runtime = RoutineExecutionOwner {
-        machine_id: address.machine_id,
-        instance_id: f.host.identity().instance_id,
-    };
-    let scope = RoutineBootScope {
-        runtime,
-        project_id: address.project_id.clone(),
-        owner: descriptor,
-        routine_id: routine_id.clone(),
-        routine_run_id: "current-real".into(),
-        launch_id: "current-real-launch".into(),
-    };
-    let admission = RoutineRunAdmission {
-        project_id: scope.project_id.clone(),
-        owner: scope.owner.clone(),
-        executor: RoutineExecutionAgent::Agent {
-            actor_id: action.executor.actor_reference.clone(),
-            agent: Some(action.executor.agent.as_str().into()),
-        },
-        trigger: RoutineExecutionTrigger::Manual,
-        initiator: RoutineRunInitiator::Explicit {
-            caller: f.host.identity().owner(),
-        },
-        runtime,
-        manual_request: None,
-        boot_witness: None,
-        execution_scope_id: None,
-        property_owner_boot_witness: None,
-    };
-    let work = f
-        .lifecycle
-        .admit_in_project(
-            Work::AgentTurn {
-                agent: action.launch.agent.clone(),
-                session: None,
-                cwd: f.project.clone(),
-            },
-            Some(address),
-        )
-        .unwrap();
-    // A real fixture admission through the existing native marker/row
-    // owner. The neutral reader itself does not create this Work or row.
-    let PreparedManualAdmissionResult::Admitted(admitted) =
-        PreparedLocalRoutineExecution::prepare(&f.host, owner, &lease, scope.clone())
-            .unwrap()
-            .admit_manual(
-                &f.host,
-                owner,
-                &lease,
-                f.placement.projects(),
-                &f.lifecycle,
-                &work,
-                NewAdmittedRoutineRun {
-                    routine_run_id: &scope.routine_run_id,
-                    routine_id: &scope.routine_id,
-                    definition_fingerprint: &ready.candidate.execution_fingerprint,
-                    definition: &ready.candidate.definition,
-                    admission: &admission,
-                    operation_key: None,
-                    launch_id: Some(&scope.launch_id),
-                    accepted_at: "2026-12-08T00:00:00Z".parse().unwrap(),
-                },
-            )
-            .await
-            .unwrap()
-    else {
-        panic!("fixture real admission");
-    };
-    assert!(admitted.record().terminal_status.is_none());
-    let original_work = f.lifecycle.status().work;
-    let markers = owner.routine_discovery_inventory(&f.host).unwrap();
-    // Neither opening the marked project nor creating an unrelated one
-    // consumes the original Work or authorizes another dispatch.
-    let access = ProjectAccess::new(f.placement.clone(), owner.clone());
-    access.open_folder(f.project.clone()).await.unwrap();
-    let unrelated = f.project.parent().unwrap().join("unrelated-while-marked");
-    let created = access
-        .create_project("Unrelated".into(), "".into(), None, unrelated.clone())
-        .await
-        .unwrap();
-    assert!(database_path(&unrelated).exists());
-    let unrelated_address = f.host.local_project_address(created.id);
-    let probe = f
-        .lifecycle
-        .admit(Work::Operation {
-            operation: "fixture_readback".into(),
-            address: RequestAddress::Project {
-                project: unrelated_address,
-            },
-        })
-        .unwrap();
-    drop(probe);
-    let after_admit = f.lifecycle.status();
-    assert_eq!(after_admit.work, original_work);
-    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-    assert!(
-        current_preflight(&f, current_manual(&routine_id, None))
-            .await
-            .is_err()
-    );
-
-    assert_eq!(after_admit, f.lifecycle.status());
-    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-    assert!(!program.with_extension("started").exists());
-
-    // Native Linux process-scope setup needs a live ordinary systemd user
-    // manager; this cross-platform fixture covers pre-launch live there.
-    #[cfg(target_os = "macos")]
-    {
-        use svode_agents::{LaunchValues, prompt::PromptPart};
-        use svode_core::routines::{
-            model::RoutineRunTerminalStatus,
-            operational::{RoutineRunChangeResult, read_run_by_id},
-        };
-        let mut started = admitted
-            .start(
-                &f.host,
-                owner,
-                &lease,
-                f.placement.projects(),
-                &f.lifecycle,
-                &work,
-                f.placement.agents(),
-                action.launch,
-                &LaunchValues::default(),
-            )
-            .await
-            .unwrap();
-        started
-            .accept_prompt(
-                &f.host,
-                owner,
-                &lease,
-                f.placement.projects(),
-                &[PromptPart::text("fixture")],
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            started
-                .observe_terminal(&f.host, owner, &lease, f.placement.projects())
-                .await
-                .unwrap(),
-            Some(RoutineRunChangeResult::Applied)
-        );
-        let pool = f
-            .placement
-            .projects()
-            .routines()
-            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
-            .await
-            .unwrap();
-        let terminal = read_run_by_id(&pool, &scope.routine_run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            terminal.terminal_status,
-            Some(RoutineRunTerminalStatus::Done)
-        );
-        assert!(terminal.scope_cessation_at.is_none());
-        let terminal_work = f.lifecycle.status();
-        assert!(matches!(
-            current_preflight(&f, current_manual(&routine_id, None))
-                .await
-                .unwrap(),
-            CurrentRoutineDispatch::Ready(_)
-        ));
-
-        assert_eq!(terminal_work, f.lifecycle.status());
-        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-        assert_eq!(
-            read_run_by_id(&pool, &scope.routine_run_id).await.unwrap(),
-            Some(terminal)
-        );
-        f.placement
-            .agents()
-            .runtime()
-            .close_connection(started.connection().connection())
-            .await
-            .unwrap();
-        drop(started);
-    }
-    // No successful release, work creation or ordinary terminal rewrite
-    // is inferred from neutral observations. This isolated fixture ends.
-    drop(work);
 }
 
 #[tokio::test]
@@ -782,7 +545,7 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
             write_schedule_state,
         },
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     definition.enabled = Some(true);
     definition.trigger = RoutineTrigger::Schedule {
@@ -853,9 +616,6 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
             instance_id: f.host.identity().instance_id,
         },
         manual_request: None,
-        boot_witness: None,
-        execution_scope_id: None,
-        property_owner_boot_witness: None,
     };
     // Seed the existing prepared remote journal through its real store
     // owner, no remote contact, CAS, provider or execution permission.
@@ -895,15 +655,10 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
     ));
     let pending = pending_remote_claims(&pool).await.unwrap();
     let work_before = f.lifecycle.status();
-    let marker_before = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     for request in [scheduled(), current_manual(&routine_id, None)] {
         assert!(matches!(
             current_preflight(&f, request).await.unwrap(),
-            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
+            CurrentRoutineDispatch::Unavailable(CurrentRoutineUnavailable::PendingAutomaticIntent)
         ));
     }
     let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
@@ -912,17 +667,10 @@ async fn actual_prepared_server_current_routine_pending_intent_is_not_live_and_c
             .await
             .unwrap(),
         svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
-            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
+            CurrentRoutineDispatch::Unavailable(CurrentRoutineUnavailable::PendingAutomaticIntent)
         )
     ));
     assert_eq!(f.lifecycle.status(), work_before);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == marker_before
-    );
     let current_pending = pending_remote_claims(&pool).await.unwrap();
     assert_eq!(current_pending.len(), pending.len());
     assert_eq!(current_pending[0].candidate, pending[0].candidate);
@@ -951,7 +699,7 @@ async fn actual_prepared_server_current_routine_collection_event_selection_is_ne
         observation::{CollectionEventPayload, IndexedItemSnapshot},
         operational::QueuedRoutineEvent,
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, _) = seed_current_fixture(&f).await;
     let tasks = f.project.join("tasks");
     let item = tasks.join("item.md");
@@ -1041,11 +789,6 @@ async fn actual_prepared_server_current_routine_collection_event_selection_is_ne
         payload_json: serde_json::to_string(&payload).unwrap(),
     };
     let work = f.lifecycle.status();
-    let markers = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     assert!(matches!(
         f.placement
             .preflight_current_routine(&address, &descriptor, current_manual(&routine_id, None))
@@ -1089,13 +832,6 @@ async fn actual_prepared_server_current_routine_collection_event_selection_is_ne
     ));
     assert_eq!(fs::read(item).unwrap(), before.to_vec());
     assert_eq!(f.lifecycle.status(), work);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == markers
-    );
     assert!(!program.with_extension("started").exists());
 }
 
@@ -1139,7 +875,7 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
     use svode_runtime::project_runtime::{
         CurrentAutomaticRoutineRequest as Request, PreparedCurrentAutomaticDispatch as Result,
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     definition.enabled = Some(true);
     definition.trigger = RoutineTrigger::Schedule {
@@ -1181,11 +917,6 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
         .await
         .unwrap();
     let work = f.lifecycle.status();
-    let markers = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     let registry_before = fs::read(registry::file(&f.config)).unwrap();
     // Missing baseline must not become a baseline.
     assert!(matches!(
@@ -1290,8 +1021,6 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
         RoutineExecutionTrigger::Schedule { .. }
     ));
     assert!(run.operation_key.is_none());
-    assert!(run.admission.boot_witness.is_none());
-    assert!(run.admission.execution_scope_id.is_none());
     assert_eq!(local.ready().access.status, RepositoryAccessStatus::Local);
     assert!(
         matches!(&local.ready().action, CurrentRoutineAction::RunAgent(ready) if ready.launch.cwd == f.project && ready.launch.program == program)
@@ -1493,13 +1222,6 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
     std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
     assert_eq!(fs::read(&path).unwrap(), serialized.as_bytes());
     assert_eq!(f.lifecycle.status(), work);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == markers
-    );
     assert_eq!(
         fs::read(registry::file(&f.config)).unwrap(),
         registry_before
@@ -1534,7 +1256,7 @@ async fn actual_prepared_server_automatic_event_intent_uses_the_real_pending_hea
     use svode_runtime::project_runtime::{
         CurrentAutomaticRoutineRequest as Request, PreparedCurrentAutomaticDispatch as Result,
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, _) = seed_current_fixture(&f).await;
     let tasks = f.project.join("tasks");
     let item = tasks.join("item.md");
@@ -1617,11 +1339,6 @@ async fn actual_prepared_server_automatic_event_intent_uses_the_real_pending_hea
         queue_key: &event.queue_key,
     };
     let work = f.lifecycle.status();
-    let markers = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     assert!(matches!(
         automatic_intent(
             &f,
@@ -1736,50 +1453,35 @@ async fn actual_prepared_server_automatic_event_intent_uses_the_real_pending_hea
     assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
     assert_eq!(fs::read(item).unwrap(), before.to_vec());
     assert_eq!(f.lifecycle.status(), work);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == markers
-    );
     assert!(!program.with_extension("started").exists());
 }
 
-/// Actual elected placement fixture. Its explicit candidate Work is
-/// created by the setup, never by the neutral preflight under test.
-struct CurrentClearanceCandidate {
-    scope: svode_core::routines::boot_witness::RoutineBootScope,
+struct PriorManualAttempt {
+    scope: svode_runtime::routine_execution::attempt::RoutineAttemptIdentity,
     admission: svode_core::routines::model::RoutineRunAdmission,
     definition: RoutineDefinition,
     fingerprint: String,
-    lease: svode_runtime::local::ProjectLease,
-    work: svode_runtime::lifecycle::WorkLease,
 }
 
-impl CurrentClearanceCandidate {
+impl PriorManualAttempt {
     fn new(
         f: &RecoveryClaimFixture,
         ready: &svode_runtime::project_runtime::CurrentRoutineReady,
         routine_id: &str,
         run_id: &str,
     ) -> Self {
-        use svode_core::routines::{
-            boot_witness::RoutineBootScope,
-            model::{
-                RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
-                RoutineRunAdmission, RoutineRunInitiator,
-            },
+        use svode_core::routines::model::{
+            RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger,
+            RoutineRunAdmission, RoutineRunInitiator,
         };
         let CurrentRoutineAction::RunAgent(action) = &ready.action else {
             panic!("agent fixture");
         };
-        let lease = f.listener.owner().claim_project(&f.project).unwrap();
         let runtime = RoutineExecutionOwner {
             machine_id: ready.address.machine_id,
             instance_id: f.host.identity().instance_id,
         };
-        let scope = RoutineBootScope {
+        let scope = svode_runtime::routine_execution::attempt::RoutineAttemptIdentity {
             runtime,
             project_id: ready.address.project_id.clone(),
             owner: ready.owner().descriptor.clone(),
@@ -1800,28 +1502,12 @@ impl CurrentClearanceCandidate {
             },
             runtime,
             manual_request: None,
-            boot_witness: None,
-            execution_scope_id: None,
-            property_owner_boot_witness: None,
         };
-        let work = f
-            .lifecycle
-            .admit_in_project(
-                Work::AgentTurn {
-                    agent: action.launch.agent.clone(),
-                    session: None,
-                    cwd: f.project.clone(),
-                },
-                Some(ready.address.clone()),
-            )
-            .unwrap();
         Self {
             scope,
             admission,
             definition: ready.candidate.definition.clone(),
             fingerprint: ready.candidate.execution_fingerprint.clone(),
-            lease,
-            work,
         }
     }
 
@@ -1837,298 +1523,7 @@ impl CurrentClearanceCandidate {
             accepted_at: "2026-12-08T00:00:00Z".parse().unwrap(),
         }
     }
-
-    fn prepared(
-        &self,
-        f: &RecoveryClaimFixture,
-    ) -> svode_runtime::routine_execution::boot_witness::PreparedLocalRoutineExecution {
-        svode_runtime::routine_execution::boot_witness::PreparedLocalRoutineExecution::prepare(
-            &f.host,
-            f.listener.owner(),
-            &self.lease,
-            self.scope.clone(),
-        )
-        .unwrap()
-    }
-
-    async fn retain_contender(
-        &self,
-        f: &RecoveryClaimFixture,
-        intent: &svode_runtime::local::RoutineDiscoveryIntent,
-        attempt_marker: bool,
-    ) -> Result<(), svode_runtime::routine_execution::boot_witness::PreparedRoutineAdmissionError>
-    {
-        self.prepared(f)
-            .retain_marker_contender_for_test(
-                &f.host,
-                f.listener.owner(),
-                &self.lease,
-                f.placement.projects(),
-                &f.lifecycle,
-                &self.work,
-                self.run(),
-                intent,
-                attempt_marker,
-            )
-            .await
-    }
 }
-
-#[tokio::test]
-async fn actual_prepared_server_current_routine_clearance_pending_exact_marker_and_work_only() {
-    use svode_core::routines::{
-        model::{RoutineRunLaunch, RoutineRunTerminalStatus},
-        operational::{
-            NewRoutineRun, create_run, latest_run_record, read_run_by_id, record_terminal_outcome,
-        },
-    };
-    use svode_runtime::routine_execution::boot_witness::PreparedManualAdmissionResult;
-
-    for work_only in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
-        let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
-        open_clean_current_fixture(&f).await;
-        let CurrentRoutineDispatch::Ready(ready) =
-            current_preflight(&f, current_manual(&routine_id, None))
-                .await
-                .unwrap()
-        else {
-            panic!("actual initial ready");
-        };
-        let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "original");
-        let owner = f.listener.owner();
-        let PreparedManualAdmissionResult::Admitted(admitted) = candidate
-            .prepared(&f)
-            .admit_manual(
-                &f.host,
-                owner,
-                &candidate.lease,
-                f.placement.projects(),
-                &f.lifecycle,
-                &candidate.work,
-                candidate.run(),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("actual marked fixture admission");
-        };
-        let pool = f
-            .placement
-            .projects()
-            .routines()
-            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
-            .await
-            .unwrap();
-        // Same existing post-verified fixture as the native admission tests,
-        // no spawned process and no positive native cessation proof.
-        let old = admitted
-            .seed_post_verified_terminal_for_test(&pool, "2026-12-08T00:00:02Z", true)
-            .await;
-        drop(candidate.work);
-        assert!(old.scope_cessation_at.is_some());
-        if work_only {
-            assert!(
-                admitted
-                    .interrupt_released_clearance_for_test(
-                        &f.host,
-                        owner,
-                        &candidate.lease,
-                        f.placement.projects(),
-                        &old,
-                    )
-                    .await
-                    .is_err()
-            );
-        }
-        let markers = owner.routine_discovery_inventory(&f.host).unwrap();
-        assert_eq!(markers.len(), if work_only { 0 } else { 1 });
-        let work_before = f.lifecycle.status();
-        assert_eq!(work_before.work.len(), 1);
-
-        // The exact released row remains relevant even after the portable
-        // definition changes and a newer ordinary history entry exists.
-        definition.body = "Changed definition, same portable Routine".into();
-        let definition_path = f.project.join(".routines/review.md");
-        let changed =
-            parser::serialize_definition(&definition, CURRENT_ROUTINE_PORTABLE_ID).unwrap();
-        fs::write(&definition_path, &changed).unwrap();
-        let definition_json = serde_json::to_string(&definition).unwrap();
-        create_run(
-            &pool,
-            NewRoutineRun {
-                routine_run_id: "newer-history",
-                routine_id: &routine_id,
-                owner_path: ".",
-                trigger_type: "manual",
-                definition_fingerprint: "newer",
-                definition_json: &definition_json,
-                launch_id: "newer-history-launch",
-                source: "codex",
-                source_session_id: None,
-                agent_session_id: "codex:newer-history",
-                created_at: "2026-12-08T00:05:00Z",
-                launch: &RoutineRunLaunch::Acp,
-            },
-        )
-        .await
-        .unwrap();
-        record_terminal_outcome(
-            &pool,
-            "newer-history",
-            RoutineRunTerminalStatus::Stopped,
-            None,
-            "newer ordinary history",
-            "2026-12-08T00:05:02Z",
-        )
-        .await
-        .unwrap();
-        let newer = latest_run_record(&pool, ".", &routine_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(newer.routine_run_id, "newer-history");
-        let anchor_path = f.config.join("routine-discovery-integrity-v1");
-        let anchor = fs::read(&anchor_path).unwrap();
-        assert!(matches!(
-            current_preflight(&f, current_manual(&routine_id, None))
-                .await
-                .unwrap(),
-            CurrentRoutineDispatch::Ready(_)
-        ));
-
-        assert_eq!(f.lifecycle.status(), work_before);
-        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-        assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
-        assert_eq!(read_run_by_id(&pool, "original").await.unwrap(), Some(old));
-        assert_eq!(
-            read_run_by_id(&pool, "newer-history").await.unwrap(),
-            Some(newer)
-        );
-        assert_eq!(fs::read_to_string(&definition_path).unwrap(), changed);
-        assert!(!program.with_extension("started").exists());
-    }
-}
-
-#[tokio::test]
-async fn actual_prepared_server_current_routine_clearance_pending_pre_row_and_unknown() {
-    use svode_core::routines::operational::read_run_by_id;
-    use svode_runtime::local::RoutineDiscoveryIntent;
-
-    for (attempt_marker, interrupted) in [(false, false), (true, false), (true, true)] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
-        let (_, program, routine_id) = seed_current_fixture(&f).await;
-        open_clean_current_fixture(&f).await;
-        let CurrentRoutineDispatch::Ready(ready) =
-            current_preflight(&f, current_manual(&routine_id, None))
-                .await
-                .unwrap()
-        else {
-            panic!("actual initial ready");
-        };
-        let owner = f.listener.owner();
-        let unrelated = CurrentClearanceCandidate::new(&f, &ready, "another-routine", "unrelated");
-        let unrelated_intent = RoutineDiscoveryIntent::generate();
-        unrelated
-            .retain_contender(&f, &unrelated_intent, true)
-            .await
-            .unwrap();
-        let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "contender");
-        let own_intent = RoutineDiscoveryIntent::generate();
-        // The actual namespace writer detects a conflicting bound marker
-        // for the same intent ID; the attempted original Work remains
-        // unknown even though that unrelated marker is not relevant.
-        let intent = if interrupted {
-            &unrelated_intent
-        } else {
-            &own_intent
-        };
-        let prepared = candidate.retain_contender(&f, intent, attempt_marker).await;
-        assert_eq!(prepared.is_err(), interrupted);
-        let markers = owner.routine_discovery_inventory(&f.host).unwrap();
-        assert_eq!(
-            markers.len(),
-            if attempt_marker && !interrupted { 2 } else { 1 }
-        );
-        let work_before = f.lifecycle.status();
-        let anchor_path = f.config.join("routine-discovery-integrity-v1");
-        let anchor = fs::read(&anchor_path).unwrap();
-        let result = current_preflight(&f, current_manual(&routine_id, None))
-            .await
-            .unwrap();
-        assert!(matches!(result, CurrentRoutineDispatch::Ready(_)));
-
-        let pool = f
-            .placement
-            .projects()
-            .routines()
-            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
-            .await
-            .unwrap();
-        assert!(read_run_by_id(&pool, "contender").await.unwrap().is_none());
-        assert!(read_run_by_id(&pool, "unrelated").await.unwrap().is_none());
-        assert_eq!(f.lifecycle.status(), work_before);
-        assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-        assert_eq!(fs::read(anchor_path).unwrap(), anchor);
-        assert!(!program.with_extension("started").exists());
-    }
-}
-
-#[tokio::test]
-async fn actual_prepared_server_current_routine_clearance_pending_wait_rechecks_source() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    let (_, program, routine_id) = seed_current_fixture(&f).await;
-    open_clean_current_fixture(&f).await;
-    let pool = f
-        .placement
-        .projects()
-        .routines()
-        .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
-        .await
-        .unwrap();
-    // The existing Routine store opens four connections. Exhaust them
-    // until this real neutral read owns the native namespace over its
-    // asynchronous SQLite acquisition.
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(pool.acquire().await.unwrap());
-    }
-    let work_before = f.lifecycle.status();
-    let owner = f.listener.owner();
-    let markers = owner.routine_discovery_inventory(&f.host).unwrap();
-    let anchor_path = f.config.join("routine-discovery-integrity-v1");
-    let anchor = fs::read(&anchor_path).unwrap();
-    let mut preflight = Box::pin(current_preflight(&f, current_manual(&routine_id, None)));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut preflight)
-            .await
-            .is_err()
-    );
-
-    // The old held store cannot authorize the new registered source.
-    // Change the actual registration target while this exact read waits,
-    // then release the original pool and require a fail-closed result.
-    fs::remove_file(&f.alias).unwrap();
-    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
-    drop(held);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(10), &mut preflight)
-            .await
-            .unwrap()
-            .is_err()
-    );
-    assert_eq!(f.lifecycle.status().work, work_before.work);
-    assert_eq!(
-        f.lifecycle.status().shutdown_fence.as_deref(),
-        Some("routine_startup_recovery_fenced")
-    );
-    assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-    assert_eq!(fs::read(anchor_path).unwrap(), anchor);
-    assert!(!f.placement.projects().owns_project(&f.replacement));
-    assert!(!database_path(&f.replacement).exists());
-    assert!(!program.with_extension("started").exists());
-}
-
 /// Bind this prepared test call to the actual elected native local socket
 /// acceptance. No bridge/wire operation grants the manual dispatch yet.
 async fn accepted_manual_fixture_caller(
@@ -2251,7 +1646,7 @@ async fn current_routine_client(
 #[tokio::test]
 async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
     use svode_runtime::{Capability, channel::ClientClass, routine_execution::Operation};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(program.with_extension("terminal-mode"), "lost").unwrap();
     open_clean_current_fixture(&f).await;
@@ -2429,7 +1824,7 @@ async fn actual_prepared_server_r2_history_reads_same_recovery_and_served_source
         operational::{NewRoutineRun, create_run, record_remote_claim, record_terminal_outcome},
     };
     use svode_runtime::routine_execution::Operation;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, _, routine_id) = seed_current_fixture(&f).await;
     let previous = RoutineStoreState::new();
     let db = previous
@@ -2608,7 +2003,7 @@ async fn actual_prepared_server_r2_history_reads_same_recovery_and_served_source
 async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
     use svode_runtime::{channel::OperationOutcome, routine_execution::Operation};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(
         program.with_extension("catalog-root"),
@@ -2716,14 +2111,6 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         f.lifecycle.status().work[0].work,
         Work::AgentTurn { .. }
     ));
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        0
-    );
     let mut history_params = params.clone();
     history_params.insert("limit".into(), json!(10));
     let running: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
@@ -2800,7 +2187,6 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
                 .unwrap()
                 .unwrap();
             if row.terminal_status.is_some()
-                && !row.has_unreleased_execution_scope()
                 && !turns::holds(&f.project)
                 && f.lifecycle.status().work.is_empty()
             {
@@ -2820,13 +2206,6 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         1
     );
 
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     let (reconnected, reconnected_server) =
         current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
     assert!(matches!(
@@ -2932,7 +2311,7 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
 #[tokio::test]
 async fn actual_prepared_server_routine_r2_request_hold_refuses_before_admission_when_detached() {
     use svode_core::routines::operational::read_run_by_key;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (client, server) =
@@ -2952,7 +2331,7 @@ async fn actual_prepared_server_routine_r2_request_hold_refuses_before_admission
         .placement
         .projects()
         .routines()
-        .hold_verified_discovery_store(&index_key, &f.project)
+        .hold_verified_store(&index_key, &f.project)
         .await
         .unwrap();
     let call = client.call_keyed(target, operation, params, key);
@@ -2970,13 +2349,6 @@ async fn actual_prepared_server_routine_r2_request_hold_refuses_before_admission
         // there is no original AgentTurn before the verified read wait.
         assert!(!f.lifecycle.stop_if_idle());
         assert!(!program.with_extension("started").exists());
-        assert!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                .is_empty()
-        );
         client.disconnect();
         tokio::time::timeout(Duration::from_secs(8), server)
             .await
@@ -3009,13 +2381,6 @@ async fn actual_prepared_server_routine_r2_request_hold_refuses_before_admission
             .unwrap()
             .is_none()
     );
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     assert!(!program.with_extension("started").exists());
 }
 
@@ -3037,7 +2402,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
     };
 
     for explicit_schedule in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
         if explicit_schedule {
             definition.enabled = Some(false);
@@ -3108,8 +2473,6 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
                     && agent == &handoff.session().agent
         ));
         assert_eq!(metadata.runtime.instance_id, f.host.identity().instance_id);
-        assert!(metadata.boot_witness.is_none());
-        assert!(metadata.execution_scope_id.is_none());
         assert_eq!(handoff.session().session_id, "current-fixture-session");
         assert_current_scoped_origin(&f, &handoff.session());
         // The original row preceded real scoped exec, and remains the only
@@ -3127,10 +2490,8 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             .unwrap();
         assert_eq!(row.admission, admitted.admission);
         assert_eq!(row.operation_key, Some(operation.key));
-        assert!(row.execution_scope.is_none());
         assert!(row.first_prompt_at.is_none());
         assert!(row.terminal_status.is_none());
-        assert!(row.scope_cessation_at.is_none());
         assert_eq!(
             read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
                 .await
@@ -3148,12 +2509,6 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             matches!(&work.work[0].work, Work::AgentTurn { agent, session: None, cwd }
             if agent == &handoff.session().agent && cwd == &f.project)
         );
-        let markers = f
-            .listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap();
-        assert!(markers.is_empty());
 
         assert_eq!(
             fs::read_to_string(program.with_extension("started")).unwrap(),
@@ -3208,13 +2563,6 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             read_run_by_id(&pool, &row.routine_run_id).await.unwrap(),
             Some(row)
         );
-        assert!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                == markers
-        );
         assert_eq!(
             fs::read_to_string(program.with_extension("started")).unwrap(),
             "entered\n"
@@ -3230,7 +2578,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
 )]
 async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_original_record() {
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client_a, _server_a, caller_a) = accepted_manual_fixture_caller(&f).await;
@@ -3277,13 +2625,7 @@ async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_ori
     assert_eq!(handoff.record().admission, previous.admission);
     assert_eq!(previous.operation_key, Some(operation.key));
     let work = f.lifecycle.status();
-    let marks = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     assert_eq!(work.work.len(), 1);
-    assert!(marks.is_empty());
 
     assert_eq!(
         fs::read_to_string(program.with_extension("started")).unwrap(),
@@ -3295,13 +2637,6 @@ async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_ori
         PreparedCurrentManualDispatch::Existing(record) if record.routine_run_id == previous.routine_run_id
     ));
     assert_eq!(f.lifecycle.status(), work);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == marks
-    );
 }
 
 #[tokio::test]
@@ -3310,7 +2645,7 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
         Connection, Projection,
         project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -3411,13 +2746,6 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
         Err(CurrentManualDispatchError::Preflight(_))
     ));
     assert!(f.lifecycle.status().work.is_empty());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     assert!(!program.with_extension("started").exists());
     assert!(!program.with_extension("prompted").exists());
 }
@@ -3433,7 +2761,7 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
     };
     use svode_runtime::project_runtime::CurrentManualDispatchError;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -3445,10 +2773,8 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
     else {
         panic!("fixture ready");
     };
-    // Historical ordinary admitted row predates the new marked process
-    // contract, with no execution scope. Settling that existing legacy row
-    // is valid and needs no manufactured positive process proof.
-    let candidate = CurrentClearanceCandidate::new(&f, &ready, &routine_id, "old-key");
+    // The prior admission has no bound caller request.
+    let candidate = PriorManualAttempt::new(&f, &ready, &routine_id, "old-key");
     let pool = f
         .placement
         .projects()
@@ -3480,7 +2806,6 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
         .unwrap(),
         RoutineRunChangeResult::Applied,
     );
-    drop(candidate.work);
     let original = read_run_by_id(&pool, "old-key").await.unwrap().unwrap();
     assert!(original.terminal_status.is_some());
     assert!(matches!(
@@ -3490,13 +2815,6 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
         ))
     ));
     assert!(f.lifecycle.status().work.is_empty());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     definition.body = "Changed execution identity".into();
     fs::write(
         f.project.join(".routines/review.md"),
@@ -3510,13 +2828,6 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
         ))
     ));
     assert!(f.lifecycle.status().work.is_empty());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(
         read_run_by_id(&pool, "old-key").await.unwrap(),
         Some(original.clone())
@@ -3539,7 +2850,7 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_store_w
     use svode_core::routines::operational::read_run_by_key;
     use svode_runtime::project_runtime::CurrentManualDispatchError;
     for change_definition in [true, false] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
         open_clean_current_fixture(&f).await;
         let (_client, server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -3553,7 +2864,7 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_store_w
             .await
             .unwrap();
         // Same existing store, real SQLite writer. The neutral reader can
-        // complete, then the real marked owner retains the original intent
+        // complete, then the real owner retains the original intent
         // before waiting on its writer transaction.
         let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let dispatch = actual_manual_dispatch(&f, &caller, operation, &routine_id, None);
@@ -3594,13 +2905,6 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_store_w
             Err(CurrentManualDispatchError::Preflight(_))
         ));
         assert!(f.lifecycle.status().work.is_empty());
-        assert!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                .is_empty()
-        );
         assert!(
             read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
                 .await
@@ -3649,7 +2953,7 @@ async fn actual_prepared_server_manual_dispatch_start_refusal_settles_without_ma
     use svode_core::routines::operational::read_run_by_id;
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     svode_testkit::write_executable(
         &program,
@@ -3683,19 +2987,11 @@ exit 61
         .unwrap()
         .unwrap();
     assert_eq!(admitted.admission, record.admission);
-    assert!(admitted.execution_scope.is_none());
     assert_eq!(
         admitted.terminal_status,
         Some(svode_core::routines::model::RoutineRunTerminalStatus::Failed)
     );
     assert!(admitted.first_prompt_at.is_none());
-    assert!(admitted.scope_cessation_at.is_none());
-    let markers = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
-    assert!(markers.is_empty());
 
     let retained = f.lifecycle.status();
     assert!(retained.work.is_empty());
@@ -3706,13 +3002,6 @@ exit 61
         PreparedCurrentManualDispatch::Existing(record) if *record == admitted
     ));
     assert_eq!(f.lifecycle.status(), retained);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == markers
-    );
     assert_eq!(
         read_run_by_id(&pool, &admitted.routine_run_id)
             .await
@@ -3891,7 +3180,7 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
     for change_root in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (_, _, routine_id) = seed_current_fixture(&f).await;
         let (mut listener, reply, end, trace) =
             current_native_custody_fixture(&f, change_root).await;
@@ -3975,7 +3264,6 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             .await
             .unwrap()
             .unwrap();
-        assert!(!terminal.has_unreleased_execution_scope());
         assert_eq!(
             terminal.terminal_status,
             Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
@@ -4028,7 +3316,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let cli = f.placement.git_runtime().require_cli().unwrap();
     fs::write(f.project.join("Before.md"), "Initial content\n").unwrap();
@@ -4066,14 +3354,6 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     };
     let prompt = handoff.prompt().to_owned();
     let record = handoff.record().clone();
-    assert!(
-        record
-            .admission
-            .as_ref()
-            .unwrap()
-            .execution_scope_id
-            .is_none()
-    );
 
     let work_id = handoff.work_id();
     let session = handoff.session().clone();
@@ -4160,19 +3440,9 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         bound.source_session_id.as_deref(),
         Some("current-fixture-session")
     );
-    assert!(bound.execution_scope.is_none());
     assert!(bound.first_prompt_at.is_none());
     assert!(bound.terminal_status.is_none());
-    assert!(bound.scope_cessation_at.is_none());
     assert_eq!(f.lifecycle.status().work[0].id, work_id);
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        0
-    );
     // Acceptance does not close the Routine's original Version group,
     // even after the actual scoped task has received a protocol response.
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
@@ -4195,7 +3465,6 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         Some(RoutineRunTerminalStatus::Done)
     );
     assert!(terminal.first_prompt_at.is_some());
-    assert!(!terminal.has_unreleased_execution_scope());
     assert_eq!(terminal.admission, record.admission);
     // Ordinary completion closes precisely the period that held the
     // provider's content, without waiting for process-scope cessation.
@@ -4229,14 +3498,6 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         Some(terminal)
     );
     assert!(f.lifecycle.status().work.is_empty());
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        0
-    );
 }
 
 #[tokio::test]
@@ -4273,7 +3534,7 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
             Some(RoutineRunReasonCode::ConnectionLost),
         ),
     ] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (_, program, routine_id) = seed_current_fixture(&f).await;
         fs::write(program.with_extension("terminal-mode"), mode).unwrap();
         open_clean_current_fixture(&f).await;
@@ -4331,9 +3592,8 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
             assert!(current.first_prompt_at.is_none());
             assert!(turns::work_for_turn(accepted.git_key()).is_some());
         }
-        assert!(!current.has_unreleased_execution_scope());
         assert!(accepted.observe_terminal().await.is_err());
-        assert_current_task_scope_released(&f, &current);
+        assert_current_task_settled(&f, &current);
 
         assert_eq!(
             read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
@@ -4367,7 +3627,7 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -4406,7 +3666,7 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
     assert_eq!(f.lifecycle.status().work, retained.work);
     assert_eq!(
         f.lifecycle.status().shutdown_fence.as_deref(),
-        Some("routine_startup_recovery_fenced")
+        Some("project_startup_unverified")
     );
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
     assert_eq!(
@@ -4459,7 +3719,6 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
     assert!(pending.first_prompt_at.is_some());
     assert!(pending.terminal_status.is_none());
     assert!(!pending.has_live_writer(&f.lifecycle.routine_live_evidence()));
-    assert!(!pending.has_unreleased_execution_scope());
     sqlx::query("DROP TRIGGER fixture_terminal_failure")
         .execute(&pool)
         .await
@@ -4476,7 +3735,6 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
         terminal.terminal_status,
         Some(RoutineRunTerminalStatus::Done)
     );
-    assert!(!terminal.has_unreleased_execution_scope());
     tokio::time::timeout(Duration::from_secs(15), async {
         while turns::work_for_turn(accepted.git_key()).is_some() || turns::holds(&f.project) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4519,7 +3777,7 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         "db",
         "origin",
     ] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
         open_clean_current_fixture(&f).await;
         let (client, server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -4630,7 +3888,6 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
             .unwrap();
         assert_eq!(bound.admission, record.admission);
         assert!(bound.first_prompt_at.is_none());
-        assert!(bound.scope_cessation_at.is_none());
         if changed != "db" {
             assert_eq!(
                 bound.terminal_status,
@@ -4650,14 +3907,6 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         if changed != "db" {
             assert!(f.lifecycle.status().work.is_empty());
         }
-        assert_eq!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                .len(),
-            0
-        );
     }
 }
 
@@ -4675,7 +3924,7 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -4728,9 +3977,8 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
         Some("current-fixture-session")
     );
     assert!(bound.first_prompt_at.is_none());
-    assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_current_task_scope_released(&f, &bound);
+    assert_current_task_settled(&f, &bound);
 
     drop(refusal);
     assert!(
@@ -4760,7 +4008,7 @@ async fn actual_prepared_server_current_prompt_manual_git_refusal_is_exact_no_se
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -4842,9 +4090,8 @@ async fn actual_prepared_server_current_prompt_manual_git_refusal_is_exact_no_se
         Some(RoutineRunTerminalStatus::Failed)
     );
     assert!(bound.first_prompt_at.is_none());
-    assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_current_task_scope_released(&f, &bound);
+    assert_current_task_settled(&f, &bound);
 
     f.placement
         .git_service()
@@ -4868,7 +4115,7 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
         CurrentRoutinePromptResult, PreparedCurrentManualDispatch,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     // The default policy does not hold content/system groups even when
     // a Routine has a VersionWork. Enable real content grouping for this
@@ -4967,9 +4214,8 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
         Some(RoutineRunTerminalStatus::Failed)
     );
     assert!(bound.first_prompt_at.is_none());
-    assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_current_task_scope_released(&f, &bound);
+    assert_current_task_settled(&f, &bound);
 
     tokio::time::timeout(Duration::from_secs(15), async {
         while turns::holds(&f.project) {
@@ -4986,7 +4232,7 @@ async fn await_current_task_close(
     f: &RecoveryClaimFixture,
     pool: &sqlx::SqlitePool,
     record: &svode_core::routines::model::RoutineRunRecord,
-    publication: &svode_runtime::routine_execution::boot_witness::RoutinePromptProducer,
+    publication: &svode_runtime::routine_execution::attempt::RoutinePromptProducer,
     key: &str,
 ) -> svode_core::routines::model::RoutineRunRecord {
     use svode_core::{
@@ -5021,20 +4267,12 @@ async fn await_current_task_close(
     .unwrap()
 }
 
-fn assert_current_task_scope_released(
+fn assert_current_task_settled(
     f: &RecoveryClaimFixture,
     record: &svode_core::routines::model::RoutineRunRecord,
 ) {
-    assert!(record.scope_cessation_at.is_none());
-    assert!(!record.has_unreleased_execution_scope());
+    assert!(record.terminal_status.is_some());
     assert!(f.lifecycle.status().work.is_empty());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[tokio::test]
@@ -5048,7 +4286,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         },
     };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let (mut listener, reply, _end, trace) = current_native_custody_fixture(&f, false).await;
     open_clean_current_fixture(&f).await;
@@ -5124,7 +4362,6 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
             .unwrap();
         assert_eq!(committed.admission, record.admission);
         assert_eq!(committed.routine_run_id, record.routine_run_id);
-        assert!(committed.execution_scope.is_none());
         assert!(committed.first_prompt_at.is_none());
         let work_id = handoff.work_id();
         // Both native streams and the original accepted caller are dropped
@@ -5174,7 +4411,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         1
     );
 
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
     f.placement.agents().shutdown().await;
 }
 
@@ -5187,7 +4424,7 @@ async fn actual_prepared_server_current_task_retains_work_until_receipt_is_saved
     };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, _, routine_id) = seed_current_fixture(&f).await;
     let (mut listener, reply, _end, trace) = current_native_custody_fixture(&f, false).await;
     open_clean_current_fixture(&f).await;
@@ -5261,7 +4498,7 @@ async fn actual_prepared_server_current_task_retains_work_until_receipt_is_saved
         .unwrap();
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
 
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
@@ -5295,7 +4532,7 @@ async fn actual_prepared_server_current_task_retains_work_until_receipt_is_saved
 async fn actual_prepared_server_current_task_transport_loss_records_interruption() {
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(program.with_extension("terminal-mode"), "lost").unwrap();
     fs::write(program.with_extension("hold-prompt"), "").unwrap();
@@ -5350,7 +4587,7 @@ async fn actual_prepared_server_current_task_transport_loss_records_interruption
         Some(svode_core::routines::model::RoutineRunReasonCode::ConnectionLost)
     );
     assert_eq!(publication.scope().routine_run_id, row.routine_run_id);
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
     tokio::time::timeout(Duration::from_secs(15), async {
         while turns::work_for_turn(&key).is_some() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5381,10 +4618,10 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
     use svode_runtime::{
         project_runtime::PreparedCurrentManualDispatch,
-        routine_execution::boot_witness::RoutineBootRecoveryError,
+        routine_execution::attempt::RoutineAttemptError,
     };
     for wrong_placement in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (_, program, routine_id) = seed_current_fixture(&f).await;
         open_clean_current_fixture(&f).await;
         let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -5397,10 +4634,10 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
         };
         let record = handoff.record().clone();
         if wrong_placement {
-            let foreign = RecoveryClaimFixture::new_with_anchor(true).await;
+            let foreign = RecoveryClaimFixture::new().await;
             assert!(matches!(
                 foreign.placement.start_current_routine_task(handoff).await,
-                Err(RoutineBootRecoveryError::WrongScope)
+                Err(RoutineAttemptError::WrongScope)
             ));
             assert!(foreign.lifecycle.status().work.is_empty());
         } else {
@@ -5427,7 +4664,6 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
             .unwrap()
             .unwrap();
         assert!(row.first_prompt_at.is_none());
-        assert!(!row.has_unreleased_execution_scope());
         assert!(f.lifecycle.accepted_routine_prompts().is_empty());
         assert!(!program.with_extension("prompted").exists());
         assert!(!turns::holds(&f.project));
@@ -5457,7 +4693,7 @@ async fn read_fixture_manual_key(
 
 #[tokio::test]
 async fn actual_prepared_server_manual_key_readback_never_creates_store_or_claim_or_falls_back() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let address = f.host.local_project_address("unopened".into());
     let operation = manual_operation(&f);
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
@@ -5504,13 +4740,6 @@ async fn actual_prepared_server_manual_key_readback_never_creates_store_or_claim
     assert!(!f.placement.serves(&f.project));
     assert!(!f.project.join(".svode/index.db").exists());
     assert!(!program.with_extension("started").exists());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     assert!(f.lifecycle.status().work.is_empty());
 }
 
@@ -5523,7 +4752,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor_in(parent, true).await;
+    let f = RecoveryClaimFixture::new_in(parent).await;
     let (mut definition, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(program.with_extension("hold-prompt"), "").unwrap();
     open_clean_current_fixture(&f).await;
@@ -5565,15 +4794,8 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .unwrap()
         .unwrap();
     assert!(pending.terminal_status.is_none());
-    assert!(!pending.has_unreleased_execution_scope());
     let status = f.lifecycle.status();
-    let marks = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
     let wire = fs::read(program.with_extension("prompted")).unwrap();
-    assert!(marks.is_empty());
     assert_eq!(status.work.len(), 1);
     assert!(turns::work_for_turn(&git_key).is_some());
     assert_eq!(
@@ -5706,13 +4928,6 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         Some(pending)
     );
     assert_eq!(f.lifecycle.status(), status);
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == marks
-    );
     assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
     assert!(turns::work_for_turn(&git_key).is_some());
 
@@ -5723,7 +4938,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .unwrap()
         .unwrap();
     let terminal = await_current_task_close(&f, &pool, &original, &publication, &git_key).await;
-    assert_current_task_scope_released(&f, &terminal);
+    assert_current_task_settled(&f, &terminal);
 
     assert_eq!(
         read_fixture_manual_key(&f, &caller, operation, &routine_id)
@@ -5819,7 +5034,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .placement
         .projects()
         .routines()
-        .hold_verified_discovery_store(&key, &f.project)
+        .hold_verified_store(&key, &f.project)
         .await
         .unwrap();
     let mut waiting = Box::pin(read_fixture_manual_key(&f, &caller, operation, &routine_id));
@@ -5878,19 +5093,12 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             .unwrap(),
         Some(terminal.clone())
     );
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            == marks
-    );
     assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
     assert!(turns::work_for_turn(&git_key).is_none());
-    assert_current_task_scope_released(&f, &terminal);
+    assert_current_task_settled(&f, &terminal);
 
     // Observe the native owner-loss boundary by exiting this isolated
-    // test process, not by a product Stop or fabricated scope release.
+    // test process.
     fs::write(
         parent.join("accepted.json"),
         serde_json::to_vec(&json!({
@@ -5967,8 +5175,7 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     let routine_id = accepted["routine_id"].as_str().unwrap();
 
     // Re-elect the actual native owner over the same physical installation
-    // and original source. The old scope is intentionally unproved on the
-    // same boot; the complete startup driver retains only recovery access.
+    // and original source. The existing terminal row stays readable.
     let host = Arc::new(RuntimeHost::open(&config).unwrap());
     assert_ne!(host.identity().instance_id, operation.instance_id);
     let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap() else {
@@ -6002,8 +5209,6 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     assert!(placement.projects().owns_project(&project));
     assert!(!placement.serves(&project));
     assert!(!placement.projects().index().is_project_open(&project).await);
-    let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
-    assert!(marks.is_empty());
 
     let status = lifecycle.status();
     assert!(status.work.is_empty());
@@ -6047,8 +5252,6 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     ));
     drop(r2);
     r2_server.await.unwrap();
-    assert!(!row.has_unreleased_execution_scope());
-    assert!(row.scope_cessation_at.is_none());
     assert!(matches!(
         placement.prepare_current_manual_dispatch(
             &caller, operation, &address, &current_descriptor(), routine_id, None,
@@ -6135,7 +5338,6 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
         before
     );
     assert_eq!(lifecycle.status(), status);
-    assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
     assert!(!placement.serves(&project));
     assert!(!placement.projects().index().is_project_open(&project).await);
 }
@@ -6181,7 +5383,7 @@ async fn actual_prepared_server_scoped_origin_conflict_does_not_link_or_prompt()
         routines::operational::read_run_by_id, runtime::session_origin::SessionOrigin,
     };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
     let session = SessionKey::from_acp(agent.as_str(), "current-fixture-session", false);
@@ -6225,7 +5427,7 @@ async fn actual_prepared_server_scoped_origin_conflict_does_not_link_or_prompt()
     assert!(row.source_session_id.is_none());
     assert!(row.first_prompt_at.is_none());
     assert!(row.terminal_status.is_some());
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
 }
 
 #[tokio::test]
@@ -6236,7 +5438,7 @@ async fn actual_prepared_server_scoped_origin_conflict_does_not_link_or_prompt()
 async fn actual_prepared_server_scoped_origin_pending_failure_precedes_provider() {
     use svode_core::routines::operational::read_run_by_id;
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     // An existing non-directory prevents only the normal origin store.
     fs::write(f.config.join("session-origins"), "not a directory").unwrap();
@@ -6263,11 +5465,10 @@ async fn actual_prepared_server_scoped_origin_pending_failure_precedes_provider(
         .await
         .unwrap()
         .unwrap();
-    assert!(row.execution_scope.is_none());
     assert!(row.source_session_id.is_none());
     assert!(row.first_prompt_at.is_none());
     assert!(row.terminal_status.is_some());
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
 }
 
 #[tokio::test]
@@ -6278,7 +5479,7 @@ async fn actual_prepared_server_scoped_origin_pending_failure_precedes_provider(
 async fn actual_prepared_server_scoped_origin_refusal_binds_actual_left_session() {
     use svode_core::{agent_actors::AgentSettingValue, routines::operational::read_run_by_id};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let mut default = f.placement.setup().default_agent().unwrap().unwrap();
     // The actual ACP fixture creates a session, but declares no settings.
@@ -6323,7 +5524,7 @@ async fn actual_prepared_server_scoped_origin_refusal_binds_actual_left_session(
     );
     assert!(row.first_prompt_at.is_none());
     assert!(row.terminal_status.is_some());
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
 }
 
 #[tokio::test]
@@ -6344,7 +5545,7 @@ async fn assert_scoped_cancel_surface(stop_by_run: bool) {
         },
     };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, _, routine_id) = seed_current_fixture(&f).await;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../svode-agents/tests/fixtures/native_connection_root.c");
@@ -6566,7 +5767,7 @@ async fn assert_scoped_cancel_surface(stop_by_run: bool) {
         Some(session.session_id.as_str())
     );
 
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
     assert!(
         f.lifecycle
             .accepted_routine_prompts()
@@ -6602,7 +5803,7 @@ async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_
     use svode_agents::identity::SessionKey;
     use svode_core::routines::operational::read_run_by_id;
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let agent = f.placement.setup().default_agent().unwrap().unwrap().agent;
     // Bounded test-only pause at the actual provider session/new response.
@@ -6664,7 +5865,7 @@ async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_
         row.terminal_status,
         Some(svode_core::routines::model::RoutineRunTerminalStatus::Failed)
     );
-    assert_current_task_scope_released(&f, &row);
+    assert_current_task_settled(&f, &row);
     assert!(!f.placement.serves(&f.replacement));
 }
 
@@ -6725,10 +5926,8 @@ async fn actual_protected_topology_unregistered_attempt_does_not_block_project_o
     )
     .unwrap();
     let report = placement.recover_prepared_startup().await.unwrap();
-    let prior = report.prior.unwrap();
-    assert!(prior.is_empty());
-    let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
-    assert!(marks.is_empty());
+    assert_eq!(report.state, StartupRecoveryState::Clean);
+    assert!(report.projects.is_empty());
     assert!(!lifecycle.has_pending_work());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     let fresh = fixture.join("fresh-while-orphan");
@@ -6748,7 +5947,6 @@ async fn actual_protected_topology_unregistered_attempt_does_not_block_project_o
     drop(probe);
     access.open(old_project.clone()).await.unwrap();
     assert!(placement.projects().owns_project(&old_project));
-    assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
     assert!(!lifecycle.has_pending_work());
     assert!(lifecycle.stop_if_idle());
 }
@@ -6775,7 +5973,6 @@ async fn contextual_managed_mcp_reuses_connection_across_ordinary_turns() {
     let config = Path::new("config");
     let f = RecoveryClaimFixture::new_with_config_relative(
         Path::new("/tmp"),
-        true,
         foreground_spec(vec![]).guarantees,
         config,
     )
@@ -6986,7 +6183,6 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     let config = Path::new("config");
     let f = RecoveryClaimFixture::new_with_config_relative(
         Path::new("/tmp"),
-        true,
         foreground_spec(vec![]).guarantees,
         config,
     )
@@ -7281,7 +6477,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         return;
     }
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     fs::write(provider.with_extension("hold-prompt"), "").unwrap();
     let RecoveryClaimFixture {
@@ -7295,7 +6491,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         access,
         ..
     } = f;
-    // The strict fixture supplied one prior anchor and real local config;
+    // The strict fixture supplied real local config;
     // serving must select and recover a new composition using the actual
     // listener owner, not reuse this fixture's inactive prepared handles.
     drop((placement, lifecycle, access));
@@ -7349,6 +6545,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         assert!(!result["isError"].as_bool().unwrap_or(false), "{result:?}");
         assert!(result["structuredContent"].is_object());
         agent.close().await.unwrap();
+        let before = status(&client).await.unwrap();
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
         let mut params = object(json!({
@@ -7367,11 +6564,12 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             request_stop(&client, None).await.unwrap(),
             StopOutcome::NeedsConfirmation { .. }
         ));
-        assert!(
-            request_stop(&client, Some(live.confirmation))
-                .await
-                .is_err()
-        );
+        // A stale confirmation cannot stop a newly admitted Routine.
+        assert_ne!(before.confirmation, live.confirmation);
+        assert!(matches!(
+            request_stop(&client, Some(before.confirmation)).await.unwrap(),
+            StopOutcome::NeedsConfirmation { status } if status.work == live.work
+        ));
         client.close().await.unwrap();
 
         let io = local::connect(&config).await.unwrap();
@@ -7441,7 +6639,7 @@ async fn actual_prepared_server_live_chat_does_not_retain_finished_attempt() {
     };
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
     fs::write(provider.with_extension("hold-prompt"), "").unwrap();
@@ -7506,7 +6704,7 @@ async fn actual_prepared_server_live_chat_does_not_retain_finished_attempt() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-    assert_current_task_scope_released(&f, &stored);
+    assert_current_task_settled(&f, &stored);
     assert!(matches!(
         current_preflight(&f, current_manual(&routine_id, None))
             .await
@@ -7542,7 +6740,7 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     use svode_core::routines::storage::database_path;
     use svode_core::system_path::user_facing_path;
     use svode_runtime::channel::AgentHelloContext;
-    use svode_runtime::local::{Placement, RoutineDiscoveryError, connect_agent_with_context};
+    use svode_runtime::local::{Placement, ProjectStartupError, connect_agent_with_context};
     use svode_runtime::mcp::agent::{FrozenToolTarget, TopologyResult, call_short_topology};
     use svode_runtime::mcp::context::ActiveProjectContext;
     use svode_runtime::project_sessions::ProtectedSessionError;
@@ -7582,7 +6780,6 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     let config = svode_core::runtime::device::config_dir().unwrap();
     let f = RecoveryClaimFixture::new_with_config_relative(
         Path::new("/tmp"),
-        true,
         foreground_spec(vec![]).guarantees,
         &config,
     )
@@ -7709,7 +6906,7 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     assert!(matches!(
         f.placement.admit_local_mcp_request(stale).await,
         Err(ProtectedSessionError::Source(
-            RoutineDiscoveryError::Unverified
+            ProjectStartupError::Unverified
         ))
     ));
     assert!(f.lifecycle.status().work.is_empty());
@@ -7765,7 +6962,7 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
             .recheck_admitted_local_mcp_request(&f.lifecycle, &in_flight)
             .await,
         Err(ProtectedSessionError::Source(
-            RoutineDiscoveryError::Unverified
+            ProjectStartupError::Unverified
         ))
     ));
     drop(in_flight);
@@ -7841,7 +7038,7 @@ async fn contextual_managed_token_routine_acp_survives_detach_and_revokes_on_set
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     // Overwrite the seeded fixture script with one that also records its
     // runtime-issued SVODE_MCP_MANAGED_AGENT_TOKEN when prompt begins.
@@ -8028,7 +7225,7 @@ async fn contextual_managed_token_pty_survives_detach_and_revokes_on_exit() {
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::terminal::TerminalPlacement;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     seed_current_fixture(&f).await;
     fs::write(
         f.project.join("bridge.md"),
@@ -8221,7 +7418,7 @@ async fn contextual_managed_token_exclusive_reconnection_revokes_previous_token_
     use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, _) = seed_current_fixture(&f).await;
     let cwd_json = serde_json::to_string(&f.project.to_string_lossy()).unwrap();
     svode_testkit::write_executable(
@@ -8580,7 +7777,7 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
     use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     let hold_prompt = provider.with_extension("hold-prompt");
     fs::write(&hold_prompt, "").unwrap();
@@ -8680,13 +7877,6 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
     // 3. Release and verify normal 4.G1 settlement + fence release + Agent projection metadata.
     fs::remove_file(&hold_prompt).unwrap();
     wait_for_work_empty(&f.lifecycle).await;
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
     let pool = f
         .placement
         .projects()
@@ -8696,7 +7886,6 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
         .unwrap();
     let stored = read_run_by_id(&pool, &run_id_1).await.unwrap().unwrap();
     assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-    assert!(!stored.has_unreleased_execution_scope());
     assert_eq!(
         stored
             .admission
@@ -8774,7 +7963,7 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
     use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
 
@@ -8928,7 +8117,6 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
             .unwrap()
             .unwrap();
         assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-        assert!(!stored.has_unreleased_execution_scope());
         fs::write(
             provider.with_extension("next-session"),
             "second-fixture-session",
@@ -8979,7 +8167,7 @@ async fn contextual_managed_ordinary_acp_pty_and_alias_space_run_routine() {
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::terminal::TerminalPlacement;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (root_def, provider, routine_id) = seed_current_fixture(&f).await;
 
     // Add a registered child Space with its own Routine and store before opening.
@@ -9371,7 +8559,7 @@ async fn contextual_routine_token_recursion_guard_blocks_nested_run_routine() {
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
     svode_testkit::write_executable(
         &provider,
@@ -9545,7 +8733,7 @@ async fn contextual_unregistered_short_project_run_routine_refuses_without_store
     use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (def, _, routine_id) = seed_current_fixture(&f).await;
     open_clean_current_fixture(&f).await;
 
@@ -9616,13 +8804,6 @@ async fn contextual_unregistered_short_project_run_routine_refuses_without_store
     assert!(!outside.join(".svode/routines.db").exists());
     assert!(registry::find_by_path(&f.config, &outside).is_err());
     assert!(f.lifecycle.status().work.is_empty());
-    assert!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .is_empty()
-    );
 
     external.close().await.unwrap();
     agent_server.abort();
@@ -9647,7 +8828,6 @@ async fn actual_prepared_mcp_stdio_run_routine_end_to_end() {
     let config = Path::new("config");
     let f = RecoveryClaimFixture::new_with_config_relative(
         Path::new("/tmp"),
-        true,
         foreground_spec(vec![]).guarantees,
         config,
     )
@@ -9757,7 +8937,6 @@ async fn actual_prepared_mcp_stdio_run_routine_end_to_end() {
         .unwrap();
     let stored = read_run_by_id(&pool, &run_id).await.unwrap().unwrap();
     assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-    assert!(!stored.has_unreleased_execution_scope());
     assert_eq!(
         stored
             .admission

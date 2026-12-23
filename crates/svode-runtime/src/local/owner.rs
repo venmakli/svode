@@ -13,16 +13,21 @@ use super::platform::{Folder, StateDir};
 use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod routine_discovery;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) use routine_discovery::{
-    HeldRoutineDiscovery, MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryCut,
-};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use routine_discovery::{
-    RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
-    RoutineDiscoveryMarker,
-};
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectStartupError {
+    #[error(transparent)]
+    Ownership(#[from] LocalError),
+    #[error(transparent)]
+    Source(#[from] crate::routine_execution::attempt::RoutineAttemptError),
+    #[error(transparent)]
+    Store(#[from] svode_core::routines::RoutineStoreError),
+    #[error(transparent)]
+    Git(#[from] svode_core::git::GitError),
+    #[error("Cannot verify the project or installation")]
+    Unverified,
+    #[error("Cannot access the project or installation: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod bootstrap;
@@ -55,7 +60,7 @@ impl AgentOwnerWitness {
 struct Instance {
     // Release ownership before the platform state directory handle.
     _liveness: LockedFile,
-    _election: Option<LockedFile>,
+    _election: Option<(&'static str, Arc<LockedFile>)>,
     short_binding: Option<bootstrap::HeldFile>,
     dir: StateDir,
     identity: OwnerIdentity,
@@ -116,10 +121,9 @@ impl LocalOwner {
         host: &RuntimeHost,
         dir: StateDir,
         placement: Placement,
-        election: Option<File>,
+        election: Option<(&'static str, Arc<LockedFile>)>,
         short_binding: Option<bootstrap::HeldFile>,
     ) -> Result<Self, LocalError> {
-        let election = election.map(LockedFile::new);
         // Publish and inspect instance evidence under the same transaction.
         // A temporary lock acquired by an observer is not a live owner.
         let _transaction = ownership_transaction(&dir)?;
@@ -154,6 +158,7 @@ impl LocalOwner {
     #[cfg(any(test, feature = "test-support"))]
     pub fn elect_for_test(host: &RuntimeHost) -> Result<Self, LocalError> {
         let dir = StateDir::open(host.config_dir())?;
+        dir.lock_file("d", true)?;
         try_elect(host, &dir)?.ok_or(LocalError::OwnershipBusy)
     }
 
@@ -162,7 +167,7 @@ impl LocalOwner {
     }
 
     /// Catalogue diagnostics need the actual elected owner even when
-    /// the routine discovery anchor is unavailable.
+    /// the registry cannot be verified.
     pub(crate) fn verify_catalogue_owner(&self, host: &RuntimeHost) -> Result<(), LocalError> {
         self.verified_namespace(host, host.config_dir()).map(|_| ())
     }
@@ -208,11 +213,11 @@ impl LocalOwner {
         {
             return Err(unknown());
         }
-        let election = self.0._election.as_ref().ok_or_else(unknown)?;
+        let (lock_name, election) = self.0._election.as_ref().ok_or_else(unknown)?;
         if let Some(binding) = &self.0.short_binding {
             binding.verify().map_err(|_| unknown())?;
         }
-        if !dir.matches_lock("d", election)?
+        if !dir.matches_lock(lock_name, election)?
             || !dir.matches_lock(
                 &instance_file(self.identity().instance_id),
                 &self.0._liveness,
@@ -450,11 +455,10 @@ pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
 }
 
 pub(crate) fn has_protected_state(config: &Path) -> bool {
-    LocalOwner::require_initial_anchor_absent(config).is_err()
-        || !matches!(
-            std::fs::symlink_metadata(config.join(".rt/d")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
+    !matches!(
+        std::fs::symlink_metadata(config.join(".rt/d")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 pub(crate) enum ShortTopology {
@@ -494,13 +498,13 @@ pub(crate) async fn short_topology(config: &Path) -> Result<ShortTopology, Local
         let held = publication()?;
         let binding = bootstrap::HeldFile::read(&config.join("runtime-identity.json"))
             .map_err(|_| unknown())?;
-        LocalOwner::require_existing_discovery_anchor(&config).map_err(|_| unknown())?;
+
         let host = Arc::new(RuntimeHost::open_existing(&config).map_err(|_| unknown())?);
         let owner = LocalOwner::new(
             &host,
             dir,
             Placement::Standalone,
-            Some(election),
+            Some(("d", Arc::new(LockedFile::new(election)))),
             Some(binding),
         )?;
         owner.verify_catalogue_owner(&host)?;
@@ -511,7 +515,7 @@ pub(crate) async fn short_topology(config: &Path) -> Result<ShortTopology, Local
 
 /// Serializes explicit launch requests and their manager configuration.
 pub struct LocalStartup {
-    _lock: LockedFile,
+    _lock: Arc<LockedFile>,
     dir: StateDir,
 }
 
@@ -544,7 +548,7 @@ async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStart
             std::thread::sleep(RETRY_INTERVAL);
         }
         Ok(LocalStartup {
-            _lock: LockedFile::new(lock),
+            _lock: Arc::new(LockedFile::new(lock)),
             dir,
         })
     })
@@ -556,14 +560,21 @@ pub(super) fn try_elect(
     host: &RuntimeHost,
     dir: &StateDir,
 ) -> Result<Option<LocalOwner>, LocalError> {
-    let Some(election) = try_election(dir, true)? else {
+    // Installed profiles publish the election file only after first-open succeeds.
+    // Standalone development and fixture scopes have no installer.
+    let installed = host
+        .config_dir()
+        .file_name()
+        .and_then(|id| id.to_str())
+        .is_some_and(|id| id.eq_ignore_ascii_case(svode_core::runtime::device::PRODUCT_IDENTIFIER));
+    let Some(election) = try_election(dir, !installed)? else {
         return Ok(None);
     };
     LocalOwner::new(
         host,
         dir.clone(),
         Placement::Standalone,
-        Some(election),
+        Some(("d", Arc::new(LockedFile::new(election)))),
         None,
     )
     .map(Some)
@@ -848,7 +859,7 @@ mod tests {
             &host,
             directory,
             Placement::Standalone,
-            Some(election),
+            Some(("d", Arc::new(LockedFile::new(election)))),
             None,
         )
         .unwrap();
@@ -866,7 +877,7 @@ mod tests {
         inspector.unlock().unwrap();
 
         let _inherited_liveness = owner.0._liveness.try_clone().unwrap();
-        let _inherited_election = owner.0._election.as_ref().unwrap().try_clone().unwrap();
+        let _inherited_election = owner.0._election.as_ref().unwrap().1.try_clone().unwrap();
         let lease = owner.claim_project(&project).unwrap();
         let _inherited_project = lease._claim._file.try_clone().unwrap();
         assert!(matches!(
@@ -883,3 +894,7 @@ mod tests {
         assert!(try_exclusive(&observer_election).unwrap());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "owner/project_catalogue_tests.rs"]
+mod project_catalogue_tests;

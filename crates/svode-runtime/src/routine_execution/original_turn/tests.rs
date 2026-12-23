@@ -55,9 +55,6 @@ fn metadata() -> RoutineRunAdmission {
             instance_id: Uuid::new_v4(),
         },
         manual_request: None,
-        boot_witness: None,
-        execution_scope_id: None,
-        property_owner_boot_witness: None,
     }
 }
 

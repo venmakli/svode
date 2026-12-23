@@ -24,7 +24,7 @@ use svode_runtime::{
         PreparedCurrentAutomaticDispatch as Intent, PreparedCurrentAutomaticIntent,
         PreparedCurrentRoutineExecution,
     },
-    routine_execution::boot_witness::PreparedRemoteRefusal,
+    routine_execution::attempt::PreparedRemoteRefusal,
 };
 
 struct AutomaticRoutineFixture {
@@ -59,7 +59,7 @@ impl AutomaticRoutineFixture {
     }
 
     async fn new_action(event: bool, property: bool, field_change: bool) -> Self {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let (home, home_task) = super::super::local_active_context::connect_interface(&f).await;
         home.call(
             RequestAddress::Host,
@@ -316,8 +316,6 @@ impl AutomaticRoutineFixture {
             matches!(&metadata.executor, RoutineExecutionAgent::Agent { actor_id, agent: Some(agent) }
             if actor_id == &format!("agent:{CURRENT_ACTOR_ID}") && agent == &handoff.session().agent)
         );
-        assert!(metadata.boot_witness.is_none());
-        assert!(metadata.execution_scope_id.is_none());
         assert_eq!(handoff.session().session_id, "current-fixture-session");
         assert_current_scoped_origin(&self.f, &handoff.session());
 
@@ -326,10 +324,8 @@ impl AutomaticRoutineFixture {
             .unwrap()
             .unwrap();
         assert_eq!(row.admission, admitted.admission);
-        assert!(row.execution_scope.is_none());
         assert!(row.first_prompt_at.is_none());
         assert!(row.terminal_status.is_none());
-        assert!(row.scope_cessation_at.is_none());
         assert_eq!(self.run_count().await, 1);
         assert_eq!(
             sqlx::query_as::<_, (String, String, Option<String>)>(
@@ -400,13 +396,6 @@ impl AutomaticRoutineFixture {
             matches!(&work.work[0].work, Work::AgentTurn { agent, session: None, cwd }
             if agent == &handoff.session().agent && cwd == &self.f.project)
         );
-        let marks = self
-            .f
-            .listener
-            .owner()
-            .routine_discovery_inventory(&self.f.host)
-            .unwrap();
-        assert!(marks.is_empty());
         assert_eq!(
             fs::read_to_string(self.program.with_extension("started")).unwrap(),
             "entered\n"
@@ -509,7 +498,7 @@ async fn actual_prepared_server_automatic_acp_local_due_and_event_one_original_s
         assert_eq!(neutral.ready().access.status, RepositoryAccessStatus::Local);
         let owners = observe_routine_owners(&x.f);
         let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
-            panic!("actual marked automatic local start");
+            panic!("actual automatic local start");
         };
         assert_eq!(owners.try_recv().unwrap(), x.owner.descriptor.owner_path);
         x.assert_winner(&handoff, &neutral, false).await;
@@ -564,20 +553,10 @@ async fn actual_prepared_server_automatic_acp_remote_due_and_event_winner_and_lo
             loser.dispatch().await.unwrap(),
             Dispatch::RemoteRefused {
                 refusal: PreparedRemoteRefusal::ResolvedLoss,
-                never_started_cleared: true,
             }
         ));
         loser.assert_no_start().await;
         assert!(!loser.f.lifecycle.has_pending_work());
-        assert!(
-            loser
-                .f
-                .listener
-                .owner()
-                .routine_discovery_inventory(&loser.f.host)
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
                 .fetch_one(&loser.pool)
@@ -640,18 +619,11 @@ done
             result,
             Ok(Dispatch::RemoteRefused {
                 refusal: PreparedRemoteRefusal::Unresolved(_),
-                never_started_cleared: true,
             }) | Err(CurrentAutomaticDispatchError::Preflight(_))
         ));
         x.assert_no_start().await;
         x.assert_original_coordination().await;
         assert_eq!(x.f.lifecycle.status().work.len(), 0);
-        let markers =
-            x.f.listener
-                .owner()
-                .routine_discovery_inventory(&x.f.host)
-                .unwrap();
-        assert!(markers.is_empty());
         let pending = pending_remote_claims(&x.pool).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].may_have_submitted);
@@ -671,8 +643,8 @@ done
         assert_eq!(attempts.lines().count(), 1);
         assert!(matches!(
             x.dispatch().await.unwrap(),
-            Dispatch::NotReady(CurrentRoutineDispatch::Fenced(
-                CurrentRoutineFence::PendingAutomaticIntent
+            Dispatch::NotReady(CurrentRoutineDispatch::Unavailable(
+                CurrentRoutineUnavailable::PendingAutomaticIntent
             ))
         ));
         assert_eq!(
@@ -680,13 +652,6 @@ done
             attempts
         );
         assert_eq!(x.f.lifecycle.status().work.len(), 0);
-        assert!(
-            x.f.listener
-                .owner()
-                .routine_discovery_inventory(&x.f.host)
-                .unwrap()
-                == markers
-        );
     }
 }
 
@@ -710,12 +675,6 @@ async fn actual_prepared_server_automatic_acp_pre_row_consent_loss_releases_prov
     ));
     x.assert_no_start().await;
     x.assert_original_coordination().await;
-    let markers =
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap();
-    assert!(markers.is_empty());
     let retained = x.f.lifecycle.status();
     assert_eq!(retained.work.len(), 0);
     authority::set_key(&x.f.project, &x.owner.identity(), true).unwrap();
@@ -755,13 +714,6 @@ async fn actual_prepared_server_automatic_acp_pre_row_consent_loss_releases_prov
     assert_eq!(x.run_count().await, 1);
     drop(handoff);
     assert_eq!(x.f.lifecycle.status().work, retained.work);
-    assert!(
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[tokio::test]
@@ -779,7 +731,6 @@ async fn actual_prepared_server_automatic_acp_event_payload_changed_after_select
         result.unwrap(),
         Dispatch::LocalRefused {
             refusal: CurrentLocalAutomaticRefusal::Ordinary(AutomaticAdmitResult::Stale),
-            never_started_cleared: true,
         }
     ));
     x.assert_no_start().await;
@@ -792,13 +743,6 @@ async fn actual_prepared_server_automatic_acp_event_payload_changed_after_select
         0
     );
     assert!(!x.f.lifecycle.has_pending_work());
-    assert!(
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[tokio::test]
@@ -820,14 +764,6 @@ async fn actual_prepared_server_automatic_acp_source_changed_during_admission_re
     x.assert_no_start().await;
     x.assert_original_coordination().await;
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
-    assert_eq!(
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap()
-            .len(),
-        0
-    );
     assert!(!x.f.placement.projects().owns_project(&x.f.replacement));
     assert!(!database_path(&x.f.replacement).exists());
 }
@@ -871,14 +807,6 @@ async fn actual_prepared_server_automatic_acp_local_repository_changes_during_ac
     assert!(pending_remote_claims(&x.pool).await.unwrap().is_empty());
     assert!(remote_refs(&x, &bare).await.is_empty());
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
-    assert_eq!(
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap()
-            .len(),
-        0
-    );
     assert!(matches!(
         x.dispatch().await.unwrap(),
         Dispatch::NotReady(CurrentRoutineDispatch::Blocked {
@@ -908,12 +836,6 @@ async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_reta
     assert!(!pending[0].may_have_submitted);
     assert!(remote_refs(&x, &bare).await.is_empty());
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
-    let marks =
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap();
-    assert!(marks.is_empty());
     sqlx::query("DROP TRIGGER refuse_cas")
         .execute(&x.pool)
         .await
@@ -921,13 +843,6 @@ async fn actual_prepared_server_automatic_acp_remote_pre_cas_permit_failure_reta
     let _fresh = x.neutral().await;
     assert!(pending_remote_claims(&x.pool).await.unwrap().is_empty());
     assert!(remote_refs(&x, &bare).await.is_empty());
-    assert!(
-        x.f.listener
-            .owner()
-            .routine_discovery_inventory(&x.f.host)
-            .unwrap()
-            == marks
-    );
     assert_eq!(x.f.lifecycle.status().work.len(), 0);
 }
 
@@ -973,11 +888,12 @@ async fn actual_prepared_server_current_custody_automatic_live_peer() {
         Some(RoutineRunChangeResult::Applied)
     );
     assert!(
-        !read_run_by_id(&x.pool, &record.routine_run_id)
+        read_run_by_id(&x.pool, &record.routine_run_id)
             .await
             .unwrap()
             .unwrap()
-            .has_unreleased_execution_scope()
+            .terminal_status
+            .is_some()
     );
     assert_eq!(
         fs::read_to_string(trace)
@@ -1063,7 +979,6 @@ async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_ev
             );
             assert!(bound.first_prompt_at.is_none());
             assert!(bound.terminal_status.is_none());
-            assert!(bound.scope_cessation_at.is_none());
             assert_eq!(x.run_count().await, 1);
             if event {
                 assert_eq!(
@@ -1088,7 +1003,6 @@ async fn actual_prepared_server_current_prompt_automatic_local_remote_due_and_ev
                 terminal.terminal_status,
                 Some(RoutineRunTerminalStatus::Done)
             );
-            assert!(!terminal.has_unreleased_execution_scope());
             assert!(terminal.first_prompt_at.is_some());
             if event {
                 assert_eq!(
@@ -1175,16 +1089,7 @@ async fn actual_prepared_server_current_prompt_automatic_changed_active_coordina
         assert!(!x.program.with_extension("prompted").exists(), "{changed}");
         let bound = read_run_by_id(&x.pool, &id).await.unwrap().unwrap();
         assert!(bound.first_prompt_at.is_none());
-        assert!(bound.scope_cessation_at.is_none());
         assert_eq!(x.run_count().await, 1);
-        assert_eq!(
-            x.f.listener
-                .owner()
-                .routine_discovery_inventory(&x.f.host)
-                .unwrap()
-                .len(),
-            0
-        );
         // A corrupt journal can prevent durable refusal. Only the original
         // result writer may remain, never another prompt.
         let retry = refusal.ready_abort.as_ref().unwrap().is_err();
@@ -1226,7 +1131,7 @@ async fn actual_prepared_server_current_task_automatic_detached_join_handle() {
     assert!(turns::work_for_turn(&git_key).is_some());
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&x.f, &x.pool, &record, &publication, &git_key).await;
-    assert_current_task_scope_released(&x.f, &row);
+    assert_current_task_settled(&x.f, &row);
     assert_eq!(
         fs::read_to_string(trace)
             .unwrap()
@@ -1339,7 +1244,7 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
         *previous
     );
     // The accepted task owns the same Work independently of the next tick
-    // or the last Home hold. Exactly one marked admission advances state.
+    // or the last Home hold. Exactly one admission advances state.
     scheduler_home_hold(&x.home, false).await;
     assert_eq!(x.run_count().await, 1);
     assert_eq!(x.f.lifecycle.status().work.len(), 1);
@@ -1351,7 +1256,6 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
                     .await
                     .unwrap()
                 && row.terminal_status.is_some()
-                && !row.has_unreleased_execution_scope()
                 && x.f.lifecycle.status().work.is_empty()
             {
                 break row;
@@ -1391,7 +1295,7 @@ async fn prepared_scheduler_home_baseline_detach_then_original_automatic_task() 
 
 #[tokio::test]
 async fn prepared_scheduler_home_checks_unopened_registered_project_without_recording_open() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let (mut definition, program, _) = seed_current_fixture(&f).await;
     definition.enabled = Some(true);
     definition.trigger = RoutineTrigger::Schedule {
@@ -1644,7 +1548,7 @@ async fn prepared_scheduler_permanent_approved_project_without_home() {
     use svode_runtime::lifecycle::RuntimeMode;
     let mut guarantees = foreground_spec(vec![]).guarantees;
     guarantees.mode = RuntimeMode::Permanent;
-    let f = RecoveryClaimFixture::new_with_guarantees(Path::new("/tmp"), true, guarantees).await;
+    let f = RecoveryClaimFixture::new_with_guarantees(Path::new("/tmp"), guarantees).await;
     let (mut definition, program, _) = seed_current_fixture(&f).await;
     definition.enabled = Some(true);
     definition.trigger = RoutineTrigger::Schedule {

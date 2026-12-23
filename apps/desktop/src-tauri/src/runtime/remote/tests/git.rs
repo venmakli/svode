@@ -96,7 +96,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert!(matches!(routes.try_prepared_host_git("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         assert!(matches!(routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
         assert!(matches!(routes.local_host(local::LocalHostIntent::JoinOnly).await, Err(RuntimeError::RuntimeUnavailable)));
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
             "paths": [],
@@ -399,7 +399,7 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
         assert!(routes.join_local_channel().await.unwrap().is_none());
         let spawn = || async {
-            ensure_protected_anchor(&config);
+            ensure_server_profile(&config);
             let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
             fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
                 "paths": [],

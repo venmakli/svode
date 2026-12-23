@@ -297,7 +297,7 @@ async fn exercise(binary: PathBuf) {
     registry::add(&config, "copy-b", b.to_str().unwrap()).unwrap();
     let owner_a = a.join("notes/app");
     let owner_b = b.join("notes/app");
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         startup.directory().join("demand.json"),

@@ -7,7 +7,6 @@ use crate::mcp::active::ActiveProjectState;
 use std::future::{Future, poll_fn};
 use std::os::unix::fs::PermissionsExt;
 use std::task::Poll;
-use svode_core::git::access::RepositoryAccessState;
 use svode_core::index::IndexKey;
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::device::create_config_dir;
@@ -207,10 +206,7 @@ impl NativeServer {
             guarantees(),
         )
         .unwrap();
-        let report = projects
-            .recover_complete_startup(&RepositoryAccessState::default(), None)
-            .await
-            .unwrap();
+        let report = projects.refresh_project_catalogue().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean, "{report:?}");
         (*listener, host, Arc::new(projects), lifecycle)
     }
@@ -249,17 +245,6 @@ async fn native_desktop_active_context_follows_retained_home_and_exact_window_li
         for (id, root) in [("first", &first_root), ("second", &second_root)] {
             registry::add(&config, id, root.to_str().unwrap()).unwrap();
         }
-        // The isolated startup owner has a real prior continuity anchor.
-        let previous = Arc::new(RuntimeHost::open(&config).unwrap());
-        let LocalStart::Serve(listener) = start_or_connect(previous.clone()).await.unwrap() else {
-            panic!("native fixture election")
-        };
-        let owner = listener.owner().clone();
-        drop(listener);
-        owner
-            .initialize_fresh_routine_discovery_for_test(&previous)
-            .unwrap();
-        drop((owner, previous));
         let previous = RoutineStoreState::new();
         for root in [&first_root, &second_root] {
             previous

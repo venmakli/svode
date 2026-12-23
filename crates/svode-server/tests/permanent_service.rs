@@ -157,23 +157,20 @@ impl Installation {
         (project, self.runtime.local_project_address(name.to_owned()))
     }
 
-    fn ensure_protected_anchor(&self) {
+    fn ensure_server_profile(&self) {
         if !registry::file(&self.config).exists() {
             registry::initialize_new_registry(&self.config).unwrap();
         }
         seed_registered_routine_stores(&self.config);
-        if self.config.join("routine-discovery-integrity-v1").exists() {
+        if self.config.join(".rt/d").exists() {
             return;
         }
         let host = RuntimeHost::open(&self.config).unwrap();
-        let owner = LocalOwner::elect_for_test(&host).unwrap();
-        owner
-            .initialize_fresh_routine_discovery_for_test(&host)
-            .unwrap();
+        LocalOwner::elect_for_test(&host).unwrap();
     }
 
     async fn seed(&self, projects: &[&ProjectAddress]) {
-        self.ensure_protected_anchor();
+        self.ensure_server_profile();
         #[cfg(target_os = "macos")]
         let supervisor = Supervisor::LaunchdBackground;
         #[cfg(target_os = "linux")]
@@ -208,7 +205,7 @@ impl Installation {
     }
 
     fn serve(&self) -> Child {
-        self.ensure_protected_anchor();
+        self.ensure_server_profile();
         self.command()
             .arg("--serve-permanent")
             .stdout(Stdio::null())
@@ -217,7 +214,7 @@ impl Installation {
     }
 
     async fn serve_on_demand(&self) -> Child {
-        self.ensure_protected_anchor();
+        self.ensure_server_profile();
         // Start the same runtime used by supervised demand launches.
         let launch = local::lock_startup(&self.config).await.unwrap();
         fs::write(
@@ -766,7 +763,7 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         assert!(matches!(
             select(&owner, ProjectSelection::Registered { address: busy_project }).await,
             Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
-                if code == "project_runtime_owned" || code == "routine_startup_recovery_fenced"
+                if code == "project_runtime_owned" || code == "project_startup_unverified"
         ));
         drop((_lease, embedded));
         recheck_startup(&ready).await;
@@ -957,7 +954,7 @@ async fn standalone_explicit_open_survives_service_restart() {
     let (path, project) = installation.project("opened");
     let (local_path, local) = installation.project("client-only");
     let (owned, _) = installation.project("desktop-owned");
-    installation.ensure_protected_anchor();
+    installation.ensure_server_profile();
     let owner = LocalOwner::embedded(&installation.runtime).unwrap();
     let _lease = owner.claim_project(&owned).unwrap();
     installation.seed(&[]).await;
@@ -993,8 +990,7 @@ async fn standalone_explicit_open_survives_service_restart() {
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("project_runtime_owned")
-            || stderr.contains("routine_startup_recovery_fenced"),
+        stderr.contains("project_runtime_owned") || stderr.contains("project_startup_unverified"),
         "{stderr}"
     );
     assert_eq!(

@@ -121,14 +121,11 @@ async fn idle_topology_checks_ownership_without_requiring_unrelated_history() {
     let host = RuntimeHost::open(&config).unwrap();
     registry::initialize_new_registry(&config).unwrap();
     let owner = LocalOwner::elect_for_test(&host).unwrap();
-    owner
-        .initialize_fresh_routine_discovery_for_test(&host)
-        .unwrap();
     drop(owner);
-    let anchor = config.join("routine-discovery-integrity-v1");
+    let election = config.join(".rt/d");
     let identity = config.join("runtime-identity.json");
     let evidence = |path: &Path| (fs::metadata(path).unwrap().ino(), fs::read(path).unwrap());
-    let original = [evidence(&anchor), evidence(&identity)];
+    let original = [evidence(&election), evidence(&identity)];
     assert!(!server_lease_held(&config).await.unwrap());
     let (exit, created) = f.json(&f.work, &["project", "create", "alpha"]);
     assert_eq!(exit, 0, "{created}");
@@ -153,7 +150,7 @@ async fn idle_topology_checks_ownership_without_requiring_unrelated_history() {
     let (exit, sibling) = f.json(&f.work, &["project", "create", "bravo"]);
     assert_eq!(exit, 0, "{sibling}");
     assert_eq!(evidence(&db), initial);
-    assert_eq!([evidence(&anchor), evidence(&identity)], original);
+    assert_eq!([evidence(&election), evidence(&identity)], original);
     assert_eq!(f.registered().len(), 2);
     let registered = fs::read(registry::file(&config)).unwrap();
     let refused = || {
@@ -168,12 +165,7 @@ async fn idle_topology_checks_ownership_without_requiring_unrelated_history() {
     refused();
     drop(other);
     let saved = f.base.join("saved");
-    for path in [
-        &identity,
-        &anchor,
-        &config.join(".rt/d"),
-        &f.work.join("bravo"),
-    ] {
+    for path in [&identity, &election, &f.work.join("bravo")] {
         fs::rename(path, &saved).unwrap();
         refused();
         assert!(!path.exists());
@@ -189,7 +181,7 @@ async fn idle_topology_checks_ownership_without_requiring_unrelated_history() {
     assert_eq!(f.registered().len(), 4);
     assert_eq!(evidence(&saved), initial);
     assert_eq!(fs::read(&db).unwrap(), b"not a routine store");
-    assert_eq!([evidence(&anchor), evidence(&identity)], original);
+    assert_eq!([evidence(&election), evidence(&identity)], original);
     assert!(!server_lease_held(&config).await.unwrap());
     assert!(!config.join(".rt/s").exists());
     assert!(!config.join(".rt/as").exists());

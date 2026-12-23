@@ -1345,9 +1345,6 @@ async fn idle_topology_binds_automatic_and_preserves_explicit_mcp_sessions() {
     let host = RuntimeHost::open(&config).unwrap();
     registry::initialize_new_registry(&config).unwrap();
     let owner = LocalOwner::elect_for_test(&host).unwrap();
-    owner
-        .initialize_fresh_routine_discovery_for_test(&host)
-        .unwrap();
     drop(owner);
     let env = [
         ("HOME", home.to_str().unwrap()),

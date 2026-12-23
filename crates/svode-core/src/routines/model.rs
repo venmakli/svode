@@ -750,16 +750,6 @@ pub struct RoutineRunAdmission {
     /// Missing metadata is legacy history, not a bound manual key replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_request: Option<RoutineManualRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boot_witness: Option<super::boot_witness::RoutineBootWitness>,
-    /// One-shot host-generated intent, committed before an OS execution
-    /// scope can release its agent. Absence is a legacy admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_scope_id: Option<Uuid>,
-    /// Initial local property owner identity; distinct from an ACP scope.
-    /// An absent legacy witness has no positive property owner-loss proof.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub property_owner_boot_witness: Option<Box<super::boot_witness::PropertyOwnerBootWitness>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -846,14 +836,6 @@ pub struct RoutineRunRecord {
     pub first_prompt_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<RoutineRunReasonCode>,
-    /// Existing operational store only; never a public caller or history
-    /// payload. Written once before the prepared process is released.
-    #[serde(skip)]
-    pub execution_scope: Option<crate::process::execution_scope::ExecutionScopeObservation>,
-    /// Independent, local evidence that the exact bound scope ceased.
-    /// Not derived from the outcome and never serialized into history.
-    #[serde(skip)]
-    pub scope_cessation_at: Option<String>,
 }
 
 /// Source identity of a machine-owned Routine history. A native run ID is
@@ -971,12 +953,6 @@ impl RoutineLiveEvidence {
 impl RoutineRunRecord {
     pub fn has_live_writer(&self, live: &RoutineLiveEvidence) -> bool {
         self.run_state(live.for_run(&self.routine_run_id)).active()
-    }
-
-    /// A bound scope without positive cessation retains the execution
-    /// fence, regardless of whether its normal protocol outcome is known.
-    pub fn has_unreleased_execution_scope(&self) -> bool {
-        self.execution_scope.is_some() && self.scope_cessation_at.is_none()
     }
 
     pub fn blocks_relaunch(&self, live: &RoutineLiveEvidence) -> bool {

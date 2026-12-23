@@ -47,7 +47,7 @@ use super::{
 
 #[path = "windows_owner.rs"]
 mod windows_owner;
-pub(in crate::local) use windows_owner::discovery;
+pub(in crate::local) use windows_owner::profile;
 pub(super) use windows_owner::{Folder, StateDir};
 
 struct Token(HANDLE);

@@ -34,21 +34,18 @@ fn test_routes() -> RemoteRoutes {
     RemoteRoutes::client_only(PathBuf::from("/unused-test-routes"))
 }
 
-fn ensure_protected_anchor(config: &Path) {
+fn ensure_server_profile(config: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if !registry::file(config).exists() {
         registry::initialize_new_registry(config).unwrap();
     }
     seed_registered_routine_stores(config);
-    if config.join("routine-discovery-integrity-v1").exists() {
+    if config.join(".rt/d").exists() {
         return;
     }
     fs::set_permissions(config, fs::Permissions::from_mode(0o700)).unwrap();
     let host = RuntimeHost::open(config).unwrap();
-    let owner = LocalOwner::elect_for_test(&host).unwrap();
-    owner
-        .initialize_fresh_routine_discovery_for_test(&host)
-        .unwrap();
+    LocalOwner::elect_for_test(&host).unwrap();
 }
 
 fn seed_registered_routine_stores(config: &Path) {
@@ -137,7 +134,7 @@ struct InstalledProcess {
 
 impl InstalledProcess {
     fn spawn(&self) -> Child {
-        ensure_protected_anchor(&self.config);
+        ensure_server_profile(&self.config);
         Command::new(&self.binary)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.config.parent().unwrap())
@@ -731,7 +728,7 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
     // Same isolated on-demand server composition used in 7.2a.2. In this
     // test the child explicitly start-or-joins an already running instance;
     // 7.2a.1 separately exercises cold native manager startup.
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     let launch = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         launch.directory().join("demand.json"),
@@ -817,7 +814,7 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
     let good = fs::read(&config_file).unwrap();
     fs::write(&config_file, b"{").unwrap();
     registry::add(&config, "recheck", repair_path.to_str().unwrap()).unwrap();
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     let launch = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(
         launch.directory().join("demand.json"),
@@ -1067,7 +1064,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     assert!(matches!(
         routes.open_local_project("missing", routes.local_host(JoinOnly).await.unwrap(), missing.clone()).await,
         Err(RuntimeError::Operation { code, .. })
-            if code == "io" || code == "routine_startup_recovery_fenced"
+            if code == "io" || code == "project_startup_unverified"
     ));
     assert!(!missing.exists());
     assert!(routes.window("missing").is_none());

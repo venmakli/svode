@@ -18,7 +18,7 @@ test("Page adapters send requests through the runtime and preserve legacy failur
   const calls: Array<{ command: string; args: unknown }> = [];
   const fenced = {
     class: "operation",
-    code: "routine_startup_recovery_fenced",
+    code: "project_startup_unverified",
     evidence: null,
   };
   const stale = { kind: "source_stale", path: "Page.md", message: "Reload" };

@@ -111,10 +111,7 @@ mod tests {
 
     #[test]
     fn refuses_incomplete_or_fenced_inventory_even_with_a_token() {
-        for fence in [
-            "routine_execution_fenced",
-            "routine_startup_recovery_fenced",
-        ] {
+        for fence in ["routine_attempt_unverified", "project_startup_unverified"] {
             assert!(matches!(
                 read_inventory(
                     json!({"work":[],"stopping":false,"shutdownFence":fence,"updateConfirmation":"fake"})
@@ -134,7 +131,7 @@ mod tests {
 case "$*" in
 status) echo '{"protocolGeneration":999,"work":[],"stopping":false,"updateConfirmation":"active:one"}' ;;
 "update --confirm active:one") echo '{"work":[{"id":2,"kind":"operation","operation":"sync","address":{"scope":"host"}}],"stopping":false,"updateConfirmation":"active:two"}'; exit 2 ;;
-"update --confirm active:fenced") echo '{"work":[],"stopping":false,"shutdownFence":"routine_startup_recovery_fenced"}'; exit 2 ;;
+"update --confirm active:fenced") echo '{"work":[],"stopping":false,"shutdownFence":"project_startup_unverified"}'; exit 2 ;;
 "update --confirm active:two") echo '{"outcome":"updating"}' ;;
 *) exit 1 ;;
 esac

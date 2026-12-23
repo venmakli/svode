@@ -333,7 +333,7 @@ pub struct PreparedRoutineRepository<'a> {
     snapshot: RepositoryAccessSnapshot,
     repository_id: String,
     installation_id: Option<String>,
-    witness_id: uuid::Uuid,
+
     physical: PhysicalRoutineRepository,
 }
 
@@ -506,7 +506,7 @@ impl<'a> PreparedRoutineRepository<'a> {
             snapshot: snapshot.clone(),
             repository_id,
             installation_id: Some(installation_id),
-            witness_id: uuid::Uuid::new_v4(),
+
             physical,
         };
         Ok(if candidate.verify_current(None).await? {
@@ -581,7 +581,7 @@ impl<'a> PreparedRoutineRepository<'a> {
             snapshot: snapshot.clone(),
             repository_id,
             installation_id: Some(installation_id),
-            witness_id: uuid::Uuid::new_v4(),
+
             physical,
         };
         Ok(
@@ -621,7 +621,7 @@ impl<'a> PreparedRoutineRepository<'a> {
             snapshot: snapshot.clone(),
             repository_id,
             installation_id: None,
-            witness_id: uuid::Uuid::new_v4(),
+
             physical,
         };
         Ok(if candidate.verify_current(None).await? {
@@ -635,9 +635,6 @@ impl<'a> PreparedRoutineRepository<'a> {
         self.snapshot.status == RepositoryAccessStatus::Local && self.installation_id.is_none()
     }
 
-    pub(crate) fn witness_id(&self) -> uuid::Uuid {
-        self.witness_id
-    }
     pub fn repository_id(&self) -> &str {
         &self.repository_id
     }

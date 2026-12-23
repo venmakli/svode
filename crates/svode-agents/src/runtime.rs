@@ -14,10 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_core::process::{
-    ProcessTree, TreeStop,
-    execution_scope::{ExecutionScopeObservation, ExecutionScopePlan, ExecutionScopeWitness},
-};
+use svode_core::process::{ProcessTree, TreeStop};
 use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -261,12 +258,6 @@ impl ConnectionLease {
     pub fn is_open(&self) -> bool {
         self.connection.is_open()
     }
-
-    /// A prepared execution scope belongs to only this fresh connection.
-    /// Closing the transport alone is not positive cessation evidence.
-    pub fn execution_scope(&self) -> Option<ExecutionScopeWitness> {
-        self.connection.execution_scope.clone()
-    }
 }
 
 impl Drop for ConnectionLease {
@@ -481,7 +472,6 @@ impl IdleExclusiveWriter {
 pub struct SessionTurnWitness {
     writer: SessionWriterWitness,
     turn_id: String,
-    scope: Option<ExecutionScopeObservation>,
 }
 
 impl SessionTurnWitness {
@@ -495,10 +485,6 @@ impl SessionTurnWitness {
 
     pub fn turn_id(&self) -> &str {
         &self.turn_id
-    }
-
-    pub fn execution_scope(&self) -> Option<&ExecutionScopeObservation> {
-        self.scope.as_ref()
     }
 
     /// Whether the exact observed connection was issued a managed token.
@@ -529,146 +515,6 @@ impl CanonicalPromptAcceptance {
     pub fn is_exclusive(&self) -> bool {
         self.exclusive
     }
-}
-
-/// An accepted scoped prompt, not another owner of its task. The task
-/// continues normally if the host abandons this one-shot receipt.
-pub struct ScopedPrompt {
-    turn_id: String,
-    terminal: oneshot::Receiver<ScopedTerminalReceipt>,
-}
-
-impl ScopedPrompt {
-    pub fn turn_id(&self) -> &str {
-        &self.turn_id
-    }
-
-    /// None means the task did not confirm a definitive ordinary result.
-    pub async fn terminal(self) -> Option<ScopedTerminalReceipt> {
-        self.terminal.await.ok()
-    }
-}
-
-/// Where this definitive result came from. An accepted turn cancelled
-/// during the existing before-prompt observer must not imply a sent prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScopedTerminalOrigin {
-    ProtocolResponse,
-    CancelledBeforePrompt,
-}
-
-/// Non-persistable evidence of one ordinary terminal outcome applied by
-/// the prompt task of this exact scoped connection/session/turn. This is
-/// not caller authority, a process-cessation proof or permission to end
-/// a durable run. The host must compare it against the admitted work.
-pub struct ScopedTerminalReceipt {
-    binding: SessionWriterWitness,
-    scope: ExecutionScopeWitness,
-    turn_id: String,
-    outcome: StopReason,
-    origin: ScopedTerminalOrigin,
-}
-
-impl ScopedTerminalReceipt {
-    pub fn scope(&self) -> &ExecutionScopeWitness {
-        &self.scope
-    }
-
-    pub fn outcome(&self) -> StopReason {
-        self.outcome
-    }
-
-    pub fn origin(&self) -> ScopedTerminalOrigin {
-        self.origin
-    }
-
-    pub fn session(&self) -> &SessionKey {
-        &self.binding.key
-    }
-
-    pub fn turn_id(&self) -> &str {
-        &self.turn_id
-    }
-
-    /// Match the original accepted work, without interpreting later
-    /// connection/session state as proof for another turn or admission.
-    pub fn is_for(
-        &self,
-        runtime: &AgentRuntime,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        turn_id: &str,
-    ) -> bool {
-        self.binding.runtime.ptr_eq(&Arc::downgrade(&runtime.inner))
-            && self
-                .binding
-                .connection
-                .ptr_eq(&Arc::downgrade(&lease.connection))
-            && self.binding.connection_id == lease.id
-            && &self.binding.key == key
-            && self.turn_id == turn_id
-    }
-}
-
-/// Exact irreversible refusal of this original unprompted scoped session.
-/// Only the actual scoped owner can seal it under its existing admission
-/// locks. Neither an arbitrary error nor process/connection loss mints it.
-pub struct ScopedNoSendRefusal {
-    binding: SessionWriterWitness,
-    scope: ExecutionScopeWitness,
-}
-
-impl ScopedNoSendRefusal {
-    pub fn scope(&self) -> &ExecutionScopeWitness {
-        &self.scope
-    }
-
-    pub fn workdir(&self) -> &Path {
-        &self.binding.cwd
-    }
-
-    /// Match the immutable original binding, including a retained lease
-    /// after the peer closes. This is refusal evidence, not cessation or a
-    /// claim that the current native process tree is still running.
-    pub fn is_for(
-        &self,
-        runtime: &AgentRuntime,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-    ) -> bool {
-        self.binding.runtime.ptr_eq(&Arc::downgrade(&runtime.inner))
-            && self
-                .binding
-                .connection
-                .ptr_eq(&Arc::downgrade(&lease.connection))
-            && self.binding.connection_id == lease.id
-            && &self.binding.key == key
-            && lease
-                .execution_scope()
-                .is_some_and(|scope| scope.observation() == self.scope.observation())
-    }
-}
-
-/// The exact opt-in attempt did not create a provider task, but a
-/// definitive refusal is available only if the same unprompted session
-/// was still positively identifiable and sealed. An absent proof is not
-/// a terminal result.
-pub struct ScopedPromptRejection {
-    error: AgentRuntimeError,
-    refusal: Option<Box<ScopedNoSendRefusal>>,
-}
-
-impl ScopedPromptRejection {
-    pub fn into_parts(self) -> (AgentRuntimeError, Option<ScopedNoSendRefusal>) {
-        (self.error, self.refusal.map(|proof| *proof))
-    }
-}
-
-struct ScopedPromptRequest<'a> {
-    lease: &'a ConnectionLease,
-    terminal: oneshot::Sender<ScopedTerminalReceipt>,
-    accepted:
-        Option<Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + 'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -707,12 +553,6 @@ struct CanonicalPromptRequest<'a> {
     current: Box<dyn Fn() -> bool + 'a>,
     verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + 'a>>,
     accepted: Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + 'a>,
-}
-
-struct ScopedPromptBinding {
-    writer: SessionWriterWitness,
-    scope: ExecutionScopeWitness,
-    terminal: oneshot::Sender<ScopedTerminalReceipt>,
 }
 
 /// Weak proof of one exact live projection and its observed file reference.
@@ -911,7 +751,6 @@ struct Connection {
     info: Mutex<Option<AgentInfo>>,
     /// The agent process with its descendants until the connection closes.
     process: tokio::sync::Mutex<Option<ProcessTree>>,
-    execution_scope: Option<ExecutionScopeWitness>,
     /// Kills that tree without the `process` lock.
     stop: Option<TreeStop>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -938,9 +777,6 @@ struct Session {
     listed: AtomicBool,
     /// This runtime created the session and no prompt went to it yet.
     unprompted: AtomicBool,
-    /// Only the opt-in original scoped dispatch owner seals an actual
-    /// unprompted refusal, under the same projection/route/RPC locks.
-    scoped_no_send: AtomicBool,
     projection: Mutex<Projection>,
     /// Locked before `projection` wherever both are held.
     interactions: Mutex<Interactions>,
@@ -1039,39 +875,6 @@ impl AgentRuntime {
             .await
     }
 
-    /// A fresh connection for a prepared, separately admitted local
-    /// execution. Unlike catalogue/acquire it never enters a reusable
-    /// launch-plan slot. Only after the accepting host commits the exact
-    /// observed scope binding may the agent execute and receive ACP input.
-    pub async fn connect_prepared<F, Fut>(
-        &self,
-        launch: AcpLaunch,
-        plan: ExecutionScopePlan,
-        commit_binding: F,
-    ) -> Result<ConnectionLease, AgentRuntimeError>
-    where
-        F: FnOnce(ExecutionScopeWitness) -> Fut,
-        Fut: Future<Output = Result<(), AgentRuntimeError>>,
-    {
-        let mut command = plan.command(launch.program.as_os_str(), &launch.args);
-        let managed_token = new_managed_token();
-        Self::configure_launch(command.configure(), &launch, Some(&managed_token));
-        let spawn_error = |error: std::io::Error| AgentRuntimeError::Spawn {
-            message: error.to_string(),
-        };
-        let prepared = command.prepare().await.map_err(spawn_error)?;
-        if let Err(error) = commit_binding(prepared.witness().clone()).await {
-            prepared.abort().await;
-            return Err(error);
-        }
-        let tree = prepared.activate().await.map_err(spawn_error)?;
-        self.initialized_lease(
-            self.connect_tree(launch, tree, false, Some(managed_token))
-                .await,
-        )
-        .await
-    }
-
     async fn initialized_lease(
         &self,
         initialized: Result<ConnectionId, AgentRuntimeError>,
@@ -1164,10 +967,6 @@ impl AgentRuntime {
         let (rpc, incoming) = RpcClient::start(reader, writer);
         let root_exit = process.as_ref().map(ProcessTree::root_exit);
         let stop = process.as_ref().map(ProcessTree::stop);
-        let execution_scope = process
-            .as_ref()
-            .and_then(ProcessTree::execution_scope)
-            .cloned();
         let connection = Arc::new(Connection {
             runtime: Arc::downgrade(&self.inner),
             agent: launch.agent.clone(),
@@ -1190,7 +989,6 @@ impl AgentRuntime {
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
             process: tokio::sync::Mutex::new(process),
-            execution_scope,
             stop,
             stderr: Arc::new(Mutex::new(Vec::new())),
             sessions: Mutex::new(HashMap::new()),
@@ -1353,8 +1151,7 @@ impl AgentRuntime {
     }
 
     /// Find the current ordinary canonical ACP writer through the actual
-    /// session route, not a connection ID supplied by a caller. Prepared
-    /// execution scopes and exclusive first prompts have separate admission.
+    /// session route. Exclusive first prompts have separate admission.
     pub fn observe_canonical_session_writer(
         &self,
         key: &SessionKey,
@@ -1369,10 +1166,7 @@ impl AgentRuntime {
             .find(|(_, connection)| Arc::ptr_eq(connection, &observed.connection))?
             .0;
         self.with_session_writer(id, key, |session, connection, claim| {
-            if !Arc::ptr_eq(&observed, session)
-                || connection.execution_scope.is_some()
-                || connection.is_exclusive()
-            {
+            if !Arc::ptr_eq(&observed, session) || connection.is_exclusive() {
                 return None;
             }
             let witness = self.session_writer_witness(id, key, session, connection, claim)?;
@@ -1411,7 +1205,7 @@ impl AgentRuntime {
             .ok_or(AgentRuntimeError::WriterRequired)?
             .0;
         self.with_session_writer(id, key, |current, connection, claim| {
-            if !Arc::ptr_eq(current, &session) || connection.execution_scope.is_some() {
+            if !Arc::ptr_eq(current, &session) {
                 return None;
             }
             let kind = [ExclusiveSessionKind::First, ExclusiveSessionKind::Continued]
@@ -1455,7 +1249,7 @@ impl AgentRuntime {
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            self.with_current_prompt_writer(writer, &session, false, None, || {
+            self.with_current_prompt_writer(writer, &session, false, || {
                 if !current() {
                     return Err(AgentRuntimeError::WriterRequired);
                 }
@@ -1493,9 +1287,7 @@ impl AgentRuntime {
         if !projection.is_active_turn(&witness.turn_id) {
             return None;
         }
-        self.with_current_prompt_writer(writer, &observed, false, witness.execution_scope(), || {
-            projection.status().state
-        })
+        self.with_current_prompt_writer(writer, &observed, false, || projection.status().state)
     }
 
     /// This process is still the issuer of the exact dedicated connection
@@ -1541,7 +1333,6 @@ impl AgentRuntime {
         writer: &SessionWriterWitness,
         observed: &Arc<Session>,
         first: bool,
-        scope: Option<&ExecutionScopeObservation>,
         inspect: impl FnOnce() -> T,
     ) -> Option<T> {
         self.with_session_claim(
@@ -1550,15 +1341,6 @@ impl AgentRuntime {
             !first,
             |session, connection, claim| {
                 if !Arc::ptr_eq(observed, session)
-                    || match (&connection.execution_scope, scope) {
-                        (None, None) => false,
-                        (Some(scope), Some(observed)) => {
-                            scope.observation() != observed
-                                || scope.awaiting_activation()
-                                || scope.confirmed_cessation().is_some()
-                        }
-                        _ => true,
-                    }
                     || (first
                         && (!session.unprompted.load(Ordering::Acquire)
                             || session.listed.load(Ordering::Acquire)))
@@ -1718,7 +1500,6 @@ impl AgentRuntime {
             .filter(|(_, connection)| {
                 connection.lists_catalog
                     && !connection.is_exclusive()
-                    && connection.execution_scope.is_none()
                     && connection.is_open()
                     && !connection.taken.load(Ordering::Relaxed)
                     && connection
@@ -2097,10 +1878,7 @@ impl AgentRuntime {
         id: ConnectionId,
         session: &Arc<Session>,
     ) -> Option<FirstPromptSelection> {
-        if session.connection.execution_scope.is_some()
-            || !session.unprompted.load(Ordering::Acquire)
-            || session.listed.load(Ordering::Acquire)
-        {
+        if !session.unprompted.load(Ordering::Acquire) || session.listed.load(Ordering::Acquire) {
             return None;
         }
         let claim = session.writer.lock().ok()?;
@@ -2374,7 +2152,7 @@ impl AgentRuntime {
                 return Err(AgentRuntimeError::ConnectionTaken);
             }
             if self
-                .with_current_prompt_writer(writer, &session, true, None, || ())
+                .with_current_prompt_writer(writer, &session, true, || ())
                 .is_none()
             {
                 return Err(AgentRuntimeError::WriterRequired);
@@ -3070,7 +2848,6 @@ impl AgentRuntime {
             first_prompt: Mutex::new(None),
             listed: AtomicBool::new(false),
             unprompted: AtomicBool::new(false),
-            scoped_no_send: AtomicBool::new(false),
             projection: Mutex::new(Projection::new(
                 key,
                 cwd.to_path_buf(),
@@ -3224,7 +3001,7 @@ impl AgentRuntime {
     ) -> Result<oneshot::Receiver<LaunchTerminal>, AgentRuntimeError> {
         let writer = self
             .with_session_claim(id, key, false, |session, connection, claim| {
-                if connection.is_exclusive() || connection.execution_scope.is_some() {
+                if connection.is_exclusive() {
                     return None;
                 }
                 self.session_writer_witness(id, key, session, connection, claim)
@@ -3238,7 +3015,6 @@ impl AgentRuntime {
             None,
             Some(hold),
             svode_core::git::version_context::VersionWork::current(),
-            None,
             None,
             Some(CanonicalPromptRequest {
                 terminal: Some(terminal),
@@ -3327,160 +3103,6 @@ impl AgentRuntime {
             svode_core::git::version_context::VersionWork::current(),
             admission,
         )
-    }
-
-    /// The same prompt task, narrowed to a host's actual prepared
-    /// connection lease. No catalogue/read-only/unbound writer can opt in.
-    /// A new launch's canonical writer can accept its first prompt here.
-    pub fn prompt_scoped(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-    ) -> Result<ScopedPrompt, AgentRuntimeError> {
-        self.prompt_scoped_inner(lease, key, parts, mark, hold, None)
-    }
-
-    /// Observe only the actual admission of the scoped connection's turn.
-    /// The accepting host checks its exact actionable Work generation in
-    /// this fallible, synchronous callback. No I/O or re-entry into the
-    /// agent runtime may occur under the existing admission locks.
-    pub fn prompt_scoped_observed(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-        accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
-    ) -> Result<ScopedPrompt, AgentRuntimeError> {
-        self.prompt_scoped_inner(
-            lease,
-            key,
-            parts,
-            mark,
-            hold,
-            Some(Box::new(|receipt| accepted(receipt.into_turn()))),
-        )
-    }
-
-    /// Irrevocably abort the exact current original unprompted scoped
-    /// session before dispatch. This operation performs no prompt,
-    /// native-scope release, stop, session deletion or protocol synthesis.
-    pub fn abort_scoped_before_prompt(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-    ) -> Option<ScopedNoSendRefusal> {
-        let session = self.session(key).ok()?;
-        let projection = session.projection.lock().ok()?;
-        if projection.turn_active()
-            || !session.unprompted.load(Ordering::Acquire)
-            || session.listed.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        self.with_session_claim(lease.id, key, false, |current, connection, claim| {
-            if !Arc::ptr_eq(current, &session) || !Arc::ptr_eq(connection, &lease.connection) {
-                return None;
-            }
-            let scope = connection.execution_scope.clone()?;
-            if scope.awaiting_activation() || scope.confirmed_cessation().is_some() {
-                return None;
-            }
-            let binding = self.session_writer_witness(lease.id, key, current, connection, claim)?;
-            connection
-                .rpc
-                .while_open(|| {
-                    (!current.scoped_no_send.swap(true, Ordering::AcqRel))
-                        .then_some(ScopedNoSendRefusal { binding, scope })
-                })
-                .flatten()
-        })
-    }
-
-    /// The original accepting host opts into one definitive no-send
-    /// refusal on this actual pre-task attempt. Ordinary low-level scoped
-    /// prompt methods preserve their existing semantics.
-    pub fn prompt_scoped_once(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
-        self.prompt_scoped_once_inner(lease, key, parts, mark, hold, None)
-    }
-
-    pub fn prompt_scoped_once_observed(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-        accepted: impl FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError>,
-    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
-        self.prompt_scoped_once_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
-    }
-
-    fn prompt_scoped_once_inner(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-        accepted: Option<
-            Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + '_>,
-        >,
-    ) -> Result<ScopedPrompt, ScopedPromptRejection> {
-        // prompt_inner's fallible scoped acceptance, including its
-        // callback, precedes projection.begin_turn and the actual task
-        // spawn. Once accepted there is no fallible Result return before
-        // the one provider task; do not interpret any later RPC outcome
-        // as this refusal.
-        self.prompt_scoped_inner(lease, key, parts, mark, hold, accepted)
-            .map_err(|error| ScopedPromptRejection {
-                error,
-                refusal: self.abort_scoped_before_prompt(lease, key).map(Box::new),
-            })
-    }
-
-    fn prompt_scoped_inner(
-        &self,
-        lease: &ConnectionLease,
-        key: &SessionKey,
-        parts: &[PromptPart],
-        mark: Option<TurnMark>,
-        hold: Option<TurnHold>,
-        accepted: Option<
-            Box<dyn FnOnce(CanonicalPromptAcceptance) -> Result<(), AgentRuntimeError> + '_>,
-        >,
-    ) -> Result<ScopedPrompt, AgentRuntimeError> {
-        let (terminal, receiver) = oneshot::channel();
-        let turn_id = self.prompt_inner(
-            key,
-            parts,
-            mark,
-            None,
-            hold,
-            svode_core::git::version_context::VersionWork::current(),
-            None,
-            Some(ScopedPromptRequest {
-                lease,
-                terminal,
-                accepted,
-            }),
-            None,
-        )?;
-        Ok(ScopedPrompt {
-            turn_id,
-            terminal: receiver,
-        })
     }
 
     /// Prepared canonical continuation of an already observed actual
@@ -3590,7 +3212,6 @@ impl AgentRuntime {
             hold,
             svode_core::git::version_context::VersionWork::current(),
             admission,
-            None,
             Some(CanonicalPromptRequest {
                 terminal: None,
                 writer,
@@ -3636,7 +3257,6 @@ impl AgentRuntime {
             hold,
             version_work,
             admission,
-            None,
             Some(CanonicalPromptRequest {
                 terminal: None,
                 writer: &selected.writer,
@@ -3687,7 +3307,6 @@ impl AgentRuntime {
             version_work,
             admission,
             None,
-            None,
         )
     }
 
@@ -3700,14 +3319,13 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
-        scoped: Option<ScopedPromptRequest<'_>>,
         mut canonical: Option<CanonicalPromptRequest<'_>>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
         if session.connection.is_exclusive() {
             // Spend only the exact selected first or reopened handoff.
-            // Neutral, shared canonical, scoped, foreign or guessed-key
+            // Neutral, shared canonical, foreign or guessed-key
             // calls cannot consume it or reach custody/provider admission.
             let Some((request, kind)) = canonical
                 .as_ref()
@@ -3719,13 +3337,9 @@ impl AgentRuntime {
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            self.with_current_prompt_writer(
-                request.writer,
-                &session,
-                request.mode.first(),
-                None,
-                || session.connection.spend_exclusive(kind),
-            )
+            self.with_current_prompt_writer(request.writer, &session, request.mode.first(), || {
+                session.connection.spend_exclusive(kind)
+            })
             .ok_or(AgentRuntimeError::WriterRequired)??;
         } else if canonical
             .as_ref()
@@ -3758,69 +3372,12 @@ impl AgentRuntime {
         let terminal = canonical
             .as_mut()
             .and_then(|request| request.terminal.take());
-        let scoped = {
+        {
             let mut projection = session.projection.lock().unwrap();
-            if session.scoped_no_send.load(Ordering::Acquire) {
-                // This exact original session was definitively refused
-                // before any task. No prompt path may replay that object.
-                return Err(AgentRuntimeError::WriterRequired);
-            }
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            if let Some(scoped) = scoped {
-                // Use the existing owner locks for the canonical fresh
-                // launch's actual claim and begin its turn while they agree.
-                // Session::end takes projection before writer as well.
-                Some(
-                    self.with_session_claim(
-                        scoped.lease.id,
-                        key,
-                        false,
-                        |current, connection, claim| {
-                            if !Arc::ptr_eq(current, &session)
-                                || !Arc::ptr_eq(connection, &scoped.lease.connection)
-                            {
-                                return None;
-                            }
-                            let scope = connection.execution_scope.clone()?;
-                            if scope.awaiting_activation() {
-                                return None;
-                            }
-                            let writer = self.session_writer_witness(
-                                scoped.lease.id,
-                                key,
-                                current,
-                                connection,
-                                claim,
-                            )?;
-                            connection.rpc.while_open(|| {
-                                if let Some(accepted) = scoped.accepted {
-                                    if scope.confirmed_cessation().is_some() {
-                                        return Err(AgentRuntimeError::WriterRequired);
-                                    }
-                                    let turn = SessionTurnWitness {
-                                        writer: writer.clone(),
-                                        turn_id: turn_id.clone(),
-                                        scope: Some(scope.observation().clone()),
-                                    };
-                                    accepted(CanonicalPromptAcceptance {
-                                        turn,
-                                        exclusive: false,
-                                    })?;
-                                }
-                                projection.begin_turn(&turn_id, &text, segments);
-                                Ok(ScopedPromptBinding {
-                                    writer,
-                                    scope,
-                                    terminal: scoped.terminal,
-                                })
-                            })
-                        },
-                    )
-                    .ok_or(AgentRuntimeError::WriterRequired)??,
-                )
-            } else if let Some(canonical) = canonical {
+            if let Some(canonical) = canonical {
                 let writer = canonical.writer;
                 let check_work = || {
                     let selected_current = !session.connection.is_exclusive()
@@ -3845,7 +3402,6 @@ impl AgentRuntime {
                         writer,
                         &session,
                         canonical.mode.first(),
-                        None,
                         &check_work,
                     )
                     .ok_or(AgentRuntimeError::WriterRequired)??;
@@ -3883,12 +3439,11 @@ impl AgentRuntime {
                     // locks for the synchronous, in-process commit.
                     verify()?;
                 }
-                self.with_current_prompt_writer(writer, &session, first, None, || {
+                self.with_current_prompt_writer(writer, &session, first, || {
                     check_work()?;
                     let witness = SessionTurnWitness {
                         writer: writer.clone(),
                         turn_id: turn_id.clone(),
-                        scope: None,
                     };
                     let receipt = CanonicalPromptAcceptance {
                         turn: witness,
@@ -3923,7 +3478,6 @@ impl AgentRuntime {
                         AgentRuntimeError::WriterRequired
                     }
                 })??;
-                None
             } else {
                 if let Some(origin) = origin {
                     record_origin(key, origin)?;
@@ -3932,7 +3486,6 @@ impl AgentRuntime {
                     admission.claim(key, &turn_id)?;
                 }
                 projection.begin_turn(&turn_id, &text, segments);
-                None
             }
         };
         session.first_prompt.lock().unwrap().get_or_insert(text);
@@ -3967,7 +3520,7 @@ impl AgentRuntime {
             }
             let cancelled = session.projection.lock().unwrap().cancel_requested();
             let dispatched_at = (terminal.is_some() && !cancelled).then(SystemTime::now);
-            let (reason, mut error, definitive) = if cancelled {
+            let (reason, error, definitive) = if cancelled {
                 (StopReason::Cancelled, None, true)
             } else {
                 let (response, definitive) = session
@@ -3995,51 +3548,13 @@ impl AgentRuntime {
             let observed_at = terminal.as_ref().map(|_| SystemTime::now());
             // Updates the agent sent before its answer belong to this turn;
             // apply all of them before the turn ends.
-            let barrier = session.connection.rpc.barrier().await;
-            let confirmed = {
+            session.connection.rpc.barrier().await;
+            {
                 let mut interactions = session.interactions.lock().unwrap();
                 let mut projection = session.projection.lock().unwrap();
-                let mut applied = false;
-                let confirmed = if definitive && barrier {
-                    scoped
-                        .as_ref()
-                        .filter(|binding| !binding.terminal.is_closed())
-                        .and_then(|binding| {
-                            let witness = &binding.writer;
-                            let runtime = AgentRuntime {
-                                inner: witness.runtime.upgrade()?,
-                            };
-                            runtime.with_session_writer(
-                                witness.connection_id,
-                                &witness.key,
-                                |current, connection, claim| {
-                                    if !Arc::ptr_eq(current, &session)
-                                        || !runtime.matches_session_writer(
-                                            witness, current, connection, claim,
-                                        )
-                                    {
-                                        return None;
-                                    }
-                                    // Keep the current turn, writer, route and
-                                    // peer observation exact through application.
-                                    connection.rpc.while_open(|| {
-                                        applied = true;
-                                        interactions.close(Projection::pending_outcome(reason));
-                                        projection.finish_turn(&turn, reason, error.take())
-                                    })
-                                },
-                            )
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                if !applied {
-                    interactions.close(Projection::pending_outcome(reason));
-                    projection.finish_turn(&turn, reason, error);
-                }
-                confirmed
-            };
+                interactions.close(Projection::pending_outcome(reason));
+                projection.finish_turn(&turn, reason, error);
+            }
             if let Some(inner) = session.connection.runtime.upgrade() {
                 inner.catalog.changed(&session.connection.agent);
             }
@@ -4053,19 +3568,6 @@ impl AgentRuntime {
                     observed_at: observed_at.expect("launch completion time"),
                 });
             }
-            if confirmed && let Some(binding) = scoped {
-                let _ = binding.terminal.send(ScopedTerminalReceipt {
-                    binding: binding.writer,
-                    scope: binding.scope,
-                    turn_id: turn,
-                    outcome: reason,
-                    origin: if cancelled {
-                        ScopedTerminalOrigin::CancelledBeforePrompt
-                    } else {
-                        ScopedTerminalOrigin::ProtocolResponse
-                    },
-                });
-            }
         });
         Ok(turn_id)
     }
@@ -4076,12 +3578,6 @@ impl AgentRuntime {
     pub fn cancel(&self, key: &SessionKey) -> Result<(), AgentRuntimeError> {
         self.session(key)?.cancel();
         Ok(())
-    }
-
-    /// Cancel only the original active scoped turn. A terminal or resumed
-    /// session with the same native id is not this invocation.
-    pub fn cancel_current_scoped_turn(&self, witness: &SessionTurnWitness) -> bool {
-        witness.execution_scope().is_some() && self.cancel_current_turn(witness)
     }
 
     /// Keep a late cancellation from reaching a subsequent chat turn.

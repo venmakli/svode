@@ -193,7 +193,7 @@ impl Layout {
 
     /// First protected admission is not the ordinary idle-update path:
     /// no restart recovery, replacement, legacy link-only or pending
-    /// generation may authorize creation of the discovery anchor.
+    /// generation may authorize publication of the server election file.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn acquire_first_open_lease(
         &self,

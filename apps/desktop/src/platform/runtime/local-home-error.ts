@@ -81,7 +81,7 @@ export function localHomeError(
           "updating_restarting",
           m.local_runtime_restart_timeout(),
         );
-      case "routine_startup_recovery_fenced":
+      case "project_startup_unverified":
         return problem("recovery_failed", m.runtime_error_project_not_ready());
       default:
         return problem("recovery_failed", m.local_runtime_recovery_help());

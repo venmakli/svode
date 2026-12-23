@@ -1,72 +1,8 @@
 //! Recovery of an exact prior remote claim before the run row existed.
-//! This is not a route to CAS permission, action permission or scope release.
-
-use super::super::{
-    boot_witness::LocalBootObservation,
-    model::{RoutineActionType, RoutineRunLaunch},
-    operational::DiscoveryRunIdentity,
-    store_state::DatabaseIncarnation,
-};
+use super::super::model::RoutineRunLaunch;
 use super::*;
 use crate::git::access::{PreparedRoutineRepository, RoutineClaimObservation};
 use std::path::{Path, PathBuf};
-use uuid::Uuid;
-
-fn matches_prior(
-    request: &AutomaticAdmission,
-    intent_id: Uuid,
-    expected: &DiscoveryRunIdentity<'_>,
-    observation: LocalBootObservation,
-) -> bool {
-    if request.admission.project_id != expected.project_id
-        || &request.admission.owner != expected.owner
-        || request.routine_id != expected.routine_id
-        || request.routine_run_id != expected.run_id
-        || request.admission.runtime != expected.runtime
-        || request.admission.execution_scope_id != expected.execution_scope_id
-        || super::super::parser::execution_fingerprint(&request.definition)
-            != request.definition_fingerprint
-    {
-        return false;
-    }
-    match expected.action {
-        RoutineActionType::RunAgent => {
-            expected.execution_scope_id.is_some()
-                && expected.property_owner_boot_witness.is_none()
-                && request.admission.property_owner_boot_witness.is_none()
-                && matches!(
-                    request.admission.executor,
-                    RoutineExecutionAgent::Agent { agent: Some(_), .. }
-                )
-                && request
-                    .admission
-                    .boot_witness
-                    .as_ref()
-                    .is_some_and(|witness| {
-                        witness.matches_prior_admission_boot(
-                            &request.admission,
-                            &request.routine_id,
-                            &request.routine_run_id,
-                            request.launch_id.as_deref(),
-                            expected.physical,
-                            observation,
-                        )
-                    })
-        }
-        RoutineActionType::UpdateProperties => {
-            expected.execution_scope_id.is_none()
-                && request.launch_id.is_none()
-                && request.admission.executor == RoutineExecutionAgent::Runtime
-                && request.admission.boot_witness.is_none()
-                && request.admission.property_owner_boot_witness.as_deref()
-                    == expected.property_owner_boot_witness
-                && expected.property_owner_boot_witness.is_some_and(|witness| {
-                    witness.matches_intent(intent_id)
-                        && witness.matches_prior_owner(expected.physical, observation)
-                })
-        }
-    }
-}
 
 /// Preserve the original durable event's immutable payload while checking
 /// the existing queue transition. The executionRunId is the only payload
@@ -101,7 +37,7 @@ impl PriorPropertyEvent {
         };
         let event: super::super::observation::CollectionEventPayload = decode(&payload)?;
         if event.execution_run_id.as_deref() != run
-            || !property_recovery::event_source_matches(&event, &observed_at, space)
+            || !event_source_matches(&event, &observed_at, space)
             || !property_event_items_match(&event)
         {
             return Ok(None);
@@ -179,13 +115,13 @@ pub(super) async fn exact_pending_before_row(
         return Ok(false);
     }
     // Read the exact scoped pending key through its unique-index owner.
-    // The existing marked no-effect conflict reader checks every relevant
+    // The existing no-effect conflict reader checks every relevant
     // run/launch and all pending intents except this already-validated one.
     Ok(
         pending_for_scope(connection, request.owner_path(), request.routine_id())
             .await?
             .is_some_and(|own| own.phase == row.phase && own.attempt.as_ref() == Some(candidate))
-            && operational::marked_candidate_absent_except_pending(
+            && operational::candidate_absent_except_pending(
                 connection,
                 request.owner_path(),
                 request.routine_id(),
@@ -210,7 +146,7 @@ pub(super) async fn exact_unsubmitted_no_effect(
             && journal_by_key(connection, request.run_key())
                 .await?
                 .is_none()
-            && operational::marked_candidate_absent(
+            && operational::candidate_absent(
                 connection,
                 request.owner_path(),
                 request.routine_id(),
@@ -239,7 +175,7 @@ pub(super) async fn exact_recovered_win(
         return Ok(false);
     };
     operational::validate_inventory_admission(record)?;
-    let expected = remote_marked::ExpectedRemoteAutomatic {
+    let expected = remote_claim::ExpectedRemoteAutomatic {
         request,
         proof,
         record,
@@ -262,10 +198,8 @@ pub(super) async fn exact_recovered_win(
         && record.source_session_id.is_none()
         && record.launch_refusal.is_none()
         && record.terminal_exit_code.is_none()
-        && record.execution_scope.is_none()
-        && record.scope_cessation_at.is_none()
         && expected.matches_claim(connection, &journal, record).await?
-        && remote_marked::resolved_coordination_state(connection, request, true, "failed").await?
+        && remote_claim::resolved_coordination_state(connection, request, true, "failed").await?
         && recovery
             .event_matches(connection, "failed", Some(&record.routine_run_id))
             .await?)
@@ -277,34 +211,11 @@ enum RecoveredOutcome {
     Won(RoutineClaimProof, Box<RoutineRunRecord>),
 }
 
-/// Committed proof tied to the exact original pending attempt and marker.
-/// Constructible only from this operation, not from an absent journal or
-/// a terminal row encountered on a later startup.
-pub struct PriorRemoteRecovery {
-    database: DatabaseIncarnation,
-    intent_id: Uuid,
-    claim: RecoveredClaim,
-}
-
 pub(in crate::routines) struct RecoveredClaim {
     request: AutomaticAdmission,
     candidate: RoutineClaimAttempt,
     outcome: RecoveredOutcome,
     property_event: Option<PriorPropertyEvent>,
-}
-
-impl PriorRemoteRecovery {
-    pub fn matches_marker(
-        &self,
-        database: DatabaseIncarnation,
-        intent_id: Uuid,
-        expected: &DiscoveryRunIdentity<'_>,
-        observation: LocalBootObservation,
-    ) -> bool {
-        self.database == database
-            && self.intent_id == intent_id
-            && matches_prior(&self.claim.request, intent_id, expected, observation)
-    }
 }
 
 impl RecoveredClaim {
@@ -320,7 +231,7 @@ impl RecoveredClaim {
             }
             RecoveredOutcome::Lost(proof) => {
                 proof.candidate() == &self.candidate
-                    && remote_marked::exact_resolved_loss(&mut transaction, &self.request, proof)
+                    && remote_claim::exact_resolved_loss(&mut transaction, &self.request, proof)
                         .await?
                     && expected
                         .event_matches(&mut transaction, "completed", None)
@@ -343,46 +254,6 @@ impl RecoveredClaim {
 /// Derive the recovery candidate from the original verified store, never
 /// from a request or a remote response. The repository owner validates the
 /// same actual source/access identity before and around the existing writer.
-pub(in crate::routines) async fn recover_prior_remote(
-    pool: &SqlitePool,
-    database: DatabaseIncarnation,
-    intent_id: Uuid,
-    expected: &DiscoveryRunIdentity<'_>,
-    observation: LocalBootObservation,
-    space: &Path,
-    repository: &PreparedRoutineRepository<'_>,
-    recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
-    recheck_prior_boot: impl Fn(
-        &super::super::boot_witness::RoutineBootWitness,
-    ) -> Result<(), RoutineStoreError>
-    + Sync,
-) -> Result<Option<PriorRemoteRecovery>, RoutineStoreError> {
-    let claim = reconcile_remote(
-        pool,
-        &expected.owner.owner_path,
-        expected.routine_id,
-        space,
-        repository,
-        |request| {
-            validate_marked_automatic_request(request)?;
-            Ok(matches_prior(request, intent_id, expected, observation))
-        },
-        recheck,
-        |request| {
-            if let Some(witness) = request.admission.boot_witness.as_ref() {
-                recheck_prior_boot(witness)?;
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(claim.map(|claim| PriorRemoteRecovery {
-        database,
-        intent_id,
-        claim,
-    }))
-}
-
 /// Both the previous startup path and the addressed store use the same
 /// exact intent, retained Git history, and transactional readback.
 pub(in crate::routines) async fn reconcile_remote(
@@ -496,4 +367,17 @@ pub(in crate::routines) async fn reconcile_remote(
     }
     verify().await?;
     Ok(Some(recovered))
+}
+pub(super) fn event_source_matches(
+    event: &super::super::observation::CollectionEventPayload,
+    observed_at: &str,
+    space: &Path,
+) -> bool {
+    let repository = Path::new(&event.repository_path);
+    repository.is_absolute()
+        && repository
+            .canonicalize()
+            .is_ok_and(|actual| actual == space)
+        && observed_at == event.observed_at
+        && date(observed_at).is_ok()
 }

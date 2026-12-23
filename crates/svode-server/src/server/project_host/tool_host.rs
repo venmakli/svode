@@ -113,10 +113,10 @@ fn manual_dispatch_error(error: CurrentManualDispatchError) -> ToolError {
     }
 }
 
-fn routine_fenced_error() -> ToolError {
+fn routine_attempt_unverified_error() -> ToolError {
     ToolError::new(
-        "ROUTINE_EXECUTION_FENCED",
-        "Routine execution is fenced until the previous execution scope clears.",
+        "ROUTINE_ATTEMPT_UNVERIFIED",
+        "The server could not verify this Routine attempt.",
     )
 }
 
@@ -939,19 +939,12 @@ impl RoutineRunner for ServerToolHost<'_> {
                     agent_session_id: record.agent_session_id,
                     source_session_id: record.source_session_id,
                 }),
-                PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Fenced(_)) => {
-                    Err(routine_fenced_error())
+                PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Unavailable(_)) => {
+                    Err(routine_attempt_unverified_error())
                 }
                 PreparedCurrentManualDispatch::Refused {
                     refusal,
-                    never_started_cleared,
                 } => {
-                    if !never_started_cleared {
-                        return Err(ToolError::new(
-                            "RUNTIME_UNAVAILABLE",
-                            "Routine dispatch outcome could not be confirmed.",
-                        ));
-                    }
                     match refusal {
                         CurrentManualAdmissionRefusal::Ordinary(result) => match *result {
                             RoutineRunAdmitResult::ConfirmationRequired(_)
@@ -962,16 +955,12 @@ impl RoutineRunner for ServerToolHost<'_> {
                                 current_fingerprint: None,
                                 refusal: None,
                             }),
-                            RoutineRunAdmitResult::Fenced(_)
-                            | RoutineRunAdmitResult::Unsettled(_) => Err(routine_fenced_error()),
+                            RoutineRunAdmitResult::Unsettled(_) => Err(routine_attempt_unverified_error()),
                             _ => Err(ToolError::new(
                                 "RUNTIME_UNAVAILABLE",
                                 "Routine dispatch was refused before launch.",
                             )),
                         },
-                        CurrentManualAdmissionRefusal::ClearancePending(_) => {
-                            Err(routine_fenced_error())
-                        }
                     }
                 }
                 PreparedCurrentManualDispatch::ScopePrepared(handoff) => {

@@ -92,7 +92,6 @@ impl OriginalTurn {
             || record.terminal_status.is_some()
             || record.source_session_id.is_some()
             || record.first_prompt_at.is_some()
-            || admission.execution_scope_id.is_some()
         {
             return Err(invalid());
         }

@@ -3936,7 +3936,7 @@ done"#;
 
     #[tokio::test]
     async fn provisional_managed_native_refuses_stop_and_routine_protection_without_dispatch() {
-        use svode_core::routines::boot_witness::RoutineBootScope;
+        use crate::routine_execution::attempt::RoutineAttemptIdentity;
         use svode_core::routines::model::{
             RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind,
         };
@@ -3955,7 +3955,7 @@ done"#;
             .identity
             .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
             .unwrap();
-        let scope = RoutineBootScope {
+        let scope = RoutineAttemptIdentity {
             project_id: fixture.address.project_id.clone(),
             owner: RoutineOwnerDescriptor {
                 kind: RoutineOwnerKind::Space,
@@ -3983,16 +3983,18 @@ done"#;
                 scope_id,
             )
             .unwrap();
+        let active = fixture.lifecycle.status().work;
+        assert_eq!(active.len(), 1);
+        assert_eq!(protected.original_work_id(), active[0].id);
         assert!(matches!(
             fixture.start(work, fixture.claim.clone(), None, None).await,
             Err(RuntimeError::AddressDenied)
         ));
-        // No ordinary first send or release can consume the Routine's
-        // separately protected Work or bypass Stop/Update.
-        assert!(protected.matches(&fixture.claim, &scope, scope_id));
-        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        // The ordinary path cannot prompt on behalf of this Routine. Its refused
+        // provisional Work ends with the consumed lease and cannot block Update.
+        assert!(fixture.lifecycle.status().work.is_empty());
         assert!(
-            !fixture
+            fixture
                 .lifecycle
                 .stop_for_update(Some(&fixture.lifecycle.status().confirmation))
         );

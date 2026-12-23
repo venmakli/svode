@@ -105,13 +105,6 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
         .unwrap();
         fs::set_permissions(project.join(".svode"), fs::Permissions::from_mode(0o700)).unwrap();
         registry::add(&config, "registered", project.to_str().unwrap()).unwrap();
-        {
-            let previous = RuntimeHost::open(&config).unwrap();
-            let owner = LocalOwner::elect_for_test(&previous).unwrap();
-            owner
-                .initialize_fresh_routine_discovery_for_test(&previous)
-                .unwrap();
-        }
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
             panic!("fixture did not win the election");

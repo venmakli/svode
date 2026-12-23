@@ -25,7 +25,7 @@ fn object(value: Value) -> Map<String, Value> {
 
 fn fenced(result: Result<Value, ChannelError>) {
     assert!(
-        matches!(result, Err(ChannelError::Operation(RuntimeError::Operation { ref code, .. })) if code == "routine_startup_recovery_fenced"),
+        matches!(result, Err(ChannelError::Operation(RuntimeError::Operation { ref code, .. })) if code == "project_startup_unverified"),
         "{result:?}"
     );
 }
@@ -146,8 +146,14 @@ async fn prepared_server_placement_retains_elected_owner_and_initial_fence() {
         let scope = RequestAddress::Space { project: address.clone(), space_id: None };
         assert!(client.call(scope.clone(), "get_space_config", Map::new()).await.is_err());
         assert!(client.call(scope, "save_space_config", object(json!({"configData": {"name": "Must not be written"}}))).await.is_err());
-        assert!(matches!(placement.admit_runtime_work(&project, "background_sync"), Err(RuntimeError::Operation {ref code,..}) if code == "routine_startup_recovery_fenced"));
-        assert!(matches!(lifecycle.admit_in_project(Work::AgentTurn { agent: "fixture".into(), session: None, cwd: project.clone() }, Some(address.clone())), Err(RuntimeError::Operation {ref code,..}) if code == "routine_startup_recovery_fenced"));
+        assert!(matches!(
+            placement.admit_runtime_work(&project, "background_sync"),
+            Err(RuntimeError::Operation { ref code, .. }) if code == "project_startup_unverified"
+        ));
+        assert!(matches!(
+            lifecycle.admit_in_project(Work::AgentTurn { agent: "fixture".into(), session: None, cwd: project.clone() }, Some(address.clone())),
+            Err(RuntimeError::Operation { ref code, .. }) if code == "project_startup_unverified"
+        ));
         assert!(placement.projects().hold_project(&project).is_none());
         assert!(placement.projects().hold_repository(&project).is_none());
         let deletion = client.call(RequestAddress::Host, "delete_project", object(json!({"id": address.project_id, "hostAddress": address, "deleteFiles": false}))).await;
@@ -196,30 +202,24 @@ struct RecoveryClaimFixture {
 
 impl RecoveryClaimFixture {
     async fn new() -> Self {
-        Self::new_with_anchor(false).await
-    }
-
-    async fn new_with_anchor(seed_anchor: bool) -> Self {
-        Self::new_with_anchor_in(Path::new("/tmp"), seed_anchor).await
+        Self::new_in(Path::new("/tmp")).await
     }
 
     // The process-restart test retains its isolated fixture under an
     // outer test-owned temporary directory across the old owner's exit.
-    async fn new_with_anchor_in(parent: &Path, seed_anchor: bool) -> Self {
-        Self::new_with_guarantees(parent, seed_anchor, foreground_spec(vec![]).guarantees).await
+    async fn new_in(parent: &Path) -> Self {
+        Self::new_with_guarantees(parent, foreground_spec(vec![]).guarantees).await
     }
 
     async fn new_with_guarantees(
         parent: &Path,
-        seed_anchor: bool,
         guarantees: svode_runtime::lifecycle::Guarantees,
     ) -> Self {
-        Self::new_with_config_relative(parent, seed_anchor, guarantees, Path::new("config")).await
+        Self::new_with_config_relative(parent, guarantees, Path::new("config")).await
     }
 
     async fn new_with_config_relative(
         parent: &Path,
-        seed_anchor: bool,
         guarantees: svode_runtime::lifecycle::Guarantees,
         config_relative: &Path,
     ) -> Self {
@@ -245,26 +245,6 @@ impl RecoveryClaimFixture {
         }
         std::os::unix::fs::symlink(&project, &alias).unwrap();
         registry::add(&config, "unopened", alias.to_str().unwrap()).unwrap();
-        if seed_anchor {
-            // Seed the *existing* strict fresh fixture under a real previous
-            // elected owner. Drop that native endpoint while its owner clone
-            // retains election, so no unexpected socket/claim namespace is
-            // accepted by the strict test initializer.
-            let previous_host = Arc::new(RuntimeHost::open(&config).unwrap());
-            let LocalStart::Serve(previous_listener) =
-                local::start_or_connect(previous_host.clone())
-                    .await
-                    .unwrap()
-            else {
-                panic!("fresh fixture owner");
-            };
-            let previous_owner = previous_listener.owner().clone();
-            drop(previous_listener);
-            previous_owner
-                .initialize_fresh_routine_discovery_for_test(&previous_host)
-                .unwrap();
-            drop((previous_owner, previous_host));
-        }
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap()
         else {
@@ -358,7 +338,6 @@ async fn prepared_server_recovery_claim_only_retains_registered_unopened_project
     );
     assert!(!missing.exists());
     assert!(f.lifecycle.has_pending_work());
-    assert!(projects.observe_startup_project(&address).await.is_err());
     assert_eq!(
         fs::read(registry::file(&f.config)).unwrap(),
         registry_before
@@ -464,7 +443,7 @@ async fn prepared_server_recovery_claim_refuses_ambiguity_foreign_owner_and_reta
     let foreign_claim = foreign.claim_project(&f.project).unwrap();
     assert!(matches!(
         projects.claim_startup_project(&address).await,
-        Err(local::RoutineDiscoveryError::Ownership(LocalError::ProjectOwned(actual)))
+        Err(local::ProjectStartupError::Ownership(LocalError::ProjectOwned(actual)))
             if actual == foreign.identity()
     ));
     assert!(!projects.owns_project(&f.project));
@@ -517,14 +496,12 @@ async fn complete_startup_actual_prepared_server_retains_claims_but_never_bootst
     let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
     let registry_before = fs::read(registry::file(&f.config)).unwrap();
-    let anchor = f.config.join("routine-discovery-integrity-v1");
-    assert!(!anchor.exists());
     let other_host = RuntimeHost::open(&f.config).unwrap();
     let foreign = LocalOwner::embedded(&other_host).unwrap();
     let foreign_claim = foreign.claim_project(&f.replacement).unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.state, StartupRecoveryState::Blocked);
-    assert_eq!(report.prior, Some(vec![]));
+
     assert_eq!(report.projects.len(), 2);
     assert!(f.placement.projects().startup_allows_path(&f.project));
     assert!(!f.placement.projects().startup_allows_path(&f.replacement));
@@ -542,20 +519,17 @@ async fn complete_startup_actual_prepared_server_retains_claims_but_never_bootst
         fs::read(registry::file(&f.config)).unwrap(),
         registry_before
     );
-    assert!(!anchor.exists());
     drop((foreign_claim, foreign));
 
-    // The returned claim can be verified without an anchor. The registry
-    // itself remains mandatory and cannot be synthesized on retry.
+    // The registry remains mandatory on retry.
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.state, StartupRecoveryState::Clean);
     assert!(f.placement.projects().owns_project(&f.replacement));
     fs::remove_file(registry::file(&f.config)).unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.state, StartupRecoveryState::Unknown);
-    assert_eq!(report.prior, None);
+
     assert!(!registry::file(&f.config).exists());
-    assert!(!anchor.exists());
     f.assert_unopened(&f.project).await;
     f.assert_unopened(&f.replacement).await;
 }
@@ -567,7 +541,7 @@ async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verifi
     use svode_runtime::project_runtime::StartupRecoveryState;
 
     for empty in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let owner = f.listener.owner();
         if empty {
             registry::remove(&f.config, "unopened").unwrap();
@@ -584,12 +558,10 @@ async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verifi
             }
             previous.close_all().await;
         }
-        let anchor = f.config.join("routine-discovery-integrity-v1");
-        let anchor_bytes = fs::read(&anchor).unwrap();
         let registry_bytes = fs::read(registry::file(&f.config)).unwrap();
         let report = f.placement.recover_prepared_startup().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean);
-        assert_eq!(report.prior, Some(vec![]));
+
         assert_eq!(report.projects.len(), if empty { 0 } else { 2 });
         assert!(
             report
@@ -617,7 +589,6 @@ async fn complete_startup_actual_prepared_server_reads_existing_clean_and_verifi
         );
         assert!(f.lifecycle.status().work.is_empty());
         assert!(!f.lifecycle.has_pending_work());
-        assert_eq!(fs::read(anchor).unwrap(), anchor_bytes);
         assert_eq!(fs::read(registry::file(&f.config)).unwrap(), registry_bytes);
     }
 }
@@ -628,9 +599,13 @@ mod current_routine;
 #[tokio::test]
 async fn protected_short_native_actual_server_placement_uses_same_host_services_without_open() {
     use svode_runtime::mcp::context::{CallerPaths, resolve_context};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let report = f.placement.recover_prepared_startup().await.unwrap();
-    assert_eq!(report.prior, Some(vec![]));
+    assert_ne!(
+        report.state,
+        svode_runtime::project_runtime::StartupRecoveryState::Unknown
+    );
+
     let outside = &f.replacement;
     let before = fs::read(registry::file(&f.config)).unwrap();
     let target = resolve_context(
@@ -678,11 +653,8 @@ async fn local_mcp_work_native_actual_server_placement_admits_one_private_operat
 {
     use svode_runtime::mcp::context::{CallerPaths, resolve_context};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    assert_eq!(
-        f.placement.recover_prepared_startup().await.unwrap().prior,
-        Some(vec![])
-    );
+    let f = RecoveryClaimFixture::new().await;
+    f.placement.recover_prepared_startup().await.unwrap();
     let outside = &f.replacement;
     let before = fs::read(registry::file(&f.config)).unwrap();
     let target = resolve_context(
@@ -829,11 +801,8 @@ async fn external_agent_client(
 
 #[tokio::test]
 async fn contextual_external_mcp_reads_an_unregistered_explicit_project() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
-    assert_eq!(
-        f.placement.recover_prepared_startup().await.unwrap().prior,
-        Some(vec![])
-    );
+    let f = RecoveryClaimFixture::new().await;
+    f.placement.recover_prepared_startup().await.unwrap();
     init_tool_repository(&f.replacement);
     fs::write(
         f.replacement.join("needle.md"),
@@ -892,7 +861,7 @@ async fn external_tool(
 
 #[tokio::test]
 async fn contextual_external_mcp_create_project_preserves_session_and_host_scope() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     assert_eq!(
         f.placement.recover_prepared_startup().await.unwrap().state,
@@ -928,7 +897,7 @@ async fn contextual_external_mcp_create_project_preserves_session_and_host_scope
 #[tokio::test]
 async fn contextual_external_mcp_provisions_only_the_verified_project() {
     use svode_core::routines::store_state::RoutineStoreState;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     init_tool_repository(&f.project);
     let previous = RoutineStoreState::new();
     previous
@@ -1036,7 +1005,7 @@ async fn contextual_external_mcp_provisions_only_the_verified_project() {
 
 #[tokio::test]
 async fn contextual_external_mcp_space_outside_home_keeps_short_ownership() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     init_tool_repository(&f.replacement);
     assert_eq!(
@@ -1155,9 +1124,13 @@ async fn contextual_external_mcp_space_outside_home_keeps_short_ownership() {
 
 #[tokio::test]
 async fn prepared_tool_host_uses_actual_short_read_and_mutation_owner() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let report = f.placement.recover_prepared_startup().await.unwrap();
-    assert_eq!(report.prior, Some(vec![]));
+    assert_ne!(
+        report.state,
+        svode_runtime::project_runtime::StartupRecoveryState::Unknown
+    );
+
     let root = &f.replacement;
     init_tool_repository(root);
     let config = root.join(".svode/config.json");
@@ -1376,7 +1349,7 @@ Different source
 
 #[tokio::test]
 async fn prepared_tool_host_uses_served_owner_for_tools_and_app_status() {
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     init_tool_repository(&f.project);
     let child = local_active_context::clean_open_project(&f).await;
     let app = child.join("demo");
@@ -1427,7 +1400,7 @@ async fn prepared_tool_host_uses_served_owner_for_tools_and_app_status() {
     assert!(!f.placement.projects().apps().retained_app(&f.project, &app));
     // Other native placement cannot use this request even with the
     // current host's version authority; no second writer is created.
-    let other = RecoveryClaimFixture::new_with_anchor(true).await;
+    let other = RecoveryClaimFixture::new().await;
     let denied = other
         .placement
         .call_admitted_local_tool(
@@ -1460,7 +1433,7 @@ async fn prepared_tool_host_short_mutation_projects_publish_index_and_routine_ev
     // both outside Home and registered but unopened. No served index,
     // registration change, scheduler, or extra operational writer.
     for registered in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let root = if registered {
             &f.project
         } else {
@@ -1495,7 +1468,11 @@ async fn prepared_tool_host_short_mutation_projects_publish_index_and_routine_ev
             previous.close_all().await;
         }
         let report = f.placement.recover_prepared_startup().await.unwrap();
-        assert_eq!(report.prior, Some(vec![]));
+        assert_ne!(
+            report.state,
+            svode_runtime::project_runtime::StartupRecoveryState::Unknown
+        );
+
         let registry_bytes = fs::read(registry::file(&f.config)).unwrap();
         let request = admitted_tool_request(&f, root, child.as_deref()).await;
         assert!(!request.uses_served_index());
@@ -1768,7 +1745,7 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     use svode_runtime::project_open::{
         LIST_OPERATION, LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION, SNAPSHOT_OPERATION,
     };
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "disk", f.replacement.to_str().unwrap()).unwrap();
     let previous = RoutineStoreState::new();
     for root in [&f.project, &f.replacement] {
@@ -1783,7 +1760,11 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     let store = fs::read(database_path(&f.replacement)).unwrap();
     fs::rename(&f.replacement, &parked).unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
-    assert_eq!(report.prior, Some(vec![]));
+    assert_ne!(
+        report.state,
+        svode_runtime::project_runtime::StartupRecoveryState::Unknown
+    );
+
     let (client, server) = protected_topology_client(&f).await;
     let host = async |name: &str, params: Value| {
         client
@@ -1909,8 +1890,6 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     assert!(!f.placement.serves(&f.replacement));
     assert!(!f.replacement.join(".svode/index.db").exists());
     // Losing the former Routine witness has no effect on a live catalogue.
-    let anchor = f.config.join("routine-discovery-integrity-v1");
-    fs::rename(&anchor, anchor.with_extension("offline")).unwrap();
     assert!(f.placement.serves(&f.project));
     for retry in [false, true] {
         if retry {
@@ -1937,7 +1916,6 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     host("local_set_last_view", json!({"view":{"kind":"home"}}))
         .await
         .unwrap();
-    assert!(!anchor.exists());
     // A registry that cannot be trusted gives neither details nor
     // addresses. In particular it cannot look like an empty copy list.
     registry::mutate(&f.config, |registry| {
@@ -1963,7 +1941,7 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
 #[tokio::test]
 async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folder_replacement() {
     use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let third = f.project.with_file_name("third");
     scaffold::scaffold(&third, "Third", "", "", scaffold::Storage::Own).unwrap();
     registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
@@ -2050,7 +2028,7 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
 #[tokio::test]
 async fn actual_protected_unavailable_rejects_degraded_selection_until_full_recheck() {
     use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "disk", f.replacement.to_str().unwrap()).unwrap();
     let parked = f.project.with_file_name("offline");
     let config_file = f.project.join(".svode/config.json");
@@ -2145,7 +2123,7 @@ async fn actual_protected_host_operations_require_live_registry_and_complete_sta
         git_config
     );
     assert!(!git_config.exists());
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     let (client, server) = protected_topology_client(&f).await;
     assert_eq!(client.hello().instance_id, f.host.identity().instance_id);
@@ -2227,7 +2205,7 @@ async fn actual_protected_host_operations_require_live_registry_and_complete_sta
         assert!(matches!(f.lifecycle.admit(Work::Operation {
             operation: operation.into(),
             address: RequestAddress::Host,
-        }), Err(RuntimeError::Operation { ref code, .. }) if code == "routine_startup_recovery_fenced"));
+        }), Err(RuntimeError::Operation { ref code, .. }) if code == "project_startup_unverified"));
     }
     assert!(matches!(
         host("opaque", json!({})).await,
@@ -2259,11 +2237,6 @@ async fn actual_protected_host_operations_require_live_registry_and_complete_sta
     assert!(f.lifecycle.status().work.is_empty());
 
     // Host mutations depend on the verified owner and registry alone.
-    fs::rename(
-        f.config.join("routine-discovery-integrity-v1"),
-        f.config.join("lost"),
-    )
-    .unwrap();
     host("local_set_last_view", json!({"view":{"kind":"home"}}))
         .await
         .unwrap();
@@ -2397,7 +2370,7 @@ async fn check_protected_sign_in(f: &RecoveryClaimFixture, client: &ChannelClien
 #[tokio::test]
 async fn actual_protected_topology_native_project_space_create_close_remove() {
     use svode_runtime::channel::RequestAddress;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     assert_eq!(
         f.placement.recover_prepared_startup().await.unwrap().state,
@@ -2645,7 +2618,7 @@ async fn actual_protected_topology_native_existing_without_history_opens_and_ext
  {
     use svode_core::index::IndexKey;
     use svode_core::routines::store_state::RoutineStoreState;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let previous = RoutineStoreState::new();
     previous
         .get_or_create(&IndexKey::Root(f.project.clone()), &f.project)
@@ -2965,7 +2938,7 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
         );
         return;
     }
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     assert_eq!(
         f.placement.recover_prepared_startup().await.unwrap().state,
@@ -3178,7 +3151,7 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
 async fn actual_protected_topology_native_existing_folder_creation_and_reopen() {
     use std::os::unix::fs::MetadataExt;
     use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     f.placement.recover_prepared_startup().await.unwrap();
     let (client, server) = protected_topology_client(&f).await;
@@ -3243,7 +3216,7 @@ async fn actual_protected_topology_native_existing_folder_creation_and_reopen() 
 async fn actual_protected_topology_native_creation_rejects_replaced_or_appearing_root() {
     use svode_core::project::root::ProjectCreate;
     use svode_runtime::error::AppError;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     f.placement.recover_prepared_startup().await.unwrap();
     let before = fs::read(registry::file(&f.config)).unwrap();
@@ -3286,7 +3259,7 @@ async fn actual_protected_topology_native_creation_rejects_replaced_or_appearing
 async fn actual_protected_topology_native_existing_folder_refusals_and_rollback() {
     use std::os::unix::fs::symlink;
     use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     f.placement.recover_prepared_startup().await.unwrap();
     let (client, server) = protected_topology_client(&f).await;
@@ -3395,7 +3368,7 @@ async fn actual_protected_topology_native_existing_folder_refusals_and_rollback(
 async fn existing_registration_fixture() -> (RecoveryClaimFixture, u64) {
     use std::os::unix::fs::MetadataExt;
     use svode_core::{index::IndexKey, routines::store_state::RoutineStoreState};
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     // Existing local bytes/authority from the isolated previous source,
     // not initialized by the accepting topology operation.
@@ -3611,7 +3584,7 @@ async fn actual_prepared_child_alias_preserves_public_root_and_physical_data_own
     // Exercise the same exact native placement with/without its ordinary
     // served index. The explicitly addressed child is not a second Project.
     for served in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let root = &f.project;
         init_tool_repository(root);
         let child = root.join("child");
@@ -4017,7 +3990,7 @@ async fn actual_prepared_retained_app_status_and_stop_use_original_work_after_cl
     use svode_core::apps::manifest::{ValidatedRuntime, read_and_validate_manifest};
     use svode_runtime::apps::{control::ProcessControlAction, launch::LaunchRequest};
     use svode_tools::host::AppProcessTarget;
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     init_tool_repository(&f.project);
     let child = local_active_context::clean_open_project(&f).await;
     let app = child.join("retained");
@@ -4132,7 +4105,7 @@ async fn actual_prepared_alias_unmapped_nested_source_never_adopts_parent_and_di
  {
     use svode_core::routines::store_state::RoutineStoreState;
     for registered in [false, true] {
-        let f = RecoveryClaimFixture::new_with_anchor(true).await;
+        let f = RecoveryClaimFixture::new().await;
         let root = &f.project;
         init_tool_repository(root);
         let child = root.join("child");
@@ -4289,7 +4262,7 @@ async fn protected_config_repair_fixture(sibling_conflict: bool) {
         SNAPSHOT_OPERATION,
     };
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "neighbor", f.replacement.to_str().unwrap()).unwrap();
     let previous = RoutineStoreState::new();
     for root in [&f.project, &f.replacement] {
@@ -4347,7 +4320,10 @@ async fn protected_config_repair_fixture(sibling_conflict: bool) {
     let report = Box::pin(f.placement.recover_prepared_startup())
         .await
         .unwrap();
-    assert!(report.prior.is_some(), "{report:?}");
+    assert_ne!(
+        report.state,
+        svode_runtime::project_runtime::StartupRecoveryState::Unknown
+    );
     assert!(!f.placement.projects().startup_allows_path(root));
     assert!(f.placement.projects().startup_allows_path(&f.replacement));
     assert!(!root.join(".svode/index.db").exists());
@@ -4675,7 +4651,7 @@ async fn protected_config_repair_rejects_lookalikes_and_ignores_missing_routine_
     use svode_runtime::git::config_repair::CONFIG_PATH;
     use svode_runtime::project_open::{LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE};
 
-    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let f = RecoveryClaimFixture::new().await;
     let root = &f.project;
     let original = fs::read(root.join(CONFIG_PATH)).unwrap();
     let previous = RoutineStoreState::new();
@@ -4710,13 +4686,7 @@ async fn protected_config_repair_rejects_lookalikes_and_ignores_missing_routine_
             svode_core::space_config::Unreadable::Conflict
         ))
     ));
-    assert!(
-        Box::pin(f.placement.recover_prepared_startup())
-            .await
-            .unwrap()
-            .prior
-            .is_some()
-    );
+    f.placement.recover_prepared_startup().await.unwrap();
     let saved = registry::resolve_id(&f.config, "unopened").unwrap();
     let address = f.host.local_project_address(saved.id);
     let params = |action: Value| {

@@ -56,20 +56,16 @@ impl Fixture {
             registry::add(host.config_dir(), "saved", root.to_str().unwrap()).unwrap();
         }
         let owner = LocalOwner::elect_for_test(&host).unwrap();
-        owner
-            .initialize_fresh_routine_discovery_for_test(&host)
-            .unwrap();
         let (mut runtime, lifecycle) =
             ProjectRuntime::prepared_startup_recovery(host.clone(), owner.clone(), guarantees())
                 .unwrap();
         runtime.protected_session_idle_for_test(idle);
-        // These unserved fixtures have no stores. Complete physical
-        // inventory is known; no operational clean claim is manufactured.
-        let report = runtime
-            .recover_complete_startup_with_test_observation(None, &|| panic!("no markers"))
-            .await
-            .unwrap();
-        assert_eq!(report.prior, Some(vec![]));
+        // A complete catalogue does not require opening an operational store.
+        let report = runtime.refresh_project_catalogue().await.unwrap();
+        assert_ne!(
+            report.state,
+            crate::project_runtime::StartupRecoveryState::Unknown
+        );
         let services = SharedProjectSessionServices {
             git: Arc::new(GitRuntime::without_cli()),
             access: Arc::new(RepositoryAccessState::new()),
@@ -461,14 +457,30 @@ async fn local_mcp_work_native_wrong_owner_services_registered_fence_and_stop_re
     f.await_retired().await;
     f.assert_no_effects().await;
 
-    // Registered request preparation is possible on a known inventory
-    // with no store, but actual Work uses the existing registered clean gate.
+    // A verified registration permits one request without a Routine store.
     let registered = Fixture::new(IDLE_CLOSE, true).await;
     let prepared = registered.request(&registered.root, None).await;
-    assert!(matches!(registered.runtime.admit_local_mcp_request(
-        &registered.lifecycle, prepared, registered.services.clone()
-    ).await, Err(ProtectedSessionError::Work(RuntimeError::Operation { code, .. })) if code == "routine_startup_recovery_fenced"));
+    let admitted = registered
+        .runtime
+        .admit_local_mcp_request(&registered.lifecycle, prepared, registered.services.clone())
+        .await
+        .unwrap();
+    assert_eq!(registered.lifecycle.status().work.len(), 1);
+    drop(admitted);
     assert!(registered.lifecycle.status().work.is_empty());
+    let prepared = registered.request(&registered.root, None).await;
+    let path = registry::file(registered.host.config_dir());
+    let before = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    assert!(
+        registered
+            .runtime
+            .admit_local_mcp_request(&registered.lifecycle, prepared, registered.services.clone())
+            .await
+            .is_err()
+    );
+    assert!(registered.lifecycle.status().work.is_empty());
+    std::fs::write(path, before).unwrap();
     assert!(
         registered
             .runtime
@@ -509,10 +521,10 @@ async fn local_mcp_work_native_closing_request_cannot_become_admitted_work() {
 }
 
 #[tokio::test]
-async fn local_mcp_work_native_map_wait_rechecks_original_source_and_anchor() {
+async fn local_mcp_work_native_map_wait_rechecks_original_source_and_election() {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
-    for mode in ["retarget", "anchor"] {
+    for mode in ["retarget", "election"] {
         let f = Fixture::new(IDLE_CLOSE, false).await;
         let prepared = f.request(&f.root, None).await;
         let map = f.runtime.sessions().inner.sessions.lock().await;
@@ -536,8 +548,7 @@ async fn local_mcp_work_native_map_wait_rechecks_original_source_and_anchor() {
             )
             .unwrap();
         } else {
-            std::fs::remove_file(f.host.config_dir().join("routine-discovery-integrity-v1"))
-                .unwrap();
+            std::fs::remove_file(f.host.config_dir().join(".rt/d")).unwrap();
         }
         drop(map);
         assert!(admission.await.is_err());

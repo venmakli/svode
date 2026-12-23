@@ -34,16 +34,14 @@ impl CurrentAutomaticAction {
     fn expected<'a>(
         &'a self,
         record: &'a RoutineRunRecord,
-    ) -> Result<ExpectedMarkedAutomatic<'a>, RoutineStoreError> {
+    ) -> Result<ExpectedAutomatic<'a>, RoutineStoreError> {
         Ok(match &self.proof {
-            Some(proof) => {
-                ExpectedMarkedAutomatic::Remote(remote_marked::ExpectedRemoteAutomatic {
-                    request: &self.request,
-                    proof,
-                    record,
-                })
-            }
-            None => ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
+            Some(proof) => ExpectedAutomatic::Remote(remote_claim::ExpectedRemoteAutomatic {
+                request: &self.request,
+                proof,
+                record,
+            }),
+            None => ExpectedAutomatic::Local(ExpectedLocalAutomatic {
                 request: &self.request,
                 expires_at: local_automatic_lease_expiry(self.request.run()?.accepted_at),
                 record,
@@ -67,8 +65,8 @@ impl CurrentAutomaticAction {
             .await?
             .as_ref()
             == Some(record)
-            && exact_marked_action_permitted(&mut tx, record, &self.expected(record)?).await?
-            && remote_marked::resolved_coordination_state(&mut tx, &self.request, true, "active")
+            && exact_action_permitted(&mut tx, record, &self.expected(record)?).await?
+            && remote_claim::resolved_coordination_state(&mut tx, &self.request, true, "active")
                 .await?;
         tx.commit().await?;
         Ok(valid)
@@ -85,11 +83,7 @@ pub(in crate::routines) async fn admit_current(
     use CurrentAutomaticResult as ResultKind;
     let changed = || invalid("Automatic admission authority changed");
     let run = request.run()?;
-    if run.admission.boot_witness.is_some()
-        || run.admission.property_owner_boot_witness.is_some()
-        || run.admission.execution_scope_id.is_some()
-        || repository.repository_id() != request.repository_id()
-    {
+    if repository.repository_id() != request.repository_id() {
         return Err(changed());
     }
     let owner = run.admission.runtime;

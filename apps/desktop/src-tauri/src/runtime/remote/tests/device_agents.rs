@@ -262,7 +262,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         registry::add(&config,"project",project.to_str().unwrap()).unwrap();
         let routes=RemoteRoutes::client_only(config.clone());
         assert!(matches!(routes.start_local_sign_in("home",AgentAdapterKind::Codex).await,Err(RuntimeError::RuntimeUnavailable)));
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup=svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({"paths":[],"guarantees":Guarantees{
             mode:RuntimeMode::OnDemand,supervisor:Supervisor::Detached,last_logout:LoginSurvival::Unknown,boot_start:BootStart::NotStarted,condition:HostCondition::NoUserManager,action:OwnerAction::ConfigureSupervisor,

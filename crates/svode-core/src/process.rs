@@ -8,9 +8,7 @@ use std::sync::{Arc, Weak};
 
 use tokio::process::{Child, Command};
 
-pub mod execution_scope;
 pub mod native_sources;
-use execution_scope::ExecutionScopeWitness;
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -22,9 +20,6 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 pub struct ProcessTree {
     child: Child,
     signal: Arc<TreeSignal>,
-    execution_scope: Option<ExecutionScopeWitness>,
-    #[cfg(target_os = "linux")]
-    linux_scope: Option<execution_scope::LinuxScopeHandle>,
 }
 
 /// Kills every process of one tree at once: its group, while the unreaped
@@ -124,13 +119,7 @@ impl ProcessTree {
             let signal = Arc::new(TreeSignal {
                 group: std::sync::Mutex::new(child.id()),
             });
-            Ok(Self {
-                child,
-                signal,
-                execution_scope: None,
-                #[cfg(target_os = "linux")]
-                linux_scope: None,
-            })
+            Ok(Self { child, signal })
         }
         #[cfg(windows)]
         {
@@ -150,7 +139,6 @@ impl ProcessTree {
                 Ok(job) => Ok(Self {
                     child,
                     signal: Arc::new(TreeSignal { job }),
-                    execution_scope: None,
                 }),
                 Err(error) => {
                     let _ = child.start_kill();
@@ -162,10 +150,6 @@ impl ProcessTree {
 
     pub fn child(&mut self) -> &mut Child {
         &mut self.child
-    }
-
-    pub fn execution_scope(&self) -> Option<&ExecutionScopeWitness> {
-        self.execution_scope.as_ref()
     }
 
     /// A handle that kills this tree without its owner.
@@ -219,7 +203,6 @@ impl ProcessTree {
             let status = self.child.try_wait()?;
             if status.is_some() {
                 self.kill_descendants();
-                self.observe_job_cessation();
             }
             Ok(status)
         }
@@ -227,104 +210,18 @@ impl ProcessTree {
 
     /// Kills every process of the tree and waits for the root.
     pub async fn kill(mut self) {
-        if let Some(scope) = &self.execution_scope {
-            scope.end_preparation();
-        }
-        let group = self.child.id();
-        let scope_empty = self.stop_execution_scope().await;
         self.kill_descendants();
         let _ = self.child.start_kill();
-        let reaped = if self.execution_scope.is_some() {
-            // Closing a scoped provider must not hang indefinitely on a
-            // kernel-stalled process. Timeout leaves its witness unknown.
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait())
-                .await
-                .is_ok_and(|result| result.is_ok())
-        } else {
-            self.child.wait().await.is_ok()
-        };
-        if reaped {
-            self.observe_execution_cessation(group, scope_empty).await;
-        }
-    }
-
-    async fn stop_execution_scope(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Some(scope) = &self.execution_scope {
-            return scope.stop_linux_scope(self.linux_scope.as_ref()).await;
-        }
-        false
-    }
-
-    async fn observe_execution_cessation(&self, _group: Option<u32>, _scope_empty: bool) {
-        #[cfg(unix)]
-        if let Some(scope) = &self.execution_scope {
-            use execution_scope::ExecutionScopeKind;
-            let confirmed = match scope.observation().kind {
-                ExecutionScopeKind::UnixBootOnly => {
-                    if let Some(group) = _group {
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                        loop {
-                            match unix::group_absent(group) {
-                                Ok(true) => break true,
-                                Ok(false) if tokio::time::Instant::now() < deadline => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                                }
-                                _ => break false,
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                }
-                ExecutionScopeKind::LinuxSystemd(_) => _scope_empty,
-                ExecutionScopeKind::WindowsJob => false,
-            };
-            if confirmed {
-                scope.confirm();
-            }
-        }
-        #[cfg(windows)]
-        if self.execution_scope.is_some() {
-            // TerminateJobObject is asynchronous. Root exit alone cannot
-            // prove that its separately running descendants have ended.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !self.observe_job_cessation() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn observe_job_cessation(&self) -> bool {
-        let Some(scope) = &self.execution_scope else {
-            return false;
-        };
-        if self
-            .signal
-            .job
-            .active_processes()
-            .is_ok_and(|count| count == 0)
-        {
-            scope.confirm();
-            true
-        } else {
-            false
-        }
+        let _ = self.child.wait().await;
     }
 
     /// Waits for the root to exit, then kills what is left of the tree and
     /// collects the root's status. Dropped before that, it leaves the tree
     /// whole to its owner.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let group = self.child.id();
         self.root_exit().await;
-        let scope_empty = self.stop_execution_scope().await;
         self.kill_descendants();
-        let status = self.child.wait().await?;
-        self.observe_execution_cessation(group, scope_empty).await;
-        Ok(status)
+        self.child.wait().await
     }
 
     /// Kills the group or Job while the root's id still names it: an
@@ -342,9 +239,6 @@ impl Drop for ProcessTree {
     /// The root ends through `kill_on_drop`, the rest of a Job when its
     /// last handle closes, the rest of a group here.
     fn drop(&mut self) {
-        if let Some(scope) = &self.execution_scope {
-            scope.end_preparation();
-        }
         #[cfg(unix)]
         self.kill_descendants();
     }
@@ -362,25 +256,6 @@ mod unix {
         // unreaped leader does.
         unsafe {
             libc::killpg(group as libc::pid_t, libc::SIGKILL);
-        }
-    }
-
-    /// A read-only check after the exact owned root has been reaped.
-    /// Permission errors and other unknown observations do not prove absence.
-    pub(super) fn group_absent(group: u32) -> io::Result<bool> {
-        let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
-        if group <= 1 {
-            return Err(io::Error::other("invalid process group"));
-        }
-        // SAFETY: signal zero only queries the named process group.
-        if unsafe { libc::kill(-group, 0) } == 0 {
-            return Ok(false);
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(true)
-        } else {
-            Err(error)
         }
     }
 
@@ -493,29 +368,6 @@ mod job {
             unsafe {
                 TerminateJobObject(self.0, 1);
             }
-        }
-
-        pub(super) fn active_processes(&self) -> io::Result<u32> {
-            use windows_sys::Win32::System::JobObjects::{
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-                QueryInformationJobObject,
-            };
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            // SAFETY: the exact owned Job handle and the properly sized
-            // accounting-information output remain live for the query.
-            if unsafe {
-                QueryInformationJobObject(
-                    self.0,
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut info).cast(),
-                    size_of_val(&info) as u32,
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(info.ActiveProcesses)
         }
 
         #[cfg(test)]

@@ -25,8 +25,8 @@ pub(super) struct SourceTree {
 }
 
 impl SourceTree {
-    pub(super) fn observe(root: &Path) -> Result<Self, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    pub(super) fn observe(root: &Path) -> Result<Self, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let registrations = observe_space_registrations(root)?;
         let mut sources = Vec::new();
         let mut keys = HashSet::new();
@@ -72,14 +72,6 @@ impl SourceTree {
             .iter()
             .any(|source| self.contains(&source.physical))
     }
-
-    pub(super) fn matches_marker(&self, marker: &RoutineDiscoveryMarker) -> bool {
-        let binding = marker.physical_binding();
-        self.sources.iter().any(|source| {
-            binding.matches_project_key(&source.physical)
-                || binding.matches_space_key(&source.physical)
-        })
-    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -89,7 +81,6 @@ struct RegisteredTree {
 }
 
 struct ClaimSnapshot {
-    anchor: Option<Arc<RoutineDiscoveryCut>>,
     registered: Vec<RegisteredTree>,
     candidate: SourceTree,
     owner: Option<usize>,
@@ -107,11 +98,7 @@ impl ClaimSnapshot {
     }
 
     fn same(&self, other: &Self) -> bool {
-        (match (&self.anchor, &other.anchor) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }) && self.registered == other.registered
+        self.registered == other.registered
             && self.candidate == other.candidate
             && self.owner == other.owner
     }
@@ -124,12 +111,7 @@ impl ClaimSnapshot {
                 .zip(current.clean_owner.as_ref())
                 .is_some_and(|(previous, current)| previous.ptr_eq(current))
                 && self.registered_owner() == current.registered_owner()
-                && self.candidate == current.candidate
-                && match (&self.anchor, &current.anchor) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.same_incarnation(b).is_ok(),
-                    _ => false,
-                })
+                && self.candidate == current.candidate)
     }
 }
 
@@ -219,8 +201,8 @@ impl PreparedLocalMcpClaim {
         id: &str,
         dir: &Path,
         identity: &same_file::Handle,
-    ) -> Result<(), RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<(), ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let gate = self.gate.upgrade().ok_or_else(unverified)?;
         let mut after = gate.snapshot_local_mcp_candidate(self.target())?;
         gate.verify_local_mcp_lease(&after, &self.lease)?;
@@ -250,9 +232,7 @@ impl PreparedLocalMcpClaim {
     /// of the already selected owner. An explicit child alias never opens
     /// a second root store; a child outside the owner's ready tree has no
     /// current operational key.
-    pub(crate) fn current_active_source(
-        &self,
-    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
+    pub(crate) fn current_active_source(&self) -> Result<(IndexKey, PathBuf), ProjectStartupError> {
         let candidate = self
             .snapshot
             .candidate
@@ -262,7 +242,7 @@ impl PreparedLocalMcpClaim {
                 source.id == self.target.active_space_id
                     && system_path::user_facing_path(&source.path) == self.target.active_space_path
             })
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+            .ok_or(ProjectStartupError::Unverified)?;
         self.current_candidate_source(candidate)
     }
 
@@ -289,11 +269,11 @@ impl PreparedLocalMcpClaim {
     pub(crate) fn current_requested_source(
         &self,
         key: &IndexKey,
-    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
+    ) -> Result<(IndexKey, PathBuf), ProjectStartupError> {
         if key.project() != self.snapshot.candidate.root().path
             && system_path::user_facing_path(key.project()) != self.target.project_path
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(ProjectStartupError::Unverified);
         }
         let id = IndexRuntimeState::space_id_for_key(key);
         let candidate = self
@@ -302,14 +282,14 @@ impl PreparedLocalMcpClaim {
             .sources
             .iter()
             .find(|source| source.id == id)
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+            .ok_or(ProjectStartupError::Unverified)?;
         self.current_candidate_source(candidate)
     }
 
     fn current_candidate_source(
         &self,
         candidate: &ReadySource,
-    ) -> Result<(IndexKey, PathBuf), RoutineDiscoveryError> {
+    ) -> Result<(IndexKey, PathBuf), ProjectStartupError> {
         let tree = self
             .snapshot
             .registered_owner()
@@ -318,7 +298,7 @@ impl PreparedLocalMcpClaim {
             .sources
             .iter()
             .find(|source| source.physical == candidate.physical && source.path == candidate.path)
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+            .ok_or(ProjectStartupError::Unverified)?;
         let project = self.owner_project().to_path_buf();
         let key = match &source.id {
             Some(space_id) => IndexKey::Space {
@@ -332,13 +312,8 @@ impl PreparedLocalMcpClaim {
 
     /// Derive a real saved address only from the original verified owner.
     /// A lost host is not an unregistered source.
-    pub(crate) fn registered_address(
-        &self,
-    ) -> Result<Option<ProjectAddress>, RoutineDiscoveryError> {
-        let gate = self
-            .gate
-            .upgrade()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+    pub(crate) fn registered_address(&self) -> Result<Option<ProjectAddress>, ProjectStartupError> {
+        let gate = self.gate.upgrade().ok_or(ProjectStartupError::Unverified)?;
         Ok(self.snapshot.registered_owner().map(|owner| {
             gate.host
                 .local_project_address(owner.registration.id.clone())
@@ -383,8 +358,8 @@ impl StartupGate {
     fn snapshot_local_mcp_candidate(
         &self,
         target: &ActiveProjectContext,
-    ) -> Result<ClaimSnapshot, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<ClaimSnapshot, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let candidate_path = Path::new(&target.project_path);
         let root = candidate_path.canonicalize()?;
         // The common resolver froze canonical, user-facing paths. Do not
@@ -446,15 +421,6 @@ impl StartupGate {
                     registrations.detached(&clean.target.registration)
                         || self.is_current(address, &registrations, clean)
                 }))
-            || !self.current_continuity(&inventory, &registrations)
-            || inventory.prior.iter().any(|marker| {
-                candidate.matches_marker(marker)
-                    || owner.is_some_and(|index| {
-                        let entry = &registered[index];
-                        Self::matches_prior(marker, &entry.registration)
-                            || entry.tree.matches_marker(marker)
-                    })
-            })
         {
             return Err(unverified());
         }
@@ -467,7 +433,6 @@ impl StartupGate {
             })
             .map(Arc::downgrade);
         Ok(ClaimSnapshot {
-            anchor: inventory.anchor.clone(),
             registered,
             candidate,
             owner,
@@ -479,7 +444,7 @@ impl StartupGate {
         &self,
         snapshot: &ClaimSnapshot,
         lease: &ProjectLease,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         let root = snapshot.owner_root();
         // Existing native owner verification binds installation/election,
         // actual lock generation, owner root and every relevant source.
@@ -494,7 +459,7 @@ impl StartupGate {
                 self.owner
                     .physical_project_keys(&self.host, lease, &root.path, &source.path)?;
             if project != root.physical || space != source.physical {
-                return Err(RoutineDiscoveryError::Unverified);
+                return Err(ProjectStartupError::Unverified);
             }
         }
         Ok(())
@@ -522,8 +487,8 @@ impl StartupGate {
     fn existing_local_mcp_lease(
         &self,
         snapshot: &ClaimSnapshot,
-    ) -> Result<Option<ProjectLease>, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<Option<ProjectLease>, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let claims = self.claims.upgrade().ok_or_else(unverified)?;
         let root = &snapshot.owner_root().path;
         let current = claims.lock().unwrap();
@@ -562,8 +527,8 @@ impl StartupGate {
         &self,
         snapshot: &ClaimSnapshot,
         lease: &ProjectLease,
-    ) -> Result<Option<Arc<EphemeralClaimHold>>, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<Option<Arc<EphemeralClaimHold>>, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let claims = self.claims.upgrade().ok_or_else(unverified)?;
         let root = &snapshot.owner_root().path;
         let mut current = claims.lock().unwrap();
@@ -636,8 +601,8 @@ impl ProjectRuntime {
         space_id: Option<&str>,
         previous: Option<&ObservedLocalActiveSource>,
         observe: impl FnOnce(ObservedLocalActiveSource) -> T,
-    ) -> Result<T, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<T, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let gate = self.startup.as_ref().ok_or_else(unverified)?;
         let resolved = gate
             .host
@@ -715,8 +680,8 @@ impl ProjectRuntime {
     pub async fn prepare_local_mcp_claim(
         &self,
         target: &ActiveProjectContext,
-    ) -> Result<PreparedLocalMcpClaim, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<PreparedLocalMcpClaim, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let gate = self.startup.as_ref().ok_or_else(unverified)?;
         let before = gate.snapshot_local_mcp_candidate(target)?;
         let _project = self
@@ -759,7 +724,7 @@ impl ProjectRuntime {
     pub fn recheck_local_mcp_claim(
         &self,
         claim: &PreparedLocalMcpClaim,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         self.recheck_local_mcp_claim_with(claim, ClaimSnapshot::same)
     }
 
@@ -769,7 +734,7 @@ impl ProjectRuntime {
     pub(crate) fn recheck_local_mcp_cache_claim(
         &self,
         claim: &PreparedLocalMcpClaim,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         self.recheck_local_mcp_claim_with(claim, ClaimSnapshot::same_cached_source)
     }
 
@@ -777,8 +742,8 @@ impl ProjectRuntime {
         &self,
         claim: &PreparedLocalMcpClaim,
         matches_snapshot: fn(&ClaimSnapshot, &ClaimSnapshot) -> bool,
-    ) -> Result<(), RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<(), ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         let gate = self.startup.as_ref().ok_or_else(unverified)?;
         if !claim.gate.ptr_eq(&Arc::downgrade(gate))
             || !matches_snapshot(

@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use crate::routine_execution::attempt::RoutineAttemptIdentity;
 use svode_core::page::{ResolvedSpaceTarget, registered_spaces};
-use svode_core::routines::boot_witness::RoutineBootScope;
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 
 use super::{ProjectAddress, RuntimeHost};
@@ -73,7 +73,7 @@ impl AcceptedHostWorkWitness {
         &self,
         protection: &RoutineWorkProtection,
         claim: &ProjectLease,
-        scope: &RoutineBootScope,
+        scope: &RoutineAttemptIdentity,
         scope_id: uuid::Uuid,
     ) -> Option<RoutineProducerGeneration> {
         if !claim.matches_generation(&self.claim) {

@@ -97,8 +97,8 @@ fn denied(error: impl std::fmt::Display) -> crate::error::AppError {
     crate::error::AppError::General("Protected project topology: Could not verify the current project structure. Check the Space list and project folder before retrying.".into())
 }
 
-fn unverified() -> RoutineDiscoveryError {
-    RoutineDiscoveryError::Unverified
+fn unverified() -> ProjectStartupError {
+    ProjectStartupError::Unverified
 }
 
 /// The existing scan transaction, scoped to one actual topology consumer.
@@ -253,7 +253,7 @@ impl ProtectedTopology<'_> {
             && claim.is_none_or(|claim| self.runtime.recheck_local_mcp_claim(claim).is_ok())
     }
 
-    fn check_before(&self) -> Result<(), RoutineDiscoveryError> {
+    fn check_before(&self) -> Result<(), ProjectStartupError> {
         if !self.gate.topology_current() || self.gate.registrations()? != self.registrations {
             return Err(unverified());
         }
@@ -308,7 +308,7 @@ impl ProtectedTopology<'_> {
         self.finish().await
     }
 
-    fn check_control(&self) -> Result<(), RoutineDiscoveryError> {
+    fn check_control(&self) -> Result<(), ProjectStartupError> {
         for (path, identity) in self.created.iter().chain(&self.cloned_children) {
             if !path.symlink_metadata()?.is_dir()
                 || same_file::Handle::from_path(path)? != **identity
@@ -648,7 +648,7 @@ impl ProtectedTopology<'_> {
     pub async fn prepare_detached_child(&self) -> Result<(), crate::error::AppError> {
         let (dir, identity) = self.created.as_ref().ok_or_else(|| denied(unverified()))?;
         let key = IndexKey::Root(dir.clone());
-        let check = || -> Result<(), RoutineDiscoveryError> {
+        let check = || -> Result<(), ProjectStartupError> {
             self.check_before()?;
             let registration = self.registration.as_ref().ok_or_else(unverified)?;
             let lease = self
@@ -829,7 +829,7 @@ impl ProtectedTopology<'_> {
         result.map_err(denied)
     }
 
-    async fn finish_inner(&mut self) -> Result<(), RoutineDiscoveryError> {
+    async fn finish_inner(&mut self) -> Result<(), ProjectStartupError> {
         let registrations = self.gate.registrations()?;
         let current = registrations
             .available
@@ -985,7 +985,7 @@ impl ProtectedTopology<'_> {
                         target: target.clone(),
                         lease: lease.clone(),
                     };
-                    let check = || -> Result<(), RoutineDiscoveryError> {
+                    let check = || -> Result<(), ProjectStartupError> {
                         hold.recheck()?;
                         self.check_control()?;
                         if same_file::Handle::from_path(&source.dir)? != *identity {
@@ -1066,7 +1066,7 @@ impl Drop for ProtectedTopology<'_> {
 pub(super) struct TopologySourceGuard<'a> {
     pub(super) key: &'a IndexKey,
     pub(super) dir: &'a Path,
-    pub(super) check: &'a (dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
+    pub(super) check: &'a (dyn Fn() -> Result<(), ProjectStartupError> + Sync),
 }
 
 impl CurrentShortSourceGuard for TopologySourceGuard<'_> {

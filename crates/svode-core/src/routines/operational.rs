@@ -3,7 +3,6 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::RoutineStoreError;
-use super::boot_witness::{LocalBootObservation, RoutineBootScope, RoutinePhysicalBootBinding};
 use super::model::{
     RoutineAction, RoutineActionType, RoutineCatalogSnapshot, RoutineDefinition,
     RoutineExecutionAgent, RoutineExecutionOwner, RoutineExecutionTrigger, RoutineHistoryCursor,
@@ -13,9 +12,6 @@ use super::model::{
     RoutineRunReasonCode, RoutineRunRecord, RoutineRunRow, RoutineRunTerminalStatus,
     RoutineSkipReason, RoutineSkipRecord, RoutineTrigger,
 };
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub mod clearance_pending;
 
 pub struct DefinitionRow {
     pub routine_id: String,
@@ -768,8 +764,6 @@ pub enum RoutineRunAdmitResult {
     Existing(RoutineRunRecord),
     /// Existing admission without a terminal outcome; not proof of live work.
     Unsettled(RoutineRunRecord),
-    /// Confirmed terminal outcome with no positive release of its scope.
-    Fenced(RoutineRunRecord),
     ConfirmationRequired(String),
     StaleConfirmation,
     KeyMismatch,
@@ -859,27 +853,11 @@ pub fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), Routine
         }
         _ => false,
     };
-    let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
-        witness.matches(metadata, run.routine_id, run.routine_run_id, run.launch_id)
-    });
-    let valid_property_owner_boot =
-        metadata
-            .property_owner_boot_witness
-            .as_ref()
-            .is_none_or(|witness| {
-                witness.matches_admission(metadata, run.routine_id, run.routine_run_id)
-            });
-    let valid_execution_scope = metadata.execution_scope_id.is_none_or(|id| {
-        !id.is_nil() && matches!(metadata.executor, RoutineExecutionAgent::Agent { .. })
-    });
     if !(valid_owner
         && valid_identity
         && valid_trigger
         && valid_manual_request(metadata, run.operation_key)
-        && valid_action
-        && valid_boot_witness
-        && valid_property_owner_boot
-        && valid_execution_scope)
+        && valid_action)
         || run.routine_id.is_empty()
         || run.routine_run_id.is_empty()
         || run.definition_fingerprint.is_empty()
@@ -899,119 +877,6 @@ pub async fn admit_run(
     let result = admit_run_in_transaction(&mut transaction, run).await?;
     transaction.commit().await?;
     Ok(result)
-}
-
-/// Explicit prepared admission uses the very same atomic admission
-/// owner. Only a definite returned non-admission, with the proposed *new*
-/// run/launch absent and no matching automatic claim in this transaction,
-/// can establish no-effect evidence. A failed commit returns no evidence.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn admit_marked_manual(
-    pool: &SqlitePool,
-    run: NewAdmittedRoutineRun<'_>,
-    clearance: clearance_pending::TransactionClearance<'_>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<
-    (
-        clearance_pending::MarkedWriteResult<RoutineRunAdmitResult>,
-        bool,
-    ),
-    RoutineStoreError,
-> {
-    use clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
-    validate_admission(&run)?;
-    let admission = run.admission;
-    let run_id = run.routine_run_id;
-    let routine_id = run.routine_id;
-    let launch_id = run.launch_id;
-    if !matches!(admission.trigger, RoutineExecutionTrigger::Manual)
-        || !matches!(admission.initiator, RoutineRunInitiator::Explicit { .. })
-        || !matches!(
-            &admission.executor,
-            RoutineExecutionAgent::Agent { agent: Some(_), .. }
-        )
-        || admission.boot_witness.is_none()
-        || admission.execution_scope_id.is_none()
-    {
-        return Err(RoutineStoreError::General(
-            "invalid prepared manual admission".into(),
-        ));
-    }
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
-    let refusal = read_run_admission_refusal(&mut transaction, &run).await?;
-    let barrier = clearance.read(&mut transaction).await?;
-    let known = !matches!(barrier, ClearanceCheck::Unknown);
-    let result = match (refusal, barrier) {
-        (Some(refusal), _) => MarkedWriteResult::Ordinary(refusal),
-        (None, ClearanceCheck::Pending(record)) => MarkedWriteResult::ClearancePending(record),
-        (None, ClearanceCheck::Unknown) => return Err(unknown_clearance()),
-        (None, ClearanceCheck::Clear) => {
-            MarkedWriteResult::Ordinary(insert_admitted_run(&mut transaction, run).await?)
-        }
-    };
-    let no_effect = known
-        && !matches!(
-            &result,
-            MarkedWriteResult::Ordinary(RoutineRunAdmitResult::Admitted(_))
-        )
-        && marked_candidate_absent(
-            &mut transaction,
-            &admission.owner.owner_path,
-            routine_id,
-            run_id,
-            launch_id,
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok((result, no_effect))
-}
-
-/// Exact candidate absence in the actual concluded marked admission
-/// transaction. Neither an absent run nor an absent marker suffices alone:
-/// a prepared/CAS intent in the existing automatic journal also blocks.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn marked_candidate_absent(
-    connection: &mut SqliteConnection,
-    owner_path: &str,
-    routine_id: &str,
-    run_id: &str,
-    launch_id: Option<&str>,
-) -> Result<bool, RoutineStoreError> {
-    marked_candidate_absent_except_pending(
-        connection, owner_path, routine_id, run_id, launch_id, None,
-    )
-    .await
-}
-
-/// Prior remote recovery has independently validated its own exact pending
-/// journal. Use the existing absence/conflict owner for all other rows,
-/// excluding only that one key before its checked recovery transaction.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn marked_candidate_absent_except_pending(
-    connection: &mut SqliteConnection,
-    owner_path: &str,
-    routine_id: &str,
-    run_id: &str,
-    launch_id: Option<&str>,
-    exact_pending_key: Option<&str>,
-) -> Result<bool, RoutineStoreError> {
-    Ok(!sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
-    )
-    .bind(run_id)
-    .bind(launch_id)
-    .fetch_one(&mut *connection)
-    .await?
-        && !super::automatic_admission::conflicts_with_marked_no_effect(
-            connection,
-            owner_path,
-            routine_id,
-            run_id,
-            launch_id,
-            exact_pending_key,
-        )
-        .await?)
 }
 
 /// The caller may combine this admission with its local claim/checkpoint or
@@ -1092,14 +957,10 @@ async fn read_run_admission_refusal(
                 || metadata.runtime.machine_id != run.admission.runtime.machine_id
         }) {
             return Err(RoutineStoreError::General(
-                "blocking Routine run belongs to a different execution scope".into(),
+                "blocking Routine run belongs to a different project or owner".into(),
             ));
         }
-        return Ok(Some(if previous.terminal_status.is_some() {
-            Fenced(previous)
-        } else {
-            Unsettled(previous)
-        }));
+        return Ok(Some(Unsettled(previous)));
     }
 
     if matches!(run.admission.trigger, RoutineExecutionTrigger::Manual) {
@@ -1231,7 +1092,6 @@ pub(super) async fn blocking_run(
 pub enum RoutineAdmissionBlocker {
     PendingAutomaticIntent,
     Nonterminal(Box<RoutineRunRecord>),
-    RetainedExecutionFence(Box<RoutineRunRecord>),
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1249,11 +1109,7 @@ pub(super) async fn read_admission_blocker(
         return Ok(None);
     };
     validate_inventory_admission(&run)?;
-    Ok(Some(if run.terminal_status.is_some() {
-        RoutineAdmissionBlocker::RetainedExecutionFence(Box::new(run))
-    } else {
-        RoutineAdmissionBlocker::Nonterminal(Box::new(run))
-    }))
+    Ok(Some(RoutineAdmissionBlocker::Nonterminal(Box::new(run))))
 }
 
 /// History access and authority are checked by the host against the exact
@@ -1348,7 +1204,7 @@ pub(super) async fn verify_controlled_legacy_run_inventory(
         .split_once(", admission_json, ")
         .ok_or_else(|| RoutineStoreError::General("Unknown predecessor run projection".into()))?;
     let projection = format!(
-        "{legacy}, NULL AS admission_json, NULL AS operation_key, NULL AS first_prompt_at, NULL AS reason_code_json, NULL AS execution_scope_json, NULL AS scope_cessation_at, typeof(routine_run_id) AS recovery_key_type, 0 AS recovery_blocker"
+        "{legacy}, NULL AS admission_json, NULL AS operation_key, NULL AS first_prompt_at, NULL AS reason_code_json, typeof(routine_run_id) AS recovery_key_type, 0 AS recovery_blocker"
     );
     if !read_recovery_blockers_with_projection(pool, &projection, decode_legacy_row)
         .await?
@@ -1478,106 +1334,6 @@ fn decode_inventory_row(
     let record = routine_run_from_row(row)?;
     validate_inventory_admission(&record)?;
     Ok((record, blocked))
-}
-
-/// Exact identity originally persisted by the host's discovery marker.
-/// This is not execution permission, evidence of absence or a recovery request.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct DiscoveryRunIdentity<'a> {
-    pub project_id: &'a str,
-    pub owner: &'a RoutineOwnerDescriptor,
-    pub routine_id: &'a str,
-    pub run_id: &'a str,
-    pub runtime: RoutineExecutionOwner,
-    pub action: RoutineActionType,
-    pub execution_scope_id: Option<Uuid>,
-    pub physical: &'a RoutinePhysicalBootBinding,
-    pub property_owner_boot_witness: Option<&'a super::boot_witness::PropertyOwnerBootWitness>,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn read_discovery_inventory_row(
-    connection: &mut SqliteConnection,
-    run_id: &str,
-) -> Result<Option<(RoutineRunRecord, bool)>, RoutineStoreError> {
-    let row = sqlx::query(&format!(
-        "SELECT {} FROM routine_runs WHERE routine_run_id = ?",
-        recovery_inventory_projection()
-    ))
-    .bind(run_id)
-    .fetch_optional(connection)
-    .await?;
-    row.map(decode_inventory_row).transpose()
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) fn matches_discovery_identity(
-    record: &RoutineRunRecord,
-    expected: &DiscoveryRunIdentity<'_>,
-) -> bool {
-    record.admission.as_ref().is_some_and(|admission| {
-        record.routine_run_id == expected.run_id
-            && record.routine_id == expected.routine_id
-            && admission.project_id == expected.project_id
-            && &admission.owner == expected.owner
-            && admission.runtime == expected.runtime
-            && admission.execution_scope_id == expected.execution_scope_id
-            && admission.property_owner_boot_witness.as_deref()
-                == expected.property_owner_boot_witness
-    })
-}
-
-/// Positive readback of one exact durable settled row. The verified pool
-/// owner independently protects the original database incarnation; this
-/// operation never settles a row, infers no effect or authorizes dispatch.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn read_exact_discovery_settlement(
-    pool: &SqlitePool,
-    expected: &DiscoveryRunIdentity<'_>,
-    matching: Option<&RoutineRunRecord>,
-) -> Result<bool, RoutineStoreError> {
-    let mut transaction = pool.begin().await?;
-    let Some((record, blocked)) =
-        read_discovery_inventory_row(&mut transaction, expected.run_id).await?
-    else {
-        return Ok(false);
-    };
-    if blocked
-        || record.terminal_status.is_none()
-        || !matches_discovery_identity(&record, expected)
-        || matching.is_some_and(|matching| &record != matching)
-    {
-        return Ok(false);
-    }
-    let admission = record.admission.as_ref().expect("exact admitted record");
-    let settled = match (
-        &admission.executor,
-        expected.action,
-        expected.execution_scope_id,
-    ) {
-        (RoutineExecutionAgent::Agent { .. }, RoutineActionType::RunAgent, Some(id)) => {
-            // Even a legitimate terminal failure before binding is *not*
-            // a positive scope release. Absence/no-effect is a future path.
-            record
-                .execution_scope
-                .as_ref()
-                .is_some_and(|scope| scope.id == id)
-                && record.scope_cessation_at.is_some()
-                && admission
-                    .boot_witness
-                    .as_ref()
-                    .is_some_and(|boot| boot.matches_physical(expected.physical))
-                && super::automatic_admission::recovery_action_permitted(&mut transaction, &record)
-                    .await?
-        }
-        (RoutineExecutionAgent::Runtime, RoutineActionType::UpdateProperties, None) => {
-            super::automatic_admission::definitive_property_settlement(&mut transaction, &record)
-                .await?
-        }
-        _ => false,
-    };
-    transaction.commit().await?;
-    Ok(settled)
 }
 
 /// Inventory needs to trust even a closed-looking *admitted* record.
@@ -1720,46 +1476,6 @@ pub async fn change_admitted_run_checked(
     change: RoutineRunChange<'_>,
     verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    change_admitted_run_inner(pool, id, writer, observed_at, change, None, verify).await
-}
-
-/// Terminal settlement of a released scoped run requires the exact live
-/// process owner's positive cessation, not a closed connection, root PID,
-/// elapsed timeout or an empty/missing Unix cgroup. The separate boot
-/// recovery path establishes its own evidence under the physical lease.
-pub async fn settle_admitted_run_after_process_cessation(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    change: RoutineRunChange<'_>,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    if !matches!(change, RoutineRunChange::Settle { .. }) || !witness.is_same_generation(proof) {
-        return Ok(RoutineRunChangeResult::InvalidTransition);
-    }
-    change_admitted_run_inner(
-        pool,
-        id,
-        writer,
-        observed_at,
-        change,
-        Some(witness.observation()),
-        || Ok(()),
-    )
-    .await
-}
-
-async fn change_admitted_run_inner(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    change: RoutineRunChange<'_>,
-    scope_proof: Option<&crate::process::execution_scope::ExecutionScopeObservation>,
-    verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     verify()?;
@@ -1772,935 +1488,8 @@ async fn change_admitted_run_inner(
     if metadata.runtime != writer {
         return Ok(WrongOwner);
     }
-    if scope_proof.is_some()
-        && (record.execution_scope.as_ref() != scope_proof
-            || (record.terminal_status.is_none()
-                && !super::automatic_admission::recovery_action_permitted(
-                    &mut transaction,
-                    &record,
-                )
-                .await?))
-    {
-        return Ok(InvalidTransition);
-    }
-    if record.terminal_status.is_none() && metadata.execution_scope_id.is_some() {
-        match &record.execution_scope {
-            None => {
-                // Before binding the gated agent has not executed. The
-                // existing failure-before-action/explicit stop can settle.
-                if !matches!(
-                    change,
-                    RoutineRunChange::Settle {
-                        status: RoutineRunTerminalStatus::Failed,
-                        reason: Some(
-                            RoutineRunReasonCode::LaunchRefused { .. }
-                                | RoutineRunReasonCode::DispatchFailed
-                                | RoutineRunReasonCode::DispatchBlocked { .. }
-                        ),
-                        ..
-                    } | RoutineRunChange::Settle {
-                        status: RoutineRunTerminalStatus::Stopped,
-                        reason: Some(RoutineRunReasonCode::Cancelled),
-                        ..
-                    }
-                ) {
-                    return Ok(InvalidTransition);
-                }
-            }
-            Some(_)
-                if matches!(change, RoutineRunChange::Settle { .. }) && scope_proof.is_none() =>
-            {
-                return Ok(InvalidTransition);
-            }
-            Some(_) => {}
-        }
-    }
-    let result = apply_run_change(
-        &mut transaction,
-        &record,
-        observed_at,
-        change,
-        scope_proof.is_some(),
-    )
-    .await?;
+    let result = apply_run_change(&mut transaction, &record, observed_at, change).await?;
     verify()?;
-    transaction.commit().await?;
-    Ok(result)
-}
-
-/// Definitive local dispatch refusal before any scoped prompt task. This
-/// vocabulary is not a protocol response, a process-cessation proof or
-/// external authority. The original host must separately prove the actual
-/// one-shot no-send at its acceptance boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutineScopedNoSendReason {
-    DispatchFailed,
-    Cancelled,
-}
-
-impl RoutineScopedNoSendReason {
-    fn settlement(self) -> (RoutineRunTerminalStatus, RoutineRunReasonCode) {
-        match self {
-            Self::DispatchFailed => (
-                RoutineRunTerminalStatus::Failed,
-                RoutineRunReasonCode::DispatchFailed,
-            ),
-            Self::Cancelled => (
-                RoutineRunTerminalStatus::Stopped,
-                RoutineRunReasonCode::Cancelled,
-            ),
-        }
-    }
-}
-
-/// Immutable expected row and exact bounded local refusal. The actual
-/// owner retains this for settlement-only retry; it cannot choose a
-/// different row, link, time, reason or detail on a lost acknowledgement.
-/// This is only core settlement data, not the host's no-send proof.
-pub struct RoutineScopedNoSendSettlement {
-    before: RoutineRunRecord,
-    observed_at: DateTime<Utc>,
-    reason: RoutineScopedNoSendReason,
-    detail: String,
-    source_session_id: String,
-    agent_session_id: String,
-}
-
-impl RoutineScopedNoSendSettlement {
-    pub fn new(
-        before: RoutineRunRecord,
-        observed_at: DateTime<Utc>,
-        reason: RoutineScopedNoSendReason,
-        detail: &str,
-        source_session_id: &str,
-        agent_session_id: &str,
-    ) -> Option<Self> {
-        let scope_id = before.execution_scope.as_ref()?.id;
-        if before.launch != RoutineRunLaunch::Acp
-            || before.admission.as_ref()?.execution_scope_id != Some(scope_id)
-            || before.first_prompt_at.is_some()
-            || before.terminal_status.is_some()
-            || before.terminal_exit_code.is_some()
-            || before.terminal_observed_at.is_some()
-            || before.terminal_reason.is_some()
-            || before.reason_code.is_some()
-            || before.launch_refusal.is_some()
-            || before.scope_cessation_at.is_some()
-            || source_session_id.is_empty()
-            || agent_session_id.is_empty()
-            || before.source_session_id.as_deref().is_some_and(|previous| {
-                previous != source_session_id || before.agent_session_id != agent_session_id
-            })
-            || timestamp(observed_at) < before.updated_at
-        {
-            return None;
-        }
-        Some(Self {
-            before,
-            observed_at,
-            reason,
-            // Keep the bound stable through the existing settlement
-            // writer's second trim, including a truncated whitespace tail.
-            detail: bounded_text(detail).trim_end().to_owned(),
-            source_session_id: source_session_id.to_owned(),
-            agent_session_id: agent_session_id.to_owned(),
-        })
-    }
-
-    pub fn before(&self) -> &RoutineRunRecord {
-        &self.before
-    }
-
-    fn linked(&self) -> RoutineRunRecord {
-        RoutineRunRecord {
-            source_session_id: Some(self.source_session_id.clone()),
-            agent_session_id: self.agent_session_id.clone(),
-            ..self.before.clone()
-        }
-    }
-
-    /// Exact readback of only this refusal, not a generic terminal row.
-    pub fn matches_readback(&self, record: &RoutineRunRecord) -> bool {
-        let (status, reason) = self.reason.settlement();
-        let time = timestamp(self.observed_at);
-        *record
-            == RoutineRunRecord {
-                terminal_status: Some(status),
-                reason_code: Some(reason),
-                terminal_reason: Some(self.detail.clone()),
-                terminal_observed_at: Some(time.clone()),
-                session_status: None,
-                updated_at: time,
-                // Deliberately no scope cessation or first-prompt evidence.
-                ..self.linked()
-            }
-    }
-}
-
-/// Same current protected store and trusted owner's exact no-send
-/// observation. Validate the complete original row, action permit and
-/// native scope binding under one SQLite writer. Optional original session
-/// link and terminal history commit atomically; no release or marker
-/// change is authorized. The recheck belongs to the actual physical host.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn record_admitted_scoped_no_send_checked(
-    pool: &SqlitePool,
-    writer: RoutineExecutionOwner,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    settlement: &RoutineScopedNoSendSettlement,
-    recheck: impl Fn() -> Result<(), RoutineStoreError>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let before = settlement.before();
-    if before
-        .admission
-        .as_ref()
-        .is_none_or(|admission| admission.runtime != writer)
-    {
-        return Ok(WrongOwner);
-    }
-    if witness.awaiting_activation()
-        || before.execution_scope.as_ref() != Some(witness.observation())
-    {
-        return Ok(InvalidTransition);
-    }
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
-    let Some(record) = run_by_id(&mut transaction, &before.routine_run_id).await? else {
-        return Ok(NotFound);
-    };
-    if record
-        .admission
-        .as_ref()
-        .is_none_or(|admission| admission.runtime != writer)
-    {
-        return Ok(WrongOwner);
-    }
-    if settlement.matches_readback(&record) {
-        if !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
-        {
-            return Ok(InvalidTransition);
-        }
-        recheck()?;
-        return Ok(Settled);
-    }
-    if &record != before
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
-    {
-        return Ok(InvalidTransition);
-    }
-    recheck()?;
-    if record.source_session_id.is_none() {
-        let linked = apply_run_change(
-            &mut transaction,
-            &record,
-            settlement.observed_at,
-            RoutineRunChange::LinkSession {
-                source_session_id: &settlement.source_session_id,
-                agent_session_id: &settlement.agent_session_id,
-            },
-            false,
-        )
-        .await?;
-        if linked != Applied {
-            return Ok(linked);
-        }
-    }
-    let linked = settlement.linked();
-    let (status, reason) = settlement.reason.settlement();
-    let result = apply_run_change(
-        &mut transaction,
-        &linked,
-        settlement.observed_at,
-        RoutineRunChange::Settle {
-            status,
-            reason: Some(reason),
-            detail: Some(&settlement.detail),
-            refusal: None,
-        },
-        false,
-    )
-    .await?;
-    if result != Applied {
-        return Ok(result);
-    }
-    let Some(after) = run_by_id(&mut transaction, &before.routine_run_id).await? else {
-        return Ok(InvalidTransition);
-    };
-    if !settlement.matches_readback(&after)
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &after).await?
-    {
-        return Ok(InvalidTransition);
-    }
-    recheck()?;
-    transaction.commit().await?;
-    Ok(Applied)
-}
-
-/// Definitive normal results from the correlated ACP turn, or a confirmed
-/// local cancellation before prompt dispatch. The accepting host must prove
-/// the live connection/session/turn generation independently; neither the
-/// process witness nor this enum is ACP proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutineProtocolOutcome {
-    Completed,
-    Cancelled,
-    /// The live host accepted cancellation before ever sending a prompt.
-    CancelledBeforePrompt,
-    TerminalAgentError,
-}
-
-/// Record a trusted owner-internal normal result while keeping the scope
-/// fence. No bridge/caller input, catalogue reader, root exit or connection
-/// loss may be used to establish the protocol outcome at this boundary.
-pub async fn record_admitted_run_protocol_outcome(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    outcome: RoutineProtocolOutcome,
-    source_session_id: &str,
-    agent_session_id: &str,
-    detail: Option<&str>,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    record_admitted_run_protocol_outcome_checked(
-        pool,
-        id,
-        writer,
-        observed_at,
-        outcome,
-        source_session_id,
-        agent_session_id,
-        detail,
-        witness,
-        None,
-        || Ok(()),
-    )
-    .await
-}
-
-/// The marked live owner's exact source/cache check is repeated under the
-/// SQLite writer. For this path the same receipt's first-prompt evidence
-/// and ordinary terminal result commit together, never releasing a scope.
-pub(super) async fn record_admitted_run_protocol_outcome_checked(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    outcome: RoutineProtocolOutcome,
-    source_session_id: &str,
-    agent_session_id: &str,
-    detail: Option<&str>,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    matching: Option<&RoutineRunRecord>,
-    recheck: impl Fn() -> Result<(), RoutineStoreError>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
-    let Some(mut record) = run_by_id(&mut transaction, id).await? else {
-        return Ok(NotFound);
-    };
-    if record
-        .admission
-        .as_ref()
-        .is_none_or(|a| a.runtime != writer)
-    {
-        return Ok(WrongOwner);
-    }
-    if record.execution_scope.as_ref() != Some(witness.observation())
-        || witness.awaiting_activation()
-        || source_session_id.is_empty()
-        || agent_session_id.is_empty()
-        || record.source_session_id.as_deref() != Some(source_session_id)
-        || record.agent_session_id != agent_session_id
-        || matching.is_some_and(|matching| matching != &record)
-    {
-        return Ok(InvalidTransition);
-    }
-    if matching.is_none() && record.terminal_status.is_some() {
-        return Ok(Settled);
-    }
-    let (status, reason) = match outcome {
-        RoutineProtocolOutcome::Completed => (RoutineRunTerminalStatus::Done, None),
-        RoutineProtocolOutcome::Cancelled | RoutineProtocolOutcome::CancelledBeforePrompt => (
-            RoutineRunTerminalStatus::Stopped,
-            Some(RoutineRunReasonCode::Cancelled),
-        ),
-        RoutineProtocolOutcome::TerminalAgentError => (
-            RoutineRunTerminalStatus::Failed,
-            Some(RoutineRunReasonCode::AgentError),
-        ),
-    };
-    // The receipt distinguishes the exact local accepted cancellation
-    // before prompt dispatch from a confirmed protocol cancellation.
-    // Never fabricate a first-prompt marker to record the former.
-    let before_prompt = outcome == RoutineProtocolOutcome::CancelledBeforePrompt;
-    let time = timestamp(observed_at);
-    let expected_prompt = (!before_prompt).then_some(time.as_str());
-    let expected = if matching.is_some() {
-        validate_inventory_admission(&record)?;
-        if record.scope_cessation_at.is_some()
-            || (record.first_prompt_at.is_some()
-                && record.first_prompt_at.as_deref() != expected_prompt)
-        {
-            return Ok(InvalidTransition);
-        }
-        Some(RoutineRunRecord {
-            first_prompt_at: expected_prompt.map(str::to_owned),
-            terminal_status: Some(status),
-            terminal_exit_code: None,
-            terminal_reason: detail.map(bounded_text),
-            reason_code: reason.clone(),
-            terminal_observed_at: Some(time.clone()),
-            session_status: None,
-            launch_refusal: None,
-            updated_at: time.clone(),
-            ..record.clone()
-        })
-    } else {
-        if record.first_prompt_at.is_none() != before_prompt {
-            return Ok(InvalidTransition);
-        }
-        None
-    };
-    if !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await? {
-        return Ok(InvalidTransition);
-    }
-    recheck()?;
-    if record.terminal_status.is_some() {
-        return Ok(if expected.as_ref() == Some(&record) {
-            Settled
-        } else {
-            InvalidTransition
-        });
-    }
-    if expected.is_some() && !before_prompt && record.first_prompt_at.is_none() {
-        let first = apply_run_change(
-            &mut transaction,
-            &record,
-            observed_at,
-            RoutineRunChange::FirstPrompt,
-            false,
-        )
-        .await?;
-        if first != Applied {
-            return Ok(first);
-        }
-        record.first_prompt_at = Some(time.clone());
-        record.updated_at = time;
-    }
-    let result = apply_run_change(
-        &mut transaction,
-        &record,
-        observed_at,
-        RoutineRunChange::Settle {
-            status,
-            reason,
-            detail,
-            refusal: None,
-        },
-        false,
-    )
-    .await?;
-    if let Some(expected) = expected {
-        if result != Applied
-            || run_by_id(&mut transaction, id).await?.as_ref() != Some(&expected)
-            || !super::automatic_admission::recovery_action_permitted(&mut transaction, &expected)
-                .await?
-        {
-            return Ok(InvalidTransition);
-        }
-        recheck()?;
-    }
-    transaction.commit().await?;
-    Ok(result)
-}
-
-/// Release a previously settled exact bound scope using positive live
-/// process evidence. Neither this API nor a terminal result grants work
-/// permission; admission must re-read the fence in its own transaction.
-pub async fn release_admitted_scope_after_process_cessation(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    release_admitted_scope_after_process_cessation_checked(
-        pool,
-        id,
-        writer,
-        observed_at,
-        witness,
-        proof,
-        None,
-        || Ok(()),
-    )
-    .await
-}
-
-/// The marked accepting host retains the exact cache/source and namespace
-/// hold while this same writer waits for SQLite. Its prior row and host
-/// evidence must still be exact under the writer lock. Ordinary release
-/// above keeps its existing unmarked policy.
-pub(super) async fn release_admitted_scope_after_process_cessation_checked(
-    pool: &SqlitePool,
-    id: &str,
-    writer: RoutineExecutionOwner,
-    observed_at: DateTime<Utc>,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
-    matching: Option<&RoutineRunRecord>,
-    recheck: impl Fn() -> Result<(), RoutineStoreError>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    if !witness.is_same_generation(proof) {
-        return Ok(InvalidTransition);
-    }
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
-    let Some(record) = run_by_id(&mut transaction, id).await? else {
-        return Ok(NotFound);
-    };
-    if record
-        .admission
-        .as_ref()
-        .is_none_or(|a| a.runtime != writer)
-    {
-        return Ok(WrongOwner);
-    }
-    if record.execution_scope.as_ref() != Some(witness.observation())
-        || matching.is_some_and(|matching| &record != matching)
-        || !witness.is_same_generation(proof)
-    {
-        return Ok(InvalidTransition);
-    }
-    if matching.is_some() {
-        validate_inventory_admission(&record)?;
-    }
-    recheck()?;
-    let result = release_terminal_scope_on(&mut transaction, &record, observed_at).await?;
-    if matching.is_some() && matches!(result, Applied | Settled) {
-        let expected = RoutineRunRecord {
-            scope_cessation_at: if result == Applied {
-                Some(timestamp(observed_at))
-            } else {
-                record.scope_cessation_at.clone()
-            },
-            ..record
-        };
-        // Reject ignored/rewritten SQL before publishing the scope release.
-        // This does not change terminal history or permission/journal rules.
-        if expected.scope_cessation_at.is_none()
-            || expected.has_unreleased_execution_scope()
-            || run_by_id(&mut transaction, id).await?.as_ref() != Some(&expected)
-        {
-            return Ok(InvalidTransition);
-        }
-        recheck()?;
-    }
-    transaction.commit().await?;
-    Ok(result)
-}
-
-fn valid_scope_release_time(record: &RoutineRunRecord, released: &str) -> bool {
-    fn canonical(time: &str) -> bool {
-        DateTime::parse_from_rfc3339(time)
-            .is_ok_and(|time_value| timestamp(time_value.with_timezone(&Utc)) == time)
-    }
-
-    record.execution_scope.is_some()
-        && record.terminal_status.is_some()
-        && canonical(released)
-        && record
-            .terminal_observed_at
-            .as_ref()
-            .is_some_and(|ended| canonical(ended) && released >= ended.as_str())
-        && canonical(&record.updated_at)
-        && released >= record.updated_at.as_str()
-}
-
-/// Both independent release paths must already have checked exact positive
-/// cessation evidence under this transaction. Keep all history immutable.
-async fn release_terminal_scope_on(
-    connection: &mut SqliteConnection,
-    record: &RoutineRunRecord,
-    observed_at: DateTime<Utc>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let time = timestamp(observed_at);
-    if !valid_scope_release_time(record, &time) {
-        return Ok(InvalidTransition);
-    }
-    if record.scope_cessation_at.is_some() {
-        return Ok(Settled);
-    }
-    if !super::automatic_admission::recovery_action_permitted(connection, record).await? {
-        return Ok(InvalidTransition);
-    }
-    sqlx::query("UPDATE routine_runs SET scope_cessation_at = ? WHERE routine_run_id = ?")
-        .bind(time)
-        .bind(&record.routine_run_id)
-        .execute(connection)
-        .await?;
-    Ok(Applied)
-}
-
-impl RoutineRunRecord {
-    /// A preparation can open its gated launcher only for this exact
-    /// unbound durable intent. This is not yet action permission: the
-    /// binding transaction below must re-read it and check its journal.
-    pub fn matches_unbound_execution_scope(
-        &self,
-        scope: &RoutineBootScope,
-        expected_boot: &super::boot_witness::RoutineBootWitness,
-        scope_id: Uuid,
-    ) -> bool {
-        self.terminal_status.is_none()
-            && self.launch == RoutineRunLaunch::Acp
-            && self.routine_run_id == scope.routine_run_id
-            && self.routine_id == scope.routine_id
-            && self.launch_id == scope.launch_id
-            && self.execution_scope.is_none()
-            && self.first_prompt_at.is_none()
-            && self.source_session_id.is_none()
-            && self.admission.as_ref().is_some_and(|admission| {
-                admission.runtime == scope.runtime
-                    && admission.project_id == scope.project_id
-                    && admission.owner == scope.owner
-                    && admission.boot_witness.as_ref() == Some(expected_boot)
-                    && admission.execution_scope_id == Some(scope_id)
-            })
-    }
-}
-
-/// Bind the actual prepared OS scope once in the same operational store as
-/// its accepted run. This transaction must commit before the process owner
-/// releases the agent. A refused/cancelled/foreign/replayed binding admits
-/// nothing. The host rechecks the exact physical owner and supplies its
-/// pre-admission boot witness; the live scope witness cannot be deserialized.
-pub async fn bind_admitted_execution_scope(
-    pool: &SqlitePool,
-    scope: &RoutineBootScope,
-    expected_boot: &super::boot_witness::RoutineBootWitness,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    bind_admitted_execution_scope_inner(pool, scope, expected_boot, witness, None).await
-}
-
-/// The exact committed marked local automatic handoff must still own
-/// the one-use automatic permission when the actual process scope is
-/// crash-durably bound. Ordinary manual/legacy binding shares this owner.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub async fn bind_marked_local_automatic_execution_scope(
-    pool: &SqlitePool,
-    scope: &RoutineBootScope,
-    expected_boot: &super::boot_witness::RoutineBootWitness,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    request: &super::automatic_admission::AutomaticAdmission,
-    expires_at: DateTime<Utc>,
-    admitted: &RoutineRunRecord,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    bind_admitted_execution_scope_inner(
-        pool,
-        scope,
-        expected_boot,
-        witness,
-        Some(super::automatic_admission::ExpectedMarkedAutomatic::Local(
-            super::automatic_admission::ExpectedLocalAutomatic {
-                request,
-                expires_at,
-                record: admitted,
-            },
-        )),
-    )
-    .await
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub async fn bind_marked_remote_automatic_execution_scope(
-    pool: &SqlitePool,
-    scope: &RoutineBootScope,
-    expected_boot: &super::boot_witness::RoutineBootWitness,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    action: &super::automatic_admission::MarkedRemoteAction,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    bind_admitted_execution_scope_inner(pool, scope, expected_boot, witness, Some(action.expect()))
-        .await
-}
-
-async fn bind_admitted_execution_scope_inner(
-    pool: &SqlitePool,
-    scope: &RoutineBootScope,
-    expected_boot: &super::boot_witness::RoutineBootWitness,
-    witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    expected_automatic: Option<super::automatic_admission::ExpectedMarkedAutomatic<'_>>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(record) = run_by_id(&mut transaction, &scope.routine_run_id).await? else {
-        return Ok(NotFound);
-    };
-    let Some(admission) = &record.admission else {
-        return Ok(WrongOwner);
-    };
-    if admission.runtime != scope.runtime {
-        return Ok(WrongOwner);
-    }
-    if record.terminal_status.is_some() {
-        return Ok(Settled);
-    }
-    let observed = witness.observation();
-    if !record.matches_unbound_execution_scope(scope, expected_boot, observed.id)
-        || !expected_boot.matches_execution_scope(observed)
-        || !observed.valid()
-        || !witness.awaiting_activation()
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
-    {
-        return Ok(InvalidTransition);
-    }
-    if let Some(expected) = expected_automatic
-        && !super::automatic_admission::exact_marked_action_permitted(
-            &mut transaction,
-            &record,
-            &expected,
-        )
-        .await?
-    {
-        return Ok(InvalidTransition);
-    }
-    sqlx::query("UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = ?")
-        .bind(encode_json(observed)?)
-        .bind(&record.routine_run_id)
-        .execute(&mut *transaction)
-        .await?;
-    transaction.commit().await?;
-    Ok(Applied)
-}
-
-/// Settle the exact admitted local ACP run after a proven boot boundary.
-/// The accepting host must independently establish the old owner's end and
-/// the exact physical project and installation under its project lease
-/// before supplying the verified scope and trusted local boot observation.
-/// Neither this API nor a boot ID establishes that host-side authority.
-///
-/// Re-read the immutable boot witness and action permission in the same
-/// write transaction as the settlement. The original owner is never
-/// impersonated; a refused or already settled run is not changed, and no
-/// work or dispatch permission is created.
-pub async fn recover_admitted_run_after_boot(
-    pool: &SqlitePool,
-    verified_scope: &RoutineBootScope,
-    verified_physical: &RoutinePhysicalBootBinding,
-    observation: Option<LocalBootObservation>,
-    observed_at: DateTime<Utc>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(record) = run_by_id(&mut transaction, &verified_scope.routine_run_id).await? else {
-        return Ok(NotFound);
-    };
-    let result = recover_boot_on(
-        &mut transaction,
-        &record,
-        verified_scope,
-        verified_physical,
-        observation,
-        observed_at,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(result)
-}
-
-async fn recover_boot_on(
-    connection: &mut SqliteConnection,
-    record: &RoutineRunRecord,
-    verified_scope: &RoutineBootScope,
-    verified_physical: &RoutinePhysicalBootBinding,
-    observation: Option<LocalBootObservation>,
-    observed_at: DateTime<Utc>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    if record
-        .admission
-        .as_ref()
-        .is_none_or(|metadata| metadata.runtime != verified_scope.runtime)
-    {
-        return Ok(WrongOwner);
-    }
-    if record
-        .admission
-        .as_ref()
-        .and_then(|admission| admission.boot_witness.as_ref())
-        .is_none_or(|witness| !witness.matches_physical(verified_physical))
-        || record
-            .prior_boot_cessation(verified_scope, observation)
-            .is_none()
-        || !super::automatic_admission::recovery_action_permitted(connection, record).await?
-    {
-        return Ok(InvalidTransition);
-    }
-    let result = apply_run_change(
-        connection,
-        record,
-        observed_at,
-        RoutineRunChange::Settle {
-            status: RoutineRunTerminalStatus::Interrupted,
-            reason: Some(RoutineRunReasonCode::OwnerLost),
-            detail: None,
-            refusal: None,
-        },
-        record.execution_scope.is_some(),
-    )
-    .await?;
-    Ok(result)
-}
-
-/// Release a terminal scope after a proven prior boot ended. The accepting
-/// host must verify the original physical project, installation and old
-/// owner under the lease, just as for unsettled boot recovery. A retry
-/// never changes the outcome already reported by that owner.
-pub async fn release_admitted_scope_after_boot(
-    pool: &SqlitePool,
-    verified_scope: &RoutineBootScope,
-    verified_physical: &RoutinePhysicalBootBinding,
-    observation: Option<LocalBootObservation>,
-    observed_at: DateTime<Utc>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(record) = run_by_id(&mut transaction, &verified_scope.routine_run_id).await? else {
-        return Ok(NotFound);
-    };
-    let result = release_boot_on(
-        &mut transaction,
-        &record,
-        verified_scope,
-        verified_physical,
-        observation,
-        observed_at,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(result)
-}
-
-async fn release_boot_on(
-    connection: &mut SqliteConnection,
-    record: &RoutineRunRecord,
-    verified_scope: &RoutineBootScope,
-    verified_physical: &RoutinePhysicalBootBinding,
-    observation: Option<LocalBootObservation>,
-    observed_at: DateTime<Utc>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    if record
-        .admission
-        .as_ref()
-        .is_none_or(|a| a.runtime != verified_scope.runtime)
-    {
-        return Ok(WrongOwner);
-    }
-    if record.terminal_status.is_none()
-        || record.execution_scope.is_none()
-        || record
-            .admission
-            .as_ref()
-            .and_then(|a| a.boot_witness.as_ref())
-            .is_none_or(|witness| !witness.matches_physical(verified_physical))
-        || record.boot_cessation(verified_scope, observation).is_none()
-    {
-        return Ok(InvalidTransition);
-    }
-    let result = release_terminal_scope_on(connection, record, observed_at).await?;
-    Ok(result)
-}
-
-/// The prepared startup host owns the original verified store and marker.
-/// Derive the exact old ACP scope from the validated durable row within
-/// the same writer transaction; no caller scope or changed-boot proof can
-/// replace that row. Both outcome cases use the existing recovery writers.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn recover_marked_acp_after_boot(
-    pool: &SqlitePool,
-    expected: &DiscoveryRunIdentity<'_>,
-    observation: LocalBootObservation,
-    observed_at: DateTime<Utc>,
-    recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    recheck_prior_boot: impl Fn(
-        &super::boot_witness::RoutineBootWitness,
-    ) -> Result<(), RoutineStoreError>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    use RoutineRunChangeResult::*;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    // Waiting for the SQLite writer does not preserve any host evidence.
-    recheck()?;
-    let Some((record, _)) = read_discovery_inventory_row(&mut transaction, expected.run_id).await?
-    else {
-        return Ok(NotFound);
-    };
-    if !matches_discovery_identity(&record, expected) {
-        return Ok(WrongOwner);
-    }
-    let admission = record.admission.as_ref().expect("exact admitted record");
-    if expected.action != RoutineActionType::RunAgent
-        || !matches!(admission.executor, RoutineExecutionAgent::Agent { .. })
-        || record.launch != RoutineRunLaunch::Acp
-        || expected.execution_scope_id.is_none()
-        || record.execution_scope.as_ref().map(|scope| scope.id) != expected.execution_scope_id
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
-    {
-        return Ok(InvalidTransition);
-    }
-    let scope = RoutineBootScope {
-        project_id: admission.project_id.clone(),
-        owner: admission.owner.clone(),
-        runtime: admission.runtime,
-        routine_id: record.routine_id.clone(),
-        routine_run_id: record.routine_run_id.clone(),
-        launch_id: record.launch_id.clone(),
-    };
-    if record.boot_cessation(&scope, Some(observation)).is_none() {
-        return Ok(InvalidTransition);
-    }
-    let witness = admission
-        .boot_witness
-        .as_ref()
-        .ok_or_else(|| RoutineStoreError::General("missing prior ACP admission witness".into()))?;
-    if !witness.matches_physical(expected.physical) {
-        return Ok(InvalidTransition);
-    }
-    recheck_prior_boot(witness)?;
-    recheck()?;
-    let result = if record.terminal_status.is_some() {
-        release_boot_on(
-            &mut transaction,
-            &record,
-            &scope,
-            expected.physical,
-            Some(observation),
-            observed_at,
-        )
-        .await?
-    } else {
-        recover_boot_on(
-            &mut transaction,
-            &record,
-            &scope,
-            expected.physical,
-            Some(observation),
-            observed_at,
-        )
-        .await?
-    };
-    // If proof changed after the update, roll back rather than emit that
-    // update under a stale marker, boot, owner or source observation.
-    recheck()?;
-    recheck_prior_boot(witness)?;
     transaction.commit().await?;
     Ok(result)
 }
@@ -2710,15 +1499,9 @@ pub(super) async fn apply_run_change(
     record: &RoutineRunRecord,
     observed_at: DateTime<Utc>,
     change: RoutineRunChange<'_>,
-    release_proven_scope: bool,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let id = &record.routine_run_id;
-    if release_proven_scope
-        && (record.execution_scope.is_none() || !matches!(change, RoutineRunChange::Settle { .. }))
-    {
-        return Ok(InvalidTransition);
-    }
     if record.terminal_status.is_some() && !matches!(change, RoutineRunChange::LinkSession { .. }) {
         return Ok(Settled);
     }
@@ -2792,7 +1575,7 @@ pub(super) async fn apply_run_change(
                 None => detail.map(bounded_text),
             };
             sqlx::query(
-                "UPDATE routine_runs SET terminal_status = ?, terminal_reason = ?, reason_code_json = ?, launch_refusal = ?, terminal_observed_at = ?, session_status = NULL, updated_at = ?, scope_cessation_at = ? WHERE routine_run_id = ?"
+                "UPDATE routine_runs SET terminal_status = ?, terminal_reason = ?, reason_code_json = ?, launch_refusal = ?, terminal_observed_at = ?, session_status = NULL, updated_at = ? WHERE routine_run_id = ?"
             )
             .bind(status.as_str())
             .bind(message)
@@ -2800,7 +1583,6 @@ pub(super) async fn apply_run_change(
             .bind(refusal.as_ref().map(encode_json).transpose()?)
             .bind(&time)
             .bind(&time)
-            .bind(release_proven_scope.then_some(&time))
             .bind(id)
             .execute(&mut *connection).await?;
             super::automatic_admission::finish_admitted_event(connection, id, status).await?;
@@ -2889,7 +1671,7 @@ pub async fn reconcile_agent_session(
     Ok(())
 }
 
-const RUN_PROJECTION: &str = "routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal, trigger_type, definition_fingerprint, definition_json, updated_at, admission_json, operation_key, first_prompt_at, reason_code_json, execution_scope_json, scope_cessation_at";
+const RUN_PROJECTION: &str = "routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal, trigger_type, definition_fingerprint, definition_json, updated_at, admission_json, operation_key, first_prompt_at, reason_code_json";
 
 pub async fn latest_run(
     pool: &SqlitePool,
@@ -3256,8 +2038,6 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
         operation_key,
         first_prompt_at: row.try_get("first_prompt_at")?,
         reason_code,
-        execution_scope: decode_json(row.try_get("execution_scope_json")?)?,
-        scope_cessation_at: row.try_get("scope_cessation_at")?,
     };
     if let Some(metadata) = &record.admission {
         let valid_scope = metadata.owner.owner_path == record.owner_path
@@ -3296,43 +2076,12 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
                     && record.first_prompt_at.is_none()
             }
         };
-        let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
-            witness.matches(
-                metadata,
-                &record.routine_id,
-                &record.routine_run_id,
-                Some(&record.launch_id),
-            )
-        });
-        let valid_execution_scope = metadata
-            .execution_scope_id
-            .is_none_or(|id| !id.is_nil() && record.launch == RoutineRunLaunch::Acp)
-            && record.execution_scope.as_ref().is_none_or(|scope| {
-                scope.valid()
-                    && metadata.execution_scope_id == Some(scope.id)
-                    && metadata
-                        .boot_witness
-                        .as_ref()
-                        .is_some_and(|boot| boot.matches_execution_scope(scope))
-            });
-        let valid_scope_cessation = record
-            .scope_cessation_at
-            .as_deref()
-            .is_none_or(|released| valid_scope_release_time(&record, released));
-        if !(valid_scope
-            && valid_lifecycle
-            && valid_action
-            && valid_boot_witness
-            && valid_execution_scope
-            && valid_scope_cessation)
-        {
+        if !(valid_scope && valid_lifecycle && valid_action) {
             return Err(sqlx::Error::Protocol(
                 "invalid durable Routine run record".into(),
             ));
         }
-    } else if record.execution_scope.is_some()
-        || record.scope_cessation_at.is_some()
-        || record.operation_key.is_some()
+    } else if record.operation_key.is_some()
         || record.first_prompt_at.is_some()
         || record.reason_code.is_some()
         || record.launch == RoutineRunLaunch::Runtime
@@ -3754,3 +2503,44 @@ mod tests {
 #[cfg(test)]
 #[path = "run_record_tests.rs"]
 mod run_record_tests;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) async fn candidate_absent(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    run_id: &str,
+    launch_id: Option<&str>,
+) -> Result<bool, RoutineStoreError> {
+    candidate_absent_except_pending(connection, owner_path, routine_id, run_id, launch_id, None)
+        .await
+}
+
+/// Prior remote recovery has independently validated its own exact pending
+/// journal. Use the existing absence/conflict owner for all other rows,
+/// excluding only that one key before its checked recovery transaction.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) async fn candidate_absent_except_pending(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    run_id: &str,
+    launch_id: Option<&str>,
+    exact_pending_key: Option<&str>,
+) -> Result<bool, RoutineStoreError> {
+    Ok(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
+    )
+    .bind(run_id)
+    .bind(launch_id)
+    .fetch_one(&mut *connection)
+    .await?
+        && !super::automatic_admission::conflicts_with_candidate(
+            connection,
+            owner_path,
+            routine_id,
+            run_id,
+            launch_id,
+            exact_pending_key,
+        )
+        .await?)
+}

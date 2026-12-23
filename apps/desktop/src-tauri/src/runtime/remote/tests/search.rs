@@ -140,7 +140,7 @@ async fn exercise(binary: PathBuf) {
         routes.local_host(JoinOnly).await,
         Err(RuntimeError::RuntimeUnavailable)
     ));
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     // Hold a synthetic competing claim on `b` before protected startup so
     // Search/reindex refuses until the claim releases and startup rescans.
     let identity = Arc::new(RuntimeHost::open(&config).unwrap());

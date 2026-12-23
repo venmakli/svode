@@ -16,8 +16,8 @@ pub(super) struct Unavailable {
     ancestors: Vec<String>,
 }
 
-fn unverified() -> RoutineDiscoveryError {
-    RoutineDiscoveryError::Unverified
+fn unverified() -> ProjectStartupError {
+    ProjectStartupError::Unverified
 }
 
 fn ordinary(metadata: &std::fs::Metadata) -> bool {
@@ -48,7 +48,7 @@ fn missing_drive(path: &Path) -> bool {
 }
 
 impl Unavailable {
-    fn observe(entry: registry::RegistryEntry) -> Result<Self, RoutineDiscoveryError> {
+    fn observe(entry: registry::RegistryEntry) -> Result<Self, ProjectStartupError> {
         let path = Path::new(&entry.path);
         let mut parent = path;
         loop {
@@ -161,8 +161,7 @@ impl RegistrationCut {
     pub(super) fn readable(&self, inventory: &Inventory) -> bool {
         inventory.registrations.as_ref().is_some_and(|previous| {
             self == previous
-                || (inventory.anchor.is_none()
-                    && self.addresses() == previous.addresses()
+                || (self.addresses() == previous.addresses()
                     && self.trees.len() == self.available.len())
         })
     }
@@ -250,14 +249,6 @@ impl RegistrationCut {
                 .all(|(id, tree)| self.trees.get(id) == Some(tree))
             && self.distinct(target)
     }
-
-    pub(super) fn affects(&self, marker: &RoutineDiscoveryMarker, entry: &Registration) -> bool {
-        StartupGate::matches_prior(marker, entry)
-            || self
-                .trees
-                .get(&entry.id)
-                .is_some_and(|tree| tree.matches_marker(marker))
-    }
 }
 
 impl StartupGate {
@@ -265,9 +256,7 @@ impl StartupGate {
         std::ptr::eq(self.host.as_ref(), runtime)
     }
 
-    pub(crate) fn saved_registry(
-        &self,
-    ) -> Result<registry::ProjectRegistry, RoutineDiscoveryError> {
+    pub(crate) fn saved_registry(&self) -> Result<registry::ProjectRegistry, ProjectStartupError> {
         self.catalogue_snapshot()?.ok_or_else(unverified)
     }
 
@@ -275,7 +264,7 @@ impl StartupGate {
     /// None is never an empty registry or permission to use unverified paths.
     pub(crate) fn catalogue_snapshot(
         &self,
-    ) -> Result<Option<registry::ProjectRegistry>, RoutineDiscoveryError> {
+    ) -> Result<Option<registry::ProjectRegistry>, ProjectStartupError> {
         let current = self.checked_registry()?;
         let inventory = self.inventory.lock().unwrap();
         if let Some(snapshot) = &inventory.registrations {
@@ -304,7 +293,7 @@ impl StartupGate {
     // remains mandatory even for a diagnostic-only projection.
     pub(crate) fn checked_registry(
         &self,
-    ) -> Result<registry::ProjectRegistry, RoutineDiscoveryError> {
+    ) -> Result<registry::ProjectRegistry, ProjectStartupError> {
         let dir = self.host.config_dir();
         self.owner.verify_catalogue_owner(&self.host)?;
         let file = registry::file(dir);
@@ -338,11 +327,11 @@ impl StartupGate {
         Ok(registry)
     }
 
-    pub(super) fn registration_snapshot(&self) -> Result<RegistrationCut, RoutineDiscoveryError> {
+    pub(super) fn registration_snapshot(&self) -> Result<RegistrationCut, ProjectStartupError> {
         Ok(Self::observe_registry(self.checked_registry()?))
     }
 
-    pub(super) fn observe_registrations(&self) -> Result<RegistrationCut, RoutineDiscoveryError> {
+    pub(super) fn observe_registrations(&self) -> Result<RegistrationCut, ProjectStartupError> {
         let snapshot = self.registration_snapshot()?;
         snapshot
             .verified()
@@ -398,7 +387,7 @@ impl StartupGate {
     // Bootstrap, single-source recovery and topology transitions still
     // require every registration. Only the complete driver may publish
     // an explicitly partial observation.
-    pub(super) fn registrations(&self) -> Result<RegistrationCut, RoutineDiscoveryError> {
+    pub(super) fn registrations(&self) -> Result<RegistrationCut, ProjectStartupError> {
         let cut = self.observe_registrations()?;
         if cut.partial() {
             return Err(unverified());
@@ -419,7 +408,6 @@ impl StartupGate {
                 .registrations
                 .as_ref()
                 .is_some_and(|cut| cut.distinct(registration))
-            && inventory.prior.is_empty()
             && self.full_observation_locked(inventory)
             && self.recovery_claim(registration).is_some_and(|lease| {
                 expected.is_none_or(|claim| lease.matches_generation(&claim.observe_generation()))
@@ -449,7 +437,6 @@ impl StartupGate {
             inventory.publication != Publication::Closed
                 && cut.verified()
                 && cut.readable(&inventory)
-                && self.current_continuity(&inventory, cut)
         });
         if registry.spaces.is_empty() && verified.is_none() {
             // There is no diagnostic row on which to convey refusal.
@@ -500,7 +487,6 @@ impl StartupGate {
         if self.checked_registry().as_ref().ok() != Some(registry)
             || verified.is_some_and(|cut| {
                 self.observe_registrations().as_ref().ok() != Some(cut)
-                    || !self.current_continuity(&inventory, cut)
                     || rows
                         .iter()
                         .filter(|row| {

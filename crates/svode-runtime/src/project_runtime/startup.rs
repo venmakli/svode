@@ -1,18 +1,17 @@
-//! Prepared initial recovery protection. No live Work or persistent owner is
-//! synthesized from historical markers, stores or a normal terminal outcome.
+//! Server catalogue, registration and physical project ownership.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use svode_core::git::{access::RepositoryAccessState, cli::GitCli};
+use crate::routine_execution::attempt::RoutinePhysicalSource;
+use svode_core::git::access::RepositoryAccessState;
 use svode_core::index::IndexKey;
 use svode_core::page::{SpaceReadiness, registered_spaces, space_reference_status};
 use svode_core::project::registry;
 use svode_core::routines::RoutineStoreError;
-use svode_core::routines::boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding};
-use svode_core::routines::model::{RoutineActionType, RoutineOwnerDescriptor, RoutineOwnerKind};
-use svode_core::routines::operational::RoutineRunChangeResult;
+use svode_core::routines::model::{RoutineOwnerDescriptor, RoutineOwnerKind};
+
 use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
@@ -20,14 +19,9 @@ use svode_core::routines::store_state::{
 use crate::channel::RequestAddress;
 use crate::identity::{ProjectAddress, RuntimeHost};
 use crate::lifecycle::{Guarantees, Lifecycle, Work};
-use crate::local::{
-    HeldRoutineDiscovery, LocalOwner, Placement, ProjectLease, RoutineDiscoveryCut,
-    RoutineDiscoveryError, RoutineDiscoveryMarker,
-};
+use crate::local::{LocalOwner, Placement, ProjectLease, ProjectStartupError};
 use crate::registry::OperationMembership;
-use crate::routine_execution::boot_witness::{
-    RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
-};
+use crate::routine_execution::attempt::resolve_registered_routine_source;
 use crate::{Kind, RuntimeError, Scope};
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
@@ -43,8 +37,8 @@ pub use current_dispatch::{
     AcceptedCurrentRoutineExecution, CurrentAutomaticDispatchError, CurrentAutomaticRoutineRequest,
     CurrentLocalAutomaticRefusal, CurrentManualAdmissionRefusal, CurrentManualDispatchError,
     CurrentRoutineAction, CurrentRoutineDispatch, CurrentRoutineDispatchRequest,
-    CurrentRoutineFence, CurrentRoutinePreflightError, CurrentRoutinePromptRefusal,
-    CurrentRoutinePromptResult, CurrentRoutineReady, CurrentRoutineTaskOutcome,
+    CurrentRoutinePreflightError, CurrentRoutinePromptRefusal, CurrentRoutinePromptResult,
+    CurrentRoutineReady, CurrentRoutineTaskOutcome, CurrentRoutineUnavailable,
     CurrentSchedulerDispatches, PreparedCurrentAutomaticAcpDispatch,
     PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
     PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
@@ -56,9 +50,7 @@ mod ephemeral;
 mod managed_agent;
 pub use managed_agent::ManagedAgentOrigin;
 mod topology;
-pub use driver::{
-    StartupRecoveryMarker, StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
-};
+pub use driver::{StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState};
 pub(super) use ephemeral::EphemeralClaimEntry;
 pub use ephemeral::PreparedLocalMcpClaim;
 pub use topology::ProtectedTopology;
@@ -82,7 +74,7 @@ struct StoreSource {
     key: IndexKey,
     dir: PathBuf,
     physical: String,
-    binding: RoutinePhysicalBootBinding,
+    binding: RoutinePhysicalSource,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,10 +85,8 @@ struct SpaceRegistration {
     readiness: SpaceReadiness,
 }
 
-fn observe_space_registrations(
-    root: &Path,
-) -> Result<Vec<SpaceRegistration>, RoutineDiscoveryError> {
-    let unverified = || RoutineDiscoveryError::Unverified;
+fn observe_space_registrations(root: &Path) -> Result<Vec<SpaceRegistration>, ProjectStartupError> {
+    let unverified = || ProjectStartupError::Unverified;
     let mut spaces = Vec::new();
     let mut ids = HashSet::from(["root".to_owned()]);
     let mut paths = HashSet::new();
@@ -127,17 +117,6 @@ struct Target {
     registration: Registration,
     spaces: Vec<SpaceRegistration>,
     stores: Vec<StoreSource>,
-}
-
-impl Target {
-    fn affected_by(&self, marker: &RoutineDiscoveryMarker) -> bool {
-        StartupGate::matches_prior(marker, &self.registration)
-            || self.stores.iter().any(|source| {
-                let binding = marker.physical_binding();
-                binding.matches_project_key(&source.physical)
-                    || binding.matches_space_key(&source.physical)
-            })
-    }
 }
 
 /// A non-index store hold retains the exact registered recovery-only
@@ -187,14 +166,12 @@ impl StartupRoutineStoreHold for StartupStoreHold {
 struct CleanProject {
     target: Target,
     claim: crate::local::ProjectLeaseWitness,
-    databases: Vec<DatabaseIncarnation>,
 }
 
 #[derive(Default, PartialEq, Eq)]
 enum Publication {
     #[default]
     Closed,
-    SingleSource,
     CompleteDriver,
 }
 
@@ -204,8 +181,6 @@ struct Inventory {
     // availability, but can never publish external changes to the registry.
     registrations: Option<RegistrationCut>,
     publication: Publication,
-    anchor: Option<Arc<RoutineDiscoveryCut>>,
-    prior: Vec<RoutineDiscoveryMarker>,
     clean: HashMap<ProjectAddress, Arc<CleanProject>>,
     // A provisioning claim is visible only to the existing preparation
     // Git host, never to ordinary Work, stores or service open.
@@ -243,8 +218,8 @@ impl StartupGate {
         address: &ProjectAddress,
         registrations: &RegistrationCut,
         lease: &ProjectLease,
-    ) -> Result<Target, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<Target, ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         if address.machine_id != self.host.identity().machine.id {
             return Err(unverified());
         }
@@ -310,15 +285,15 @@ impl StartupGate {
     fn registration_for_recovery_claim(
         &self,
         address: &ProjectAddress,
-    ) -> Result<Registration, RoutineDiscoveryError> {
+    ) -> Result<Registration, ProjectStartupError> {
         if address.machine_id != self.host.identity().machine.id {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(ProjectStartupError::Unverified);
         }
         self.observe_registrations()?
             .available
             .into_iter()
             .find(|entry| entry.id == address.project_id)
-            .ok_or(RoutineDiscoveryError::Unverified)
+            .ok_or(ProjectStartupError::Unverified)
     }
 
     // Called with the existing per-project lifecycle gate held. Check the
@@ -329,7 +304,7 @@ impl StartupGate {
         &self,
         address: &ProjectAddress,
         registration: Registration,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         let _scan = self.scan.lock().await;
         self.retain_registered_claim_locked(address, registration)
             .await
@@ -339,8 +314,8 @@ impl StartupGate {
         &self,
         address: &ProjectAddress,
         registration: Registration,
-    ) -> Result<(), RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
+    ) -> Result<(), ProjectStartupError> {
+        let unverified = || ProjectStartupError::Unverified;
         if self.registration_for_recovery_claim(address)? != registration {
             return Err(unverified());
         }
@@ -501,14 +476,14 @@ impl StartupGate {
         lease: &ProjectLease,
         target: &Target,
         claim: crate::local::ProjectLeaseWitness,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         if self.observe_registrations()? != *registrations
             || self.target(address, registrations, lease)? != *target
             || !self
                 .recovery_claim(&target.registration)
                 .is_some_and(|current| current.matches_generation(&claim))
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(ProjectStartupError::Unverified);
         }
         let mut inventory = self.inventory.lock().unwrap();
         if inventory
@@ -523,7 +498,6 @@ impl StartupGate {
             Arc::new(CleanProject {
                 target: target.clone(),
                 claim,
-                databases: Vec::new(),
             }),
         );
         Ok(())
@@ -539,12 +513,6 @@ impl StartupGate {
             return false;
         };
         lease.matches_generation(&clean.claim)
-            && clean
-                .target
-                .stores
-                .iter()
-                .zip(&clean.databases)
-                .all(|(source, identity)| identity.matches_existing_recovery_store(&source.dir))
             && self
                 .target(address, registrations, &lease)
                 .is_ok_and(|target| target == clean.target)
@@ -555,93 +523,12 @@ impl StartupGate {
             .is_some_and(|lease| lease.matches_generation(&clean.claim))
     }
 
-    fn matches_prior(marker: &RoutineDiscoveryMarker, registration: &Registration) -> bool {
-        marker.project_id() == registration.id
-            || marker
-                .physical_binding()
-                .matches_project_key(&registration.physical)
-            || marker
-                .physical_binding()
-                .matches_space_key(&registration.physical)
-    }
-
-    fn is_prior(
-        &self,
-        marker: &RoutineDiscoveryMarker,
-        registrations: &RegistrationCut,
-        inventory: &Inventory,
-    ) -> bool {
-        let address = self
-            .host
-            .local_project_address(marker.project_id().to_owned());
-        marker.runtime().instance_id != self.host.identity().instance_id
-            || !inventory.clean.get(&address).is_some_and(|clean| {
-                if registrations.detached(&clean.target.registration) {
-                    // A marker already owned by this runtime stays bound
-                    // to the retained claim and store while detached. The
-                    // partial cut admits no work for that source.
-                    return self.retains_clean_claim(clean)
-                        && clean.target.stores.iter().zip(&clean.databases).any(
-                            |(source, database)| {
-                                &source.binding == marker.physical_binding()
-                                    && *database == marker.database_incarnation()
-                            },
-                        );
-                }
-                marker
-                    .physical_binding()
-                    .matches_project_key(&clean.target.registration.physical)
-                    && self.is_current(&address, registrations, clean)
-            })
-    }
-
-    fn current_continuity(&self, inventory: &Inventory, registrations: &RegistrationCut) -> bool {
-        self.current_continuity_at(inventory, registrations, None)
-    }
-
-    fn current_continuity_at(
-        &self,
-        inventory: &Inventory,
-        registrations: &RegistrationCut,
-        held: Option<&HeldRoutineDiscovery<'_>>,
-    ) -> bool {
-        let Some(anchor) = &inventory.anchor else {
-            // The project catalogue has no historical recovery namespace.
-            return inventory.publication == Publication::CompleteDriver && held.is_none();
-        };
-        let unchanged_prior = |markers: &[RoutineDiscoveryMarker]| {
-            markers
-                .iter()
-                .filter(|marker| self.is_prior(marker, registrations, inventory))
-                .eq(inventory.prior.iter())
-        };
-        if let Some(cut) = held {
-            return cut.matches_anchor(&self.owner, anchor) && unchanged_prior(cut.markers());
-        }
-        // The transaction may belong to an in-flight current marked Work.
-        // Refuse this new admission/retirement rather than wait under the
-        // Lifecycle lock or convert a busy/unknown anchor into an empty set.
-        self.owner
-            .try_reobserve_routine_discovery_cut(&self.host, anchor)
-            .is_ok_and(|markers| unchanged_prior(&markers))
-    }
-
     fn allows_locked(&self, inventory: &Inventory, address: &ProjectAddress) -> bool {
-        self.allows_locked_at(inventory, address, None)
-    }
-
-    fn allows_locked_at(
-        &self,
-        inventory: &Inventory,
-        address: &ProjectAddress,
-        held: Option<&HeldRoutineDiscovery<'_>>,
-    ) -> bool {
         let Ok(current) = self.observe_registrations() else {
             return false;
         };
         inventory.publication != Publication::Closed
             && current.readable(inventory)
-            && self.current_continuity_at(inventory, &current, held)
             && self.allows_in_cut(inventory, &current, address)
     }
 
@@ -661,26 +548,12 @@ impl StartupGate {
                         == registrations.trees.get(&address.project_id)
             })
             && registrations.separated(self, &clean.target.registration, inventory)
-            && !inventory
-                .prior
-                .iter()
-                .any(|marker| clean.target.affected_by(marker))
             && self.is_current(address, registrations, clean)
     }
 
     pub(crate) fn allows_project(&self, address: &ProjectAddress) -> bool {
         let inventory = self.inventory.lock().unwrap();
         !Self::changing_project(&inventory, address) && self.allows_locked(&inventory, address)
-    }
-
-    pub(crate) fn allows_project_at_discovery_cut(
-        &self,
-        address: &ProjectAddress,
-        held: &HeldRoutineDiscovery<'_>,
-    ) -> bool {
-        let inventory = self.inventory.lock().unwrap();
-        !Self::changing_project(&inventory, address)
-            && self.allows_locked_at(&inventory, address, Some(held))
     }
 
     pub(crate) fn allows_work(
@@ -793,11 +666,9 @@ impl StartupGate {
         };
         inventory.publication != Publication::Closed
             && inventory.changing.is_none()
-            && inventory.prior.is_empty()
             && self
                 .registrations()
                 .is_ok_and(|current| &current == registrations)
-            && self.current_continuity(&inventory, registrations)
             && registrations.available.iter().all(|entry| {
                 let address = self.host.local_project_address(entry.id.clone());
                 inventory
@@ -811,342 +682,18 @@ impl StartupGate {
         let mut inventory = self.inventory.lock().unwrap();
         inventory.publication = Publication::Closed;
     }
-
-    async fn observe(
-        &self,
-        address: &ProjectAddress,
-        routines: &RoutineStoreState,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let _scan = self.scan.lock().await;
-        // The selected project has no writer before a clean initial proof.
-        // Do not reclassify current owner's ordinary runs as startup history.
-        if self.allows_project(address) {
-            return Ok(true);
-        }
-        if self
-            .inventory
-            .lock()
-            .unwrap()
-            .registrations
-            .as_ref()
-            .is_some_and(|cut| cut.partial() || !cut.verified())
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        // An old successful cut cannot be rebound to a changed source.
-        // The later recovery/consumer composition owns that transition.
-        if self.inventory.lock().unwrap().clean.contains_key(address) {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
-        let result = self.observe_initial(address, routines).await;
-        if result.is_err() {
-            self.unknown();
-        }
-        result
-    }
-
-    async fn recover_prior_action(
-        &self,
-        address: &ProjectAddress,
-        runtime: &ProjectRuntime,
-        action: RoutineActionType,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-        remote: Option<(&RepositoryAccessState, &GitCli)>,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let _scan = self.scan.lock().await;
-        // No recovery writer may obtain authority from a previously clean
-        // current owner or from an already-admitted current Work.
-        {
-            let inventory = self.inventory.lock().unwrap();
-            if inventory.clean.contains_key(address)
-                || inventory
-                    .registrations
-                    .as_ref()
-                    .is_some_and(|cut| cut.partial() || !cut.verified())
-            {
-                return Err(RoutineDiscoveryError::Unverified);
-            }
-        }
-        let result = self
-            .recover_prior_action_initial(address, runtime, action, observe_boot, remote)
-            .await;
-        if result.is_err() {
-            self.unknown();
-        }
-        result
-    }
-
-    async fn recover_prior_action_initial(
-        &self,
-        address: &ProjectAddress,
-        runtime: &ProjectRuntime,
-        action: RoutineActionType,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-        remote: Option<(&RepositoryAccessState, &GitCli)>,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
-        let registrations = self.registrations()?;
-        let registration = registrations
-            .available
-            .iter()
-            .find(|entry| entry.id == address.project_id)
-            .ok_or_else(unverified)?;
-        let lease = self.recovery_claim(registration).ok_or_else(unverified)?;
-        let claim = lease.observe_generation();
-        let target = self.target(address, &registrations, &lease)?;
-        let (anchor, markers) = self.owner.read_prior_recovery_inventory(&self.host)?;
-        if let Some(previous) = &self.inventory.lock().unwrap().anchor {
-            previous.same_incarnation(&anchor)?;
-        }
-        // Only the exact current registered original source may be
-        // inspected. Retargets, logical/physical aliases and other action
-        // types remain in the complete inventory and keep their fences.
-        let current_startup = || {
-            !self.inventory.lock().unwrap().clean.contains_key(address)
-                && self
-                    .registrations()
-                    .is_ok_and(|current| current == registrations)
-                && self
-                    .target(address, &registrations, &lease)
-                    .is_ok_and(|current| current == target)
-                && self
-                    .recovery_claim(registration)
-                    .is_some_and(|current| current.matches_generation(&claim))
-        };
-        for marker in markers {
-            if marker.action() != action
-                || marker.project_id() != registration.id
-                || !marker
-                    .physical_binding()
-                    .matches_project_key(&registration.physical)
-                || marker.runtime().instance_id == self.host.identity().instance_id
-            {
-                continue;
-            }
-            self.recover_prior_marker(
-                runtime,
-                &lease,
-                &marker,
-                &anchor,
-                observe_boot,
-                remote,
-                current_startup,
-                None,
-            )
-            .await?;
-        }
-        // Recovery/clearance alone is not a clean startup credential.
-        // Re-read every applicable current verified store and the complete
-        // anchored inventory under this same startup owner and lease.
-        if !current_startup() {
-            return Err(unverified());
-        }
-        self.observe_initial(address, runtime.routines()).await
-    }
-
-    /// Both the single-action path and complete prepared driver invoke the
-    /// exact same native marker owner and operational writer.
-    async fn recover_prior_marker(
-        &self,
-        runtime: &ProjectRuntime,
-        lease: &ProjectLease,
-        marker: &RoutineDiscoveryMarker,
-        anchor: &RoutineDiscoveryCut,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-        remote: Option<(&RepositoryAccessState, &GitCli)>,
-        current_startup: impl Fn() -> bool + Sync,
-        on_inventory_unknown: Option<&(dyn Fn() + Sync)>,
-    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
-        match marker.action() {
-            RoutineActionType::RunAgent => {
-                self.owner
-                    .recover_prior_marked_acp_after_boot(
-                        &self.host,
-                        lease,
-                        runtime,
-                        marker,
-                        anchor,
-                        observe_boot,
-                        remote,
-                        current_startup,
-                        on_inventory_unknown,
-                    )
-                    .await
-            }
-            RoutineActionType::UpdateProperties => {
-                self.owner
-                    .recover_prior_marked_property_after_boot(
-                        &self.host,
-                        lease,
-                        runtime,
-                        marker,
-                        anchor,
-                        observe_boot,
-                        remote,
-                        current_startup,
-                        on_inventory_unknown,
-                    )
-                    .await
-            }
-        }
-    }
-
-    async fn observe_initial(
-        &self,
-        address: &ProjectAddress,
-        routines: &RoutineStoreState,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
-        let registrations = self.registrations()?;
-        let registration = registrations
-            .available
-            .iter()
-            .find(|entry| entry.id == address.project_id)
-            .cloned()
-            .ok_or_else(unverified)?;
-        let lease = self.recovery_claim(&registration).ok_or_else(unverified)?;
-        let target = self.target(address, &registrations, &lease)?;
-        let claim = lease.observe_generation();
-        self.observe_exact_source(
-            address,
-            routines,
-            &registrations,
-            &lease,
-            &target,
-            claim,
-            None,
-            true,
-            None,
-        )
-        .await
-    }
-
-    async fn observe_exact_source(
-        &self,
-        address: &ProjectAddress,
-        routines: &RoutineStoreState,
-        registrations: &RegistrationCut,
-        lease: &ProjectLease,
-        target: &Target,
-        claim: crate::local::ProjectLeaseWitness,
-        complete_cut: Option<(&RoutineDiscoveryCut, &(dyn Fn() + Sync))>,
-        permit_clean: bool,
-        repaired_source: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
-        let registration = &target.registration;
-        let inventory_error = |error| {
-            if let Some((_, notify)) = complete_cut {
-                notify();
-            }
-            error
-        };
-        let before = Arc::new(
-            self.owner
-                .begin_routine_discovery_cut(&self.host)
-                .map_err(inventory_error)?,
-        );
-        if let Some((cut, _)) = complete_cut {
-            cut.same_incarnation(&before).map_err(inventory_error)?;
-        }
-        // Hold every current verified store under the existing per-key lock
-        // through the complete source/marker recheck and gate publication.
-        let mut stores = Vec::with_capacity(target.stores.len());
-        let mut blocked = false;
-        for source in &target.stores {
-            let store = routines
-                .hold_startup_discovery_store(&source.key, &source.dir)
-                .await?;
-            blocked |= store.has_marked_recovery_blockers().await?;
-            stores.push(store);
-        }
-        // Marker write and startup publication use the same actual namespace
-        // transaction. No row is settled, no marker is removed.
-        let mut entered = false;
-        let result = self
-            .owner
-            .finish_routine_discovery_cut(&self.host, &before, |after| {
-                entered = true;
-                if self.observe_registrations().map_err(inventory_error)? != *registrations {
-                    return Err(inventory_error(unverified()));
-                }
-                if self.target(address, registrations, lease)? != *target
-                    || !self
-                        .recovery_claim(registration)
-                        .is_some_and(|current| current.matches_generation(&claim))
-                {
-                    return Err(unverified());
-                }
-                for store in &stores {
-                    store.recheck_incarnation()?;
-                }
-                if complete_cut.is_some() {
-                    self.verify_complete_sources(registrations)
-                        .map_err(inventory_error)?;
-                }
-                let mut inventory = self.inventory.lock().unwrap();
-                if let Some(anchor) = &inventory.anchor {
-                    anchor.same_incarnation(&before).map_err(inventory_error)?;
-                }
-                let prior: Vec<_> = after
-                    .into_iter()
-                    .filter(|marker| self.is_prior(marker, registrations, &inventory))
-                    .collect();
-                if complete_cut.is_some() && prior != inventory.prior {
-                    return Err(inventory_error(unverified()));
-                }
-                let clean = permit_clean
-                    && !blocked
-                    && !prior.iter().any(|marker| target.affected_by(marker));
-                if repaired_source.is_some_and(|current| !clean || !current()) {
-                    return Ok(false);
-                }
-                inventory.prior = prior;
-                if repaired_source.is_some() {
-                    // Preserve the published incarnation handle held by
-                    // independently admitted projects and short sessions.
-                    inventory.registrations = Some(registrations.clone());
-                } else {
-                    inventory.anchor = Some(before.clone());
-                }
-                // The complete driver withholds ordinary admission until
-                // the final global readback, not a partial successful source.
-                if complete_cut.is_none() {
-                    inventory.registrations = Some(registrations.clone());
-                    inventory.publication = Publication::SingleSource;
-                }
-                if clean {
-                    inventory.clean.insert(
-                        address.clone(),
-                        Arc::new(CleanProject {
-                            target: target.clone(),
-                            claim,
-                            databases: stores.iter().map(|store| store.incarnation()).collect(),
-                        }),
-                    );
-                }
-                Ok(clean)
-            });
-        if !entered {
-            return result.map_err(inventory_error);
-        }
-        result
-    }
 }
-
 impl ProjectRuntime {
-    /// Explicit isolated prepared composition; ordinary embedded and existing
-    /// standalone paths never select this startup gate. One real owner,
-    /// lifecycle and ProjectRuntime, with the existing verified store owner.
+    /// One catalogue and claim owner shared by project access and work admission.
     pub fn prepared_startup_recovery(
         host: Arc<RuntimeHost>,
         owner: LocalOwner,
         guarantees: Guarantees,
-    ) -> Result<(Self, Lifecycle), RoutineDiscoveryError> {
+    ) -> Result<(Self, Lifecycle), ProjectStartupError> {
         if owner.identity().placement != Placement::Standalone
             || owner.identity().instance_id != host.identity().instance_id
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(ProjectStartupError::Unverified);
         }
         let claims = Arc::default();
         let gate = Arc::new(StartupGate::new(host.clone(), owner, &claims));
@@ -1157,106 +704,16 @@ impl ProjectRuntime {
     }
 
     /// Explicit Windows fixture bootstrap only: the exact registered
-    /// sources and existing protected stores must be present before the
-    /// same native startup owner may initialize a previously absent anchor.
-    #[cfg(all(windows, any(test, feature = "test-support")))]
-    pub async fn initialize_fresh_routine_discovery_for_test(
-        &self,
-        lifecycle: &Lifecycle,
-        startup: &crate::local::LocalStartup,
-    ) -> Result<(), RoutineDiscoveryError> {
-        let unverified = || RoutineDiscoveryError::Unverified;
-        let gate = self
-            .startup
-            .as_ref()
-            .filter(|gate| lifecycle.has_startup_gate(gate))
-            .ok_or_else(unverified)?;
-        let _scan = gate.scan.lock().await;
-        let registrations = gate.registrations()?;
-        let mut targets = Vec::new();
-        let mut physical = HashSet::new();
-        for registration in &registrations.available {
-            let address = gate.host.local_project_address(registration.id.clone());
-            gate.retain_registered_claim_locked(&address, registration.clone())
-                .await?;
-            let lease = gate.recovery_claim(registration).ok_or_else(unverified)?;
-            let target = gate.target(&address, &registrations, &lease)?;
-            if target
-                .spaces
-                .iter()
-                .any(|space| space.readiness == SpaceReadiness::Broken)
-            {
-                return Err(unverified());
-            }
-            for source in &target.stores {
-                if !physical.insert(LocalOwner::physical_directory_key(&source.dir)?) {
-                    return Err(unverified());
-                }
-            }
-            targets.push((address, lease, target));
-        }
-        let mut stores = Vec::new();
-        for (_, _, target) in &targets {
-            for source in &target.stores {
-                stores.push(
-                    self.routines
-                        .hold_startup_discovery_store(&source.key, &source.dir)
-                        .await?,
-                );
-            }
-        }
-        let recheck_sources = || -> Result<(), RoutineDiscoveryError> {
-            if gate.registrations()? != registrations {
-                return Err(unverified());
-            }
-            for (address, lease, target) in &targets {
-                if gate.target(address, &registrations, lease)? != *target
-                    || !gate
-                        .recovery_claim(&target.registration)
-                        .is_some_and(|current| {
-                            current.matches_generation(&lease.observe_generation())
-                        })
-                {
-                    return Err(unverified());
-                }
-            }
-            for store in &stores {
-                store.recheck_incarnation()?;
-            }
-            Ok(())
-        };
-        recheck_sources()?;
-        for store in &stores {
-            if store.has_recovery_blockers().await? {
-                return Err(unverified());
-            }
-        }
-        let projects = targets
-            .iter()
-            .map(|(_, lease, target)| (target.registration.root.as_path(), lease))
-            .collect::<Vec<_>>();
-        gate.owner.initialize_fresh_owned_discovery_for_test(
-            &gate.host,
-            startup,
-            &projects,
-            recheck_sources,
-        )?;
-        Ok(())
-    }
-
-    /// Before the first controlled anchor only: retain the same recovery
-    /// claims and exact registered Project/Space inventory used by the
-    /// protected startup driver. Inspect all predecessor stores before
-    /// changing any schema; never infer an absent old file is fresh.
+    /// Verify every imported source under the same retained project claims.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn prepare_controlled_legacy_sources(
         &self,
         lifecycle: &Lifecycle,
         startup: &crate::local::LocalStartup,
-        recheck_installation: &(dyn Fn() -> Result<(), RoutineDiscoveryError> + Sync),
-    ) -> Result<(), RoutineDiscoveryError> {
+        recheck_installation: &(dyn Fn() -> Result<(), ProjectStartupError> + Sync),
+    ) -> Result<(), ProjectStartupError> {
         let source_error = |path: &Path, reason: &str| {
-            RoutineDiscoveryError::Store(RoutineStoreError::General(format!(
+            ProjectStartupError::Store(RoutineStoreError::General(format!(
                 "Cannot prepare v0.0.11 source {}: {reason}",
                 path.display()
             )))
@@ -1265,7 +722,7 @@ impl ProjectRuntime {
             .startup
             .as_ref()
             .filter(|gate| lifecycle.has_startup_gate(gate))
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+            .ok_or(ProjectStartupError::Unverified)?;
         let _scan = gate.scan.lock().await;
         recheck_installation()?;
         let registrations = gate.registrations()?;
@@ -1303,7 +760,7 @@ impl ProjectRuntime {
         let recheck = || {
             recheck_installation()?;
             if gate.registrations()? != registrations {
-                return Err(RoutineDiscoveryError::Unverified);
+                return Err(ProjectStartupError::Unverified);
             }
             for (address, lease, target) in &targets {
                 if !gate
@@ -1354,17 +811,14 @@ impl ProjectRuntime {
         recheck()?;
         if let Some((source, _)) = inspected
             .iter()
-            .find(|(source, identity)| !identity.matches_existing_recovery_store(&source.dir))
+            .find(|(source, identity)| !identity.matches_existing_store(&source.dir))
         {
             return Err(source_error(&source.dir, "database identity changed"));
         }
-        gate.owner.initialize_first_owned_discovery(
+        gate.owner.verify_preparation(
             &gate.host,
             startup,
-            registrations
-                .available
-                .iter()
-                .map(|registration| registration.physical.clone()),
+            registrations.available.iter().map(|r| r.physical.clone()),
         )?;
         Ok(())
     }
@@ -1394,217 +848,16 @@ impl ProjectRuntime {
     pub async fn claim_startup_project(
         &self,
         address: &ProjectAddress,
-    ) -> Result<(), RoutineDiscoveryError> {
+    ) -> Result<(), ProjectStartupError> {
         let gate = self
             .startup
             .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
+            .ok_or(ProjectStartupError::Unverified)?;
         let registration = gate.registration_for_recovery_claim(address)?;
         let _project = self.lifecycle_gate(&registration.root).lock_owned().await;
         gate.retain_registered_claim(address, registration).await
     }
-
-    /// Prepared ACP recovery of an installation's prior exact anchored
-    /// markers for this project. No run, launch, scope or boot ID can be
-    /// supplied by the caller. Only a fresh native local observation may
-    /// establish the exceptional changed-boot settlement.
-    pub async fn recover_startup_acp_project(
-        &self,
-        address: &ProjectAddress,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let observe = || {
-            observe_local_boot_session(&gate.host)
-                .map_err(RoutineBootRecoveryError::from)
-                .map_err(RoutineDiscoveryError::from)
-        };
-        self.recover_startup_action_inner(address, RoutineActionType::RunAgent, &observe, None)
-            .await
-    }
-
-    /// Prepared startup with the host's existing Git/access owner, also
-    /// recovering exact ACP remote intents that precede a run row. The
-    /// repository is derived from the anchored registered source, not a
-    /// supplied path, claim candidate, snapshot or proof.
-    pub async fn recover_startup_acp_project_with_remote(
-        &self,
-        address: &ProjectAddress,
-        access: &RepositoryAccessState,
-        cli: &GitCli,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let observe = || {
-            observe_local_boot_session(&gate.host)
-                .map_err(RoutineBootRecoveryError::from)
-                .map_err(RoutineDiscoveryError::from)
-        };
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::RunAgent,
-            &observe,
-            Some((access, cli)),
-        )
-        .await
-    }
-
-    /// Prepared prior admitted property recovery. No caller-selected run or
-    /// action permit and no inference from current Page contents.
-    pub async fn recover_startup_property_project(
-        &self,
-        address: &ProjectAddress,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let observe = || {
-            observe_local_boot_session(&gate.host)
-                .map_err(RoutineBootRecoveryError::from)
-                .map_err(RoutineDiscoveryError::from)
-        };
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::UpdateProperties,
-            &observe,
-            None,
-        )
-        .await
-    }
-
-    /// Prepared exact prior property recovery, including an actual read-only
-    /// observation of a pending remote claim. No current action permission.
-    pub async fn recover_startup_property_project_with_remote(
-        &self,
-        address: &ProjectAddress,
-        access: &RepositoryAccessState,
-        cli: &GitCli,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let observe = || {
-            observe_local_boot_session(&gate.host)
-                .map_err(RoutineBootRecoveryError::from)
-                .map_err(RoutineDiscoveryError::from)
-        };
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::UpdateProperties,
-            &observe,
-            Some((access, cli)),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn recover_startup_property_remote_with_test_observation(
-        &self,
-        address: &ProjectAddress,
-        access: &RepositoryAccessState,
-        cli: &GitCli,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-    ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::UpdateProperties,
-            observe_boot,
-            Some((access, cli)),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn recover_startup_property_with_test_observation(
-        &self,
-        address: &ProjectAddress,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-    ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::UpdateProperties,
-            observe_boot,
-            None,
-        )
-        .await
-    }
-
-    async fn recover_startup_action_inner(
-        &self,
-        address: &ProjectAddress,
-        action: RoutineActionType,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-        remote: Option<(&RepositoryAccessState, &GitCli)>,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let root = gate
-            .host
-            .resolve_project(address)
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
-        let root = Path::new(&root.path).canonicalize()?;
-        let _project = self.lifecycle_gate(&root).lock_owned().await;
-        gate.recover_prior_action(address, self, action, observe_boot, remote)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn recover_startup_acp_with_test_observation(
-        &self,
-        address: &ProjectAddress,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-    ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_action_inner(address, RoutineActionType::RunAgent, observe_boot, None)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn recover_startup_acp_remote_with_test_observation(
-        &self,
-        address: &ProjectAddress,
-        access: &RepositoryAccessState,
-        cli: &GitCli,
-        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
-    ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_action_inner(
-            address,
-            RoutineActionType::RunAgent,
-            observe_boot,
-            Some((access, cli)),
-        )
-        .await
-    }
-
-    /// Initial observation uses only the existing registered recovery-only
-    /// physical claim and verified existing stores, without ordinary open.
-    /// Single-source observation cannot promote a partial inventory,
-    /// and a retry never creates a replacement store.
-    pub async fn observe_startup_project(
-        &self,
-        address: &ProjectAddress,
-    ) -> Result<bool, RoutineDiscoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .ok_or(RoutineDiscoveryError::Unverified)?;
-        let root = gate
-            .host
-            .resolve_project(address)
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
-        let root = Path::new(&root.path).canonicalize()?;
-        let _project = self.lifecycle_gate(&root).lock_owned().await;
-        gate.observe(address, &self.routines).await
-    }
 }
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::future::{Future, poll_fn};

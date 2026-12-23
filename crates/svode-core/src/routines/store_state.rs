@@ -102,10 +102,9 @@ impl CurrentShortRoutineStore<'_> {
     }
 }
 
-/// Narrow discovery guard retaining the actual protected cache entry,
-/// not a second pool or an independent dispatch/marker authority.
+/// A verified read or admission holds the original protected cache entry.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct VerifiedDiscoveryStore<'a> {
+pub struct VerifiedRoutineStore<'a> {
     store: &'a RoutineStoreState,
     space_dir: &'a Path,
     key: IndexKey,
@@ -114,23 +113,6 @@ pub struct VerifiedDiscoveryStore<'a> {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _scope: Option<Box<dyn Send + Sync>>,
     startup_scope: Option<Box<dyn StartupRoutineStoreHold>>,
-    dormant: bool,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn verify_marked_property_intent(
-    admission: &super::model::RoutineRunAdmission,
-    intent_id: uuid::Uuid,
-) -> Result<(), RoutineStoreError> {
-    if admission.executor == super::model::RoutineExecutionAgent::Runtime
-        && !admission
-            .property_owner_boot_witness
-            .as_ref()
-            .is_some_and(|witness| witness.matches_intent(intent_id))
-    {
-        return Err(unavailable_file());
-    }
-    Ok(())
 }
 
 /// A read of the existing exact key scope, not an admission permit. A
@@ -144,7 +126,7 @@ pub enum ScopedManualKeyRead {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl VerifiedDiscoveryStore<'_> {
+impl VerifiedRoutineStore<'_> {
     pub fn incarnation(&self) -> DatabaseIncarnation {
         self.identity
     }
@@ -157,10 +139,7 @@ impl VerifiedDiscoveryStore<'_> {
         }
         if let Some(startup) = &self.startup_scope {
             startup.recheck()?;
-            if !self
-                .identity
-                .matches_existing_recovery_store(self.space_dir)
-            {
+            if !self.identity.matches_existing_store(self.space_dir) {
                 return Err(unavailable_file());
             }
         }
@@ -175,13 +154,6 @@ impl VerifiedDiscoveryStore<'_> {
 
     fn require_ordinary(&self) -> Result<(), RoutineStoreError> {
         if self.startup_scope.is_some() {
-            return Err(unavailable_file());
-        }
-        Ok(())
-    }
-
-    fn require_startup(&self) -> Result<(), RoutineStoreError> {
-        if self.dormant || self.startup_scope.is_none() {
             return Err(unavailable_file());
         }
         Ok(())
@@ -377,7 +349,6 @@ impl VerifiedDiscoveryStore<'_> {
         runtime: super::model::RoutineExecutionOwner,
         caller: crate::runtime::identity::CallerIdentity,
         projection: super::model::RoutineManualProjection,
-        binding: &super::boot_witness::RoutinePhysicalBootBinding,
     ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
         self.read_bound_manual_key(
             owner,
@@ -387,7 +358,6 @@ impl VerifiedDiscoveryStore<'_> {
             runtime,
             caller,
             projection,
-            binding,
         )
         .await
     }
@@ -403,7 +373,6 @@ impl VerifiedDiscoveryStore<'_> {
         runtime: super::model::RoutineExecutionOwner,
         caller: crate::runtime::identity::CallerIdentity,
         projection: super::model::RoutineManualProjection,
-        binding: &super::boot_witness::RoutinePhysicalBootBinding,
     ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
         self.read_bound_manual_key(
             space_owner,
@@ -413,7 +382,6 @@ impl VerifiedDiscoveryStore<'_> {
             runtime,
             caller,
             projection,
-            binding,
         )
         .await
     }
@@ -428,7 +396,6 @@ impl VerifiedDiscoveryStore<'_> {
         runtime: super::model::RoutineExecutionOwner,
         caller: crate::runtime::identity::CallerIdentity,
         projection: super::model::RoutineManualProjection,
-        binding: &super::boot_witness::RoutinePhysicalBootBinding,
     ) -> Result<ScopedManualKeyRead, RoutineStoreError> {
         use super::model::{RoutineExecutionAgent, RoutineExecutionTrigger, RoutineRunInitiator};
 
@@ -493,40 +460,11 @@ impl VerifiedDiscoveryStore<'_> {
                     &admission.executor,
                     RoutineExecutionAgent::Agent { agent: Some(_), .. }
                 )
-                && match (&admission.boot_witness, admission.execution_scope_id) {
-                    (None, None) => true,
-                    (Some(witness), Some(_)) => witness.matches_physical(binding),
-                    _ => false,
-                }
         }) {
             Ok(ScopedManualKeyRead::Existing(Box::new(record)))
         } else {
             Ok(ScopedManualKeyRead::Mismatch)
         }
-    }
-
-    /// A neutral current-source observation of the same admission
-    /// blockers plus other exact retained marker/Work evidence. The
-    /// actual host owns that evidence and its complete selection; this
-    /// read snapshot is never an action, no-effect or admission permit.
-    pub async fn clearance_admission_blocker(
-        &self,
-        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
-    ) -> Result<
-        Option<super::operational::clearance_pending::RoutineClearanceBlocker>,
-        RoutineStoreError,
-    > {
-        self.require_ordinary()?;
-        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
-        self.recheck_incarnation()?;
-        let mut transaction = self.entry.pool.begin().await?;
-        let blocker = evidence
-            .read_blocker(&mut transaction, self.identity)
-            .await?;
-        transaction.commit().await?;
-        let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
-        self.recheck_incarnation()?;
-        Ok(blocker)
     }
 
     /// Read the exact saved schedule of the current ordinary store. Missing
@@ -665,820 +603,7 @@ impl VerifiedDiscoveryStore<'_> {
         self.recheck_incarnation()?;
         Ok(current)
     }
-
-    /// Unmarked attempts are reconciled by their ordinary owner on access.
-    /// They cannot prevent publication of the project needed to do that.
-    pub async fn has_marked_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {
-        self.recheck_incarnation()?;
-        let marked = super::operational::read_recovery_blockers(&self.entry.pool)
-            .await?
-            .iter()
-            .any(|run| {
-                run.admission.as_ref().is_some_and(|a| {
-                    a.boot_witness.is_some() || a.property_owner_boot_witness.is_some()
-                })
-            })
-            || super::automatic_admission::has_marked_pending_claim(&self.entry.pool).await?;
-        self.recheck_incarnation()?;
-        Ok(marked)
-    }
-
-    /// Read both existing recovery inventories under this same verified
-    /// cache/source hold. An invalid inventory is not an empty one.
-    pub async fn has_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {
-        self.recheck_incarnation()?;
-        let runs = super::operational::read_recovery_blockers(&self.entry.pool).await?;
-        let pending = super::automatic_admission::pending_remote_claims(&self.entry.pool).await?;
-        self.recheck_incarnation()?;
-        Ok(!runs.is_empty() || !pending.is_empty())
-    }
-
-    /// Admit once through the existing manual or local-automatic transaction
-    /// while retaining the same verified physical store. Only an actual
-    /// committed local automatic admission may also commit its exact
-    /// one-use action permission; failures return no handoff.
-    pub async fn admit_marked_routine(
-        &self,
-        intent_id: uuid::Uuid,
-        request: &MarkedRoutineAdmission<'_>,
-        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
-        current_local_repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
-    ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
-    {
-        self.require_ordinary()?;
-        use super::{automatic_admission, operational};
-        use operational::clearance_pending::{MarkedWriteResult, TransactionClearance};
-        if intent_id.is_nil() {
-            return Err(unavailable_file());
-        }
-        let run = request.run()?;
-        if !evidence.matches_run(&run) {
-            return Err(unavailable_file());
-        }
-        let clearance = TransactionClearance::Verified {
-            evidence,
-            database: self.identity,
-        };
-        verify_marked_property_intent(run.admission, intent_id)?;
-        self.recheck_incarnation()?;
-        let proof = MarkedAdmissionNoEffect {
-            database: self.identity,
-            intent_id,
-            run_id: run.routine_run_id.to_owned(),
-            routine_id: run.routine_id.to_owned(),
-            definition_fingerprint: run.definition_fingerprint.to_owned(),
-            operation_key: run.operation_key,
-            launch_id: run.launch_id.map(str::to_owned),
-            admission: run.admission.clone(),
-            automatic: request
-                .automatic()
-                .map(|(request, expiry)| (request.clone(), expiry)),
-        };
-        let check = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        let (result, no_effect) = match request {
-            MarkedRoutineAdmission::Manual(_) => {
-                if current_local_repository.is_some() {
-                    return Err(unavailable_file());
-                }
-                let (result, no_effect) =
-                    operational::admit_marked_manual(&self.entry.pool, run, clearance, &check)
-                        .await?;
-                (
-                    match result {
-                        MarkedWriteResult::Ordinary(result) => {
-                            MarkedRoutineAdmitResult::Manual(Box::new(result))
-                        }
-                        MarkedWriteResult::ClearancePending(record) => {
-                            MarkedRoutineAdmitResult::ClearancePending(record)
-                        }
-                    },
-                    no_effect,
-                )
-            }
-            MarkedRoutineAdmission::LocalAutomatic {
-                request,
-                expires_at,
-            } => {
-                let check_automatic = || async {
-                    check()?;
-                    if let Some(repository) = current_local_repository
-                        && (!repository.is_local()
-                            || repository.repository_id() != request.repository_id()
-                            || !repository
-                                .verify_current(None)
-                                .await
-                                .map_err(|_| unavailable_file())?)
-                    {
-                        return Err(unavailable_file());
-                    }
-                    check()
-                };
-                let (result, no_effect, property) =
-                    automatic_admission::admit_marked_local_automatic(
-                        &self.entry.pool,
-                        request,
-                        *expires_at,
-                        clearance,
-                        &check_automatic,
-                    )
-                    .await?;
-                if let Some(action) = property {
-                    // Property has its own existing one-use permit at the
-                    // actual Page executor. Do not consume it on admission.
-                    self.recheck_incarnation()?;
-                    return Ok((
-                        MarkedRoutineAdmitResult::LocalPropertyAdmitted(Box::new(
-                            automatic_admission::MarkedAdmittedPropertyAction::committed(
-                                action,
-                                (*request).clone(),
-                                *expires_at,
-                                self.identity,
-                                intent_id,
-                                current_local_repository.map(|repository| repository.witness_id()),
-                            ),
-                        )),
-                        None,
-                    ));
-                }
-                if let MarkedWriteResult::Ordinary(
-                    automatic_admission::AutomaticAdmitResult::Admitted(record),
-                ) = &result
-                {
-                    // The admission transaction has committed. The existing
-                    // separate automatic action-permission transaction must
-                    // positively commit too, under the same marker/Work.
-                    check_automatic().await?;
-                    if !automatic_admission::permit_marked_local_automatic_action(
-                        &self.entry.pool,
-                        automatic_admission::ExpectedLocalAutomatic {
-                            request,
-                            expires_at: *expires_at,
-                            record,
-                        },
-                        &check_automatic,
-                    )
-                    .await?
-                    {
-                        return Err(unavailable_file());
-                    }
-                }
-                (
-                    match result {
-                        MarkedWriteResult::Ordinary(result) => {
-                            MarkedRoutineAdmitResult::LocalAutomatic(result)
-                        }
-                        MarkedWriteResult::ClearancePending(record) => {
-                            MarkedRoutineAdmitResult::ClearancePending(record)
-                        }
-                    },
-                    no_effect,
-                )
-            }
-        };
-        self.recheck_incarnation()?;
-        Ok((result, no_effect.then_some(proof)))
-    }
-
-    /// New exact marked remote preparation and its own existing one-use
-    /// CAS permit, each under an independently rechecked SQLite writer.
-    pub async fn prepare_marked_remote<
-        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
-    >(
-        &self,
-        intent_id: uuid::Uuid,
-        request: &super::automatic_admission::AutomaticAdmission,
-        attempt: &crate::git::access::RoutineClaimAttempt,
-        repository: &crate::git::access::PreparedRoutineRepository<'_>,
-        evidence: &super::operational::clearance_pending::MarkedAdmissionClearance<'_>,
-        recheck: impl Fn() -> F + Send + Sync,
-    ) -> Result<MarkedRemotePrepareStoreResult, RoutineStoreError> {
-        self.require_ordinary()?;
-        use super::automatic_admission::{
-            MarkedRemoteSubmission, PrepareRemoteResult, remote_marked::prepare_marked_remote,
-        };
-        use super::operational::clearance_pending::{MarkedWriteResult, TransactionClearance};
-        if intent_id.is_nil() || !evidence.matches_run(&request.run()?) {
-            return Err(unavailable_file());
-        }
-        verify_marked_property_intent(request.run()?.admission, intent_id)?;
-        let clearance = TransactionClearance::Verified {
-            evidence,
-            database: self.identity,
-        };
-        let check = || async {
-            self.recheck_incarnation()?;
-            recheck().await?;
-            self.recheck_incarnation()
-        };
-        check().await?;
-        let (result, no_effect) =
-            prepare_marked_remote(&self.entry.pool, request, attempt, clearance, &check).await?;
-        if matches!(
-            &result,
-            MarkedWriteResult::Ordinary(PrepareRemoteResult::Prepared)
-        ) {
-            // No stored-row replay: only this positively committed new
-            // preparation may enter the separate actual permit transition.
-            check().await?;
-            let submission = MarkedRemoteSubmission::permit_new_prepared(
-                &self.entry.pool,
-                request,
-                attempt,
-                self.identity,
-                intent_id,
-                repository,
-                &check,
-            )
-            .await?
-            .ok_or_else(unavailable_file)?;
-            check().await?;
-            return Ok(MarkedRemotePrepareStoreResult::Submit(Box::new(submission)));
-        }
-        check().await?;
-        let no_effect = no_effect.then(|| {
-            Box::new(MarkedRemoteNoEffect {
-                database: self.identity,
-                intent_id,
-                request: request.clone(),
-                attempt: attempt.clone(),
-            })
-        });
-        Ok(match result {
-            MarkedWriteResult::Ordinary(result) => {
-                MarkedRemotePrepareStoreResult::Refused { result, no_effect }
-            }
-            MarkedWriteResult::ClearancePending(record) => {
-                MarkedRemotePrepareStoreResult::ClearancePending { record, no_effect }
-            }
-        })
-    }
-
-    pub async fn resolve_marked_remote<
-        F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
-    >(
-        &self,
-        intent_id: uuid::Uuid,
-        submitted: super::automatic_admission::MarkedRemoteSubmitted,
-        repository: &crate::git::access::PreparedRoutineRepository<'_>,
-        recheck: impl Fn() -> F + Send + Sync,
-    ) -> Result<MarkedRemoteResolveStoreResult, RoutineStoreError> {
-        self.require_ordinary()?;
-        use super::automatic_admission::remote_marked::MarkedRemoteResolved;
-        verify_marked_property_intent(submitted.request().run()?.admission, intent_id)?;
-        if !submitted.matches_marker(self.identity, intent_id)
-            || !submitted.matches_repository(repository)
-        {
-            return Err(unavailable_file());
-        }
-        let check = || async {
-            self.recheck_incarnation()?;
-            recheck().await?;
-            self.recheck_incarnation()
-        };
-        check().await?;
-        let resolved = submitted.resolve(&self.entry.pool, &check).await?;
-        check().await?;
-        Ok(match resolved {
-            MarkedRemoteResolved::Admitted(action) => {
-                MarkedRemoteResolveStoreResult::Admitted(action)
-            }
-            MarkedRemoteResolved::PropertyAdmitted(action) => {
-                MarkedRemoteResolveStoreResult::PropertyAdmitted(action)
-            }
-            MarkedRemoteResolved::Lost(proof) => MarkedRemoteResolveStoreResult::Lost(proof),
-        })
-    }
-
-    /// The same marker-bound verified store and the actual admitted
-    /// handoff are both mandatory for the existing property writer gate.
-    pub async fn permit_marked_property_action(
-        &self,
-        intent_id: uuid::Uuid,
-        action: super::automatic_admission::MarkedAdmittedPropertyAction,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
-    ) -> Result<Option<super::automatic_admission::PermittedPropertyAction>, RoutineStoreError>
-    {
-        self.require_ordinary()?;
-        if !action.matches_marker(self.identity, intent_id) {
-            return Err(unavailable_file());
-        }
-        let candidate = action.repository_candidate(repository)?;
-        let check = || async {
-            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
-                .await
-        };
-        check().await?;
-        let permit = super::automatic_admission::permit_marked_property_action(
-            &self.entry.pool,
-            action,
-            &check,
-        )
-        .await?;
-        check().await?;
-        Ok(permit)
-    }
-
-    pub async fn fail_marked_property_action(
-        &self,
-        intent_id: uuid::Uuid,
-        action: super::automatic_admission::MarkedAdmittedPropertyAction,
-        detail: &str,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        self.require_ordinary()?;
-        if !action.matches_marker(self.identity, intent_id) {
-            return Err(unavailable_file());
-        }
-        let candidate = action.repository_candidate(repository)?;
-        let check = async || {
-            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
-                .await
-        };
-        check().await?;
-        let result = super::automatic_admission::fail_marked_property_action(
-            &self.entry.pool,
-            action,
-            chrono::Utc::now(),
-            detail,
-            &check,
-        )
-        .await?;
-        check().await?;
-        Ok(result)
-    }
-
-    pub async fn settle_marked_property_action(
-        &self,
-        intent_id: uuid::Uuid,
-        permit: super::automatic_admission::PermittedPropertyAction,
-        owner: super::model::RoutineExecutionOwner,
-        outcome: Result<(), &str>,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        self.require_ordinary()?;
-        if !permit.matches_marker(self.identity, intent_id) {
-            return Err(unavailable_file());
-        }
-        let candidate = permit.repository_candidate(repository)?;
-        let check = async || {
-            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
-                .await
-        };
-        check().await?;
-        let result = super::automatic_admission::settle_permitted_property_action_on(
-            &self.entry.pool,
-            permit,
-            owner,
-            chrono::Utc::now(),
-            outcome,
-            &check,
-        )
-        .await?;
-        check().await?;
-        Ok(result)
-    }
-
-    /// Recover only this exact old ACP marker's admitted, bound row in the
-    /// same existing verified store and recovery transaction.
-    pub async fn recover_marked_acp_after_boot(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        observation: super::boot_witness::LocalBootObservation,
-        observed_at: chrono::DateTime<chrono::Utc>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-        recheck_prior_boot: impl Fn(
-            &super::boot_witness::RoutineBootWitness,
-        ) -> Result<(), RoutineStoreError>
-        + Sync,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        self.require_startup()?;
-        self.recheck_incarnation()?;
-        let verify = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        super::operational::recover_marked_acp_after_boot(
-            &self.entry.pool,
-            expected,
-            observation,
-            observed_at,
-            verify,
-            recheck_prior_boot,
-        )
-        .await
-    }
-
-    /// Prior property recovery reuses this protected store/cache and the
-    /// existing automatic run/queue settlement. It produces no action permit.
-    pub async fn recover_marked_property_after_boot(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        observation: super::boot_witness::LocalBootObservation,
-        observed_at: chrono::DateTime<chrono::Utc>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        self.require_startup()?;
-        self.recheck_incarnation()?;
-        let verify = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        super::automatic_admission::property_recovery::recover_marked_property_after_boot(
-            &self.entry.pool,
-            expected,
-            self.space_dir,
-            observation,
-            observed_at,
-            verify,
-        )
-        .await
-    }
-
-    pub async fn read_exact_settlement(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-    ) -> Result<bool, RoutineStoreError> {
-        self.read_exact_settlement_on(expected, None).await
-    }
-
-    /// Exact ordinary scoped no-send outcome in the current protected
-    /// store. The actual host supplies the retained no-send proof and
-    /// physical recheck separately. This never releases a scope.
-    pub async fn record_scoped_no_send(
-        &self,
-        writer: super::model::RoutineExecutionOwner,
-        witness: &crate::process::execution_scope::ExecutionScopeWitness,
-        settlement: &super::operational::RoutineScopedNoSendSettlement,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        self.require_ordinary()?;
-        let check = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        check()?;
-        super::operational::record_admitted_scoped_no_send_checked(
-            &self.entry.pool,
-            writer,
-            witness,
-            settlement,
-            check,
-        )
-        .await
-    }
-
-    /// The live marked owner holds its same marker namespace and verified
-    /// cache across the refusal transaction; there is no clearance grant.
-    pub async fn record_marked_scoped_no_send(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        witness: &crate::process::execution_scope::ExecutionScopeWitness,
-        settlement: &super::operational::RoutineScopedNoSendSettlement,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        use super::{
-            model::RoutineActionType,
-            operational::{self, RoutineRunChangeResult},
-        };
-        let before = settlement.before();
-        if expected.action != RoutineActionType::RunAgent
-            || expected.execution_scope_id != Some(witness.observation().id)
-            || !operational::matches_discovery_identity(before, expected)
-            || !before
-                .admission
-                .as_ref()
-                .and_then(|admission| admission.boot_witness.as_ref())
-                .is_some_and(|boot| boot.matches_physical(expected.physical))
-        {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        }
-        self.record_scoped_no_send(expected.runtime, witness, settlement, recheck)
-            .await
-    }
-
-    /// Record this marked live ACP receipt through the same verified
-    /// incarnation and existing ordinary outcome writer. The caller
-    /// proves the opaque receipt; no process cessation is inferred.
-    pub async fn record_marked_protocol_outcome(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        before: &super::model::RoutineRunRecord,
-        observed_at: chrono::DateTime<chrono::Utc>,
-        outcome: super::operational::RoutineProtocolOutcome,
-        detail: &str,
-        witness: &crate::process::execution_scope::ExecutionScopeWitness,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        use super::{
-            model::RoutineActionType,
-            operational::{self, RoutineRunChangeResult},
-        };
-        self.require_ordinary()?;
-        let check = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        check()?;
-        if expected.action != RoutineActionType::RunAgent
-            || expected.execution_scope_id != Some(witness.observation().id)
-            || !operational::matches_discovery_identity(before, expected)
-            || !before
-                .admission
-                .as_ref()
-                .and_then(|admission| admission.boot_witness.as_ref())
-                .is_some_and(|boot| boot.matches_physical(expected.physical))
-        {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        }
-        let Some(source_session_id) = before.source_session_id.as_deref() else {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        };
-        operational::record_admitted_run_protocol_outcome_checked(
-            &self.entry.pool,
-            expected.run_id,
-            expected.runtime,
-            observed_at,
-            outcome,
-            source_session_id,
-            &before.agent_session_id,
-            Some(detail),
-            witness,
-            Some(before),
-            check,
-        )
-        .await
-    }
-
-    /// The same current marked scope's exact live cessation transaction.
-    /// Never a startup proof or an independent pool; only the actual
-    /// non-persistable native scope generation can perform this write.
-    pub async fn release_marked_acp_scope_after_process_cessation(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        before: &super::model::RoutineRunRecord,
-        observed_at: chrono::DateTime<chrono::Utc>,
-        witness: &crate::process::execution_scope::ExecutionScopeWitness,
-        proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
-        use super::{
-            model::RoutineActionType,
-            operational::{self, RoutineRunChangeResult},
-        };
-        self.require_ordinary()?;
-        let check = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        check()?;
-        if expected.action != RoutineActionType::RunAgent
-            || expected.execution_scope_id != Some(witness.observation().id)
-            || !operational::matches_discovery_identity(before, expected)
-            || !before
-                .admission
-                .as_ref()
-                .and_then(|admission| admission.boot_witness.as_ref())
-                .is_some_and(|boot| boot.matches_physical(expected.physical))
-        {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        }
-        operational::release_admitted_scope_after_process_cessation_checked(
-            &self.entry.pool,
-            expected.run_id,
-            expected.runtime,
-            observed_at,
-            witness,
-            proof,
-            Some(before),
-            check,
-        )
-        .await
-    }
-
-    /// Definitive settled readback matching the whole original release
-    /// snapshot under the same current cache and SQLite read transaction.
-    pub async fn read_exact_matching_settlement(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        record: &super::model::RoutineRunRecord,
-    ) -> Result<bool, RoutineStoreError> {
-        self.require_ordinary()?;
-        self.read_exact_settlement_on(expected, Some(record)).await
-    }
-
-    async fn read_exact_settlement_on(
-        &self,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        record: Option<&super::model::RoutineRunRecord>,
-    ) -> Result<bool, RoutineStoreError> {
-        self.recheck_incarnation()?;
-        let settled =
-            super::operational::read_exact_discovery_settlement(&self.entry.pool, expected, record)
-                .await?;
-        self.recheck_incarnation()?;
-        Ok(settled)
-    }
-
-    /// Resolve only the exact original pending remote action intent. The
-    /// returned proof is neither a live action token nor a scope release.
-    pub async fn recover_marked_remote(
-        &self,
-        intent_id: uuid::Uuid,
-        expected: &super::operational::DiscoveryRunIdentity<'_>,
-        observation: super::boot_witness::LocalBootObservation,
-        repository: &crate::git::access::PreparedRoutineRepository<'_>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
-        recheck_prior_boot: impl Fn(
-            &super::boot_witness::RoutineBootWitness,
-        ) -> Result<(), RoutineStoreError>
-        + Sync,
-    ) -> Result<Option<super::automatic_admission::PriorRemoteRecovery>, RoutineStoreError> {
-        self.require_startup()?;
-        if intent_id.is_nil() {
-            return Err(unavailable_file());
-        }
-        let verify = || {
-            self.recheck_incarnation()?;
-            recheck()
-        };
-        super::automatic_admission::remote_recovery::recover_prior_remote(
-            &self.entry.pool,
-            self.identity,
-            intent_id,
-            expected,
-            observation,
-            self.space_dir,
-            repository,
-            verify,
-            recheck_prior_boot,
-        )
-        .await
-    }
-
-    async fn recheck_property_repository(
-        &self,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-        candidate: Option<&crate::git::access::RoutineClaimAttempt>,
-        recheck: impl Fn() -> Result<(), RoutineStoreError>,
-    ) -> Result<(), RoutineStoreError> {
-        self.recheck_incarnation()?;
-        recheck()?;
-        if let Some(repository) = repository {
-            if !repository
-                .verify_current(candidate)
-                .await
-                .map_err(|_| unavailable_file())?
-            {
-                return Err(unavailable_file());
-            }
-        }
-        self.recheck_incarnation()?;
-        recheck()
-    }
 }
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub enum MarkedRemotePrepareStoreResult {
-    ClearancePending {
-        record: Box<super::model::RoutineRunRecord>,
-        no_effect: Option<Box<MarkedRemoteNoEffect>>,
-    },
-    Submit(Box<super::automatic_admission::MarkedRemoteSubmission>),
-    Refused {
-        result: super::automatic_admission::PrepareRemoteResult,
-        no_effect: Option<Box<MarkedRemoteNoEffect>>,
-    },
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct MarkedRemoteNoEffect {
-    database: DatabaseIncarnation,
-    intent_id: uuid::Uuid,
-    request: super::automatic_admission::AutomaticAdmission,
-    attempt: crate::git::access::RoutineClaimAttempt,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl MarkedRemoteNoEffect {
-    pub fn matches(
-        self,
-        database: DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-        request: &super::automatic_admission::AutomaticAdmission,
-        attempt: &crate::git::access::RoutineClaimAttempt,
-    ) -> bool {
-        self.database == database
-            && self.intent_id == intent_id
-            && &self.request == request
-            && &self.attempt == attempt
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub enum MarkedRemoteResolveStoreResult {
-    Admitted(Box<super::automatic_admission::MarkedRemoteAction>),
-    PropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),
-    Lost(Box<super::automatic_admission::MarkedRemoteLoss>),
-}
-
-/// One actual prepared admission request. The automatic branch retains
-/// the existing immutable coordination request rather than substituting
-/// a manual key or computing a second claim identity.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub enum MarkedRoutineAdmission<'a> {
-    Manual(super::operational::NewAdmittedRoutineRun<'a>),
-    LocalAutomatic {
-        request: &'a super::automatic_admission::AutomaticAdmission,
-        expires_at: chrono::DateTime<chrono::Utc>,
-    },
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl MarkedRoutineAdmission<'_> {
-    pub fn run(&self) -> Result<super::operational::NewAdmittedRoutineRun<'_>, RoutineStoreError> {
-        match self {
-            Self::Manual(run) => Ok(run.clone()),
-            Self::LocalAutomatic { request, .. } => request.run(),
-        }
-    }
-
-    fn automatic(
-        &self,
-    ) -> Option<(
-        &super::automatic_admission::AutomaticAdmission,
-        chrono::DateTime<chrono::Utc>,
-    )> {
-        match self {
-            Self::Manual(_) => None,
-            Self::LocalAutomatic {
-                request,
-                expires_at,
-            } => Some((request, *expires_at)),
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub enum MarkedRoutineAdmitResult {
-    ClearancePending(Box<super::model::RoutineRunRecord>),
-    Manual(Box<super::operational::RoutineRunAdmitResult>),
-    LocalAutomatic(super::automatic_admission::AutomaticAdmitResult),
-    LocalPropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),
-}
-
-/// Opaque observation produced only by the definite non-admission branch
-/// of an actual concluded transaction in the exact verified database.
-/// A later absent-row read cannot construct this observation.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct MarkedAdmissionNoEffect {
-    database: DatabaseIncarnation,
-    intent_id: uuid::Uuid,
-    run_id: String,
-    routine_id: String,
-    definition_fingerprint: String,
-    operation_key: Option<uuid::Uuid>,
-    launch_id: Option<String>,
-    admission: super::model::RoutineRunAdmission,
-    automatic: Option<(
-        super::automatic_admission::AutomaticAdmission,
-        chrono::DateTime<chrono::Utc>,
-    )>,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl MarkedAdmissionNoEffect {
-    pub fn matches(
-        self,
-        database: DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-        request: &MarkedRoutineAdmission<'_>,
-    ) -> bool {
-        let Ok(run) = request.run() else {
-            return false;
-        };
-        self.database == database
-            && self.intent_id == intent_id
-            && self.run_id == run.routine_run_id
-            && self.routine_id == run.routine_id
-            && self.definition_fingerprint == run.definition_fingerprint
-            && self.operation_key == run.operation_key
-            && self.launch_id.as_deref() == run.launch_id
-            && &self.admission == run.admission
-            && self
-                .automatic
-                .as_ref()
-                .map(|(request, expiry)| (request, *expiry))
-                == request.automatic()
-    }
-}
-
 /// A mutable database's incarnation, not a content fingerprint. Never
 /// open or close an extra descriptor to a live SQLite file just to observe
 /// identity on Unix: that can release the process's POSIX file locks.
@@ -1493,10 +618,10 @@ pub struct DatabaseIncarnation {
 
 #[cfg(not(windows))]
 impl DatabaseIncarnation {
-    /// Durable discovery needs creation identity as well as the live cache's
+    /// Database identity needs creation identity as well as the live cache's
     /// device and inode. Missing native creation evidence cannot distinguish
     /// a reused inode after an owner restart.
-    pub fn is_complete_for_discovery(&self) -> bool {
+    pub fn has_file_identity(&self) -> bool {
         self.inode != 0
             && self
                 .created
@@ -1528,9 +653,9 @@ pub struct DatabaseIncarnation {
 
 #[cfg(windows)]
 impl DatabaseIncarnation {
-    /// Durable discovery requires the exact full native file identity and
+    /// Database identity requires the exact full native file identity and
     /// creation time. This validates the evidence shape, not store authority.
-    pub fn is_complete_for_discovery(&self) -> bool {
+    pub fn has_file_identity(&self) -> bool {
         self.volume != 0 && self.file_id != [0; 16] && self.created != 0
     }
 
@@ -1613,17 +738,11 @@ impl DatabaseIncarnation {
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl DatabaseIncarnation {
-    /// Identify an existing verified recovery store without opening or creating it.
-    pub fn existing_recovery_store(space_dir: &Path) -> Option<Self> {
-        observe_database_file(space_dir)
-            .filter(|identity| identity.matches_existing_recovery_store(space_dir))
-    }
-
     /// Reobserve the exact existing source without opening a competing SQLite
     /// descriptor or creating/recovering storage. This is not a row or
     /// settlement proof; it only preserves a prepared startup cut's source.
-    pub fn matches_existing_recovery_store(&self, space_dir: &Path) -> bool {
-        self.is_complete_for_discovery()
+    pub fn matches_existing_store(&self, space_dir: &Path) -> bool {
+        self.has_file_identity()
             && verify_storage_directory(space_dir).is_ok()
             && authority::storage_was_created(space_dir).is_ok_and(|ready| ready)
             && authority::recovery_required(space_dir).is_ok_and(|required| !required)
@@ -2053,7 +1172,7 @@ impl RoutineStoreState {
 
     /// Observe only the incarnation already verified by this protected
     /// store owner. No opening, initialization, fallback or extra SQLite
-    /// file descriptor. This is discovery evidence, not admission authority.
+    /// file descriptor. The observation alone grants no admission authority.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn observe_verified_incarnation(
         &self,
@@ -2061,20 +1180,19 @@ impl RoutineStoreState {
         space_dir: &Path,
     ) -> Result<DatabaseIncarnation, RoutineStoreError> {
         Ok(self
-            .hold_verified_discovery_store(key, space_dir)
+            .hold_verified_store(key, space_dir)
             .await?
             .incarnation())
     }
 
     /// Retain the existing per-key open/close lock and physical source
-    /// hold across positive discovery readback and its immediate native
-    /// clearance effect. Never reopen, create or recover a store.
+    /// hold across the operation. Never reopen, create or recover a store.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub async fn hold_verified_discovery_store<'a>(
+    pub async fn hold_verified_store<'a>(
         &'a self,
         key: &IndexKey,
         space_dir: &'a Path,
-    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+    ) -> Result<VerifiedRoutineStore<'a>, RoutineStoreError> {
         if !self.is_protected() {
             return Err(unavailable_file());
         }
@@ -2090,10 +1208,10 @@ impl RoutineStoreState {
         let scope = self.hold_scope(key, space_dir).await?;
         let entry = self.cached(key).await.ok_or_else(unavailable_file)?;
         let identity = entry.verified_file.ok_or_else(unavailable_file)?;
-        if !identity.is_complete_for_discovery() {
+        if !identity.has_file_identity() {
             return Err(unavailable_file());
         }
-        let store = VerifiedDiscoveryStore {
+        let store = VerifiedRoutineStore {
             store: self,
             space_dir,
             key: key.clone(),
@@ -2102,7 +1220,6 @@ impl RoutineStoreState {
             _guard: guard,
             _scope: scope,
             startup_scope: None,
-            dormant: false,
         };
         store.recheck_incarnation()?;
         Ok(store)
@@ -2112,11 +1229,11 @@ impl RoutineStoreState {
     /// physical claim and cache lock, before ordinary index readiness.
     /// The resulting guard has recovery/inspection, never live admission.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub async fn hold_startup_discovery_store<'a>(
+    pub async fn hold_startup_store<'a>(
         &'a self,
         key: &IndexKey,
         space_dir: &'a Path,
-    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+    ) -> Result<VerifiedRoutineStore<'a>, RoutineStoreError> {
         if !self.startup_existing_only {
             return Err(unavailable_file());
         }
@@ -2125,42 +1242,39 @@ impl RoutineStoreState {
             .as_ref()
             .ok_or_else(unavailable_file)?
             .hold_startup(key, space_dir)?;
-        self.hold_registered_discovery_store(key, space_dir, scope, false)
-            .await
+        self.hold_registered_store(key, space_dir, scope).await
     }
 
     /// Keep a verified registered source readable across owner restart
     /// before the ordinary project index has been opened. This guard
     /// cannot authorize admission or ordinary mutations.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub async fn hold_dormant_discovery_store<'a>(
+    pub async fn hold_dormant_store<'a>(
         &'a self,
         key: &IndexKey,
         space_dir: &'a Path,
-    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+    ) -> Result<VerifiedRoutineStore<'a>, RoutineStoreError> {
         let scope = self
             .protected_scope
             .as_ref()
             .ok_or_else(unavailable_file)?
             .hold_dormant(key, space_dir)?;
-        self.hold_registered_discovery_store(key, space_dir, scope, true)
-            .await
+        self.hold_registered_store(key, space_dir, scope).await
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    async fn hold_registered_discovery_store<'a>(
+    async fn hold_registered_store<'a>(
         &'a self,
         key: &IndexKey,
         space_dir: &'a Path,
         scope: Box<dyn StartupRoutineStoreHold>,
-        dormant: bool,
-    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+    ) -> Result<VerifiedRoutineStore<'a>, RoutineStoreError> {
         if !self.startup_existing_only {
             return Err(unavailable_file());
         }
         scope.recheck()?;
         let identity = inspect_database_file(space_dir)?.ok_or_else(unavailable_file)?;
-        if !identity.matches_existing_recovery_store(space_dir) {
+        if !identity.matches_existing_store(space_dir) {
             return Err(unavailable_file());
         }
         let dir = self.protected_dir(space_dir)?;
@@ -2168,7 +1282,7 @@ impl RoutineStoreState {
         let recheck = || {
             scope.recheck()?;
             self.require_protected_dir(space_dir, dir.as_ref())?;
-            if !identity.matches_existing_recovery_store(space_dir) {
+            if !identity.matches_existing_store(space_dir) {
                 return Err(unavailable_file());
             }
             Ok(())
@@ -2198,7 +1312,7 @@ impl RoutineStoreState {
         if entry.verified_file != Some(identity) {
             return Err(unavailable_file());
         }
-        let store = VerifiedDiscoveryStore {
+        let store = VerifiedRoutineStore {
             store: self,
             space_dir,
             key: key.clone(),
@@ -2207,7 +1321,6 @@ impl RoutineStoreState {
             _guard: guard,
             _scope: None,
             startup_scope: Some(scope),
-            dormant,
         };
         store.recheck_incarnation()?;
         Ok(store)
@@ -2355,7 +1468,7 @@ impl RoutineStoreState {
         };
         pool.close().await;
         source.recheck().await?;
-        if !identity.matches_existing_recovery_store(dir) {
+        if !identity.matches_existing_store(dir) {
             return Err(unavailable_file());
         }
         Ok(())
@@ -2390,7 +1503,7 @@ impl RoutineStoreState {
             return Err(unavailable_file());
         }
         let identity = inspect_database_file(dir)?.ok_or_else(unavailable_file)?;
-        if !identity.is_complete_for_discovery() {
+        if !identity.has_file_identity() {
             return Err(unavailable_file());
         }
         storage::inspect_controlled_legacy_pool(&storage::database_path(dir)).await?;
@@ -3169,7 +2282,7 @@ mod prepared_tests {
         let ordinary = Arc::new(TestStartupScope::default());
         let owner = RoutineStoreState::protected_startup_recovery(ordinary.clone());
         assert!(owner.get_or_create(&key, dir).await.is_err());
-        assert!(owner.hold_startup_discovery_store(&key, dir).await.is_err());
+        assert!(owner.hold_startup_store(&key, dir).await.is_err());
         assert!(!storage::database_path(dir).exists());
 
         let store = owner.hold_current_short_source(&source).await.unwrap();
@@ -3178,7 +2291,7 @@ mod prepared_tests {
         let original = store.entry.verified_file.unwrap();
         let existing_pool = store.pool().clone();
         assert!(owner.get_or_create(&key, dir).await.is_err());
-        assert!(owner.hold_startup_discovery_store(&key, dir).await.is_err());
+        assert!(owner.hold_startup_store(&key, dir).await.is_err());
 
         let mut queued = Box::pin(owner.hold_current_short_source(&source));
         assert!(
@@ -3280,67 +2393,22 @@ mod prepared_tests {
         let scope = Arc::new(TestStartupScope::default());
         scope.current.store(true, SeqCst);
         let store = RoutineStoreState::protected_startup_recovery(scope.clone());
-        use super::super::operational::clearance_pending::{
-            MarkedAdmissionClearance, OtherRoutineClearanceEvidence, RoutineClearanceSource,
-        };
-        use super::super::{
-            boot_witness::RoutinePhysicalBootBinding,
-            model::{RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind},
-        };
-        let descriptor = RoutineOwnerDescriptor {
-            kind: RoutineOwnerKind::Project,
-            space_id: "root".into(),
-            owner_path: ".".into(),
-        };
-        let physical = RoutinePhysicalBootBinding::new(
-            "p-1-1".into(),
-            "p-1-2".into(),
-            "p-1-3".into(),
-            "p-1-3".into(),
-        )
-        .unwrap();
-        let evidence = MarkedAdmissionClearance {
-            source: RoutineClearanceSource {
-                project_id: "project",
-                owner: &descriptor,
-                routine_id: "routine",
-                runtime: RoutineExecutionOwner {
-                    machine_id: uuid::Uuid::new_v4(),
-                    instance_id: uuid::Uuid::new_v4(),
-                },
-                physical: &physical,
-            },
-            other: OtherRoutineClearanceEvidence::default(),
-            retained_unknown: false,
-        };
-        let dormant = store.hold_dormant_discovery_store(&key, dir).await.unwrap();
+        let dormant = store.hold_dormant_store(&key, dir).await.unwrap();
         assert!(dormant.incarnation() == original);
         assert!(dormant.require_ordinary().is_err());
-        assert!(dormant.require_startup().is_err());
+
         drop(dormant);
-        let verified = store.hold_startup_discovery_store(&key, dir).await.unwrap();
+        let verified = store.hold_startup_store(&key, dir).await.unwrap();
         assert!(verified.incarnation() == original);
-        assert!(!verified.has_recovery_blockers().await.unwrap());
-        assert!(
-            verified
-                .clearance_admission_blocker(&evidence)
-                .await
-                .is_err()
-        );
         assert!(verified.require_ordinary().is_err());
-        assert!(verified.require_startup().is_ok());
+
         assert!(store.get_or_create(&key, dir).await.is_err());
-        assert!(
-            store
-                .hold_verified_discovery_store(&key, dir)
-                .await
-                .is_err()
-        );
+        assert!(store.hold_verified_store(&key, dir).await.is_err());
 
         // Same key lock retains the source throughout a queued open. A
         // changed claim cannot be substituted for the original attempt.
         let cached = store.cached(&key).await.unwrap().pool;
-        let mut queued = Box::pin(store.hold_startup_discovery_store(&key, dir));
+        let mut queued = Box::pin(store.hold_startup_store(&key, dir));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut queued)
                 .await
@@ -3356,20 +2424,10 @@ mod prepared_tests {
         // permission are available; closing the owner closes both handles.
         scope.ready.store(true, SeqCst);
         let ordinary = store.get_or_create(&key, dir).await.unwrap();
-        let guard = store
-            .hold_verified_discovery_store(&key, dir)
-            .await
-            .unwrap();
+        let guard = store.hold_verified_store(&key, dir).await.unwrap();
         assert!(guard.incarnation() == original);
         assert!(guard.require_ordinary().is_ok());
-        assert!(
-            guard
-                .clearance_admission_blocker(&evidence)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(guard.require_startup().is_err());
+
         drop(guard);
         store.close_key(&key).await;
         assert!(cached.is_closed() && ordinary.is_closed());
@@ -3379,10 +2437,6 @@ mod prepared_tests {
     #[tokio::test]
     async fn scoped_manual_key_readback_validates_bound_history_and_both_store_holds() {
         use super::super::{
-            boot_witness::{
-                LocalBootObservation, RoutineBootScope, RoutineBootWitness,
-                RoutinePhysicalBootBinding,
-            },
             model::{
                 RoutineAction, RoutineDefinition, RoutineExecutionAgent, RoutineExecutionOwner,
                 RoutineExecutionTrigger, RoutineManualProjection, RoutineManualRequest,
@@ -3420,25 +2474,8 @@ mod prepared_tests {
             space_id: "root".into(),
             owner_path: "Former Collection".into(),
         };
-        let physical = RoutinePhysicalBootBinding::new(
-            "p-1-1".into(),
-            "p-1-2".into(),
-            "p-1-3".into(),
-            "p-1-3".into(),
-        )
-        .unwrap();
-        let boot =
-            LocalBootObservation::from_macos_read(runtime.machine_id, Uuid::new_v4()).unwrap();
-        let boot_scope = RoutineBootScope {
-            project_id: "project".into(),
-            owner: owner.clone(),
-            runtime,
-            routine_id: "routine".into(),
-            routine_run_id: "accepted".into(),
-            launch_id: "launch".into(),
-        };
         let mut admission = RoutineRunAdmission {
-            project_id: boot_scope.project_id.clone(),
+            project_id: "project".into(),
             owner: owner.clone(),
             runtime,
             executor: RoutineExecutionAgent::Agent {
@@ -3452,9 +2489,6 @@ mod prepared_tests {
                 projection: RoutineManualProjection::Interface,
                 expected_fingerprint: None,
             }),
-            boot_witness: RoutineBootWitness::new_bound(boot_scope.clone(), boot, physical.clone()),
-            execution_scope_id: Some(Uuid::new_v4()),
-            property_owner_boot_witness: None,
         };
         let definition = RoutineDefinition {
             name: Some("Example".into()),
@@ -3483,10 +2517,7 @@ mod prepared_tests {
         .unwrap() else {
             panic!("fixture admitted record");
         };
-        let ordinary = original_store
-            .hold_verified_discovery_store(&key, dir)
-            .await
-            .unwrap();
+        let ordinary = original_store.hold_verified_store(&key, dir).await.unwrap();
         assert_eq!(
             ordinary
                 .read_scoped_manual_run_by_key(
@@ -3497,7 +2528,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .unwrap(),
@@ -3517,7 +2547,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical,
                 )
                 .await
                 .unwrap(),
@@ -3525,32 +2554,17 @@ mod prepared_tests {
         );
         // An outer key is scoped to the original address/instance/caller,
         // even if multiple historical per-definition keys exist in this Store.
-        let second_scope = RoutineBootScope {
-            routine_id: "second".into(),
-            routine_run_id: "other-row".into(),
-            launch_id: "another-launch".into(),
-            ..boot_scope.clone()
-        };
-        let second_admission = RoutineRunAdmission {
-            boot_witness: RoutineBootWitness::new_bound(
-                second_scope.clone(),
-                boot,
-                physical.clone(),
-            ),
-            execution_scope_id: Some(Uuid::new_v4()),
-            ..admission.clone()
-        };
         assert!(matches!(
             admit_run(
                 &pool,
                 NewAdmittedRoutineRun {
-                    routine_run_id: &second_scope.routine_run_id,
-                    routine_id: &second_scope.routine_id,
+                    routine_run_id: "other-row",
+                    routine_id: "second",
                     definition_fingerprint: "fingerprint",
                     definition: &definition,
-                    admission: &second_admission,
+                    admission: &admission,
                     operation_key: Some(operation),
-                    launch_id: Some(&second_scope.launch_id),
+                    launch_id: Some("another-launch"),
                     accepted_at: "2026-12-05T12:00:00Z".parse().unwrap(),
                 },
             )
@@ -3567,7 +2581,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical,
                 )
                 .await
                 .unwrap(),
@@ -3578,16 +2591,9 @@ mod prepared_tests {
             .await
             .unwrap();
 
-        let wrong_physical = RoutinePhysicalBootBinding::new(
-            "p-1-1".into(),
-            "p-1-2".into(),
-            "p-1-3".into(),
-            "p-1-4".into(),
-        )
-        .unwrap();
-        for (candidate_key, project, runtime, caller, physical) in [
-            (Uuid::new_v4(), "project", runtime, caller, &physical),
-            (operation, "other-project", runtime, caller, &physical),
+        for (candidate_key, project, runtime, caller) in [
+            (Uuid::new_v4(), "project", runtime, caller),
+            (operation, "other-project", runtime, caller),
             (
                 operation,
                 "project",
@@ -3596,7 +2602,6 @@ mod prepared_tests {
                     ..runtime
                 },
                 caller,
-                &physical,
             ),
             (
                 operation,
@@ -3606,7 +2611,6 @@ mod prepared_tests {
                     ..runtime
                 },
                 caller,
-                &physical,
             ),
             (
                 operation,
@@ -3616,7 +2620,6 @@ mod prepared_tests {
                     device_id: Uuid::new_v4(),
                     ..caller
                 },
-                &physical,
             ),
             (
                 operation,
@@ -3626,9 +2629,7 @@ mod prepared_tests {
                     participant_id: Uuid::new_v4(),
                     ..caller
                 },
-                &physical,
             ),
-            (operation, "project", runtime, caller, &wrong_physical),
         ] {
             assert_eq!(
                 ordinary
@@ -3639,7 +2640,6 @@ mod prepared_tests {
                         runtime,
                         caller,
                         RoutineManualProjection::Interface,
-                        physical,
                     )
                     .await
                     .unwrap(),
@@ -3659,7 +2659,6 @@ mod prepared_tests {
                         runtime,
                         caller,
                         RoutineManualProjection::Interface,
-                        physical
                     )
                     .await
                     .unwrap(),
@@ -3680,7 +2679,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Agent,
-                    &physical
                 )
                 .await
                 .unwrap(),
@@ -3700,7 +2698,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .unwrap(),
@@ -3718,10 +2715,7 @@ mod prepared_tests {
         let scope = Arc::new(TestStartupScope::default());
         scope.current.store(true, SeqCst);
         let recovery_store = RoutineStoreState::protected_startup_recovery(scope.clone());
-        let recovery = recovery_store
-            .hold_startup_discovery_store(&key, dir)
-            .await
-            .unwrap();
+        let recovery = recovery_store.hold_startup_store(&key, dir).await.unwrap();
         assert!(recovery.incarnation() == incarnation);
         assert_eq!(
             recovery
@@ -3733,7 +2727,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .unwrap(),
@@ -3748,7 +2741,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical,
                 )
                 .await
                 .unwrap(),
@@ -3765,7 +2757,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .is_err()
@@ -3776,7 +2767,7 @@ mod prepared_tests {
         // without original request metadata remains readable as history,
         // but is neither an absent key nor exact replay authority.
         let pool = &recovery.entry.pool;
-        let original_request = admission.manual_request.take().unwrap();
+        admission.manual_request.take().unwrap();
         sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
             .bind(serde_json::to_string(&admission).unwrap())
             .execute(pool)
@@ -3802,7 +2793,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .unwrap(),
@@ -3830,37 +2820,11 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .is_err()
         );
 
-        // A missing physical binding is likewise refused, even with an
-        // exact original request.
-        admission.manual_request = Some(original_request);
-        admission.boot_witness = RoutineBootWitness::new(boot_scope, boot);
-        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
-            .bind(serde_json::to_string(&admission).unwrap())
-            .execute(pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            recovery
-                .read_scoped_manual_run_by_key(
-                    &owner,
-                    "routine",
-                    operation,
-                    "project",
-                    runtime,
-                    caller,
-                    RoutineManualProjection::Interface,
-                    &physical
-                )
-                .await
-                .unwrap(),
-            ScopedManualKeyRead::Mismatch,
-        );
         sqlx::query("UPDATE routine_runs SET admission_json = ?, definition_json = 'invalid' WHERE routine_run_id = 'accepted'")
             .bind(serde_json::to_string(&accepted.admission).unwrap())
             .execute(pool).await.unwrap();
@@ -3874,7 +2838,6 @@ mod prepared_tests {
                     runtime,
                     caller,
                     RoutineManualProjection::Interface,
-                    &physical
                 )
                 .await
                 .is_err()
@@ -3894,7 +2857,7 @@ mod prepared_tests {
         scope.current.store(true, SeqCst);
         let store = RoutineStoreState::protected_startup_recovery(scope);
         let held = store.key_lock(&key).await.lock_owned().await;
-        let mut queued = Box::pin(store.hold_startup_discovery_store(&key, dir));
+        let mut queued = Box::pin(store.hold_startup_store(&key, dir));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut queued)
                 .await
@@ -4011,10 +2974,7 @@ mod prepared_tests {
             let scope = Arc::new(TestStartupScope::default());
             scope.current.store(true, SeqCst);
             let store = RoutineStoreState::protected_startup_recovery(scope.clone());
-            assert!(
-                store.hold_startup_discovery_store(&key, dir).await.is_err(),
-                "{mode}"
-            );
+            assert!(store.hold_startup_store(&key, dir).await.is_err(), "{mode}");
             assert!(store.cached(&key).await.is_none());
             // The post-clean ordinary protected policy must not migrate
             // or repair these stores either.
@@ -4074,7 +3034,7 @@ mod prepared_tests {
             .observe_verified_incarnation(&key, root.path())
             .await
             .unwrap();
-        assert!(first.is_complete_for_discovery());
+        assert!(first.has_file_identity());
         let serialized = serde_json::to_vec(&first).unwrap();
         let decoded = serde_json::from_slice::<DatabaseIncarnation>(&serialized).unwrap();
         assert!(first == decoded);
@@ -4135,10 +3095,7 @@ mod prepared_tests {
             .prepare_verified_initial(&key, root.path())
             .await
             .unwrap();
-        let verified = store
-            .hold_verified_discovery_store(&key, root.path())
-            .await
-            .unwrap();
+        let verified = store.hold_verified_store(&key, root.path()).await.unwrap();
         let baseline = RoutineScheduleState {
             definition_fingerprint: "initial".into(),
             checkpoint_at: "2026-08-01T00:00:00Z".into(),

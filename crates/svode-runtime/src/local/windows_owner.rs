@@ -181,10 +181,6 @@ impl StateDir {
         Self::from_existing_path(path, owner_sid()?)
     }
 
-    pub(in crate::local) fn discovery_principal(&self) -> &str {
-        &self.owner
-    }
-
     pub(in crate::local) fn directory(&self) -> &Path {
         &self.path
     }
@@ -229,6 +225,15 @@ impl StateDir {
     }
 
     pub(in crate::local) fn lock_file(&self, name: &str, create: bool) -> Result<File, LocalError> {
+        self.open_lock(name, if create { OPEN_ALWAYS } else { OPEN_EXISTING })
+    }
+
+    pub(in crate::local) fn publish_election(&self) -> Result<(), LocalError> {
+        self.open_lock("d", windows_sys::Win32::Storage::FileSystem::CREATE_NEW)?;
+        Ok(())
+    }
+
+    fn open_lock(&self, name: &str, disposition: u32) -> Result<File, LocalError> {
         let path = self.path.join(name);
         let descriptor = security_descriptor(&self.owner, false)?;
         let attrs = security_attributes(&descriptor);
@@ -240,7 +245,7 @@ impl StateDir {
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &attrs,
-                if create { OPEN_ALWAYS } else { OPEN_EXISTING },
+                disposition,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )
@@ -320,16 +325,8 @@ impl Folder {
     }
 }
 
-pub(in crate::local) mod discovery {
+pub(in crate::local) mod profile {
     use super::*;
-    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, DELETE};
-
-    pub(in crate::local) fn attributes(
-        file: &File,
-    ) -> Result<BY_HANDLE_FILE_INFORMATION, LocalError> {
-        metadata(file)
-    }
-
     pub(in crate::local) fn identity(file: &File, path: &Path) -> Result<(u64, u128), LocalError> {
         file_identity(file, path)
     }
@@ -343,14 +340,6 @@ pub(in crate::local) mod discovery {
         verify_with_policy(file, path, owner, true, private)
     }
 
-    pub(in crate::local) fn verify_private_file(
-        file: &File,
-        path: &Path,
-        owner: &str,
-    ) -> Result<(), LocalError> {
-        verify(file, path, owner, false)
-    }
-
     pub(in crate::local) fn verify_profile_file(
         file: &File,
         path: &Path,
@@ -361,37 +350,6 @@ pub(in crate::local) mod discovery {
 
     pub(in crate::local) fn current_owner_sid() -> Result<String, LocalError> {
         owner_sid().map_err(LocalError::from)
-    }
-
-    pub(in crate::local) fn open_private_entry(
-        path: &Path,
-        owner: &str,
-        create: bool,
-        delete: bool,
-    ) -> Result<File, LocalError> {
-        let descriptor = security_descriptor(owner, false)?;
-        let attrs = security_attributes(&descriptor);
-        // SAFETY: same explicit owner-only security descriptor as LocalOwner.
-        // Existing entries are never truncated/adopted; all observation
-        // handles allow exact later disposition via a separate DELETE handle.
-        let handle = unsafe {
-            CreateFileW(
-                wide_path(path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | if delete { DELETE } else { 0 },
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                &attrs,
-                if create { CREATE_NEW } else { OPEN_EXISTING },
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: this owns the successfully opened native handle.
-        let file = unsafe { File::from_raw_handle(handle) };
-        verify(&file, path, owner, false)?;
-        Ok(file)
     }
 }
 

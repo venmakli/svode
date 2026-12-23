@@ -363,6 +363,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             if current != selected {
                 return Err("Only the verified active immutable generation may start".into());
             }
+            svode_runtime::local::LocalOwner::verify_server_start(&config)?;
             let data = device::data_dir().ok_or("No Svode data directory is available")?;
             let spec = LaunchSpec {
                 paths: Vec::new(),
@@ -796,7 +797,7 @@ async fn serve(
     // A verified bare local owner can still publish the saved list
     // and accept an explicit rescan. Do not complete a handoff, admit
     // service or open a requested source on diagnostic evidence.
-    if (report.prior.is_none()
+    if (report.state == svode_runtime::project_runtime::StartupRecoveryState::Unknown
         && (permanent
             || restart.is_some()
             || !spec.paths.is_empty()

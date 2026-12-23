@@ -23,16 +23,9 @@ use super::operational::{
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) mod remote_marked;
+pub(super) mod remote_claim;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) mod remote_recovery;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use remote_marked::{
-    MarkedRemoteAction, MarkedRemoteLoss, MarkedRemoteObservation, MarkedRemoteSubmission,
-    MarkedRemoteSubmitted,
-};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub use remote_recovery::PriorRemoteRecovery;
 
 /// The scheduler's already evaluated coordination transition. This is
 /// compared to the actual operational row under the same transaction as
@@ -70,8 +63,8 @@ pub struct AutomaticAdmission {
     selected_event: Option<QueuedRoutineEvent>,
 }
 
-/// The local scheduler lease policy used by both ordinary and marked
-/// automatic admission. Expiry is arbitration metadata, never cessation.
+/// The local scheduler lease policy for automatic admission.
+/// Expiry only governs arbitration.
 pub fn local_automatic_lease_expiry(leased_at: DateTime<Utc>) -> DateTime<Utc> {
     leased_at + chrono::TimeDelta::minutes(5)
 }
@@ -200,38 +193,6 @@ impl AutomaticAdmission {
 
     pub fn selected_event(&self) -> Option<&QueuedRoutineEvent> {
         self.selected_event.as_ref()
-    }
-
-    /// The current dispatcher selected an unbound automatic intent.
-    /// Its actual action owner binds only the native boot/scope/property
-    /// ownership evidence. No new run, actor, occurrence, definition,
-    /// repository, event head or payload may be substituted.
-    pub fn bind_prepared_run(
-        &self,
-        repository_id: &str,
-        coordination: AutomaticCoordination,
-        run: NewAdmittedRoutineRun<'_>,
-    ) -> Result<Self, RoutineStoreError> {
-        let mut unbound = run.admission.clone();
-        unbound.boot_witness = None;
-        unbound.execution_scope_id = None;
-        unbound.property_owner_boot_witness = None;
-        if Self::new(
-            repository_id,
-            coordination.clone(),
-            NewAdmittedRoutineRun {
-                admission: &unbound,
-                ..run.clone()
-            },
-        )?
-        .with_selected_event(self.selected_event())?
-            != *self
-        {
-            return Err(invalid(
-                "bound automatic run differs from current selection",
-            ));
-        }
-        Self::new(repository_id, coordination, run)?.with_selected_event(self.selected_event())
     }
 
     fn coordination_key(
@@ -501,10 +462,10 @@ pub(super) async fn has_pending_intent(
 }
 
 /// The same journal must not contain an automatic claim/intent belonging
-/// to a proposed marked run. Even a pending CAS has no committed run row
+/// to a proposed run. Even a pending CAS has no committed run row
 /// yet, so absence from routine_runs alone is not sufficient evidence.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn conflicts_with_marked_no_effect(
+pub(super) async fn conflicts_with_candidate(
     connection: &mut SqliteConnection,
     owner_path: &str,
     routine_id: &str,
@@ -828,330 +789,6 @@ async fn admit_local_automatic_effect(
     Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn validate_marked_local_request(
-    request: &AutomaticAdmission,
-    expires_at: DateTime<Utc>,
-) -> Result<(), RoutineStoreError> {
-    validate_local_request(request, expires_at)?;
-    validate_marked_automatic_request(request)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn validate_marked_automatic_request(
-    request: &AutomaticAdmission,
-) -> Result<(), RoutineStoreError> {
-    let valid = match &request.admission.executor {
-        RoutineExecutionAgent::Agent { agent: Some(_), .. } => {
-            request.admission.boot_witness.is_some()
-                && request.admission.execution_scope_id.is_some()
-        }
-        RoutineExecutionAgent::Runtime => {
-            request.admission.boot_witness.is_none()
-                && request.admission.execution_scope_id.is_none()
-                && request
-                    .admission
-                    .property_owner_boot_witness
-                    .as_ref()
-                    .is_some_and(|witness| {
-                        witness.matches_admission(
-                            &request.admission,
-                            &request.routine_id,
-                            &request.routine_run_id,
-                        )
-                    })
-                && request.admission.owner.kind == RoutineOwnerKind::Collection
-                && matches!(request.coordination, AutomaticCoordination::Event { .. })
-                && matches!(
-                    request.definition.action,
-                    RoutineAction::UpdateProperties {
-                        target: RoutineActionTarget::TriggerItem,
-                        ..
-                    }
-                )
-                && super::parser::execution_fingerprint(&request.definition)
-                    == request.definition_fingerprint
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(invalid("invalid prepared marked automatic admission"));
-    }
-    Ok(())
-}
-
-/// The same local claim/coordination/admission transaction, with the
-/// verified host recheck after acquiring SQLite's writer. A distinct
-/// definite non-admission may clear only its own marker.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn admit_marked_local_automatic<
-    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
->(
-    pool: &SqlitePool,
-    request: &AutomaticAdmission,
-    expires_at: DateTime<Utc>,
-    clearance: operational::clearance_pending::TransactionClearance<'_>,
-    recheck: impl FnOnce() -> F + Send,
-) -> Result<
-    (
-        operational::clearance_pending::MarkedWriteResult<AutomaticAdmitResult>,
-        bool,
-        Option<AdmittedPropertyAction>,
-    ),
-    RoutineStoreError,
-> {
-    use operational::clearance_pending::{ClearanceCheck, MarkedWriteResult, unknown_clearance};
-    validate_marked_local_request(request, expires_at)?;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck().await?;
-    let refusal = read_automatic_refusal(&mut transaction, request).await?;
-    let barrier = clearance.read(&mut transaction).await?;
-    let known = !matches!(barrier, ClearanceCheck::Unknown);
-    let result = if let Some(refusal) = refusal {
-        MarkedWriteResult::Ordinary(refusal.local())
-    } else {
-        match barrier {
-            ClearanceCheck::Clear => MarkedWriteResult::Ordinary(
-                admit_local_automatic_effect(&mut transaction, request, expires_at).await?,
-            ),
-            blocked => {
-                // Existing legacy consumed keys keep their typed result, but
-                // never advance coordination while the additional fence holds.
-                match legacy_lease_observation(&mut transaction, request).await? {
-                    LegacyLease::Exact => {
-                        MarkedWriteResult::Ordinary(AutomaticAdmitResult::Consumed)
-                    }
-                    LegacyLease::Unknown => return Err(unknown_clearance()),
-                    LegacyLease::Absent => match blocked {
-                        ClearanceCheck::Pending(record) => {
-                            MarkedWriteResult::ClearancePending(record)
-                        }
-                        _ => return Err(unknown_clearance()),
-                    },
-                }
-            }
-        }
-    };
-    let candidate_absent = known
-        && !matches!(
-            &result,
-            MarkedWriteResult::Ordinary(AutomaticAdmitResult::Admitted(_))
-        )
-        && marked_attempt_absent(&mut transaction, request).await?;
-    let no_effect = candidate_absent
-        && match &result {
-            MarkedWriteResult::Ordinary(result) => {
-                !matches!(result, AutomaticAdmitResult::Admitted(_))
-                    && marked_nonadmission_is_known(&mut transaction, request, result, false)
-                        .await?
-            }
-            MarkedWriteResult::ClearancePending(_) => true,
-        };
-    // Capture the *actual* committed event snapshot, not a later row read
-    // that could substitute another payload between admission and execution.
-    let property = if let MarkedWriteResult::Ordinary(AutomaticAdmitResult::Admitted(record)) =
-        &result
-        && request.admission.executor == RoutineExecutionAgent::Runtime
-    {
-        let journal = journal_by_run(&mut transaction, &record.routine_run_id)
-            .await?
-            .ok_or_else(|| invalid("missing marked property journal"))?;
-        Some(
-            property_action_on(
-                &mut transaction,
-                &journal,
-                record,
-                request.admission.runtime,
-                "admitted",
-            )
-            .await?
-            .ok_or_else(|| invalid("invalid marked property admission"))?,
-        )
-    } else {
-        None
-    };
-    transaction.commit().await?;
-    Ok((result, no_effect, property))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-enum LegacyLease {
-    Absent,
-    Exact,
-    Unknown,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-async fn legacy_lease_observation(
-    connection: &mut SqliteConnection,
-    request: &AutomaticAdmission,
-) -> Result<LegacyLease, RoutineStoreError> {
-    let lease = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
-    )
-    .bind(request.run_key())
-    .fetch_optional(connection)
-    .await?;
-    Ok(match lease {
-        None => LegacyLease::Absent,
-        Some((routine_id, leased_at, expires_at))
-            if routine_id == request.routine_id() && date(&expires_at)? >= date(&leased_at)? =>
-        {
-            LegacyLease::Exact
-        }
-        _ => LegacyLease::Unknown,
-    })
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-async fn marked_attempt_absent(
-    connection: &mut SqliteConnection,
-    request: &AutomaticAdmission,
-) -> Result<bool, RoutineStoreError> {
-    operational::marked_candidate_absent(
-        connection,
-        request.owner_path(),
-        request.routine_id(),
-        &request.routine_run_id,
-        Some(
-            request
-                .launch_id
-                .as_deref()
-                .unwrap_or(&request.routine_run_id),
-        ),
-    )
-    .await
-}
-
-/// A consumed key cannot be cleared merely because no new run appeared:
-/// read the actual journal and its associated old row, or the exact legacy
-/// local lease consumed by the existing claim algorithm. Foreign/unknown
-/// journal or blocking row keeps the candidate fenced.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-async fn marked_nonadmission_is_known(
-    connection: &mut SqliteConnection,
-    request: &AutomaticAdmission,
-    result: &AutomaticAdmitResult,
-    allow_remote: bool,
-) -> Result<bool, RoutineStoreError> {
-    let same_source = |record: &RoutineRunRecord| {
-        record.admission.as_ref().is_some_and(|admission| {
-            admission.project_id == request.admission.project_id
-                && admission.owner == request.admission.owner
-                && admission.runtime == request.admission.runtime
-        })
-    };
-    if let Some(row) = journal_by_key(connection, request.run_key()).await? {
-        verify_scope(&row, request)?;
-        let Some(run_id) = row.run_id.as_deref() else {
-            return Ok(false);
-        };
-        let Some(record) = operational::run_by_id(connection, run_id).await? else {
-            return Ok(false);
-        };
-        return Ok(same_source(&record)
-            && row.event_queue_key.as_deref() == request.queue_key()
-            && record
-                .admission
-                .as_ref()
-                .is_some_and(|a| a.trigger == request.admission.trigger)
-            && known_previous_automatic_run(connection, &row, &record, allow_remote).await?);
-    }
-    match result {
-        AutomaticAdmitResult::Admitted(_) => Ok(false),
-        AutomaticAdmitResult::Consumed => Ok(matches!(
-            legacy_lease_observation(connection, request).await?,
-            LegacyLease::Exact
-        )),
-        AutomaticAdmitResult::Blocked => {
-            let Some(record) =
-                operational::blocking_run(connection, request.owner_path(), request.routine_id())
-                    .await?
-            else {
-                return Ok(false);
-            };
-            if !same_source(&record) {
-                return Ok(false);
-            }
-            operational::validate_inventory_admission(&record)?;
-            let journal = journal_by_run(connection, &record.routine_run_id).await?;
-            match (record.admission.as_ref().map(|a| &a.trigger), journal) {
-                (Some(RoutineExecutionTrigger::Manual), None) => Ok(true),
-                (
-                    Some(
-                        RoutineExecutionTrigger::Schedule { .. }
-                        | RoutineExecutionTrigger::Event { .. },
-                    ),
-                    Some(row),
-                ) => known_previous_automatic_run(connection, &row, &record, allow_remote).await,
-                _ => Ok(false),
-            }
-        }
-        AutomaticAdmitResult::Stale => Ok(true),
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-async fn known_previous_automatic_run(
-    connection: &mut SqliteConnection,
-    row: &JournalRow,
-    record: &RoutineRunRecord,
-    allow_remote: bool,
-) -> Result<bool, RoutineStoreError> {
-    operational::validate_inventory_admission(record)?;
-    row.verify_run(record)?;
-    if row.intent.is_some() {
-        return Ok(false);
-    }
-    if let Some(attempt) = &row.attempt {
-        if !allow_remote
-            || !remote_marked::recorded_winner_matches(
-                connection,
-                &row.owner_path,
-                &row.routine_id,
-                &row.run_key,
-                attempt.definition_hash(),
-                attempt.claimed_by(),
-                attempt.claimed_at(),
-            )
-            .await?
-        {
-            return Ok(false);
-        }
-    } else {
-        let lease = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
-    )
-    .bind(&row.run_key)
-    .fetch_optional(&mut *connection)
-    .await?;
-        let Some((routine_id, leased_at, expires_at)) = lease else {
-            return Ok(false);
-        };
-        if routine_id != record.routine_id
-            || leased_at != record.created_at
-            || date(&expires_at)? < date(&leased_at)?
-        {
-            return Ok(false);
-        }
-    }
-    if row.event_queue_key.is_some() {
-        let expected = match record.terminal_status {
-            None => "active",
-            Some(RoutineRunTerminalStatus::Done) => "completed",
-            Some(_) => "failed",
-        };
-        if admitted_event_state(connection, row, &record.routine_run_id)
-            .await?
-            .as_deref()
-            != Some(expected)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 #[derive(Debug)]
 pub enum PrepareRemoteResult {
     Prepared,
@@ -1205,21 +842,6 @@ pub struct PendingRemoteClaim {
     /// If false, no CAS permission was ever granted. If true, absence in
     /// remote history cannot establish that the CAS will never arrive.
     pub may_have_submitted: bool,
-}
-
-pub(super) async fn has_marked_pending_claim(pool: &SqlitePool) -> Result<bool, RoutineStoreError> {
-    let rows=sqlx::query(&format!("SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE phase IN ('prepared','intent')")).fetch_all(pool).await?;
-    for row in rows {
-        let row = journal_row(row)?;
-        let admission = row
-            .intent
-            .ok_or_else(|| invalid("missing claim intent"))?
-            .admission;
-        if admission.boot_witness.is_some() || admission.property_owner_boot_witness.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub async fn pending_remote_claims(
@@ -1454,7 +1076,7 @@ async fn resolve_remote_automatic_inner<
     }
     if row.phase != "intent" {
         if expected.is_some() {
-            return Err(invalid("marked remote intent already changed"));
+            return Err(invalid("remote intent already changed"));
         }
         return Ok((AutomaticAdmitResult::Consumed, false, None));
     }
@@ -1469,7 +1091,7 @@ async fn resolve_remote_automatic_inner<
     }
     let request = row.intent.ok_or_else(|| invalid("missing claim intent"))?;
     if expected.is_some_and(|expected| expected.request != &request) {
-        return Err(invalid("marked remote intent changed"));
+        return Err(invalid("remote intent changed"));
     }
     let owner = match resolver {
         RemoteClaimResolver::AdmittingOwner(owner) => owner,
@@ -1507,7 +1129,7 @@ async fn resolve_remote_automatic_inner<
         advance_coordination(&mut transaction, &request, false).await?;
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(expected) = expected
-            && (!remote_marked::exact_resolved_loss(&mut transaction, &request, proof).await?
+            && (!remote_claim::exact_resolved_loss(&mut transaction, &request, proof).await?
                 || !expected
                     .event_matches(&mut transaction, "completed", None)
                     .await?)
@@ -1536,24 +1158,24 @@ async fn resolve_remote_automatic_inner<
                 && remote_recovery::exact_recovered_win(&mut transaction, expected, proof, &record)
                     .await?
         } else {
-            remote_marked::exact_resolved_win(&mut transaction, &request, proof, &record).await?
+            remote_claim::exact_resolved_win(&mut transaction, &request, proof, &record).await?
         })
     {
         return Err(invalid("exact remote winner not confirmed"));
     }
     // Capture the exact active event payload in the actual admission
-    // transaction, before handing the marked property action to its owner.
+    // transaction, before handing the property action to its owner.
     let property = if !recovering
         && expected.is_some()
         && request.admission.executor == RoutineExecutionAgent::Runtime
     {
         let journal = journal_by_run(&mut transaction, &record.routine_run_id)
             .await?
-            .ok_or_else(|| invalid("missing marked remote property journal"))?;
+            .ok_or_else(|| invalid("missing remote property journal"))?;
         Some(
             property_action_on(&mut transaction, &journal, &record, owner, "admitted")
                 .await?
-                .ok_or_else(|| invalid("invalid marked remote property admission"))?,
+                .ok_or_else(|| invalid("invalid remote property admission"))?,
         )
     } else {
         None
@@ -1580,7 +1202,7 @@ pub async fn permit_automatic_action(
     permit_automatic_action_inner(pool, run_id, owner, None, None, async || Ok(())).await
 }
 
-/// Immutable handoff from this actual marked local admission. Used in
+/// Immutable handoff from this actual local admission. Used in
 /// the existing permit and scope-binding transactions, not as a second
 /// journal or reusable action token.
 pub(super) struct ExpectedLocalAutomatic<'a> {
@@ -1669,13 +1291,13 @@ impl ExpectedLocalAutomatic<'_> {
     }
 }
 
-pub(super) enum ExpectedMarkedAutomatic<'a> {
+pub(super) enum ExpectedAutomatic<'a> {
     Local(ExpectedLocalAutomatic<'a>),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    Remote(remote_marked::ExpectedRemoteAutomatic<'a>),
+    Remote(remote_claim::ExpectedRemoteAutomatic<'a>),
 }
 
-impl ExpectedMarkedAutomatic<'_> {
+impl ExpectedAutomatic<'_> {
     async fn matches(
         &self,
         connection: &mut SqliteConnection,
@@ -1690,85 +1312,17 @@ impl ExpectedMarkedAutomatic<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn permit_marked_local_automatic_action<
-    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
->(
-    pool: &SqlitePool,
-    expected: ExpectedLocalAutomatic<'_>,
-    recheck: impl FnOnce() -> F + Send,
-) -> Result<bool, RoutineStoreError> {
-    validate_marked_local_request(expected.request, expected.expires_at)?;
-    if !matches!(
-        expected.request.admission.executor,
-        RoutineExecutionAgent::Agent { .. }
-    ) {
-        return Ok(false);
-    }
-    permit_automatic_action_inner(
-        pool,
-        &expected.record.routine_run_id,
-        expected.request.admission.runtime,
-        None,
-        Some(ExpectedMarkedAutomatic::Local(expected)),
-        recheck,
-    )
-    .await
-}
-
 /// Recheck the same exact action permission in the existing binding or
 /// property transaction. A different journal/key cannot inherit the effect.
-pub(super) async fn exact_marked_action_permitted(
+pub(super) async fn exact_action_permitted(
     connection: &mut SqliteConnection,
     record: &RoutineRunRecord,
-    expected: &ExpectedMarkedAutomatic<'_>,
+    expected: &ExpectedAutomatic<'_>,
 ) -> Result<bool, RoutineStoreError> {
     let Some(row) = journal_by_run(connection, &record.routine_run_id).await? else {
         return Ok(false);
     };
     Ok(row.phase == "action_permitted" && expected.matches(connection, &row, record).await?)
-}
-
-/// Read the actual already-bound run under the same committed local
-/// action permit, using the original admitted request/lease. Pending
-/// scheduler selection is deliberately not consulted after admission.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub async fn verify_scoped_marked_local_automatic_action(
-    pool: &SqlitePool,
-    request: &AutomaticAdmission,
-    expires_at: DateTime<Utc>,
-    bound: &RoutineRunRecord,
-) -> Result<bool, RoutineStoreError> {
-    let mut transaction = pool.begin().await?;
-    let current = operational::run_by_id(&mut transaction, &bound.routine_run_id).await?;
-    let exact = if let Some(current) =
-        current.filter(|current| current == bound && scoped_action_pending(current))
-    {
-        exact_marked_action_permitted(
-            &mut transaction,
-            &current,
-            &ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
-                request,
-                expires_at,
-                record: bound,
-            }),
-        )
-        .await?
-            && remote_marked::resolved_coordination_state(&mut transaction, request, true, "active")
-                .await?
-    } else {
-        false
-    };
-    transaction.commit().await?;
-    Ok(exact)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn scoped_action_pending(record: &RoutineRunRecord) -> bool {
-    record.execution_scope.is_some()
-        && record.terminal_status.is_none()
-        && record.first_prompt_at.is_none()
-        && record.scope_cessation_at.is_none()
 }
 
 async fn permit_automatic_action_inner<
@@ -1778,7 +1332,7 @@ async fn permit_automatic_action_inner<
     run_id: &str,
     owner: RoutineExecutionOwner,
     property: Option<&AdmittedPropertyAction>,
-    expected: Option<ExpectedMarkedAutomatic<'_>>,
+    expected: Option<ExpectedAutomatic<'_>>,
     recheck: impl FnOnce() -> F + Send,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1795,17 +1349,6 @@ async fn permit_automatic_action_inner<
     row.verify_run(&record)?;
     if record.terminal_status.is_some()
         || record.admission.as_ref().is_none_or(|a| a.runtime != owner)
-    {
-        return Ok(false);
-    }
-    // A witnessed property owner cannot use the ordinary saved-row
-    // action gate. Only its original marked handoff supplies expected
-    // immutable identity to this actual writer transaction.
-    if expected.is_none()
-        && record
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.property_owner_boot_witness.is_some())
     {
         return Ok(false);
     }
@@ -1837,9 +1380,9 @@ async fn permit_automatic_action_inner<
     if let Some(expected) = &expected {
         let confirmed = operational::run_by_id(&mut transaction, run_id)
             .await?
-            .ok_or_else(|| invalid("marked action row disappeared"))?;
-        if !exact_marked_action_permitted(&mut transaction, &confirmed, expected).await? {
-            return Err(invalid("marked action permission not confirmed"));
+            .ok_or_else(|| invalid("action row disappeared"))?;
+        if !exact_action_permitted(&mut transaction, &confirmed, expected).await? {
+            return Err(invalid("action permission not confirmed"));
         }
     }
     transaction.commit().await?;
@@ -1879,224 +1422,12 @@ impl AdmittedPropertyAction {
 
 /// A one-use in-process receipt from the exact committed permit. Dropping
 /// or losing it never allows a later read of the row to remake it.
-pub struct PermittedPropertyAction(AdmittedPropertyAction, Option<Box<MarkedPropertyIdentity>>);
-
-/// Immutable exact claim/marker identity carried through the original
-/// one-use property receipt. Never reconstructable from an admitted row.
-enum MarkedPropertyClaim {
-    // The ordinary receipt also exists on hosts where the prepared marked
-    // constructor is not enabled yet.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", windows)),
-        allow(dead_code)
-    )]
-    Local {
-        expires_at: DateTime<Utc>,
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        repository_witness: Option<uuid::Uuid>,
-    },
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    Remote {
-        proof: Box<RoutineClaimProof>,
-        repository_witness: uuid::Uuid,
-    },
-}
-struct MarkedPropertyIdentity {
-    request: AutomaticAdmission,
-    claim: MarkedPropertyClaim,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    database: super::store_state::DatabaseIncarnation,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    intent_id: uuid::Uuid,
-}
-
-impl MarkedPropertyIdentity {
-    fn expect<'a>(&'a self, action: &'a AdmittedPropertyAction) -> ExpectedMarkedAutomatic<'a> {
-        match &self.claim {
-            MarkedPropertyClaim::Local { expires_at, .. } => {
-                ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
-                    request: &self.request,
-                    expires_at: *expires_at,
-                    record: action.record(),
-                })
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            MarkedPropertyClaim::Remote { proof, .. } => {
-                ExpectedMarkedAutomatic::Remote(remote_marked::ExpectedRemoteAutomatic {
-                    request: &self.request,
-                    proof,
-                    record: action.record(),
-                })
-            }
-        }
-    }
-
-    // At terminal readback the exact active event has settled; check the
-    // same durable claim identity and let the exact terminal queue snapshot
-    // below prove its new state, not the earlier active state.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    async fn settled_matches(
-        &self,
-        action: &AdmittedPropertyAction,
-        connection: &mut SqliteConnection,
-        row: &JournalRow,
-        record: &RoutineRunRecord,
-    ) -> Result<bool, RoutineStoreError> {
-        match self.expect(action) {
-            ExpectedMarkedAutomatic::Local(expected) => {
-                expected.matches_identity(connection, row, record).await
-            }
-            ExpectedMarkedAutomatic::Remote(expected) => {
-                expected.matches_identity(connection, row, record).await
-            }
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn repository_candidate(
-        &self,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-    ) -> Result<Option<RoutineClaimAttempt>, RoutineStoreError> {
-        match (&self.claim, repository) {
-            (
-                MarkedPropertyClaim::Local {
-                    repository_witness: None,
-                    ..
-                },
-                None,
-            ) => Ok(None),
-            (
-                MarkedPropertyClaim::Local {
-                    repository_witness: Some(witness),
-                    ..
-                },
-                Some(repository),
-            ) if *witness == repository.witness_id()
-                && repository.is_local()
-                && repository.repository_id() == self.request.repository_id() =>
-            {
-                Ok(None)
-            }
-            (
-                MarkedPropertyClaim::Remote {
-                    proof,
-                    repository_witness,
-                },
-                Some(repository),
-            ) if *repository_witness == repository.witness_id() => {
-                Ok(Some(proof.candidate().clone()))
-            }
-            _ => Err(invalid("marked property repository changed")),
-        }
-    }
-}
-
-/// Successful admission handoff from the actual marked transaction. The
-/// ordinary property reader cannot construct this owned value.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct MarkedAdmittedPropertyAction(AdmittedPropertyAction, MarkedPropertyIdentity);
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl MarkedAdmittedPropertyAction {
-    pub(super) fn committed(
-        action: AdmittedPropertyAction,
-        request: AutomaticAdmission,
-        expires_at: DateTime<Utc>,
-        database: super::store_state::DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-        repository_witness: Option<uuid::Uuid>,
-    ) -> Self {
-        Self(
-            action,
-            MarkedPropertyIdentity {
-                request,
-                claim: MarkedPropertyClaim::Local {
-                    expires_at,
-                    repository_witness,
-                },
-                database,
-                intent_id,
-            },
-        )
-    }
-
-    pub(super) fn committed_remote(
-        action: AdmittedPropertyAction,
-        request: AutomaticAdmission,
-        proof: RoutineClaimProof,
-        database: super::store_state::DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-        repository_witness: uuid::Uuid,
-    ) -> Self {
-        Self(
-            action,
-            MarkedPropertyIdentity {
-                request,
-                claim: MarkedPropertyClaim::Remote {
-                    proof: Box::new(proof),
-                    repository_witness,
-                },
-                database,
-                intent_id,
-            },
-        )
-    }
-
-    pub(super) fn repository_candidate(
-        &self,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-    ) -> Result<Option<RoutineClaimAttempt>, RoutineStoreError> {
-        self.1.repository_candidate(repository)
-    }
-
-    pub fn remote_candidate(&self) -> Option<&RoutineClaimAttempt> {
-        match &self.1.claim {
-            MarkedPropertyClaim::Remote { proof, .. } => Some(proof.candidate()),
-            MarkedPropertyClaim::Local { .. } => None,
-        }
-    }
-
-    pub fn action(&self) -> &AdmittedPropertyAction {
-        &self.0
-    }
-
-    pub(super) fn matches_marker(
-        &self,
-        database: super::store_state::DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-    ) -> bool {
-        self.1.database == database && self.1.intent_id == intent_id
-    }
-}
-
+pub struct PermittedPropertyAction(AdmittedPropertyAction);
 impl PermittedPropertyAction {
     pub fn action(&self) -> &AdmittedPropertyAction {
         &self.0
     }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(super) fn repository_candidate(
-        &self,
-        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
-    ) -> Result<Option<RoutineClaimAttempt>, RoutineStoreError> {
-        self.1
-            .as_ref()
-            .ok_or_else(|| invalid("missing marked property identity"))?
-            .repository_candidate(repository)
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(super) fn matches_marker(
-        &self,
-        database: super::store_state::DatabaseIncarnation,
-        intent_id: uuid::Uuid,
-    ) -> bool {
-        self.1.as_ref().is_some_and(|identity| {
-            identity.database == database && identity.intent_id == intent_id
-        })
-    }
 }
-
 async fn property_action_on(
     connection: &mut SqliteConnection,
     journal: &JournalRow,
@@ -2144,8 +1475,6 @@ async fn property_snapshot_on(
         || !record.agent_session_id.is_empty()
         || record.source_session_id.is_some()
         || record.first_prompt_at.is_some()
-        || record.execution_scope.is_some()
-        || admission.execution_scope_id.is_some()
     {
         return Ok(None);
     }
@@ -2237,8 +1566,8 @@ pub(super) async fn definitive_property_settlement(
     let Some(ended) = record.terminal_observed_at.as_deref() else {
         return Ok(false);
     };
-    // Property outcomes cannot acquire a later agent-session link or a
-    // scope release. They are settled once at a canonical observed time.
+    // Property outcomes cannot acquire a later agent-session link.
+    // They are settled once at a canonical observed time.
     if operational::timestamp(date(ended)?) != ended
         || record.updated_at != ended
         || operational::timestamp(date(&record.created_at)?) != record.created_at
@@ -2276,6 +1605,7 @@ async fn read_property_action_on(
     property_action_on(connection, &journal, &record, owner, phase).await
 }
 
+#[cfg(test)]
 pub async fn read_admitted_property_action(
     pool: &SqlitePool,
     run_id: &str,
@@ -2284,17 +1614,8 @@ pub async fn read_admitted_property_action(
     let mut transaction = pool.begin().await?;
     let action = read_property_action_on(&mut transaction, run_id, owner, "admitted").await?;
     transaction.commit().await?;
-    // A newly witnessed marked action can only come from its original
-    // immutable in-process handoff, never from this ordinary row reader.
-    Ok(action.filter(|action| {
-        action
-            .record
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.property_owner_boot_witness.is_none())
-    }))
+    Ok(action)
 }
-
 pub async fn permit_admitted_property_action(
     pool: &SqlitePool,
     expected: AdmittedPropertyAction,
@@ -2309,32 +1630,9 @@ pub async fn permit_admitted_property_action(
         async || Ok(()),
     )
     .await?;
-    Ok(permitted.then_some(PermittedPropertyAction(expected, None)))
+    Ok(permitted.then_some(PermittedPropertyAction(expected)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn permit_marked_property_action<
-    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
->(
-    pool: &SqlitePool,
-    expected: MarkedAdmittedPropertyAction,
-    recheck: impl FnOnce() -> F + Send,
-) -> Result<Option<PermittedPropertyAction>, RoutineStoreError> {
-    let MarkedAdmittedPropertyAction(action, identity) = expected;
-    let permitted = permit_automatic_action_inner(
-        pool,
-        &action.record.routine_run_id,
-        identity.request.admission.runtime,
-        Some(&action),
-        Some(identity.expect(&action)),
-        recheck,
-    )
-    .await?;
-    Ok(permitted.then_some(PermittedPropertyAction(action, Some(Box::new(identity)))))
-}
-
-/// Recheck read-only evidence after the exact successful permit and before
-/// the existing Page mutation. A permitted row by itself is never a receipt.
 pub async fn verify_permitted_property_action(
     pool: &SqlitePool,
     permit: &PermittedPropertyAction,
@@ -2349,18 +1647,8 @@ pub async fn verify_permitted_property_action(
     )
     .await?;
     let current = current.is_some_and(|current| current.same_as(&permit.0));
-    let exact_claim = if let Some(identity) = &permit.1 {
-        exact_marked_action_permitted(
-            &mut transaction,
-            permit.0.record(),
-            &identity.expect(&permit.0),
-        )
-        .await?
-    } else {
-        true
-    };
     transaction.commit().await?;
-    Ok(current && exact_claim)
+    Ok(current)
 }
 
 pub async fn fail_admitted_property_action(
@@ -2379,32 +1667,7 @@ pub async fn fail_admitted_property_action(
         RoutineRunTerminalStatus::Failed,
         Some(RoutineRunReasonCode::DispatchFailed),
         Some(detail),
-        None,
         async || Ok(()),
-    )
-    .await
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) async fn fail_marked_property_action(
-    pool: &SqlitePool,
-    expected: MarkedAdmittedPropertyAction,
-    observed_at: DateTime<Utc>,
-    detail: &str,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    let MarkedAdmittedPropertyAction(action, identity) = expected;
-    settle_property_action(
-        pool,
-        action,
-        identity.request.admission.runtime,
-        "admitted",
-        observed_at,
-        RoutineRunTerminalStatus::Failed,
-        Some(RoutineRunReasonCode::DispatchFailed),
-        Some(detail),
-        Some(&identity),
-        recheck,
     )
     .await
 }
@@ -2416,9 +1679,6 @@ pub async fn settle_permitted_property_action(
     observed_at: DateTime<Utc>,
     outcome: Result<(), &str>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    if permit.1.is_some() {
-        return Ok(RoutineRunChangeResult::InvalidTransition);
-    }
     settle_permitted_property_action_on(pool, permit, owner, observed_at, outcome, async || Ok(()))
         .await
 }
@@ -2448,7 +1708,6 @@ pub(super) async fn settle_permitted_property_action_on(
         status,
         reason,
         detail,
-        permit.1.as_deref(),
         recheck,
     )
     .await
@@ -2463,7 +1722,6 @@ async fn settle_property_action(
     status: RoutineRunTerminalStatus,
     reason: Option<RoutineRunReasonCode>,
     detail: Option<&str>,
-    marked: Option<&MarkedPropertyIdentity>,
     recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2478,20 +1736,6 @@ async fn settle_property_action(
     .filter(|current| current.same_as(&expected)) else {
         return Ok(RoutineRunChangeResult::InvalidTransition);
     };
-    if let Some(identity) = marked {
-        let Some(journal) =
-            journal_by_run(&mut transaction, &current.record.routine_run_id).await?
-        else {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        };
-        if !identity
-            .expect(&expected)
-            .matches(&mut transaction, &journal, &current.record)
-            .await?
-        {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        }
-    }
     let result = operational::apply_run_change(
         &mut transaction,
         &current.record,
@@ -2502,58 +1746,8 @@ async fn settle_property_action(
             detail,
             refusal: None,
         },
-        false,
     )
     .await?;
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Some(identity) = marked
-        && result == RoutineRunChangeResult::Applied
-    {
-        // Confirm the exact row and event outcome while still in the actual
-        // settlement writer. The ordinary Applied value alone is not a
-        // discovery clearance receipt (e.g. a refused/ignored SQL write).
-        let settled = operational::run_by_id(&mut transaction, &current.record.routine_run_id)
-            .await?
-            .ok_or_else(|| invalid("missing settled marked property row"))?;
-        let journal = journal_by_run(&mut transaction, &settled.routine_run_id)
-            .await?
-            .ok_or_else(|| invalid("missing settled marked property journal"))?;
-        let queue_state = if status == RoutineRunTerminalStatus::Done {
-            "completed"
-        } else {
-            "failed"
-        };
-        let snapshot = property_snapshot_on(
-            &mut transaction,
-            &journal,
-            &settled,
-            owner,
-            phase,
-            queue_state,
-        )
-        .await?
-        .ok_or_else(|| invalid("missing settled marked property event"))?;
-        let mut immutable = settled.clone();
-        immutable.terminal_status = expected.record.terminal_status;
-        immutable.terminal_reason = expected.record.terminal_reason.clone();
-        immutable.reason_code = expected.record.reason_code.clone();
-        immutable.terminal_observed_at = expected.record.terminal_observed_at.clone();
-        immutable.updated_at = expected.record.updated_at.clone();
-        immutable.session_status = expected.record.session_status.clone();
-        if settled.terminal_status != Some(status)
-            || settled.terminal_observed_at.as_deref()
-                != Some(operational::timestamp(observed_at).as_str())
-            || !definitive_property_settlement(&mut transaction, &settled).await?
-            || !identity
-                .settled_matches(&expected, &mut transaction, &journal, &immutable)
-                .await?
-            || snapshot.queue_key != expected.queue_key
-            || snapshot.event_key != expected.event_key
-            || snapshot.payload_json != expected.payload_json
-        {
-            return Err(invalid("marked property settlement not confirmed"));
-        }
-    }
     transaction.commit().await?;
     Ok(result)
 }
@@ -2562,9 +1756,7 @@ async fn settle_property_action(
 pub enum AutomaticRecoveryResult {
     FailedBeforeAction,
     AlreadySettled,
-    /// A committed permit may have started work, or a witnessed property
-    /// owner needs its own exact startup proof even before permission.
-    /// The ordinary ended-owner recovery cannot settle either case.
+    /// A committed permit may have started work.
     RequiresExecutionEvidence,
     NotOwned,
 }
@@ -2593,12 +1785,7 @@ pub async fn recover_automatic_before_action(
     if record.terminal_status.is_some() {
         return Ok(AutomaticRecoveryResult::AlreadySettled);
     }
-    if row.phase != "admitted"
-        || record
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.property_owner_boot_witness.is_some())
-    {
+    if row.phase != "admitted" {
         return Ok(AutomaticRecoveryResult::RequiresExecutionEvidence);
     }
     settle_before_action(&mut transaction, &record, observed_at).await?;
@@ -2663,7 +1850,6 @@ pub(super) async fn reconcile_attempt(
                 detail: None,
                 refusal: None,
             },
-            false,
         )
         .await?;
         if result != RoutineRunChangeResult::Applied {
@@ -2720,7 +1906,6 @@ async fn settle_before_action(
             detail: Some(BEFORE_ACTION_FAILURE_DETAIL),
             refusal: None,
         },
-        false,
     )
     .await?;
     if result != RoutineRunChangeResult::Applied {
@@ -2756,9 +1941,7 @@ pub(super) async fn recovery_action_permitted(
             if row.phase != "action_permitted" {
                 return Ok(false);
             }
-            // A verified normal terminal outcome completes the queue
-            // transition even while its execution scope remains fenced.
-            // The later release must still read its exact permitted journal.
+            // A verified terminal outcome completes the queue transition.
             let expected_event_state = match record.terminal_status {
                 None => "active",
                 Some(RoutineRunTerminalStatus::Done) => "completed",
@@ -2850,9 +2033,6 @@ pub(super) async fn finish_admitted_event(
     }
     Ok(())
 }
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) mod property_recovery;
 
 #[cfg(test)]
 #[path = "automatic_admission_tests.rs"]

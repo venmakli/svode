@@ -255,7 +255,7 @@ printf 'MANAGED_DONE\n'
             .unwrap();
     }
     drop(setup);
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
     fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({"paths":[],"guarantees":Guarantees{mode:RuntimeMode::OnDemand,supervisor:Supervisor::Detached,last_logout:LoginSurvival::Unknown,boot_start:BootStart::NotStarted,condition:HostCondition::NoUserManager,action:OwnerAction::ConfigureSupervisor}})).unwrap()).unwrap();
     drop(startup);

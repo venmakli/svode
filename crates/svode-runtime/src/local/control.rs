@@ -546,7 +546,7 @@ impl LocalControl {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => return Err(ControlError::Bootstrap(error)),
             Ok(_) => {
-                if super::LocalOwner::require_existing_discovery_anchor(&self.config).is_err() {
+                if super::LocalOwner::require_prepared_server(&self.config).is_err() {
                     return Err(unprepared_profile(&self.config));
                 }
                 svode_install::OwnedAppConfigDirectory::open(&self.config)?;

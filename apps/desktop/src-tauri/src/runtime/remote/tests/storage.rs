@@ -129,7 +129,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
         let routes = RemoteRoutes::client_only(config.clone());
         let global = json!({"scope":"global"});
         assert!(matches!(routes.try_prepared_host_variables("home", "get_secret_store", &json!({}), None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],

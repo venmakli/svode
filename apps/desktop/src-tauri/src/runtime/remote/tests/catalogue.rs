@@ -29,7 +29,7 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
         let before = fs::read(registry::file(&config)).unwrap();
         let routes = RemoteRoutes::client_only(config.clone());
         assert!(matches!(routes.refresh_local_catalogue().await, Err(RuntimeError::RuntimeUnavailable)));
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],
@@ -173,7 +173,7 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
                 .await,
             Err(RuntimeError::RuntimeUnavailable)
         ));
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(
             startup.directory().join("demand.json"),
@@ -396,7 +396,7 @@ exec '{}' "$@"
         let create_params = json!({"name":"Not created","icon":"","description":null,"path":forbidden});
         assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
         assert!(!forbidden.exists());
-        ensure_protected_anchor(&config);
+        ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [],

@@ -115,30 +115,23 @@ impl Installation {
         self.config().file_name().unwrap()
     }
 
-    fn ensure_protected_anchor(&self) {
+    fn ensure_server_profile(&self) {
         use std::os::unix::fs::PermissionsExt;
         if !registry::file(self.config()).exists() {
             registry::initialize_new_registry(self.config()).unwrap();
         }
         seed_registered_routine_stores(self.config());
-        if self
-            .config()
-            .join("routine-discovery-integrity-v1")
-            .exists()
-        {
+        if self.config().join(".rt/d").exists() {
             return;
         }
         fs::set_permissions(self.config(), fs::Permissions::from_mode(0o700)).unwrap();
         let host = RuntimeHost::open(self.config()).unwrap();
-        let owner = LocalOwner::elect_for_test(&host).unwrap();
-        owner
-            .initialize_fresh_routine_discovery_for_test(&host)
-            .unwrap();
+        LocalOwner::elect_for_test(&host).unwrap();
     }
 
     fn command(&self, projects: &[&Path]) -> AsyncCommand {
         if !projects.is_empty() {
-            self.ensure_protected_anchor();
+            self.ensure_server_profile();
         }
         let mut command = AsyncCommand::new(runtime_binary());
         command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
@@ -647,7 +640,7 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
         assert!(matches!(
             open_local_project(&client, &busy).await,
             Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
-                if code == "project_runtime_owned" || code == "routine_startup_recovery_fenced"
+                if code == "project_runtime_owned" || code == "project_startup_unverified"
         ));
         // Simulate incomplete ownership evidence in *this isolated fixture*
         // while the physical claim remains live. Missing evidence is never
@@ -658,7 +651,7 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
         assert!(matches!(
             open_local_project(&client, &busy).await,
             Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
-                if code == "project_runtime_ownership_unavailable" || code == "routine_startup_recovery_fenced"
+                if code == "project_runtime_ownership_unavailable" || code == "project_startup_unverified"
         ));
         assert!(!busy.join(".svode/index.db").exists());
         assert_eq!(fs::read(&registry_file).unwrap(), before_clean);
@@ -1355,7 +1348,7 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
 }
 
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
-    installation.ensure_protected_anchor();
+    installation.ensure_server_profile();
     // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
     let launch = local::lock_startup(installation.config()).await.unwrap();
     fs::write(
@@ -3824,7 +3817,7 @@ async fn exercise_managed_process() {
     );
     let root = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "primary", &root);
-    installation.ensure_protected_anchor();
+    installation.ensure_server_profile();
     let launch = local::lock_startup(installation.config()).await.unwrap();
     fs::write(
         launch.directory().join("demand.json"),
@@ -4383,7 +4376,7 @@ async fn exercise_installation_update(desktop: bool) {
         );
     }
     let update = archive("second", true);
-    installation.ensure_protected_anchor();
+    installation.ensure_server_profile();
     let mut process = command()
         .arg("--project")
         .arg(&project)
@@ -6032,7 +6025,7 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         let b_address = register(&installation, &b, "app-b", &host);
         let denied_address = register(&installation, &denied, "denied", &host);
         let (a_scope,b_scope) = (project_scope(&a_address),project_scope(&b_address));
-        installation.ensure_protected_anchor();
+        installation.ensure_server_profile();
         let startup = local::lock_startup(installation.config()).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
             "paths": [&a, &b],

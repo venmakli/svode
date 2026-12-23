@@ -186,7 +186,7 @@ async fn exercise(binary: PathBuf) {
     })
     .await
     .unwrap();
-    ensure_protected_anchor(&config);
+    ensure_server_profile(&config);
     let mut process = Command::new(&binary)
         .arg("--project")
         .arg(&first)

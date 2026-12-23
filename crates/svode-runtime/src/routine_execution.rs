@@ -1,5 +1,5 @@
 //! Routines' execution and authority (not enabled on a headless project until phase 4).
-pub mod boot_witness;
+pub mod attempt;
 pub mod dispatch_preflight;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod original_turn;

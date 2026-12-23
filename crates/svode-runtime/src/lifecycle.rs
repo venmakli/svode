@@ -4,22 +4,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::routine_execution::attempt::RoutineAttemptIdentity;
 use serde::{Deserialize, Serialize};
 use svode_agents::identity::SessionKey;
-use svode_core::routines::boot_witness::RoutineBootScope;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::routines::{
     automatic_admission::AutomaticAdmission,
-    boot_witness::RoutinePhysicalBootBinding,
     model::{
         RoutineExecutionAgent, RoutineExecutionTrigger, RoutineManualRequest,
         RoutineOwnerDescriptor, RoutineRunAdmission, RoutineRunInitiator,
     },
-    operational::{
-        NewAdmittedRoutineRun, QueuedRoutineEvent,
-        clearance_pending::{OtherRetainedRoutineWork, OtherRoutineMarker, RoutineClearanceSource},
-    },
-    store_state::DatabaseIncarnation,
+    operational::QueuedRoutineEvent,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -38,11 +33,7 @@ use crate::project_sessions::{LocalMcpAdmission, PreparedLocalMcpRequest, Protec
 use crate::registry::{
     ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
 };
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
-use crate::routine_execution::boot_witness::{RoutinePromptProducer, VerifiedRoutineScopeRelease};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use crate::routine_execution::property_action::VerifiedPropertyRoutineClearance;
+use crate::routine_execution::attempt::RoutinePromptProducer;
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
 pub mod local_automation;
@@ -204,11 +195,11 @@ struct WorkEntry {
     // The one actual accepted exclusive ordinary producer's immutable
     // weak evidence. It retains no WorkLease, claim, connection or task.
     exclusive_turn: Option<AcceptedExclusiveTurn>,
-    // The same accepted scoped producer on its original protected Work.
+    // The same accepted producer on its original protected Work.
     // Cloning its observation retains no claim, process or scope hold.
     routine_prompt: Option<RoutinePromptProducer>,
     // The one original current execution with its Git settlement state.
-    // Attached only with successful actual scoped publication. It has no
+    // Attached only with successful actual publication. It has no
     // WorkLease/strong Lifecycle link, and snapshots never clone this hold.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     routine_custody: Option<Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>>,
@@ -216,9 +207,9 @@ struct WorkEntry {
     // particular an unregistered target is never serialized as an address.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     local_mcp: Option<LocalMcpSource>,
-    // A pre-row marked attempt may be retained with no durable operation
+    // An accepted attempt may be retained with no durable operation
     // row yet. Keep its exact accepted key on this original Work, not in
-    // a second replay map. An own no-effect clearance removes the entry.
+    // a second replay map. The original WorkLease owns this entry.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     manual_operation: Option<CurrentManualOperation>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -299,35 +290,16 @@ impl WorkEntry {
 /// The existing work entry retains the original claim and exact prepared
 /// scope. Neither this entry nor its token can own a WorkLease back-reference.
 struct RetainedRoutineWork {
-    release_with_work: bool,
     generation: Arc<()>,
     claim: ProjectLease,
     project_root: PathBuf,
     intent: RetainedRoutineIntent,
     actionable: bool,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    marker_stage: RoutineMarkerStage,
 }
-
-/// BeforeAttempt is a positive local observation: the owner has not yet
-/// crossed the same namespace transaction into a marker write. A dropped
-/// or failed marker attempt cannot turn back into this stage.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[derive(Clone, PartialEq, Eq)]
-enum RoutineMarkerStage {
-    Unmarked,
-    BeforeAttempt(Uuid),
-    Attempted {
-        intent: Uuid,
-        physical: RoutinePhysicalBootBinding,
-        database: DatabaseIncarnation,
-    },
-}
-
 #[derive(Clone, PartialEq, Eq)]
 enum RetainedRoutineIntent {
     Agent {
-        scope: RoutineBootScope,
+        scope: RoutineAttemptIdentity,
         scope_id: Uuid,
     },
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -335,13 +307,13 @@ enum RetainedRoutineIntent {
 }
 
 impl RetainedRoutineIntent {
-    fn matches_agent(&self, scope: &RoutineBootScope, scope_id: Uuid) -> bool {
+    fn matches_agent(&self, scope: &RoutineAttemptIdentity, scope_id: Uuid) -> bool {
         matches!(self, Self::Agent { scope: actual, scope_id: id } if actual == scope && *id == scope_id)
     }
 }
 
 /// Distinct no-process identity of one exact property action. It is bound
-/// to the original ordinary addressed operation, marker and claim generation.
+/// to the original ordinary addressed operation and claim generation.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PropertyRoutineIntent {
@@ -575,20 +547,15 @@ impl Lifecycle {
         &self,
         startup: &Arc<crate::project_runtime::StartupGate>,
         project: &ProjectAddress,
-        held: Option<&crate::local::HeldRoutineDiscovery<'_>>,
     ) -> Result<(), RuntimeError> {
         let state = self.0.state.lock().unwrap();
-        if !self.0.startup.as_ref().is_some_and(|gate| {
-            Arc::ptr_eq(gate, startup)
-                && match held {
-                    Some(cut) => gate.allows_project_at_discovery_cut(project, cut),
-                    None => gate.allows_project(project),
-                }
-        }) {
-            return Err(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                (),
-            ));
+        if !self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| Arc::ptr_eq(gate, startup) && gate.allows_project(project))
+        {
+            return Err(RuntimeError::operation("project_startup_unverified", ()));
         }
         state.check_admission(Some(project))
     }
@@ -621,15 +588,13 @@ impl Lifecycle {
                             .claim
                             .matches_generation(&claim.observe_generation())
                         && match &protection.intent {
-                            RetainedRoutineIntent::Agent { scope, scope_id } => {
+                            RetainedRoutineIntent::Agent { scope, .. } => {
                                 scope.owner == admission.owner
                                     && scope.runtime == admission.runtime
                                     && scope.project_id == admission.project_id
                                     && scope.routine_id == record.routine_id
                                     && scope.routine_run_id == record.routine_run_id
                                     && scope.launch_id == record.launch_id
-                                    && (protection.release_with_work
-                                        || Some(*scope_id) == admission.execution_scope_id)
                             }
                             RetainedRoutineIntent::Property(intent) => {
                                 intent.admission == *admission
@@ -841,10 +806,7 @@ impl Lifecycle {
             .as_ref()
             .is_some_and(|gate| !gate.allows_work(&entry.work, project.as_ref(), membership))
         {
-            return Err(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                (),
-            ));
+            return Err(RuntimeError::operation("project_startup_unverified", ()));
         }
         let id = state.admit(project.as_ref())?;
         state.record_work(id, project, entry);
@@ -864,10 +826,7 @@ impl Lifecycle {
         admission: &LocalMcpAdmission<'_>,
     ) -> Result<WorkLease, ProtectedSessionError> {
         let fenced = || {
-            ProtectedSessionError::Work(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                (),
-            ))
+            ProtectedSessionError::Work(RuntimeError::operation("project_startup_unverified", ()))
         };
         let mut state = self.0.state.lock().unwrap();
         let startup = self
@@ -942,7 +901,7 @@ impl Lifecycle {
         };
         if project.is_some() && !startup.allows_work(&work, project.as_ref(), None) {
             return Err(ProtectedSessionError::Work(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
+                "project_startup_unverified",
                 (),
             )));
         }
@@ -1030,9 +989,7 @@ impl Lifecycle {
         self.exclusive_publication_snapshot().unwrap_or_default()
     }
 
-    /// Weak observations on the original actionable scoped Routine Work.
-    /// The retained execution fence is not a publication after it is
-    /// deactivated. Always recheck the exact current turn/source/row
+    /// Only the original turn can supply live evidence. Always recheck the exact current turn/source/row
     /// outside this lock; inventory alone grants no caller authority.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
@@ -1047,7 +1004,7 @@ impl Lifecycle {
             .work
             .values()
             .filter_map(|entry| {
-                let p = entry.protection.as_ref().filter(|p| p.release_with_work)?;
+                let p = entry.protection.as_ref()?;
                 let id = match &p.intent {
                     RetainedRoutineIntent::Agent { scope, .. } => scope.routine_run_id.clone(),
                     RetainedRoutineIntent::Property(property) => property.run_id.clone(),
@@ -1262,7 +1219,7 @@ impl Lifecycle {
     }
 
     /// Regular selected chat starts cannot become the producer of a
-    /// Routine's separately protected execution scope.
+    /// Routine's protected Work.
     pub(crate) fn matches_provisional_agent_work(&self, witness: &AgentWorkWitness) -> bool {
         self.matches_work_owner(witness)
             && self
@@ -1340,60 +1297,8 @@ impl Lifecycle {
         expected_work: &Work,
         claim: &ProjectLease,
         project_root: &Path,
-        scope: &RoutineBootScope,
+        scope: &RoutineAttemptIdentity,
         scope_id: Uuid,
-    ) -> Option<RoutineWorkProtection> {
-        self.protect_routine_agent_work(
-            work,
-            expected_project,
-            expected_work,
-            claim,
-            project_root,
-            scope,
-            scope_id,
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            RoutineMarkerStage::Unmarked,
-        )
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn protect_marked_routine_work(
-        &self,
-        work: &WorkLease,
-        expected_project: &ProjectAddress,
-        expected_work: &Work,
-        claim: &ProjectLease,
-        project_root: &Path,
-        scope: &RoutineBootScope,
-        scope_id: Uuid,
-        intent_id: Uuid,
-    ) -> Option<RoutineWorkProtection> {
-        if intent_id.is_nil() {
-            return None;
-        }
-        self.protect_routine_agent_work(
-            work,
-            expected_project,
-            expected_work,
-            claim,
-            project_root,
-            scope,
-            scope_id,
-            RoutineMarkerStage::BeforeAttempt(intent_id),
-        )
-    }
-
-    fn protect_routine_agent_work(
-        &self,
-        work: &WorkLease,
-        expected_project: &ProjectAddress,
-        expected_work: &Work,
-        claim: &ProjectLease,
-        project_root: &Path,
-        scope: &RoutineBootScope,
-        scope_id: Uuid,
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        marker_stage: RoutineMarkerStage,
     ) -> Option<RoutineWorkProtection> {
         if self.0.instance_id != scope.runtime.instance_id
             || expected_project.machine_id != scope.runtime.machine_id
@@ -1412,8 +1317,6 @@ impl Lifecycle {
                 scope: scope.clone(),
                 scope_id,
             },
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            marker_stage,
         )
     }
 
@@ -1450,11 +1353,6 @@ impl Lifecycle {
             || expected_project.machine_id != intent.admission.runtime.machine_id
             || expected_project.project_id != intent.admission.project_id
             || intent.intent_id.is_nil()
-            || intent
-                .admission
-                .property_owner_boot_witness
-                .as_ref()
-                .is_some_and(|witness| !witness.matches_intent(intent.intent_id))
             || !matches!(expected_work, Work::Operation { operation, address: RequestAddress::Space { project, space_id } }
                 if operation == crate::routine_execution::property_action::PROPERTY_ACTION_WORK_OPERATION
                     && project == expected_project
@@ -1469,11 +1367,6 @@ impl Lifecycle {
             claim,
             project_root,
             RetainedRoutineIntent::Property(Box::new(intent.clone())),
-            if intent.admission.property_owner_boot_witness.is_some() {
-                RoutineMarkerStage::BeforeAttempt(intent.intent_id)
-            } else {
-                RoutineMarkerStage::Unmarked
-            },
         )
     }
 
@@ -1485,8 +1378,6 @@ impl Lifecycle {
         claim: &ProjectLease,
         project_root: &Path,
         intent: RetainedRoutineIntent,
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        marker_stage: RoutineMarkerStage,
     ) -> Option<RoutineWorkProtection> {
         if !Arc::ptr_eq(&self.0, &work.owner.0) || claim.validate(project_root).is_err() {
             return None;
@@ -1522,14 +1413,11 @@ impl Lifecycle {
             generation: Arc::downgrade(&generation),
         };
         entry.protection = Some(RetainedRoutineWork {
-            release_with_work: false,
             generation,
             claim: claim.clone(),
             project_root: project_root.to_path_buf(),
             intent,
             actionable: true,
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            marker_stage,
         });
         // Confirmation must not survive a change in interruptibility,
         // even though the visible Work inventory did not change.
@@ -1556,10 +1444,7 @@ impl Lifecycle {
                 || (crate::project_open::registered_metadata_operation(&operation)
                     && !gate.allows_project(&project))
         }) {
-            return Err(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                (),
-            ));
+            return Err(RuntimeError::operation("project_startup_unverified", ()));
         }
         let mut state = self.0.state.lock().unwrap();
         let id = state.admit(Some(&project))?;
@@ -1589,10 +1474,7 @@ impl Lifecycle {
             .as_ref()
             .is_some_and(|gate| !gate.allows_project(&project))
         {
-            return Err(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                (),
-            ));
+            return Err(RuntimeError::operation("project_startup_unverified", ()));
         }
         let id = state.admit(Some(&project))?;
         let work = Work::Operation {
@@ -1761,7 +1643,7 @@ impl Lifecycle {
                 })
                 .collect(),
             confirmation: self.confirmation(state),
-            shutdown_fence: Self::shutdown_fence(state, recovery).map(str::to_owned),
+            shutdown_fence: Self::shutdown_fence(recovery).map(str::to_owned),
         }
     }
 
@@ -1815,11 +1697,9 @@ impl Lifecycle {
             .await;
     }
 
-    fn shutdown_fence(state: &State, recovery: bool) -> Option<&'static str> {
+    fn shutdown_fence(recovery: bool) -> Option<&'static str> {
         if recovery {
-            Some("routine_startup_recovery_fenced")
-        } else if state.work.values().any(|entry| entry.protection.is_some()) {
-            Some("routine_execution_fenced")
+            Some("project_startup_unverified")
         } else {
             None
         }
@@ -1845,7 +1725,7 @@ impl Lifecycle {
                 None,
             ));
         }
-        if let Some(reason) = Self::shutdown_fence(&state, self.startup_blocks_shutdown()) {
+        if let Some(reason) = Self::shutdown_fence(self.startup_blocks_shutdown()) {
             return Err(RuntimeError::operation(reason, self.snapshot(&state)));
         }
 
@@ -1991,217 +1871,7 @@ impl RoutineProducerGeneration {
     }
 }
 
-/// An immutable observation of the existing retained entries, not another
-/// guard or lease. The same writer recheck compares the exact generations
-/// after waiting for BEGIN IMMEDIATE.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) struct ObservedRoutineProtections {
-    entries: Vec<ObservedRoutineProtection>,
-    unknown: bool,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-struct ObservedRoutineProtection {
-    work_id: u64,
-    generation: Weak<()>,
-    intent: RetainedRoutineIntent,
-    stage: RoutineMarkerStage,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl ObservedRoutineProtections {
-    /// A same-run marker must be the one whose exact attempt crossed
-    /// this retained generation. An attempted entry with no such marker
-    /// remains in the core evidence (never inferred absent or cleared).
-    pub(crate) fn observed_marker_attempts_match(
-        &self,
-        markers: &[OtherRoutineMarker<'_>],
-    ) -> bool {
-        self.entries.iter().all(|entry| {
-            let run_id = match &entry.intent {
-                RetainedRoutineIntent::Agent { scope, .. } => scope.routine_run_id.as_str(),
-                RetainedRoutineIntent::Property(intent) => intent.run_id.as_str(),
-            };
-            markers.iter().filter(|marker| marker.identity.run_id == run_id).all(|marker| {
-                matches!(&entry.stage, RoutineMarkerStage::Attempted { intent, .. } if *intent == marker.intent_id)
-            })
-        })
-    }
-
-    pub(crate) fn evidence(&self) -> Vec<OtherRetainedRoutineWork<'_>> {
-        self.entries
-            .iter()
-            .map(|entry| match &entry.intent {
-                RetainedRoutineIntent::Agent { scope, scope_id } => {
-                    OtherRetainedRoutineWork::Agent {
-                        scope,
-                        scope_id: *scope_id,
-                    }
-                }
-                RetainedRoutineIntent::Property(intent) => OtherRetainedRoutineWork::Property {
-                    intent_id: intent.intent_id,
-                    routine_id: &intent.routine_id,
-                    run_id: &intent.run_id,
-                    admission: &intent.admission,
-                },
-            })
-            .collect()
-    }
-
-    pub(crate) fn is_unknown(&self) -> bool {
-        self.unknown
-    }
-
-    pub(crate) fn same_as(&self, other: &Self) -> bool {
-        self.unknown == other.unknown
-            && self.entries.len() == other.entries.len()
-            && self.entries.iter().zip(&other.entries).all(|(a, b)| {
-                a.work_id == b.work_id
-                    && a.generation.ptr_eq(&b.generation)
-                    && a.intent == b.intent
-                    && a.stage == b.stage
-            })
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl State {
-    fn observe_routine_protections(
-        &self,
-        claim: &ProjectLease,
-        project_root: &Path,
-        source: &RoutineClearanceSource<'_>,
-        database: DatabaseIncarnation,
-        excluded_work: Option<u64>,
-    ) -> ObservedRoutineProtections {
-        let generation = claim.observe_generation();
-        let mut result = Vec::new();
-        let mut unknown = false;
-        for (&id, work) in &self.work {
-            let Some(entry) = &work.protection else {
-                continue;
-            };
-            if excluded_work == Some(id) {
-                continue;
-            }
-            let (project, descriptor, routine) = entry.intent.routine_identity();
-            if routine != source.routine_id || descriptor.owner_path != source.owner.owner_path {
-                continue;
-            }
-            let same_claim = entry.claim.matches_generation(&generation);
-            let same_logical =
-                project == source.project_id && descriptor.space_id == source.owner.space_id;
-            let same_physical = matches!(&entry.marker_stage, RoutineMarkerStage::Attempted {physical,..} if physical == source.physical);
-            if !same_logical
-                && !same_physical
-                && !(same_claim && descriptor.space_id == source.owner.space_id)
-            {
-                continue;
-            }
-            // Relevant mismatched actual protection remains unknown, not
-            // a known-empty inventory. Preserve it in the snapshot so the
-            // existing ordinary typed refusal can win without no-effect
-            // permission, rather than throwing away its arbitration.
-            let runtime_matches = match &entry.intent {
-                RetainedRoutineIntent::Agent { scope, .. } => scope.runtime == source.runtime,
-                RetainedRoutineIntent::Property(intent) => {
-                    intent.admission.runtime == source.runtime
-                }
-            };
-            let exact_source = same_claim
-                && same_logical
-                && descriptor == source.owner
-                && runtime_matches
-                && entry.project_root == project_root;
-            if !exact_source {
-                unknown = true;
-            } else {
-                match &entry.marker_stage {
-                    RoutineMarkerStage::BeforeAttempt(_) => {
-                        // This exact stage is protected by the outer namespace
-                        // transaction, so no marker/row attempt can start.
-                        continue;
-                    }
-                    RoutineMarkerStage::Attempted {
-                        physical,
-                        database: other_database,
-                        ..
-                    } if physical != source.physical || *other_database != database => {
-                        unknown = true
-                    }
-                    _ => (),
-                }
-            }
-            result.push(ObservedRoutineProtection {
-                work_id: id,
-                generation: Arc::downgrade(&entry.generation),
-                intent: entry.intent.clone(),
-                stage: entry.marker_stage.clone(),
-            });
-        }
-        ObservedRoutineProtections {
-            entries: result,
-            unknown,
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl RetainedRoutineIntent {
-    fn routine_identity(&self) -> (&str, &RoutineOwnerDescriptor, &str) {
-        match self {
-            Self::Agent { scope, .. } => (&scope.project_id, &scope.owner, &scope.routine_id),
-            Self::Property(intent) => (
-                &intent.admission.project_id,
-                &intent.admission.owner,
-                &intent.routine_id,
-            ),
-        }
-    }
-
-    fn matches_marked_run(&self, run: &NewAdmittedRoutineRun<'_>, intent_id: Uuid) -> bool {
-        match self {
-            Self::Agent { scope, scope_id } => {
-                scope.project_id == run.admission.project_id
-                    && scope.owner == run.admission.owner
-                    && scope.runtime == run.admission.runtime
-                    && scope.routine_id == run.routine_id
-                    && scope.routine_run_id == run.routine_run_id
-                    && Some(scope.launch_id.as_str()) == run.launch_id
-                    && run.admission.execution_scope_id == Some(*scope_id)
-            }
-            Self::Property(intent) => {
-                intent.intent_id == intent_id
-                    && intent.routine_id == run.routine_id
-                    && intent.run_id == run.routine_run_id
-                    && intent.admission == *run.admission
-            }
-        }
-    }
-}
-
 impl RoutineWorkProtection {
-    pub(crate) fn release_with_work(&self) -> bool {
-        let Some(owner) = self.owner.upgrade() else {
-            return false;
-        };
-        let Ok(mut state) = owner.state.lock() else {
-            return false;
-        };
-        if self.entry(&state).is_none() {
-            return false;
-        }
-        state
-            .work
-            .get_mut(&self.work_id)
-            .unwrap()
-            .protection
-            .as_mut()
-            .unwrap()
-            .release_with_work = true;
-        true
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn original_work_id(&self) -> u64 {
         self.work_id
@@ -2212,103 +1882,6 @@ impl RoutineWorkProtection {
         self.generation
             .ptr_eq(&Arc::downgrade(&protection.generation))
             .then_some(protection)
-    }
-
-    /// Called only under the actual LocalOwner namespace transaction,
-    /// immediately before attempting the exact marker write.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn begin_marker_attempt(
-        &self,
-        claim: &ProjectLease,
-        run: &NewAdmittedRoutineRun<'_>,
-        intent_id: Uuid,
-        physical: &RoutinePhysicalBootBinding,
-        database: DatabaseIncarnation,
-    ) -> bool {
-        let Some(owner) = self.owner.upgrade() else {
-            return false;
-        };
-        let Ok(mut state) = owner.state.lock() else {
-            return false;
-        };
-        if state.stopping
-            || !self.entry(&state).is_some_and(|entry| {
-                entry.claim.matches_generation(&claim.observe_generation())
-                    && entry.marker_stage == RoutineMarkerStage::BeforeAttempt(intent_id)
-                    && entry.intent.matches_marked_run(run, intent_id)
-            })
-        {
-            return false;
-        }
-        let entry = state
-            .work
-            .get_mut(&self.work_id)
-            .unwrap()
-            .protection
-            .as_mut()
-            .unwrap();
-        entry.marker_stage = RoutineMarkerStage::Attempted {
-            intent: intent_id,
-            physical: physical.clone(),
-            database,
-        };
-        true
-    }
-
-    /// Read the exact other current protection entries from this one
-    /// accepting Lifecycle. No second inventory or protection is created.
-    /// The actual namespace transaction holds marker-attempt transitions
-    /// closed until the writer and its no-effect/clearance check finish.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn observe_other_routine_protections(
-        &self,
-        claim: &ProjectLease,
-        source: &RoutineClearanceSource<'_>,
-        database: DatabaseIncarnation,
-        run: &NewAdmittedRoutineRun<'_>,
-        own_intent: Uuid,
-    ) -> Option<ObservedRoutineProtections> {
-        let owner = self.owner.upgrade()?;
-        let state = owner.state.lock().ok()?;
-        let own = self.entry(&state)?;
-        let generation = claim.observe_generation();
-        if state.stopping
-            || !own.claim.matches_generation(&generation)
-            || own.marker_stage
-                != (RoutineMarkerStage::Attempted {
-                    intent: own_intent,
-                    physical: source.physical.clone(),
-                    database,
-                })
-            || !own.intent.matches_marked_run(run, own_intent)
-        {
-            return None;
-        }
-        Some(state.observe_routine_protections(
-            claim,
-            &own.project_root,
-            source,
-            database,
-            Some(self.work_id),
-        ))
-    }
-
-    pub(crate) fn matches(
-        &self,
-        claim: &ProjectLease,
-        scope: &RoutineBootScope,
-        scope_id: Uuid,
-    ) -> bool {
-        self.owner.upgrade().is_some_and(|owner| {
-            let Ok(state) = owner.state.lock() else {
-                return false;
-            };
-            !state.stopping
-                && self.entry(&state).is_some_and(|entry| {
-                    entry.intent.matches_agent(scope, scope_id)
-                        && entry.claim.matches_generation(&claim.observe_generation())
-                })
-        })
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -2326,14 +1899,13 @@ impl RoutineWorkProtection {
         })
     }
 
-    /// Actionability is strictly narrower than the retained settlement
-    /// fence. This checks the exact original accepted Work and protection
+    /// Check the exact original accepted Work and protection
     /// generation, without a filesystem operation or another hold.
     pub(crate) fn observe_producer(
         &self,
         work: &AgentWorkWitness,
         claim: &ProjectLease,
-        scope: &RoutineBootScope,
+        scope: &RoutineAttemptIdentity,
         scope_id: Uuid,
     ) -> Option<RoutineProducerGeneration> {
         let owner = self.owner.upgrade()?;
@@ -2348,7 +1920,7 @@ impl RoutineWorkProtection {
         state: &State,
         work: &AgentWorkWitness,
         claim: &ProjectLease,
-        scope: &RoutineBootScope,
+        scope: &RoutineAttemptIdentity,
         scope_id: Uuid,
     ) -> bool {
         self.owner.ptr_eq(&work.lifecycle)
@@ -2363,7 +1935,7 @@ impl RoutineWorkProtection {
             })
     }
 
-    /// Publish at the original scoped prompt's commit boundary, after
+    /// Publish at the original prompt's commit boundary, after
     /// its fallible observer, with the final exact same Work/protection
     /// check under this lock. No publication on refusal or replacement.
     pub(crate) fn publish_producer(
@@ -2409,28 +1981,7 @@ impl RoutineWorkProtection {
         true
     }
 
-    pub(crate) fn matches_producer_publication(&self, producer: &RoutinePromptProducer) -> bool {
-        self.owner.upgrade().is_some_and(|owner| {
-            owner.state.lock().ok().is_some_and(|state| {
-                self.entry(&state).is_some()
-                    && state.agent_work(self.work_id).is_some()
-                    && state.work.get(&self.work_id).is_some_and(|entry| {
-                        entry
-                            .routine_prompt
-                            .as_ref()
-                            .is_some_and(|original| original.same_publication(producer))
-                    })
-            })
-        })
-    }
-
-    pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        self.owner.ptr_eq(&other.owner)
-            && self.work_id == other.work_id
-            && self.generation.ptr_eq(&other.generation)
-    }
-
-    /// A retained terminal fence is no longer an actionable agent turn.
+    /// Revoke publication as soon as the original turn ends.
     pub(crate) fn deactivate_producer(&self) {
         let Some(owner) = self.owner.upgrade() else {
             return;
@@ -2447,56 +1998,7 @@ impl RoutineWorkProtection {
                 .actionable = false;
         }
     }
-
-    /// Only a readback of the exact positive release transaction, tied to
-    /// this opaque generation, can remove the retained Work and claim.
-    pub(crate) fn release_verified(&self, proof: &VerifiedRoutineScopeRelease<'_>) -> bool {
-        if !self.same_generation(proof.protection()) {
-            return false;
-        }
-        self.release_generation(|intent| intent.matches_agent(proof.scope(), proof.scope_id()))
-    }
-
-    /// Distinct from a terminal outcome or positive cessation, this is the
-    /// same never-started manual intent's definite non-admission and
-    /// durable marker clearance. No other retained Work can be released.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn release_never_started(&self, proof: &VerifiedNeverStartedRoutine<'_>) -> bool {
-        if !self.same_generation(proof.protection()) {
-            return false;
-        }
-        self.release_generation(|intent| intent.matches_agent(proof.scope(), proof.scope_id()))
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn release_property(&self, proof: &VerifiedPropertyRoutineClearance<'_>) -> bool {
-        if !self.same_generation(proof.protection()) {
-            return false;
-        }
-        self.release_generation(|intent| matches!(intent, RetainedRoutineIntent::Property(actual) if actual.as_ref() == proof.intent()))
-    }
-
-    fn release_generation(&self, matches: impl FnOnce(&RetainedRoutineIntent) -> bool) -> bool {
-        let Some(owner) = self.owner.upgrade() else {
-            return false;
-        };
-        let removed = {
-            let mut state = owner.state.lock().unwrap();
-            if self
-                .entry(&state)
-                .is_none_or(|entry| !matches(&entry.intent))
-            {
-                return false;
-            }
-            state.work_projects.remove(&self.work_id);
-            state.work_revision += 1;
-            state.work.remove(&self.work_id)
-        };
-        // The physical claim drops outside the lifecycle lock.
-        removed.is_some()
-    }
 }
-
 impl Drop for RoutineWorkProtection {
     fn drop(&mut self) {
         self.deactivate_producer();
@@ -2520,15 +2022,6 @@ impl Drop for WorkLease {
                 if state.observations.is_empty() {
                     self.owner.0.observations_drained.send_replace(true);
                 }
-                return;
-            }
-            if let Some(protection) = state
-                .work
-                .get_mut(&self.id)
-                .and_then(|entry| entry.protection.as_mut())
-                && !protection.release_with_work
-            {
-                protection.actionable = false;
                 return;
             }
             let removed = state.work.remove(&self.id);

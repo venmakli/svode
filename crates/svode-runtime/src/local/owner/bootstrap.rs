@@ -1,6 +1,6 @@
 //! Explicit first admission, on the actual native installed server source.
-//! This operation neither launches a service nor publishes a writer. An
-//! ordinary missing anchor is never repaired by it.
+//! This operation neither launches a service nor publishes a writer. A
+//! missing election file is never repaired by it.
 
 use super::*;
 use crate::installed_source::InstalledFirstOpen;
@@ -33,6 +33,65 @@ impl FirstOpenMode {
     }
 }
 
+impl LocalStartup {
+    fn publish_server(&self) -> Result<()> {
+        if !self.dir.matches_lock("start", &self._lock)? {
+            return Err(ProjectStartupError::Unverified.into());
+        }
+        self.dir.publish_election()?;
+        Ok(())
+    }
+}
+
+impl LocalOwner {
+    pub(crate) fn require_prepared_server(config: &Path) -> std::result::Result<(), LocalError> {
+        let dir = StateDir::existing(config)?;
+        dir.lock_file("d", false)?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_preparation(
+        &self,
+        host: &RuntimeHost,
+        startup: &LocalStartup,
+        keys: impl IntoIterator<Item = String>,
+    ) -> std::result::Result<(), ProjectStartupError> {
+        use std::collections::BTreeSet;
+        let (dir, _, physical) = self.verified_namespace(host, host.config_dir())?;
+        let transaction = lock_ownership_transaction(dir.lock_file("p", false)?)?;
+        if startup.dir.physical_folder()? != physical
+            || !dir.matches_lock("start", &startup._lock)?
+            || !dir.matches_lock("p", &transaction)?
+        {
+            return Err(ProjectStartupError::Unverified);
+        }
+        let mut expected = BTreeSet::from([
+            "start".to_owned(),
+            "p".to_owned(),
+            instance_file(self.identity().instance_id),
+        ]);
+        #[cfg(unix)]
+        expected.extend(keys);
+        #[cfg(windows)]
+        for key in keys {
+            expected.insert(format!("{key}.owner"));
+            expected.insert(key);
+        }
+        let actual = fs::read_dir(dir.directory())?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| io::Error::other("unknown owner evidence"))
+            })
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        if actual != expected {
+            return Err(ProjectStartupError::Unverified);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 impl LocalOwner {
     /// Run before RuntimeHost or the startup lock can create any files.
@@ -42,19 +101,24 @@ impl LocalOwner {
         match fs::symlink_metadata(config) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let guarantees = fresh.ok_or(RoutineDiscoveryError::Unverified)?;
+                let guarantees = fresh.ok_or(ProjectStartupError::Unverified)?;
                 if device::config_dir().as_deref() != Some(config) {
-                    return Err(RoutineDiscoveryError::Unverified.into());
+                    return Err(ProjectStartupError::Unverified.into());
                 }
                 prepare_installed_first_open(FirstOpenMode::FreshStandalone, guarantees).await?;
             }
             Err(error) => return Err(error.into()),
         }
-        // Never reconstruct an interrupted profile. The elected server
-        // performs the full anchored inventory and recovery afterwards.
+        Self::verify_server_start(config)
+    }
+}
+
+impl LocalOwner {
+    /// Check the installed profile before RuntimeHost can create any files.
+    /// The elected server verifies the project catalogue afterwards.
+    pub fn verify_server_start(config: &Path) -> Result<()> {
         let directory = OwnedAppConfigDirectory::open(config)?;
-        StateDir::existing(config)?;
-        Self::require_existing_discovery_anchor(config)?;
+        Self::require_prepared_server(config)?;
         let identity = HeldFile::read(&config.join("runtime-identity.json"))?;
         verify_existing_identity(config)?;
         identity.verify()?;
@@ -70,13 +134,13 @@ pub async fn prepare_controlled_installed_generation() -> Result<()> {
     let home = svode_install::effective_home()?;
     let config = device::installed_config_dir(&home)
         .filter(|path| Some(path) == device::config_dir().as_ref())
-        .ok_or(RoutineDiscoveryError::Unverified)?;
+        .ok_or(ProjectStartupError::Unverified)?;
     let directory = OwnedAppConfigDirectory::open(&config)?;
     let registry_before = HeldFile::read(&registry::file(&config))?;
     registry::read_existing(&config)?;
     require_absent(&config.join(".rt"))?;
     require_absent(&config.join("session-attachments"))?;
-    LocalOwner::require_initial_anchor_absent(&config)?;
+
     let identity = config.join("runtime-identity.json");
     let identity_before = match fs::symlink_metadata(&identity) {
         Ok(_) => {
@@ -96,11 +160,11 @@ pub async fn prepare_controlled_installed_generation() -> Result<()> {
     }
     require_absent(&config.join(".rt"))?;
     require_absent(&config.join("session-attachments"))?;
-    LocalOwner::require_initial_anchor_absent(&config)?;
+
     Ok(())
 }
 
-/// The only native production entry for a first anchor. It derives the
+/// The only native production entry for first opening. It derives the
 /// actual native package, immutable generation and effective account itself.
 pub async fn prepare_installed_first_open(
     mode: FirstOpenMode,
@@ -108,7 +172,7 @@ pub async fn prepare_installed_first_open(
 ) -> Result<()> {
     let installed = InstalledFirstOpen::acquire(mode).await?;
     let config = installed.config();
-    let data = device::data_dir().ok_or(RoutineDiscoveryError::Unverified)?;
+    let data = device::data_dir().ok_or(ProjectStartupError::Unverified)?;
     let data_scope = if data == config {
         None
     } else {
@@ -119,11 +183,11 @@ pub async fn prepare_installed_first_open(
                 None
             }
             Err(error) => return Err(error.into()),
-            Ok(_) => return Err(RoutineDiscoveryError::Unverified.into()),
+            Ok(_) => return Err(ProjectStartupError::Unverified.into()),
         }
     };
     // Keep an ordinary installer from publishing Pending after mkdir
-    // but before anchor creation. The runtime lease pins only selection.
+    // but before publishing the election file. The runtime lease pins only selection.
     // Declared before startup so the transaction also covers its release.
     let _publication = if mode.legacy() {
         None
@@ -137,7 +201,7 @@ pub async fn prepare_installed_first_open(
         }
         let publication = installed.begin_fresh_publication()?;
         if device::data_dir().as_ref() != Some(&data) {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         if data != config {
             verify_native_absence(&data)?;
@@ -177,11 +241,11 @@ pub async fn prepare_installed_first_open(
         require_absent(&config.join("session-attachments"))?;
         if data != config {
             if device::data_dir().as_ref() != Some(&data) {
-                return Err(RoutineDiscoveryError::Unverified.into());
+                return Err(ProjectStartupError::Unverified.into());
             }
             if let Some(scope) = &data_scope {
                 if scope.verify()? & 0o7022 != 0 {
-                    return Err(RoutineDiscoveryError::Unverified.into());
+                    return Err(ProjectStartupError::Unverified.into());
                 }
             } else {
                 verify_native_absence(&data)?;
@@ -200,7 +264,7 @@ pub async fn prepare_installed_first_open(
     // Anything here is prior/partial/unknown evidence, not a fresh case.
     require_absent(&config.join(".rt"))?;
     require_absent(&config.join("session-attachments"))?;
-    LocalOwner::require_initial_anchor_absent(config)?;
+
     if mode.legacy() {
         registry::read_existing(config)?;
         if identity_before.is_some() {
@@ -211,52 +275,46 @@ pub async fn prepare_installed_first_open(
         installed.require_no_known_live_source()?;
         directory.normalize_controlled_legacy()?;
     } else if fs::read_dir(config)?.next().is_some() {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     scope_recheck()?;
 
     let startup = lock_startup(config).await?;
-    let namespace_recheck = || -> std::result::Result<(), RoutineDiscoveryError> {
-        scope_recheck().map_err(|_| RoutineDiscoveryError::Unverified)?;
+    let namespace_recheck = || -> std::result::Result<(), ProjectStartupError> {
+        scope_recheck().map_err(|_| ProjectStartupError::Unverified)?;
         if directory
             .verify()
-            .map_err(|_| RoutineDiscoveryError::Unverified)?
+            .map_err(|_| ProjectStartupError::Unverified)?
             & 0o7022
             != 0
         {
-            return Err(RoutineDiscoveryError::Unverified);
+            return Err(ProjectStartupError::Unverified);
         }
         // Offline migration must also exclude a legacy writer across each
         // imported source. Clean startup only samples at the boundaries.
         if mode.legacy() {
             installed
                 .require_no_known_live_source()
-                .map_err(|error| RoutineDiscoveryError::Io(io::Error::other(error.to_string())))?;
+                .map_err(|error| ProjectStartupError::Io(io::Error::other(error.to_string())))?;
         }
         Ok(())
     };
     let (host, projects, lifecycle) =
         prepare_first_owned_namespace(config, &startup, mode, guarantees, &namespace_recheck)
             .await?;
-    // The same protected ProjectRuntime/claim/store owner performs the
-    // complete startup driver readback. With the initial empty anchor
-    // there is no remote recovery/claim to perform. No project service,
-    // scheduler, Agent endpoint, writer or client capability is started.
     installed.recheck_native_package().await?;
     namespace_recheck()?;
-    let access = svode_core::git::access::RepositoryAccessState::default();
-    let report = projects.recover_complete_startup(&access, None).await?;
-    if report.state != StartupRecoveryState::Clean
-        || report.prior.as_ref().is_none_or(|prior| !prior.is_empty())
-    {
-        return Err(RoutineDiscoveryError::Unverified.into());
+    let report = projects.refresh_project_catalogue().await?;
+    if report.state != StartupRecoveryState::Clean {
+        return Err(ProjectStartupError::Unverified.into());
     }
     namespace_recheck()?;
     if !mode.legacy() {
         installed.require_no_known_live_source()?;
     }
-    // Keep the runtime's exact native claims until the proof/readback is
-    // complete. No new runtime authority is persisted except the anchor.
+    // Publish the ordinary election lock last. Nothing else can create it
+    // while the first opening holds the private startup namespace.
+    startup.publish_server()?;
     drop((projects, lifecycle, host));
     Ok(())
 }
@@ -266,7 +324,7 @@ async fn prepare_first_owned_namespace(
     startup: &LocalStartup,
     mode: FirstOpenMode,
     guarantees: Guarantees,
-    recheck: &(dyn Fn() -> std::result::Result<(), RoutineDiscoveryError> + Sync),
+    recheck: &(dyn Fn() -> std::result::Result<(), ProjectStartupError> + Sync),
 ) -> Result<(
     Arc<RuntimeHost>,
     ProjectRuntime,
@@ -274,17 +332,17 @@ async fn prepare_first_owned_namespace(
 )> {
     recheck()?;
     require_absent(&config.join("session-attachments"))?;
-    LocalOwner::require_initial_anchor_absent(config)?;
+
     // The actual startup lock has created the first ownership directory.
     // Refuse unknown prior instance/claim/marker evidence even if free.
     let state = fs::read_dir(startup.directory())?.collect::<io::Result<Vec<_>>>()?;
     if state.len() != 1 || state[0].file_name() != "start" {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     if !mode.legacy() {
         let entries = fs::read_dir(config)?.collect::<io::Result<Vec<_>>>()?;
         if entries.len() != 1 || entries[0].file_name() != ".rt" {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
     }
     let host = Arc::new(RuntimeHost::open_preserving_binding(config)?);
@@ -294,7 +352,7 @@ async fn prepare_first_owned_namespace(
     if !mode.legacy() {
         registry::initialize_new_registry(config)?;
         if registry::read_existing(config)? != registry::ProjectRegistry::default() {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
     }
     let opened_registry = HeldFile::read(&registry::file(config))?;
@@ -302,14 +360,20 @@ async fn prepare_first_owned_namespace(
         recheck()?;
         opened_identity
             .verify()
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+            .map_err(|_| ProjectStartupError::Unverified)?;
         opened_registry
             .verify()
-            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+            .map_err(|_| ProjectStartupError::Unverified)?;
         Ok(())
     };
     bound_recheck()?;
-    let owner = try_elect(&host, &startup.dir)?.ok_or(LocalError::OwnershipBusy)?;
+    let owner = LocalOwner::new(
+        &host,
+        startup.dir.clone(),
+        Placement::Standalone,
+        Some(("start", startup._lock.clone())),
+        None,
+    )?;
     let (projects, lifecycle) =
         ProjectRuntime::prepared_startup_recovery(host.clone(), owner.clone(), guarantees)?;
     if mode.legacy() {
@@ -318,10 +382,10 @@ async fn prepare_first_owned_namespace(
             .await?;
     } else {
         if registry::read_existing(config)? != registry::ProjectRegistry::default() {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         bound_recheck()?;
-        owner.initialize_first_owned_discovery(&host, startup, [])?;
+        owner.verify_preparation(&host, startup, [])?;
     }
     bound_recheck()?;
     Ok((host, projects, lifecycle))
@@ -336,7 +400,7 @@ fn require_absent(path: &Path) -> Result<()> {
 }
 
 fn verify_native_absence(scope: &Path) -> Result<()> {
-    let parent = scope.parent().ok_or(RoutineDiscoveryError::Unverified)?;
+    let parent = scope.parent().ok_or(ProjectStartupError::Unverified)?;
     // A genuinely absent final product leaf, not an empty surviving one.
     require_absent(scope)?;
     #[cfg(unix)]
@@ -358,12 +422,12 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
             )
         });
     if !valid_components {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     let ancestor = parent
         .ancestors()
         .find(|p| fs::symlink_metadata(p).is_ok())
-        .ok_or(RoutineDiscoveryError::Unverified)?;
+        .ok_or(ProjectStartupError::Unverified)?;
     #[cfg(unix)]
     {
         let metadata = fs::symlink_metadata(ancestor)?;
@@ -373,7 +437,7 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
             || metadata.mode() & 0o7022 != 0
             || ancestor.canonicalize()? != ancestor
         {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         let held = OpenOptions::new()
             .read(true)
@@ -381,7 +445,7 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
             .open(ancestor)?;
         let physical = held.metadata()?;
         if physical.dev() != metadata.dev() || physical.ino() != metadata.ino() {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         #[cfg(target_os = "macos")]
         OwnedAppConfigDirectory::verify_macos_config_ancestor(scope, ancestor, &held)?;
@@ -400,34 +464,34 @@ fn verify_native_absence(scope: &Path) -> Result<()> {
             && svode_core::system_path::user_facing_path(&canonical)
                 != svode_core::system_path::user_facing_path(ancestor)
         {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
-        let owner = crate::local::platform::discovery::current_owner_sid()?;
+        let owner = crate::local::platform::profile::current_owner_sid()?;
         let held = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(ancestor)?;
-        crate::local::platform::discovery::verify_directory(&held, ancestor, &owner, false)?;
+        crate::local::platform::profile::verify_directory(&held, ancestor, &owner, false)?;
     }
     require_absent(scope)
 }
 
 fn ensure_native_parent(config: &Path) -> Result<()> {
     verify_native_absence(config)?;
-    let parent = config.parent().ok_or(RoutineDiscoveryError::Unverified)?;
+    let parent = config.parent().ok_or(ProjectStartupError::Unverified)?;
     device::create_config_dir(parent)?;
     let canonical = parent.canonicalize()?;
     #[cfg(unix)]
     if canonical != parent {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     #[cfg(windows)]
     if canonical != parent
         && svode_core::system_path::user_facing_path(&canonical)
             != svode_core::system_path::user_facing_path(parent)
     {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     Ok(())
 }
@@ -435,7 +499,7 @@ fn ensure_native_parent(config: &Path) -> Result<()> {
 fn verify_existing_identity(config: &Path) -> Result<()> {
     let (machine, caller) = svode_core::runtime::identity::RuntimeIdentity::read_local(config)?;
     if machine.id.is_nil() || caller.participant_id.is_nil() || caller.device_id.is_nil() {
-        return Err(RoutineDiscoveryError::Unverified.into());
+        return Err(ProjectStartupError::Unverified.into());
     }
     Ok(())
 }
@@ -476,7 +540,7 @@ impl HeldFile {
             || metadata.nlink() != 1
             || metadata.len() > Self::MAX_BYTES
         {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         svode_install::require_plain_unix_descriptor_permissions(path, &file)?;
         Ok(file)
@@ -488,15 +552,15 @@ impl HeldFile {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        let owner = crate::local::platform::discovery::current_owner_sid()?;
+        let owner = crate::local::platform::profile::current_owner_sid()?;
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        crate::local::platform::discovery::verify_profile_file(&file, path, &owner)?;
+        crate::local::platform::profile::verify_profile_file(&file, path, &owner)?;
         if file.metadata()?.len() > Self::MAX_BYTES {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         Ok(file)
     }
@@ -529,10 +593,10 @@ impl HeldFile {
             original.dev() == actual.dev() && original.ino() == actual.ino()
         };
         #[cfg(windows)]
-        let same_file = crate::local::platform::discovery::identity(&self.file, &self.path)?
-            == crate::local::platform::discovery::identity(&current, &self.path)?;
+        let same_file = crate::local::platform::profile::identity(&self.file, &self.path)?
+            == crate::local::platform::profile::identity(&current, &self.path)?;
         if !same_file || bytes != self.bytes || bytes.len() as u64 > Self::MAX_BYTES {
-            return Err(RoutineDiscoveryError::Unverified.into());
+            return Err(ProjectStartupError::Unverified.into());
         }
         Ok(())
     }
@@ -567,7 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_open_native_scope_produces_only_the_normal_anchor_and_clean_registry() {
+    async fn first_open_publishes_election_last_and_preserves_a_clean_registry() {
         let temp = private_parent();
         let config = temp
             .path()
@@ -580,7 +644,7 @@ mod tests {
             directory
                 .verify()
                 .map(|_| ())
-                .map_err(|_| RoutineDiscoveryError::Unverified)
+                .map_err(|_| ProjectStartupError::Unverified)
         };
         let (host, projects, lifecycle) = prepare_first_owned_namespace(
             &config,
@@ -591,20 +655,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let report = projects
-            .recover_complete_startup(
-                &svode_core::git::access::RepositoryAccessState::default(),
-                None,
-            )
-            .await
-            .unwrap();
+        let report = projects.refresh_project_catalogue().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean);
-        assert_eq!(report.prior, Some(Vec::new()));
+
         assert_eq!(
             registry::read_existing(&config).unwrap(),
             registry::ProjectRegistry::default()
         );
-        LocalOwner::require_existing_discovery_anchor(&config).unwrap();
+        assert!(LocalOwner::verify_server_start(&config).is_err());
+        assert!(try_elect(&host, &startup.dir).is_err());
+        assert!(LocalOwner::require_prepared_server(&config).is_err());
+        startup.publish_server().unwrap();
+        assert!(startup.publish_server().is_err());
+        LocalOwner::verify_server_start(&config).unwrap();
         let identity = host.identity().machine.id;
         drop((projects, lifecycle, host, startup));
         assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
@@ -616,20 +679,14 @@ mod tests {
         }
 
         // A later owner uses the normal continuity and startup driver,
-        // with no transition flag or fixture-only anchor helper.
+        // with no transition flag.
         let startup = lock_startup(&config).await.unwrap();
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         assert_eq!(host.identity().machine.id, identity);
         let owner = try_elect(&host, &startup.dir).unwrap().unwrap();
         let (projects, _lifecycle) =
             ProjectRuntime::prepared_startup_recovery(host, owner, guarantees()).unwrap();
-        let report = projects
-            .recover_complete_startup(
-                &svode_core::git::access::RepositoryAccessState::default(),
-                None,
-            )
-            .await
-            .unwrap();
+        let report = projects.refresh_project_catalogue().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean);
     }
 
@@ -675,7 +732,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            LocalOwner::require_initial_anchor_absent(&config).unwrap();
+            assert!(LocalOwner::require_prepared_server(&config).is_err());
             assert!(!registry::file(&config).exists());
             assert_eq!(
                 svode_core::runtime::identity::RuntimeIdentity::read_machine(&config)
@@ -688,7 +745,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_open_refuses_partial_native_evidence_without_anchor_creation() {
+    async fn first_open_refuses_partial_native_evidence_without_publishing_election() {
         let temp = private_parent();
         let config = temp
             .path()
@@ -702,7 +759,7 @@ mod tests {
             directory
                 .verify()
                 .map(|_| ())
-                .map_err(|_| RoutineDiscoveryError::Unverified)
+                .map_err(|_| ProjectStartupError::Unverified)
         };
         assert!(
             prepare_first_owned_namespace(
@@ -715,7 +772,7 @@ mod tests {
             .await
             .is_err()
         );
-        LocalOwner::require_initial_anchor_absent(&config).unwrap();
+        assert!(LocalOwner::require_prepared_server(&config).is_err());
         assert!(OwnedAppConfigDirectory::create_new(&config).is_err());
         assert!(!registry::file(&config).exists());
     }
@@ -740,13 +797,13 @@ mod tests {
         let check = || {
             directory
                 .verify()
-                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+                .map_err(|_| ProjectStartupError::Unverified)?;
             original
                 .verify()
-                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+                .map_err(|_| ProjectStartupError::Unverified)?;
             identity_file
                 .verify()
-                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+                .map_err(|_| ProjectStartupError::Unverified)?;
             Ok(())
         };
         let (host, projects, _lifecycle) = prepare_first_owned_namespace(
@@ -759,15 +816,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(host.identity().owner(), identity);
-        let report = projects
-            .recover_complete_startup(
-                &svode_core::git::access::RepositoryAccessState::default(),
-                None,
-            )
-            .await
-            .unwrap();
+        let report = projects.refresh_project_catalogue().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean);
-        LocalOwner::require_existing_discovery_anchor(&config).unwrap();
+        assert!(LocalOwner::require_prepared_server(&config).is_err());
+        startup.publish_server().unwrap();
+        assert!(startup.publish_server().is_err());
+        LocalOwner::require_prepared_server(&config).unwrap();
         original.verify().unwrap();
         identity_file.verify().unwrap();
     }
@@ -838,16 +892,16 @@ mod tests {
         #[cfg(windows)]
         let before = {
             let file = File::open(&db).unwrap();
-            crate::local::platform::discovery::identity(&file, &db).unwrap()
+            crate::local::platform::profile::identity(&file, &db).unwrap()
         };
         let startup = lock_startup(&config).await.unwrap();
         let check = || {
             directory
                 .verify()
-                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+                .map_err(|_| ProjectStartupError::Unverified)?;
             original
                 .verify()
-                .map_err(|_| RoutineDiscoveryError::Unverified)?;
+                .map_err(|_| ProjectStartupError::Unverified)?;
             Ok(())
         };
         let prepared = prepare_first_owned_namespace(
@@ -869,23 +923,20 @@ mod tests {
                 "{error}"
             );
             assert!(!error.contains("secret detail"));
-            LocalOwner::require_initial_anchor_absent(&config).unwrap();
+            assert!(LocalOwner::require_prepared_server(&config).is_err());
             return;
         }
         let (host, projects, _lifecycle) = prepared.unwrap();
-        let report = projects
-            .recover_complete_startup(
-                &svode_core::git::access::RepositoryAccessState::default(),
-                None,
-            )
-            .await
-            .unwrap();
+        let report = projects.refresh_project_catalogue().await.unwrap();
         assert_eq!(report.state, StartupRecoveryState::Clean);
         assert_eq!(report.projects.len(), 1);
         assert_eq!(report.projects[0].address.project_id, "original-project");
         assert!(projects.claimed_project_for_path(&project).is_some());
         assert_eq!(registry::read_existing(&config).unwrap(), registered);
-        LocalOwner::require_existing_discovery_anchor(&config).unwrap();
+        assert!(LocalOwner::require_prepared_server(&config).is_err());
+        startup.publish_server().unwrap();
+        assert!(startup.publish_server().is_err());
+        LocalOwner::require_prepared_server(&config).unwrap();
         assert!(
             svode_core::runtime::identity::RuntimeIdentity::read_local(host.config_dir()).is_ok()
         );
@@ -897,7 +948,7 @@ mod tests {
         #[cfg(windows)]
         {
             let file = File::open(&db).unwrap();
-            let after = crate::local::platform::discovery::identity(&file, &db).unwrap();
+            let after = crate::local::platform::profile::identity(&file, &db).unwrap();
             assert_eq!(before, after);
         }
         drop(projects);

@@ -181,7 +181,7 @@ async fn exercise(binary: PathBuf) {
     let b_agent = setup_agent(&remote, &root, &fake, "remote-release");
     // A conflicting historical embedded physical owner held before protected
     // startup blocks metadata writes until released and rescanned.
-    ensure_protected_anchor(&local.config);
+    ensure_server_profile(&local.config);
     let identity = Arc::new(RuntimeHost::open(&local.config).unwrap());
     let conflicting = LocalOwner::embedded(&identity).unwrap();
     let claim = conflicting.claim_project(&a).unwrap();

@@ -79,29 +79,9 @@ impl Installation {
         self.config.path()
     }
 
-    async fn seed_protected_anchor(&self) {
+    async fn seed_server_profile(&self) {
         let host = std::sync::Arc::new(RuntimeHost::open(self.config()).unwrap());
-        let owner = LocalOwner::elect_for_test(&host).unwrap();
-        let guarantees = svode_runtime::lifecycle::Guarantees {
-            mode: RuntimeMode::OnDemand,
-            supervisor: Supervisor::Foreground,
-            last_logout: LoginSurvival::Unknown,
-            boot_start: BootStart::NotStarted,
-            condition: svode_runtime::lifecycle::HostCondition::ForegroundProcess,
-            action: svode_runtime::lifecycle::OwnerAction::ConnectExplicitly,
-        };
-        let (projects, lifecycle) =
-            svode_runtime::project_runtime::ProjectRuntime::prepared_startup_recovery(
-                host, owner, guarantees,
-            )
-            .unwrap();
-        let startup = local::lock_startup(self.config()).await.unwrap();
-        projects
-            .initialize_fresh_routine_discovery_for_test(&lifecycle, &startup)
-            .await
-            .unwrap();
-        drop(startup);
-        projects.routines().as_ref().close_all().await;
+        LocalOwner::elect_for_test(&host).unwrap();
     }
 
     fn command(&self) -> Command {
@@ -255,6 +235,25 @@ async fn installed_windows_update_transfers_the_private_interface_after_confirme
     let digest = desktop.immutable_image_sha256().unwrap();
     prepare_immutable_desktop_first_open(&layout, &desktop, &digest).unwrap();
     let active = select_installed_server(&layout).unwrap();
+    // The synthetic binary bundle lacks a native Desktop source. Selecting
+    // it alone must never create a profile or publish the election file.
+    let refused = timeout(
+        Duration::from_secs(30),
+        Command::new(&active)
+            .arg("--installed-on-demand")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!refused.success());
+    assert!(!config.exists());
+    let _directory = svode_install::OwnedAppConfigDirectory::create_new(&config).unwrap();
+    registry::initialize_new_registry(&config).unwrap();
+    LocalOwner::elect_for_test(&RuntimeHost::open(&config).unwrap()).unwrap();
+    LocalOwner::verify_server_start(&config).unwrap();
     let mut first = Command::new(&active)
         .arg("--installed-on-demand")
         .stdin(Stdio::null())
@@ -440,7 +439,7 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
         let second = register(&installation, &host, &b, "second");
         let busy_address = register(&installation, &host, &busy, "busy");
         let before = fs::read(registry::file(installation.config())).unwrap();
-        installation.seed_protected_anchor().await;
+        installation.seed_server_profile().await;
         let observer = LocalOwner::embedded(&host).unwrap();
         let control = LocalControl::new(installation.config(), "windows-fixture");
         assert!(control.join_only().await.unwrap().is_none());
@@ -1131,7 +1130,7 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
         assert!(!installation.config().join(".rt").exists());
         assert!(!installation.config().join("runtime-identity.json").exists());
         assert!(!project.join(".svode/index.db").exists());
-        installation.seed_protected_anchor().await;
+        installation.seed_server_profile().await;
 
         let release = fixture.path().join("both-release");
         let receipt_a = fixture.path().join("a-ready");
@@ -1636,7 +1635,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         registry::add(installation.config(), "active", project.to_str().unwrap()).unwrap();
         let control = LocalControl::new(installation.config(), "windows-permanent-fixture");
         assert!(control.join_only().await.unwrap().is_none());
-        installation.seed_protected_anchor().await;
+        installation.seed_server_profile().await;
         service_ok(&installation, &["enable", "v1"]).await;
         let first = first_permanent(&installation, &control).await;
         let first_instance = first.hello().instance_id;
