@@ -833,6 +833,17 @@ async fn property_action_keeps_trigger_target_and_has_no_session_link() {
     let RoutineRunAdmitResult::Admitted(accepted) = admit_run(&pool, new).await.unwrap() else {
         panic!()
     };
+    use crate::routines::lifecycle::{ExecutionEvidence, RunState};
+    assert_eq!(
+        accepted.run_state(ExecutionEvidence::Work),
+        RunState::Active(RoutineRunLiveState::Running)
+    );
+    assert_eq!(
+        accepted.run_state(ExecutionEvidence::OriginalTurn(
+            RoutineRunLiveState::Running
+        )),
+        RunState::Unverified
+    );
     assert_eq!(accepted.admission.as_ref(), Some(&admission));
     assert_eq!(accepted.launch, RoutineRunLaunch::Runtime);
     assert!(accepted.source_session_id.is_none());
@@ -2301,6 +2312,11 @@ async fn neutral_admission_read_observes_original_blocker_not_latest_history() {
     )
     .await;
     let terminal = record(&db, "old-retained").await;
+    assert!(
+        !terminal
+            .run_state(crate::routines::lifecycle::ExecutionEvidence::Unverified)
+            .reserved()
+    );
     // A newer non-admitted history row does not own the execution fence.
     sqlx::query("INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, terminal_status) VALUES ('new-history', 'routine', '.', 'manual', 'old', '{}', 'new-history', 'codex', 'codex:new-history', ?, ?, 'acp', 'stopped')")
         .bind(RELEASED).bind(RELEASED).execute(&db).await.unwrap();
@@ -3686,4 +3702,109 @@ async fn live_scoped_no_send_rolls_back_link_on_failed_exact_recheck_or_terminal
         Applied
     );
     assert!(settlement.matches_readback(&record(&db, "no-send").await));
+}
+
+#[tokio::test]
+async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
+    use crate::routines::lifecycle::{ExecutionEvidence as Evidence, Interruption, RunState};
+    use RoutineRunLiveState::{RequiresAction, Running};
+    use RoutineRunTerminalStatus::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    let RoutineRunAdmitResult::Admitted(mut row) = admit_run(
+        &db,
+        run("agent", &definition(), &metadata(), Some(Uuid::new_v4())),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    let starting = row.run_state(Evidence::Work);
+    assert_eq!(starting, RunState::Starting);
+    assert!(starting.active() && starting.reserved());
+    assert_eq!(
+        row.run_state(Evidence::OriginalTurn(Running)),
+        RunState::Unverified
+    );
+    row.source_session_id = Some("session".into());
+    row.first_prompt_at = Some(LATER.into());
+    assert_eq!(row.run_state(Evidence::Work), RunState::Unverified);
+    for live in [Running, RequiresAction] {
+        let state = row.run_state(Evidence::OriginalTurn(live));
+        assert_eq!(state, RunState::Active(live));
+        assert!(state.active() && state.reserved());
+    }
+    for (evidence, expected) in [
+        (Evidence::Unverified, RunState::Unverified),
+        (Evidence::Finalizing, RunState::Finalizing),
+        (
+            Evidence::OwnerLost,
+            RunState::Interrupt(Interruption::OwnerLost),
+        ),
+        (
+            Evidence::RuntimeStopped,
+            RunState::Interrupt(Interruption::RuntimeStopped),
+        ),
+    ] {
+        let state = row.run_state(evidence);
+        assert_eq!(state, expected);
+        assert!(!state.active() && state.reserved());
+    }
+
+    // Neither a late reply nor a manual continuation in the same chat
+    // supersedes the first result. A new key may proceed after failure.
+    row.session_status = None;
+    row.terminal_observed_at = Some(ENDED.into());
+    for (outcome, reason_code, confirm_manual) in [
+        (Done, None, false),
+        (Failed, Some(RoutineRunReasonCode::AgentError), false),
+        (Stopped, Some(RoutineRunReasonCode::Cancelled), false),
+        (
+            NeedsInput,
+            Some(RoutineRunReasonCode::WaitLimit {
+                kind: RoutinePendingInputKind::Question,
+                subject: "question".into(),
+            }),
+            false,
+        ),
+        (Interrupted, Some(Interruption::OwnerLost.reason()), true),
+        (
+            Interrupted,
+            Some(Interruption::RuntimeStopped.reason()),
+            false,
+        ),
+    ] {
+        row.terminal_status = Some(outcome);
+        row.reason_code = reason_code;
+        let state = row.run_state(Evidence::OriginalTurn(Running));
+        assert_eq!(
+            state,
+            RunState::Finished {
+                outcome,
+                confirm_manual
+            }
+        );
+        assert!(!state.active() && !state.reserved());
+        assert_eq!(row.run_state(Evidence::OwnerLost), state);
+    }
+
+    row.admission = None;
+    for (terminal, session, outcome) in [
+        (None, "failed", Failed),
+        (None, "done", Done),
+        (None, "stopped", Stopped),
+        (Some(Unknown), "done", Unknown),
+        (None, "running", Unknown),
+    ] {
+        row.terminal_status = terminal;
+        row.session_status = Some(session.into());
+        assert_eq!(
+            row.run_state(Evidence::Work),
+            RunState::Finished {
+                outcome,
+                confirm_manual: false
+            }
+        );
+    }
 }

@@ -2,6 +2,7 @@ pub mod authority;
 pub mod automatic_admission;
 pub mod boot_witness;
 pub mod dispatch;
+pub mod lifecycle;
 pub mod local;
 pub mod model;
 pub mod observation;
