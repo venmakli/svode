@@ -2359,6 +2359,91 @@ async fn neutral_admission_read_observes_original_blocker_not_latest_history() {
 }
 
 #[tokio::test]
+async fn pending_run_index_keeps_history_consent_and_keys_but_only_reserves_unfinished_runs() {
+    use crate::routines::authority;
+
+    // Exercise the database constraint directly, before the admission
+    // queries switch to the new rule.
+    async fn attempt(pool: &SqlitePool, id: &str, key: Uuid) -> bool {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        match insert_admitted_run(&mut tx, run(id, &definition(), &metadata(), Some(key))).await {
+            Ok(RoutineRunAdmitResult::Admitted(_)) => {
+                tx.commit().await.unwrap();
+                true
+            }
+            Err(RoutineStoreError::Sqlx(sqlx::Error::Database(error)))
+                if error.is_unique_violation() =>
+            {
+                tx.rollback().await.unwrap();
+                false
+            }
+            other => panic!("unexpected admission: {other:?}"),
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    authority::set_key(temp.path(), ".", true).unwrap();
+    let path = storage::database_path(temp.path());
+    let db = pool(&path).await;
+    let key = Uuid::new_v4();
+    seed_scoped_record(
+        &db,
+        &mut metadata(),
+        "original",
+        Some(key),
+        BootPlatform::MacOs,
+        true,
+    )
+    .await;
+    let before = record(&db, "original").await;
+    assert!(before.scope_cessation_at.is_none());
+    sqlx::query("INSERT INTO routine_event_queue VALUES ('q','event','.','routine','fp','created','entry',NULL,'{}','then','pending')")
+        .execute(&db).await.unwrap();
+    let queue = "SELECT json_array(queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,property_key,payload_json,observed_at,state) FROM routine_event_queue";
+    let queued: String = sqlx::query_scalar(queue).fetch_one(&db).await.unwrap();
+    assert!(!attempt(&db, "before", Uuid::new_v4()).await);
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    storage::migrate_pending_runs(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    db.close().await;
+
+    let db = pool(&path).await;
+    assert_eq!(record(&db, "original").await, before);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(queue)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        queued
+    );
+    assert!(authority::read_key(temp.path(), ".").unwrap());
+    assert!(!attempt(&db, "duplicate-key", key).await);
+    let other = pool(&path).await;
+    let (a, b) = tokio::join!(
+        attempt(&db, "a", Uuid::new_v4()),
+        attempt(&other, "b", Uuid::new_v4())
+    );
+    assert_ne!(a, b);
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    storage::migrate_pending_runs(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(!attempt(&other, "still-reserved", Uuid::new_v4()).await);
+    assert_eq!(
+        read_run_by_key(&db, &owner(), "routine", key)
+            .await
+            .unwrap(),
+        Some(before)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_preserves_history() {
     for platform in BootPlatform::ALL {
         let temp = tempfile::tempdir().unwrap();

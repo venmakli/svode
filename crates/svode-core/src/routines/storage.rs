@@ -138,18 +138,6 @@ pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, R
         // SQLite omits IF NOT EXISTS in its catalog. Require the very same
         // admission constraints/intent table the existing migration installs,
         // not merely a version number or any index with the expected name.
-        let normalized = |sql: &str| {
-            let mut literal = false;
-            sql.replacen(" IF NOT EXISTS ", " ", 1)
-                .chars()
-                .filter(|character| {
-                    if *character == '\'' {
-                        literal = !literal;
-                    }
-                    literal || !character.is_ascii_whitespace()
-                })
-                .collect::<String>()
-        };
         let definitions =
             sqlx::query_scalar::<_, String>("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
                 .fetch_all(&pool)
@@ -409,13 +397,107 @@ pub(super) const ADMISSION_BLOCKER_PREDICATE: &str = "admission_json IS NOT NULL
     OR scope_cessation_at < updated_at
 )))";
 
+fn normalized(sql: &str) -> String {
+    let mut literal = false;
+    sql.replacen(" IF NOT EXISTS ", " ", 1)
+        .chars()
+        .filter(|character| {
+            if *character == '\'' {
+                literal = !literal;
+            }
+            literal || !character.is_ascii_whitespace()
+        })
+        .collect::<String>()
+}
+
+fn unsettled_index(predicate: &str) -> String {
+    format!(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE {predicate}"
+    )
+}
+
 fn run_admission_indexes() -> [String; 2] {
     [
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_operation_key ON routine_runs(owner_path, routine_id, operation_key) WHERE operation_key IS NOT NULL".into(),
         // Retain the historical index name for older readers of v1 stores,
         // but enforce one blocking row over both lifecycle facts.
-        format!("CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE {ADMISSION_BLOCKER_PREDICATE}"),
+        unsettled_index(ADMISSION_BLOCKER_PREDICATE),
     ]
+}
+
+// Activated with the new admission queries and writer in DF-400C. Neither
+// normal opening nor offline legacy import may switch writers ahead of it.
+#[cfg(test)]
+pub(super) const PENDING_RUN_PREDICATE: &str =
+    "admission_json IS NOT NULL AND terminal_status IS NULL";
+
+#[cfg(test)]
+pub(super) async fn migrate_pending_runs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), RoutineStoreError> {
+    let unsupported = || {
+        RoutineStoreError::General(
+            "Cannot change Routine admission: unrecognized routines.db schema or indexes".into(),
+        )
+    };
+    let [key, previous] = run_admission_indexes();
+    let pending = unsettled_index(PENDING_RUN_PREDICATE);
+    let mut catalog = sqlx::query_scalar::<_, String>(
+        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
+    )
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|sql| normalized(&sql))
+    .collect::<std::collections::BTreeSet<_>>();
+    for required in BASE_SCHEMA_DDL
+        .iter()
+        .copied()
+        .chain(AUTOMATIC_ADMISSION_DDL)
+        .chain([key.as_str()])
+    {
+        if !catalog.remove(&normalized(required)) {
+            return Err(unsupported());
+        }
+    }
+    catalog.remove(&normalized(LATEST_SKIP_DDL));
+    let replace = catalog.remove(&normalized(&previous));
+    if (!replace && !catalog.remove(&normalized(&pending)))
+        || !catalog.is_empty()
+        || sqlx::query_scalar::<_, i64>("SELECT version FROM schema_version")
+            .fetch_all(&mut **tx)
+            .await?
+            != [SCHEMA_VERSION]
+    {
+        return Err(unsupported());
+    }
+    // Do not release a reservation on the strength of a malformed
+    // outcome. Legacy rows without admission keep their original history.
+    if let Some(id) = sqlx::query_scalar::<_, String>(
+        "SELECT routine_run_id FROM routine_runs WHERE
+         (admission_json IS NULL AND operation_key IS NOT NULL) OR
+         (admission_json IS NOT NULL AND (
+            NOT json_valid(admission_json)
+            OR terminal_status NOT IN ('done','failed','stopped','interrupted','needs_input')
+            OR (terminal_status IS NULL AND (session_status IS NULL OR session_status NOT IN ('running','requires_action')))
+            OR (terminal_status IS NULL) != (terminal_observed_at IS NULL)
+            OR (terminal_status IS NOT NULL AND session_status IS NOT NULL)
+         )) LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Err(RoutineStoreError::General(format!(
+            "Cannot change Routine admission: inconsistent run {id}"
+        )));
+    }
+    if replace {
+        sqlx::query("DROP INDEX idx_routine_runs_unsettled")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(&pending).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 
 // The automatic admission journal is local operational evidence, not a
@@ -634,6 +716,133 @@ pub fn database_path(space_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_run_index_rollback_and_reopen_preserve_the_original_constraints() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let db = open_pool(&path, false).await.unwrap().pool;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        migrate_pending_runs(&mut tx).await.unwrap();
+        assert!(
+            sqlx::query("INSERT INTO schema_version VALUES(NULL)")
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        db.close().await;
+        let db = reopen_existing_pool(&path).await.unwrap();
+        for _ in 0..2 {
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            migrate_pending_runs(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let sql: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE name='idx_routine_runs_unsettled'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            normalized(&sql),
+            normalized(&unsettled_index(PENDING_RUN_PREDICATE))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_run_index_recognizes_the_existing_additive_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let db = open_pool(&path, false).await.unwrap().pool;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        for statement in [
+            "DROP INDEX idx_routine_runs_unsettled",
+            "ALTER TABLE routine_runs DROP COLUMN scope_cessation_at",
+            &unsettled_index(PENDING_RUN_PREDICATE),
+        ] {
+            sqlx::query(statement).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        db.close().await;
+        let db = reopen_current_pool(&path).await.unwrap();
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        migrate_pending_runs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_run_index_refuses_unknown_stores_without_repairing_them() {
+        for change in [
+            "UPDATE schema_version SET version=2",
+            "DROP INDEX idx_routine_runs_operation_key",
+            "CREATE TABLE unexpected (x)",
+            "DROP INDEX idx_routine_runs_unsettled; CREATE INDEX idx_routine_runs_unsettled ON routine_runs(owner_path)",
+            "INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,terminal_status,updated_at,admission_json) VALUES ('bad','r','.','manual','fp','{}','launch','agent','session','old','done','old','{}')",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = open_pool(&temp.path().join("routines.db"), false)
+                .await
+                .unwrap()
+                .pool;
+            let mut setup = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            if change.starts_with("INSERT") {
+                migrate_pending_runs(&mut setup).await.unwrap();
+            }
+            for statement in change.split(';') {
+                sqlx::query(statement).execute(&mut *setup).await.unwrap();
+            }
+            setup.commit().await.unwrap();
+            let schema = "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name";
+            let before = sqlx::query_scalar::<_, String>(schema)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let error = migrate_pending_runs(&mut tx).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot change Routine admission")
+            );
+            tx.rollback().await.unwrap();
+            assert_eq!(
+                before,
+                sqlx::query_scalar::<_, String>(schema)
+                    .fetch_all(&db)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn pending_run_index_preserves_imported_unknown_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let old = controlled_legacy_fixture(&path).await;
+        sqlx::query("INSERT INTO routine_runs(routine_run_id,routine_id,owner_path,trigger_type,definition_fingerprint,definition_json,launch_id,source,agent_session_id,created_at,terminal_status,terminal_observed_at,updated_at) VALUES ('legacy','r','.','manual','fp','{}','launch','agent','session','old','unknown','2026-09-01T10:01:00Z','old')")
+            .execute(&old).await.unwrap();
+        old.close().await;
+        migrate_controlled_legacy_pool(&path, async || Ok(()))
+            .await
+            .unwrap();
+        let db = reopen_existing_pool(&path).await.unwrap();
+        let before = super::super::operational::read_run_by_id(&db, "legacy")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        migrate_pending_runs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            super::super::operational::read_run_by_id(&db, "legacy")
+                .await
+                .unwrap(),
+            Some(before)
+        );
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn controlled_legacy_fixture(path: &Path) -> SqlitePool {
