@@ -108,7 +108,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn idle_topology_proves_every_source_before_cli_creation() {
+async fn idle_topology_checks_ownership_without_requiring_unrelated_history() {
     use std::os::unix::fs::MetadataExt;
     use svode_core::routines::storage::database_path;
     use svode_runtime::{
@@ -171,7 +171,6 @@ async fn idle_topology_proves_every_source_before_cli_creation() {
     for path in [
         &identity,
         &anchor,
-        &db,
         &config.join(".rt/d"),
         &f.work.join("bravo"),
     ] {
@@ -181,8 +180,14 @@ async fn idle_topology_proves_every_source_before_cli_creation() {
         fs::rename(&saved, path).unwrap();
     }
     fs::rename(&db, &saved).unwrap();
+    let (exit, result) = f.json(&f.work, &["project", "create", "charlie"]);
+    assert_eq!(exit, 0, "{result}");
+    assert!(!db.exists());
     fs::write(&db, b"not a routine store").unwrap();
-    refused();
+    let (exit, result) = f.json(&f.work, &["project", "create", "delta"]);
+    assert_eq!(exit, 0, "{result}");
+    assert_eq!(f.registered().len(), 4);
+    assert_eq!(evidence(&saved), initial);
     assert_eq!(fs::read(&db).unwrap(), b"not a routine store");
     assert_eq!([evidence(&anchor), evidence(&identity)], original);
     assert!(!server_lease_held(&config).await.unwrap());

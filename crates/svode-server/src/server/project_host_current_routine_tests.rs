@@ -646,12 +646,10 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
     assert!(admitted.record().terminal_status.is_none());
     let original_work = f.lifecycle.status().work;
     let markers = owner.routine_discovery_inventory(&f.host).unwrap();
-    // The same actual protected topology owner must not consume an
-    // admitted original mark when an unrelated project is created.
-    // The marked root itself remains unavailable for source-changing
-    // operations, without clearing its live Work or rewriting its row.
+    // Neither opening the marked project nor creating an unrelated one
+    // consumes the original Work or authorizes another dispatch.
     let access = ProjectAccess::new(f.placement.clone(), owner.clone());
-    assert!(access.open_folder(f.project.clone()).await.is_err());
+    access.open_folder(f.project.clone()).await.unwrap();
     let unrelated = f.project.parent().unwrap().join("unrelated-while-marked");
     let created = access
         .create_project("Unrelated".into(), "".into(), None, unrelated.clone())

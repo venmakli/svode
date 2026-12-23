@@ -1383,10 +1383,11 @@ async fn idle_topology_binds_automatic_and_preserves_explicit_mcp_sessions() {
     assert!(!bravo.join("two").exists());
     let missing = database_path(&bravo);
     fs::rename(&missing, home.join("saved")).unwrap();
-    let result = explicit.call("create_space", json!({"name":"No","folder":"no"}));
-    assert_eq!(business_code(&result), "RUNTIME_UNAVAILABLE", "{result}");
+    let third = explicit.ok("create_space", json!({"name":"Three","folder":"three"}));
+    assert_eq!(third["repositories"][0]["commit"]["by"], "manual");
     assert!(!missing.exists());
-    assert!(!alpha.join("no").exists());
+    assert!(alpha.join("three/.svode/config.json").is_file());
+    assert!(!bravo.join("three").exists());
     explicit.finish();
     assert!(!server_lease_held(&config).await.unwrap());
 }

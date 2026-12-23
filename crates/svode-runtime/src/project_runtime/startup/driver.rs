@@ -545,6 +545,12 @@ impl ProjectRuntime {
         if observe_boot.is_none() {
             let Some(cut) = complete else {
                 gate.unknown();
+                // A diagnostic-only catalogue still pins the saved addresses.
+                // An external edit must not look like a verified removal.
+                if let Some(cut) = observed {
+                    let mut inventory = gate.inventory.lock().unwrap();
+                    inventory.registrations.get_or_insert(cut);
+                }
                 return Ok(report.unknown());
             };
             {

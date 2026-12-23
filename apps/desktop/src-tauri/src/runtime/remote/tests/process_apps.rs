@@ -852,19 +852,19 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(lines(&owner_a, "starts.log"), 3);
     stopped(&owner_a).await;
     assert_eq!(lifecycle.status().await.unwrap().unwrap().work.len(), 1);
-    // Corrupting `.svode/local.json` invalidates the space's protected local
-    // authority file as well as Variables; protected startup refuses to launch
-    // until restored, and explicit Retry recovers cleanly afterwards.
+    // The Variables owner blocks launch without revoking project access.
+    // Only explicit Retry after repair starts the process.
     let variable_file = a.join("notes/.svode/local.json");
     let old_variables = fs::read(&variable_file).unwrap();
     fs::write(&variable_file, "{").unwrap();
     let mut retry_params = a_args.clone();
     retry_params["action"] = json!("retry");
-    assert!(
-        routed(&returned, "main", "app_process_control_host", retry_params)
-            .await
-            .is_err()
-    );
+    let blocked = routed(&returned, "main", "app_process_control_host", retry_params)
+        .await
+        .unwrap();
+    assert_eq!(blocked["reason"], "unreadable_app_variables");
+    assert!(blocked["variablesProblem"].is_object());
+    assert!(blocked["variablesProblem"]["file"].is_null());
     assert_eq!(lines(&owner_a, "starts.log"), 3);
     fs::write(&variable_file, old_variables).unwrap();
     control(&returned, "main", &a_args, "retry").await;
