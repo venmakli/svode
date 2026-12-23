@@ -575,6 +575,7 @@ impl Server<'_> {
                             }),
                         },
                     );
+                    let creating_space = operation == crate::spaces::Operation::CreateSpace.name();
                     let result = self.runtime.outcomes.accept(
                         self.caller,
                         key,
@@ -598,7 +599,12 @@ impl Server<'_> {
                         },
                     )?;
                     cancellable.store(false, Ordering::Relaxed);
-                    return outcomes::wait(result).await.map(Response::Encoded);
+                    return match outcomes::wait(result).await {
+                        Err(RuntimeError::OperationOutcomeUnknown) if creating_space => {
+                            Err(RuntimeError::CreationOutcomeUnknown { key })
+                        }
+                        result => result.map(Response::Encoded),
+                    };
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 let routine_catalog = group.capability == Capability::AgentSessions

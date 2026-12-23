@@ -357,6 +357,7 @@ impl From<error::AppError> for RuntimeError {
     fn from(error: error::AppError) -> Self {
         match error {
             error::AppError::RuntimeCapabilityUnavailable => Self::CapabilityUnavailable,
+            error::AppError::SpaceCreationUnconfirmed => Self::OperationOutcomeUnknown,
             other => Self::operation(other.kind(), other),
         }
     }

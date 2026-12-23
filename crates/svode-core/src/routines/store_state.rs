@@ -2361,47 +2361,6 @@ impl RoutineStoreState {
         Ok(())
     }
 
-    /// Verify an existing physical child before the registry refers to
-    /// it. Unlike fresh creation, this never creates a file or changes
-    /// local authority. The unpublished inspection pool closes before the
-    /// actual registered key consumes the exact same incarnation.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub async fn observe_verified_detached_topology_existing(
-        &self,
-        source: &dyn CurrentShortSourceGuard,
-    ) -> Result<DatabaseIncarnation, RoutineStoreError> {
-        if !self.startup_existing_only
-            || !self.is_protected()
-            || source.key() != &IndexKey::Root(source.space_dir().to_path_buf())
-        {
-            return Err(unavailable_file());
-        }
-        source.recheck().await?;
-        let _guard = self.key_lock(source.key()).await.lock_owned().await;
-        source.recheck().await?;
-        if self.cached(source.key()).await.is_some() {
-            return Err(unavailable_file());
-        }
-        let dir = source.space_dir();
-        let identity = inspect_database_file(dir)?.ok_or_else(unavailable_file)?;
-        let (pool, _) = Self::open_existing_verified(dir, identity).await?;
-        let result = async {
-            let runs = super::operational::read_recovery_blockers(&pool).await?;
-            let pending = super::automatic_admission::pending_remote_claims(&pool).await?;
-            source.recheck().await?;
-            if !runs.is_empty()
-                || !pending.is_empty()
-                || !identity.matches_existing_recovery_store(dir)
-            {
-                return Err(unavailable_file());
-            }
-            Ok(identity)
-        }
-        .await;
-        pool.close().await;
-        result
-    }
-
     /// Inspect an exact retained predecessor source without authorizing an
     /// ordinary pool, initializing an absent file or altering authority.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

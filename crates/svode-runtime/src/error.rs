@@ -591,6 +591,11 @@ pub enum AppError {
     #[error("File watcher error: {0}")]
     Watcher(String),
 
+    #[error(
+        "Could not confirm Space creation. Check the Space list and project folder before retrying."
+    )]
+    SpaceCreationUnconfirmed,
+
     #[error("Space not found: {0}")]
     SpaceNotFound(String),
 
@@ -797,6 +802,7 @@ impl AppError {
             AppError::FrontmatterParse(_) => "frontmatter_parse",
             AppError::Watcher(_) => "watcher",
             AppError::SpaceNotFound(_) => "space_not_found",
+            AppError::SpaceCreationUnconfirmed => "space_creation_unconfirmed",
             AppError::PathNotAccessible(_) => "path_not_accessible",
             AppError::AppProjectNotOpen => "app_project_not_open",
             AppError::ProjectLiveWork { .. } => "project_live_work",

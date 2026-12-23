@@ -28,6 +28,7 @@ impl From<AppError> for ToolError {
             AppError::FileNotFound(_) => "FILE_NOT_FOUND",
             AppError::FileAlreadyExists(_) => "FILE_ALREADY_EXISTS",
             AppError::SpaceNotFound(_) => "SPACE_NOT_FOUND",
+            AppError::SpaceCreationUnconfirmed => "OPERATION_OUTCOME_UNKNOWN",
             AppError::PathNotAccessible(_) => "PATH_NOT_ACCESSIBLE",
             AppError::GitNotFound => "GIT_NOT_FOUND",
             AppError::GitCommandFailed(_) | AppError::GitSyncFailed(_) => "GIT_COMMAND_FAILED",
@@ -52,6 +53,18 @@ impl From<AppError> for ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_space_is_not_a_business_refusal() {
+        assert_eq!(
+            ToolError::from(AppError::SpaceCreationUnconfirmed).code,
+            "OPERATION_OUTCOME_UNKNOWN"
+        );
+        assert!(matches!(
+            crate::RuntimeError::from(AppError::SpaceCreationUnconfirmed),
+            crate::RuntimeError::OperationOutcomeUnknown
+        ));
+    }
 
     #[test]
     fn a_path_of_another_space_has_stable_business_code() {

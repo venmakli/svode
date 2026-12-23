@@ -182,6 +182,34 @@ async fn idle_topology_ignores_old_work_and_database_replacement() {
     startup.assert_no_ordinary_open().await;
 }
 
+#[tokio::test]
+async fn topology_rejects_replaced_child_even_if_registration_matches() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project.clone();
+    let startup = GlobalFixture::restart(fixture).await;
+    startup.runtime.prove_clean_startup().await.unwrap();
+    let mut change = startup
+        .runtime
+        .begin_protected_topology(&project)
+        .await
+        .unwrap()
+        .unwrap();
+    let destination = project.join("next");
+    fs::create_dir_all(destination.join(".svode")).unwrap();
+    fs::write(destination.join(".svode/config.json"), r#"{"name":"Next"}"#).unwrap();
+    let mut config = svode_core::space_config::read(&project).unwrap();
+    config.spaces.as_mut().unwrap()[0].path = "next".into();
+    change.check_space_config(&config).unwrap();
+    svode_core::space_config::write(&project, &config).unwrap();
+    fs::rename(&destination, project.join("retained")).unwrap();
+    fs::create_dir_all(destination.join(".svode")).unwrap();
+    fs::write(destination.join(".svode/config.json"), r#"{"name":"Next"}"#).unwrap();
+    assert!(change.finish().await.is_err());
+    assert!(!database_path(&destination).exists());
+    assert!(project.join("retained/.svode/config.json").exists());
+    assert!(!startup.runtime.startup_allows_path(&project));
+}
+
 fn state(report: &StartupRecoveryReport, id: &str) -> StartupRecoveryState {
     report
         .projects

@@ -2448,6 +2448,40 @@ async fn actual_protected_topology_native_project_space_create_close_remove() {
                 .success()
         );
     }
+    // A previous installation's unreadable discovery data cannot gate
+    // either phase of a Space transaction, including Git preparation.
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::write(&anchor, b"stale").unwrap();
+    for kind in ["independent", "submodule"] {
+        let created = client
+            .call_keyed(
+                target.clone(),
+                "create_space",
+                object(json!({"name":kind,"icon":"","folderName":kind,"gitType":kind})),
+                client.operation_key(),
+            )
+            .await
+            .unwrap();
+        let spaces = svode_core::page::registered_spaces(&root).unwrap();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].id, created["id"].as_str().unwrap());
+        assert_eq!(spaces[0].path, kind);
+        assert!(root.join(kind).join(".git").exists());
+        client
+            .call(
+                target.clone(),
+                "delete_space",
+                object(json!({"spaceId":created["id"],"deleteFiles":false})),
+            )
+            .await
+            .unwrap();
+        assert!(
+            svode_core::page::registered_spaces(&root)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(fs::read(&anchor).unwrap(), b"stale");
     // Actual inline child creation in the existing core owner produces
     // one native fresh store, then the same index reconciler consumes it.
     let child = client

@@ -159,16 +159,22 @@ where
         space_create::create_with_versioning(runtime, git, request, versioning, &recheck).await?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(mut change) = topology {
-        if let Some(claim) = ephemeral {
-            change.finish_ephemeral_space(claim, &created)?;
-            return Ok(created);
-        }
-        change.created_space(
-            &created.id,
-            &created.path,
-            created.created_directory.clone(),
-        );
-        change.finish().await?;
+        // The core writer already persisted the registration. A failed
+        // physical readback cannot be reported as a pre-write refusal.
+        let published = if let Some(claim) = ephemeral {
+            change.finish_ephemeral_space(claim, &created)
+        } else {
+            change.created_space(
+                &created.id,
+                &created.path,
+                created.created_directory.clone(),
+            );
+            change.finish().await
+        };
+        published.map_err(|error| {
+            tracing::warn!(%error, "Could not confirm Space publication");
+            AppError::SpaceCreationUnconfirmed
+        })?;
     }
     Ok(created)
 }
