@@ -692,7 +692,15 @@ impl CanonicalPromptMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchTerminal {
+    pub reason: StopReason,
+    pub dispatched_at: Option<SystemTime>,
+    pub observed_at: SystemTime,
+}
+
 struct CanonicalPromptRequest<'a> {
+    terminal: Option<oneshot::Sender<LaunchTerminal>>,
     writer: &'a SessionWriterWitness,
     mode: CanonicalPromptMode,
     exclusive_source: Option<ExclusiveSourceStamp>,
@@ -1469,23 +1477,25 @@ impl AgentRuntime {
     /// historical turn ID, including the last terminal projection or a
     /// replay, can never become current merely because the session resumes.
     pub fn is_current_session_turn(&self, witness: &SessionTurnWitness) -> bool {
+        self.current_turn_state(witness).is_some()
+    }
+
+    pub fn current_turn_state(
+        &self,
+        witness: &SessionTurnWitness,
+    ) -> Option<crate::status::SessionState> {
         let writer = &witness.writer;
         if !writer.runtime.ptr_eq(&Arc::downgrade(&self.inner)) {
-            return false;
+            return None;
         }
-        let Some(observed) = writer.session.upgrade() else {
-            return false;
-        };
-        let Ok(projection) = observed.projection.lock() else {
-            return false;
-        };
+        let observed = writer.session.upgrade()?;
+        let projection = observed.projection.lock().ok()?;
         if !projection.is_active_turn(&witness.turn_id) {
-            return false;
+            return None;
         }
         self.with_current_prompt_writer(writer, &observed, false, witness.execution_scope(), || {
-            true
+            projection.status().state
         })
-        .unwrap_or(false)
     }
 
     /// This process is still the issuer of the exact dedicated connection
@@ -3200,6 +3210,49 @@ impl AgentRuntime {
         *self.inner.turns.lock().unwrap() = Some(observer);
     }
 
+    /// Submit only the unprompted, non-exclusive launch on this connection.
+    /// Publish under the writer lock before dispatch. The receiver follows
+    /// this exact task, even if the session immediately continues. The dispatch timestamp
+    /// distinguishes a dispatched prompt from cancellation before sending.
+    pub fn prompt_launch_observed(
+        &self,
+        id: ConnectionId,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        hold: TurnHold,
+        publish: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
+    ) -> Result<oneshot::Receiver<LaunchTerminal>, AgentRuntimeError> {
+        let writer = self
+            .with_session_claim(id, key, false, |session, connection, claim| {
+                if connection.is_exclusive() || connection.execution_scope.is_some() {
+                    return None;
+                }
+                self.session_writer_witness(id, key, session, connection, claim)
+            })
+            .ok_or(AgentRuntimeError::WriterRequired)?;
+        let (terminal, receiver) = oneshot::channel();
+        self.prompt_inner(
+            key,
+            parts,
+            None,
+            None,
+            Some(hold),
+            svode_core::git::version_context::VersionWork::current(),
+            None,
+            None,
+            Some(CanonicalPromptRequest {
+                terminal: Some(terminal),
+                writer: &writer,
+                mode: CanonicalPromptMode::First,
+                exclusive_source: None,
+                current: Box::new(|| true),
+                verify_selected: None,
+                accepted: Box::new(|receipt| publish(receipt.into_turn())),
+            }),
+        )?;
+        Ok(receiver)
+    }
+
     /// Accepts a prompt — text and links to files in order — and returns the
     /// turn id at once; the runtime owns the call, so a lost caller does not
     /// lose the prompt. A link to a missing file is refused before anything
@@ -3539,6 +3592,7 @@ impl AgentRuntime {
             admission,
             None,
             Some(CanonicalPromptRequest {
+                terminal: None,
                 writer,
                 mode,
                 exclusive_source,
@@ -3584,6 +3638,7 @@ impl AgentRuntime {
             admission,
             None,
             Some(CanonicalPromptRequest {
+                terminal: None,
                 writer: &selected.writer,
                 mode: CanonicalPromptMode::First,
                 exclusive_source,
@@ -3646,7 +3701,7 @@ impl AgentRuntime {
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
         scoped: Option<ScopedPromptRequest<'_>>,
-        canonical: Option<CanonicalPromptRequest<'_>>,
+        mut canonical: Option<CanonicalPromptRequest<'_>>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
@@ -3700,6 +3755,9 @@ impl AgentRuntime {
         // The exclusive attempt was already spent by the exact selected
         // canonical writer above.
         let exclusive = session.connection.is_exclusive();
+        let terminal = canonical
+            .as_mut()
+            .and_then(|request| request.terminal.take());
         let scoped = {
             let mut projection = session.projection.lock().unwrap();
             if session.scoped_no_send.load(Ordering::Acquire) {
@@ -3908,6 +3966,7 @@ impl AgentRuntime {
                 observer.began(&boundary, version_work).await;
             }
             let cancelled = session.projection.lock().unwrap().cancel_requested();
+            let dispatched_at = (terminal.is_some() && !cancelled).then(SystemTime::now);
             let (reason, mut error, definitive) = if cancelled {
                 (StopReason::Cancelled, None, true)
             } else {
@@ -3933,6 +3992,7 @@ impl AgentRuntime {
                     ),
                 }
             };
+            let observed_at = terminal.as_ref().map(|_| SystemTime::now());
             // Updates the agent sent before its answer belong to this turn;
             // apply all of them before the turn ends.
             let barrier = session.connection.rpc.barrier().await;
@@ -3986,6 +4046,13 @@ impl AgentRuntime {
             // Preserve the ordinary task's end-of-turn effects/hold order.
             drop(_hold);
             drop(_ended);
+            if let Some(terminal) = terminal {
+                let _ = terminal.send(LaunchTerminal {
+                    reason,
+                    dispatched_at: dispatched_at.filter(|_| definitive),
+                    observed_at: observed_at.expect("launch completion time"),
+                });
+            }
             if confirmed && let Some(binding) = scoped {
                 let _ = binding.terminal.send(ScopedTerminalReceipt {
                     binding: binding.writer,
@@ -4014,7 +4081,12 @@ impl AgentRuntime {
     /// Cancel only the original active scoped turn. A terminal or resumed
     /// session with the same native id is not this invocation.
     pub fn cancel_current_scoped_turn(&self, witness: &SessionTurnWitness) -> bool {
-        if witness.execution_scope().is_none() || !self.is_current_session_turn(witness) {
+        witness.execution_scope().is_some() && self.cancel_current_turn(witness)
+    }
+
+    /// Keep a late cancellation from reaching a subsequent chat turn.
+    pub fn cancel_current_turn(&self, witness: &SessionTurnWitness) -> bool {
+        if !self.is_current_session_turn(witness) {
             return false;
         }
         witness

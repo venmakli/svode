@@ -9764,3 +9764,74 @@ async fn retired_exclusive_connection_revokes_managed_token_immediately() {
     assert!(!runtime.is_current_managed_token(&witness, &token));
     drop(lease);
 }
+
+#[tokio::test]
+async fn launch_receipt_follows_only_the_first_turn_after_client_detaches() {
+    for reason in [StopReason::EndTurn, StopReason::Cancelled] {
+        let runtime = AgentRuntime::default();
+        let (id, key, mut agent) = session(&runtime).await;
+        let client = runtime.subscribe(&key).unwrap();
+        let mut original = None;
+        let result = runtime
+            .prompt_launch_observed(id, &key, &[PromptPart::text("run")], Arc::new(()), |turn| {
+                original = Some(turn);
+                Ok(())
+            })
+            .unwrap();
+        let original = original.unwrap();
+        drop(client);
+        let prompt = agent.expect("session/prompt").await;
+        let received = SystemTime::now();
+        assert!(runtime.is_current_session_turn(&original));
+        let stop = if reason == StopReason::Cancelled {
+            assert!(runtime.cancel_current_turn(&original));
+            agent.expect("session/cancel").await;
+            "cancelled"
+        } else {
+            "end_turn"
+        };
+        agent.reply(&prompt, json!({"stopReason":stop})).await;
+        let result = result.await.unwrap();
+        assert_eq!(result.reason, reason);
+        assert!(result.dispatched_at.unwrap() <= received);
+        assert!(result.observed_at >= received);
+        assert!(!runtime.is_current_session_turn(&original));
+        assert!(
+            runtime
+                .prompt_launch_observed(
+                    id,
+                    &key,
+                    &[PromptPart::text("duplicate")],
+                    Arc::new(()),
+                    |_| panic!()
+                )
+                .is_err()
+        );
+        let next = runtime.prompt(&key, &[PromptPart::text("more")]).unwrap();
+        assert_ne!(original.turn_id(), next);
+        assert!(!runtime.cancel_current_turn(&original));
+        assert!(!runtime.is_current_session_turn(&original));
+        let follow = agent.expect("session/prompt").await;
+        agent.reply(&follow, json!({"stopReason":"end_turn"})).await;
+    }
+}
+
+#[tokio::test]
+async fn launch_receipt_does_not_invent_a_prompt_if_cancelled_during_host_preparation() {
+    let runtime = AgentRuntime::default();
+    let turns = observed(&runtime);
+    let (id, key, mut agent) = session(&runtime).await;
+    let result = runtime
+        .prompt_launch_observed(id, &key, &[PromptPart::text("work")], Arc::new(()), |_| {
+            Ok(())
+        })
+        .unwrap();
+    turns.until(1).await;
+    runtime.cancel(&key).unwrap();
+    agent.expect("session/cancel").await;
+    turns.release.add_permits(1);
+    let result = result.await.unwrap();
+    assert_eq!(result.reason, StopReason::Cancelled);
+    assert_eq!(result.dispatched_at, None);
+    agent.silent().await;
+}
