@@ -1464,6 +1464,7 @@ async fn exercise_owner_devices() {
         Capability::ProjectCatalogue,
         Capability::LocalAutomationHold,
         Capability::LocalMcpActiveContext,
+        Capability::RoutineRestartConfirmation,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
     assert_eq!(direct.owner_profile_at_handshake(), None);
@@ -1493,6 +1494,12 @@ async fn exercise_owner_devices() {
         assert_ne!(client.hello().caller.device_id, local.device_id);
         assert_eq!(client.hello().instance_id, instance);
         assert_eq!(client.owner_profile_at_handshake(), None);
+        assert!(
+            !client
+                .hello()
+                .capabilities
+                .contains(&Capability::RoutineRestartConfirmation)
+        );
         // Private native sign-in belongs only to the authenticated local OS client.
         assert!(
             !client
@@ -1710,6 +1717,7 @@ async fn exercise_process() {
             Capability::ProjectCatalogue,
             Capability::LocalAutomationHold,
             Capability::LocalMcpActiveContext,
+            Capability::RoutineRestartConfirmation,
         ]
     );
 
