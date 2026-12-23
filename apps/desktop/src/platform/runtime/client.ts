@@ -390,7 +390,7 @@ async function invokeRuntimeRequest<T>(
       switch (error.class) {
         case "operation":
           {
-            const home = localHomeError(error);
+            const home = localHomeError(error, request);
             if (home) throw home;
           }
           if (

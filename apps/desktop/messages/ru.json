@@ -330,6 +330,7 @@
   "home_recheck_failed": "Повторная проверка не удалась.",
   "home_recheck_folder": "Верните доступ к папке проекта «{name}» и повторите проверку.",
   "home_project_list_failed": "Не удалось загрузить проекты",
+  "home_project_list_unverified": "Локальный сервер не смог подтвердить доступ к списку проектов. Проверьте доступ к данным Svode на этом компьютере и повторите попытку.",
   "home_projects": "Проекты",
   "home_project_start_chat": "Начать чат",
   "home_project_start_chat_in": "Начать чат в «{project}»",

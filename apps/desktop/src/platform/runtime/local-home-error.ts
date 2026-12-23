@@ -22,6 +22,7 @@ export class LocalHomeConnectionError extends Error {
 
 export function localHomeError(
   error: unknown,
+  request?: Record<string, unknown>,
 ): LocalHomeConnectionError | null {
   if (
     !error ||
@@ -86,6 +87,13 @@ export function localHomeError(
       default:
         return problem("recovery_failed", m.local_runtime_recovery_help());
     }
+  }
+  if (
+    failure?.class === "address_denied" &&
+    (request?.operation === "list_projects" ||
+      request?.type === "retry_local_home")
+  ) {
+    return new LocalHomeConnectionError(m.home_project_list_unverified());
   }
   return new LocalHomeConnectionError(
     failure?.class === "incompatible_runtime"

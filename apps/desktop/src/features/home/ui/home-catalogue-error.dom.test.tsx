@@ -31,6 +31,130 @@ if (process.env.SVODE_HOME_CATALOGUE_ERROR_DOM !== "1") {
     if (child.status !== 0) throw new Error(child.stdout + child.stderr);
   }, 30_000);
 } else {
+  test("a denied catalogue stays actionable until the retry reply, even after RegistryChanged", async () => {
+    const dom = await createTestDom();
+    const { RootSpacesFollower, getSpaceSnapshot } =
+      await import("@/features/space");
+    const { HomeCatalogueError } = await import("./home-catalogue-error");
+    const { mockNativeIpc, clearNativeMocks, emitNativeTestEvent } =
+      await import("@/platform/native/testing");
+    const m = await import("@/paraglide/messages.js");
+    const { getLocale, setLocale } = await import("@/paraglide/runtime");
+    const original = getLocale();
+    const denied = {
+      class: "operation",
+      code: "LOCAL_HOME_CONNECTION_UNAVAILABLE",
+      evidence: { failure: { class: "address_denied" } },
+    };
+    let restored = false;
+    let retries = 0;
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    mockNativeIpc(
+      (command) => {
+        if (command === "retry_local_home") {
+          retries++;
+          if (!restored) throw denied;
+          return pending;
+        }
+        expect(command).toBe("list_projects");
+        if (!restored) throw denied;
+        return [project];
+      },
+      { shouldMockEvents: true },
+    );
+    try {
+      await dom.render(<HomeCatalogueError />);
+      const body = dom.document.body;
+      const button = () => dom.document.querySelector("button")!;
+      for (const locale of ["ru", "en"] as const) {
+        setLocale(locale, { reload: false });
+        await act(async () => getSpaceSnapshot().loadRootSpaces());
+        expect(body.textContent).toContain(m.home_project_list_unverified());
+        expect(body.textContent).not.toContain(
+          m.runtime_connection_reject_reason(),
+        );
+        await act(async () => button().click());
+        expect(body.textContent).toContain(m.home_recheck_failed());
+        expect(body.textContent).toContain(m.home_project_list_unverified());
+      }
+      await dom.render(
+        <>
+          <RootSpacesFollower />
+          <HomeCatalogueError />
+        </>,
+      );
+      restored = true;
+      await act(async () => button().click());
+      await act(async () => emitNativeTestEvent("projects:changed"));
+      expect(getSpaceSnapshot().rootSpaces).toEqual([project]);
+      expect(body.textContent).toContain(m.home_recheck_pending());
+      await act(async () => button().click());
+      expect(retries).toBe(3);
+      await act(async () => finish());
+      expect(body.textContent).toContain(m.home_recheck_success());
+      expect(getSpaceSnapshot().rootListError).toBeNull();
+    } finally {
+      setLocale(original, { reload: false });
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
+
+  test("the returned disk needs verification, not a missing-folder warning", async () => {
+    const dom = await createTestDom();
+    const { getSpaceSnapshot } = await import("@/features/space");
+    const { HomeCatalogueError } = await import("./home-catalogue-error");
+    const { mockNativeIpc, clearNativeMocks } =
+      await import("@/platform/native/testing");
+    const m = await import("@/paraglide/messages.js");
+    const disk = { ...project, id: "b", name: "Disk", path: "/b" };
+    const unchecked = {
+      status: "broken",
+      projectRestriction: "unverified",
+    } as const;
+    const available = {
+      ...project,
+      projectRestriction: "topologyLocked",
+    } as const;
+    let rows: SpaceInfo[] = [project, disk];
+    mockNativeIpc((command) => {
+      expect(command).toBe("list_projects");
+      return rows;
+    });
+    try {
+      await dom.render(<HomeCatalogueError />);
+      const read = () => act(async () => getSpaceSnapshot().loadRootSpaces());
+      const body = dom.document.body;
+      const folder = m.home_recheck_folder({ name: disk.name });
+      await read();
+      expect(body.textContent).toBe("");
+      rows = [
+        available,
+        { ...disk, status: "missing", projectRestriction: "missingFolder" },
+      ];
+      await read();
+      expect(body.textContent).toContain(folder);
+      rows = [available, { ...disk, ...unchecked }];
+      await read();
+      expect(body.textContent).not.toContain(folder);
+      expect(body.textContent).toContain(m.home_projects_partial());
+      rows = [
+        { ...project, ...unchecked },
+        { ...disk, ...unchecked },
+      ];
+      await read();
+      expect(body.textContent).toContain(m.home_projects_locked());
+      expect(body.textContent).toContain(m.home_projects_recheck());
+      expect(body.textContent).not.toContain(folder);
+    } finally {
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
+
   test("a stale local open refreshes Home and only explicit Retry rechecks", async () => {
     const dom = await createTestDom();
     const { HomeCatalogueError } = await import("./home-catalogue-error");

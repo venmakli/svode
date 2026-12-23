@@ -330,6 +330,7 @@
   "home_recheck_failed": "Recheck failed.",
   "home_recheck_folder": "Restore access to the folder for “{name}” and retry.",
   "home_project_list_failed": "Could not load the projects",
+  "home_project_list_unverified": "The local server could not verify access to the project list. Check access to Svode data on this computer and try again.",
   "home_projects": "Projects",
   "home_project_start_chat": "Start chat",
   "home_project_start_chat_in": "Start chat in “{project}”",
