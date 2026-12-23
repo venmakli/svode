@@ -241,12 +241,22 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     )
     .await;
     let registry = registry.borrow();
+    let mut capabilities = registry.capabilities(connection);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let routine_confirmation = hello.client_class == super::ClientClass::Desktop
+        && connection.is_current_local_interface(runtime)
+        && capabilities.contains(&Capability::Routines);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let routine_confirmation = false;
+    if routine_confirmation {
+        capabilities.push(Capability::RoutineRestartConfirmation);
+    }
     let hello = ServerHello {
         generation: GENERATION,
         machine: identity.machine.clone(),
         instance_id: identity.instance_id,
         build: build.to_owned(),
-        capabilities: registry.capabilities(connection),
+        capabilities,
         projection: connection.projection(),
         caller: connection.identity(),
     };
@@ -259,6 +269,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     let (link, writer) = Link::new();
     let _closed = CloseLink(link.clone());
     let host = Server {
+        routine_confirmation,
         runtime,
         caller: connection,
         registry,
@@ -275,6 +286,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
 type ServingPolicy<'a> = dyn Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync + 'a;
 
 struct Server<'a> {
+    routine_confirmation: bool,
     runtime: &'a Arc<RuntimeHost>,
     caller: &'a Connection,
     registry: &'a ChannelRegistry,
@@ -518,6 +530,12 @@ impl Server<'_> {
                     let routine_manual = group.routine_outcome.is_some()
                         && operation == crate::routine_execution::Operation::DispatchManual.name();
                     if routine_manual {
+                        if !self.routine_confirmation
+                            && (params.contains_key("confirmedPreviousRunId")
+                                || params.contains_key("supportsConfirmation"))
+                        {
+                            return Err(RuntimeError::ProjectionDenied);
+                        }
                         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                         if !self.caller.is_current_local_interface(self.runtime) {
                             return Err(RuntimeError::ProjectionDenied);

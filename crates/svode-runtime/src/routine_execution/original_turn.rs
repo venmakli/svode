@@ -3,25 +3,25 @@
 use crate::lifecycle::WorkLease;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
+#[cfg(test)]
+use svode_agents::status::SessionState;
 use svode_agents::{
     AgentRuntime, AgentRuntimeError, ConnectionId, LaunchTerminal, SessionTurnWitness,
-    identity::SessionKey,
-    prompt::PromptPart,
-    status::{SessionState, StopReason},
-    turns::TurnHold,
+    identity::SessionKey, prompt::PromptPart, status::StopReason, turns::TurnHold,
 };
+#[cfg(test)]
+use svode_core::routines::{lifecycle::ExecutionEvidence, model::RoutineRunLiveState};
 use svode_core::{
     agent_adapters::AgentId,
     routines::{
         RoutineStoreError,
-        lifecycle::ExecutionEvidence,
         model::{
-            RoutineExecutionOwner, RoutineLaunchRefusal, RoutineRunLaunch, RoutineRunLiveState,
+            RoutineExecutionOwner, RoutineLaunchRefusal, RoutineRunLaunch,
             RoutineRunReasonCode as Reason, RoutineRunRecord, RoutineRunTerminalStatus as Status,
         },
         operational::{
-            RoutineRunChange as Change, RoutineRunChangeResult as Changed, change_admitted_run,
-            read_run_by_id,
+            RoutineRunChange as Change, RoutineRunChangeResult as Changed,
+            change_admitted_run_checked, read_run_by_id,
         },
     },
 };
@@ -58,7 +58,10 @@ impl From<LaunchTerminal> for Outcome {
 
 enum Phase {
     Preparing,
-    Awaiting(oneshot::Receiver<LaunchTerminal>, SessionTurnWitness),
+    Awaiting(
+        Option<oneshot::Receiver<LaunchTerminal>>,
+        SessionTurnWitness,
+    ),
     Finalizing(Outcome),
     Finished,
 }
@@ -70,7 +73,7 @@ pub(crate) struct OriginalTurn {
     session: Option<SessionKey>,
     phase: Phase,
     work: Option<WorkLease>,
-    close_git: Option<Box<dyn FnOnce() + Send>>,
+    close_git: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 fn invalid() -> RoutineStoreError {
@@ -82,7 +85,7 @@ impl OriginalTurn {
     pub(crate) fn new(
         record: &RoutineRunRecord,
         work: WorkLease,
-        close_git: impl FnOnce() + Send + 'static,
+        close_git: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<Self, RoutineStoreError> {
         let admission = record.admission.as_ref().ok_or_else(invalid)?;
         if record.launch != RoutineRunLaunch::Acp
@@ -104,7 +107,11 @@ impl OriginalTurn {
         })
     }
 
-    async fn link(&self, pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+    async fn link(
+        &self,
+        pool: &SqlitePool,
+        verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+    ) -> Result<(), RoutineStoreError> {
         if let Some(key) = &self.session {
             let agent = AgentId::parse(&key.agent).map_err(|_| invalid())?;
             let row = read_run_by_id(pool, &self.id).await?.ok_or_else(invalid)?;
@@ -115,7 +122,7 @@ impl OriginalTurn {
                 return Err(invalid());
             }
             if self.agent != key.agent
-                || change_admitted_run(
+                || change_admitted_run_checked(
                     pool,
                     &self.id,
                     self.owner,
@@ -124,6 +131,7 @@ impl OriginalTurn {
                         source_session_id: &key.session_id,
                         agent_session_id: &crate::agent_sessions::catalog_session_id(&agent, key),
                     },
+                    verify,
                 )
                 .await?
                     != Changed::Applied
@@ -145,13 +153,18 @@ impl OriginalTurn {
         key: SessionKey,
         parts: &[PromptPart],
         hold: TurnHold,
+        recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
         publish: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
     ) -> Result<(), RoutineStoreError> {
         if !matches!(self.phase, Phase::Preparing) || self.session.is_some() {
             return Err(invalid());
         }
         self.session = Some(key);
-        if let Err(error) = self.link(pool).await {
+        if let Err(error) = self.link(pool, || Ok(())).await {
+            self.failed_before_send(None);
+            return Err(error);
+        }
+        if let Err(error) = recheck().await {
             self.failed_before_send(None);
             return Err(error);
         }
@@ -167,7 +180,8 @@ impl OriginalTurn {
             },
         ) {
             Ok(receiver) => {
-                self.phase = Phase::Awaiting(receiver, original.expect("published launch turn"))
+                self.phase =
+                    Phase::Awaiting(Some(receiver), original.expect("published launch turn"))
             }
             Err(error) => {
                 self.failed_before_send(None);
@@ -190,6 +204,13 @@ impl OriginalTurn {
         Ok(())
     }
 
+    pub(crate) fn abort(&mut self, session: SessionKey) {
+        if matches!(self.phase, Phase::Preparing) {
+            self.session = Some(session);
+            self.failed_before_send(None);
+        }
+    }
+
     fn failed_before_send(&mut self, refusal: Option<RoutineLaunchRefusal>) {
         let reason = refusal
             .as_ref()
@@ -205,21 +226,31 @@ impl OriginalTurn {
         });
     }
 
-    /// The server task retains the receiver independently of client lifetime.
-    /// No lock on the Work registry is held while waiting for the agent.
-    pub(crate) async fn observe(&mut self) -> Result<(), RoutineStoreError> {
-        let Phase::Awaiting(receiver, _) = &mut self.phase else {
-            return Err(invalid());
+    pub(crate) fn take_wait(&mut self) -> Option<OriginalWait> {
+        let Phase::Awaiting(receiver, turn) = &mut self.phase else {
+            return None;
         };
-        let result = receiver.await.unwrap_or(LaunchTerminal {
-            reason: StopReason::Interrupted,
-            dispatched_at: None,
-            observed_at: std::time::SystemTime::now(),
-        });
-        self.phase = Phase::Finalizing(result.into());
+        Some(OriginalWait(receiver.take()?, turn.turn_id().to_owned()))
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        observation: OriginalObservation,
+    ) -> Result<(), RoutineStoreError> {
+        if !matches!(&self.phase,Phase::Awaiting(None,turn) if turn.turn_id()==observation.1) {
+            return Err(invalid());
+        }
+        self.phase = Phase::Finalizing(observation.0.into());
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn observe(&mut self) -> Result<(), RoutineStoreError> {
+        let observation = self.take_wait().ok_or_else(invalid)?.observe().await;
+        self.complete(observation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn evidence(&self, agents: &AgentRuntime) -> ExecutionEvidence {
         match &self.phase {
             Phase::Preparing => ExecutionEvidence::Work,
@@ -237,7 +268,20 @@ impl OriginalTurn {
         }
     }
 
+    pub(crate) fn finalizing(&self) -> bool {
+        matches!(self.phase, Phase::Finalizing(_))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn settle(&mut self, pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+        self.settle_checked(pool, || Ok(())).await
+    }
+
+    pub(crate) async fn settle_checked(
+        &mut self,
+        pool: &SqlitePool,
+        verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+    ) -> Result<(), RoutineStoreError> {
         let Phase::Finalizing(outcome) = &self.phase else {
             return Err(invalid());
         };
@@ -253,17 +297,24 @@ impl OriginalTurn {
         }
         if row.terminal_status.is_none() {
             if row.source_session_id.is_none() {
-                self.link(pool).await?;
+                self.link(pool, &verify).await?;
             }
             if let Some(sent) = outcome.dispatched_at
                 && row.first_prompt_at.is_none()
-                && change_admitted_run(pool, &self.id, self.owner, sent, Change::FirstPrompt)
-                    .await?
+                && change_admitted_run_checked(
+                    pool,
+                    &self.id,
+                    self.owner,
+                    sent,
+                    Change::FirstPrompt,
+                    &verify,
+                )
+                .await?
                     != Changed::Applied
             {
                 return Err(invalid());
             }
-            change_admitted_run(
+            change_admitted_run_checked(
                 pool,
                 &self.id,
                 self.owner,
@@ -274,6 +325,7 @@ impl OriginalTurn {
                     detail: None,
                     refusal: outcome.refusal.as_ref(),
                 },
+                &verify,
             )
             .await?;
         }
@@ -298,4 +350,21 @@ impl OriginalTurn {
     }
 }
 
+pub struct OriginalWait(oneshot::Receiver<LaunchTerminal>, String);
+pub struct OriginalObservation(LaunchTerminal, String);
+
+impl OriginalWait {
+    pub async fn observe(self) -> OriginalObservation {
+        OriginalObservation(
+            self.0.await.unwrap_or(LaunchTerminal {
+                reason: StopReason::Interrupted,
+                dispatched_at: None,
+                observed_at: std::time::SystemTime::now(),
+            }),
+            self.1,
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests;

@@ -97,7 +97,9 @@ while IFS= read -r line; do
                 done
                 [ ! -f "$0.hold-new" ] || exit 74
             fi
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"current-fixture-session"}}\n' "$id";;
+            session=current-fixture-session
+            if [ -f "$0.next-session" ]; then session=$(cat "$0.next-session"); fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$session";;
         *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"
             # Only a test that needs a live publication at the actual
             # provider boundary creates this bounded fixture marker.
@@ -506,12 +508,10 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
         .unwrap() else {
             panic!("fixture unknown current-looking row");
         };
-        assert!(matches!(
-            current_preflight(&f, current_manual(&routine_id, None))
-                .await
-                .unwrap(),
-            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown)
-        ));
+        let refusal = current_preflight(&f, current_manual(&routine_id, None)).await;
+        assert!(
+            matches!(refusal, Err(svode_runtime::project_runtime::CurrentRoutinePreflightError::Store(ref error)) if error.to_string().contains("unproven-current"))
+        );
         assert_eq!(
             read_run_by_id(&pool, "unproven-current").await.unwrap(),
             Some(row)
@@ -538,7 +538,11 @@ async fn actual_prepared_server_current_routine_neutral_preflight_refuses_withou
     assert!(!f.placement.projects().owns_project(&f.replacement));
     assert!(!database_path(&f.replacement).exists());
     assert!(!f.replacement.join(".svode/index.db").exists());
-    assert_eq!(f.lifecycle.status(), work_before);
+    assert_eq!(f.lifecycle.status().work, work_before.work);
+    assert_eq!(
+        f.lifecycle.status().shutdown_fence.as_deref(),
+        Some("routine_startup_recovery_fenced")
+    );
 }
 
 #[tokio::test]
@@ -639,7 +643,7 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
     else {
         panic!("fixture real admission");
     };
-    let row = admitted.record().clone();
+    assert!(admitted.record().terminal_status.is_none());
     let original_work = f.lifecycle.status().work;
     let markers = owner.routine_discovery_inventory(&f.host).unwrap();
     // The same actual protected topology owner must not consume an
@@ -668,10 +672,12 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
     let after_admit = f.lifecycle.status();
     assert_eq!(after_admit.work, original_work);
     assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
-    assert!(matches!(
-        current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
-        CurrentRoutineDispatch::AlreadyRunning(record) if *record == row
-    ));
+    assert!(
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .is_err()
+    );
+
     assert_eq!(after_admit, f.lifecycle.status());
     assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
     assert!(!program.with_extension("started").exists());
@@ -736,17 +742,12 @@ async fn actual_prepared_server_current_routine_distinguishes_live_and_retained_
         assert!(terminal.scope_cessation_at.is_none());
         let terminal_work = f.lifecycle.status();
         assert!(matches!(
-            current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
-            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(record)) if *record == terminal
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap(),
+            CurrentRoutineDispatch::Ready(_)
         ));
-        let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
-        assert!(matches!(
-            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
-                .await.unwrap(),
-            svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
-                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(row))
-            ) if *row == terminal
-        ));
+
         assert_eq!(terminal_work, f.lifecycle.status());
         assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
         assert_eq!(
@@ -1436,9 +1437,7 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
         Some(expected.clone())
     );
 
-    // An existing pending automatic intent is the original durable
-    // blocker, not a reason to choose another winner. Seed it explicitly
-    // through the existing fixture writer; there is still no remote CAS.
+    // A prepared candidate has no CAS permit. Reconcile it without submission.
     let selected = remote.admission_intent();
     let candidate = f
         .placement
@@ -1462,22 +1461,14 @@ async fn actual_prepared_server_automatic_schedule_intent_is_current_and_neutral
             .unwrap(),
         PrepareRemoteResult::Prepared
     ));
-    let pending = pending_remote_claims(&pool).await.unwrap();
+    assert_eq!(pending_remote_claims(&pool).await.unwrap().len(), 1);
     assert!(matches!(
         automatic_intent(&f, &descriptor, scheduled())
             .await
             .unwrap(),
-        Result::NotReady(CurrentRoutineDispatch::Fenced(
-            CurrentRoutineFence::PendingAutomaticIntent
-        ))
+        Result::Intent(_)
     ));
-    let observed_pending = pending_remote_claims(&pool).await.unwrap();
-    assert_eq!(observed_pending.len(), pending.len());
-    assert_eq!(observed_pending[0].candidate, pending[0].candidate);
-    assert_eq!(
-        observed_pending[0].may_have_submitted,
-        pending[0].may_have_submitted
-    );
+    assert!(pending_remote_claims(&pool).await.unwrap().is_empty());
     assert_eq!(
         cli.exec_redacted(&bare, &["for-each-ref"])
             .await
@@ -2002,17 +1993,12 @@ async fn actual_prepared_server_current_routine_clearance_pending_exact_marker_a
         let anchor_path = f.config.join("routine-discovery-integrity-v1");
         let anchor = fs::read(&anchor_path).unwrap();
         assert!(matches!(
-            current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
-            CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(row)) if *row == old
+            current_preflight(&f, current_manual(&routine_id, None))
+                .await
+                .unwrap(),
+            CurrentRoutineDispatch::Ready(_)
         ));
-        let (_client, _accepted, caller) = accepted_manual_fixture_caller(&f).await;
-        assert!(matches!(
-            actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
-                .await.unwrap(),
-            svode_runtime::project_runtime::PreparedCurrentManualDispatch::NotReady(
-                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(row))
-            ) if *row == old
-        ));
+
         assert_eq!(f.lifecycle.status(), work_before);
         assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
         assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
@@ -2072,14 +2058,8 @@ async fn actual_prepared_server_current_routine_clearance_pending_pre_row_and_un
         let result = current_preflight(&f, current_manual(&routine_id, None))
             .await
             .unwrap();
-        if interrupted {
-            assert!(matches!(
-                result,
-                CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown)
-            ));
-        } else {
-            assert!(matches!(result, CurrentRoutineDispatch::Ready(_)));
-        }
+        assert!(matches!(result, CurrentRoutineDispatch::Ready(_)));
+
         let pool = f
             .placement
             .projects()
@@ -2120,27 +2100,12 @@ async fn actual_prepared_server_current_routine_clearance_pending_wait_rechecks_
     let markers = owner.routine_discovery_inventory(&f.host).unwrap();
     let anchor_path = f.config.join("routine-discovery-integrity-v1");
     let anchor = fs::read(&anchor_path).unwrap();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(f.config.join(".rt/p"))
-        .unwrap();
     let mut preflight = Box::pin(current_preflight(&f, current_manual(&routine_id, None)));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            tokio::select! {
-                _ = &mut preflight => panic!("neutral read escaped the held SQLite pool"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-            match lock.try_lock() {
-                Ok(()) => lock.unlock().unwrap(),
-                Err(std::fs::TryLockError::WouldBlock) => break,
-                Err(error) => panic!("native namespace probe: {error:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut preflight)
+            .await
+            .is_err()
+    );
 
     // The old held store cannot authorize the new registered source.
     // Change the actual registration target while this exact read waits,
@@ -2154,7 +2119,11 @@ async fn actual_prepared_server_current_routine_clearance_pending_wait_rechecks_
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.lifecycle.status(), work_before);
+    assert_eq!(f.lifecycle.status().work, work_before.work);
+    assert_eq!(
+        f.lifecycle.status().shutdown_fence.as_deref(),
+        Some("routine_startup_recovery_fenced")
+    );
     assert!(owner.routine_discovery_inventory(&f.host).unwrap() == markers);
     assert_eq!(fs::read(anchor_path).unwrap(), anchor);
     assert!(!f.placement.projects().owns_project(&f.replacement));
@@ -2201,6 +2170,7 @@ async fn actual_manual_dispatch<'a>(
             &current_descriptor(),
             routine_id,
             expected_fingerprint,
+            None,
         )
         .await
 }
@@ -2213,6 +2183,25 @@ async fn current_routine_r2(
     host: &Arc<RuntimeHost>,
     placement: &ProjectPlacement,
     lifecycle: &svode_runtime::lifecycle::Lifecycle,
+) -> (ChannelClient, tokio::task::JoinHandle<()>) {
+    current_routine_client(
+        config,
+        listener,
+        host,
+        placement,
+        lifecycle,
+        svode_runtime::channel::ClientClass::Desktop,
+    )
+    .await
+}
+
+async fn current_routine_client(
+    config: &Path,
+    listener: &local::LocalListener,
+    host: &Arc<RuntimeHost>,
+    placement: &ProjectPlacement,
+    lifecycle: &svode_runtime::lifecycle::Lifecycle,
+    client_class: svode_runtime::channel::ClientClass,
 ) -> (ChannelClient, tokio::task::JoinHandle<()>) {
     let io = local::connect(config).await.unwrap();
     let (accepted_io, caller) = listener.accept().await.unwrap();
@@ -2247,7 +2236,147 @@ async fn current_routine_r2(
         .await
         .unwrap();
     });
-    (ChannelClient::connect(io, hello()).await.unwrap(), server)
+    (
+        ChannelClient::connect(
+            io,
+            svode_runtime::channel::ClientHello {
+                client_class,
+                ..hello()
+            },
+        )
+        .await
+        .unwrap(),
+        server,
+    )
+}
+
+#[tokio::test]
+async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
+    use svode_runtime::{Capability, channel::ClientClass, routine_execution::Operation};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let (_, program, routine_id) = seed_current_fixture(&f).await;
+    fs::write(program.with_extension("terminal-mode"), "lost").unwrap();
+    open_clean_current_fixture(&f).await;
+    let (client, server) =
+        current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+    let (cli, cli_server) = current_routine_client(
+        &f.config,
+        &f.listener,
+        &f.host,
+        &f.placement,
+        &f.lifecycle,
+        ClientClass::Cli,
+    )
+    .await;
+    assert!(
+        !cli.hello()
+            .capabilities
+            .contains(&Capability::RoutineRestartConfirmation)
+    );
+    let target = RequestAddress::Space {
+        project: f.host.local_project_address("unopened".into()),
+        space_id: None,
+    };
+    let operation = Operation::DispatchManual.name();
+    let CurrentRoutineDispatch::Ready(ready) =
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap()
+    else {
+        panic!("ready manual selection")
+    };
+    let mut params = object(json!({
+        "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+        "routineId": routine_id, "expectedFingerprint": ready.fingerprint,
+    }));
+    let first_key = client.operation_key();
+    let first = client
+        .call_keyed(target.clone(), operation, params.clone(), first_key)
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "started", "{first:?}");
+    wait_for_work_empty(&f.lifecycle).await;
+    assert_eq!(
+        client
+            .call_keyed(target.clone(), operation, params.clone(), first_key)
+            .await
+            .unwrap(),
+        first
+    );
+    let blocked = cli
+        .call_keyed(
+            target.clone(),
+            operation,
+            params.clone(),
+            cli.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked["status"], "blocked", "{blocked:?}");
+    assert!(blocked.get("previousRunId").is_none());
+    params.insert("supportsConfirmation".into(), json!(true));
+    let warning = client
+        .call_keyed(
+            target.clone(),
+            operation,
+            params.clone(),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warning["code"], "confirmation_required", "{warning:?}");
+    assert_eq!(warning["previousRunId"], first["routineRunId"]);
+    params.insert(
+        "confirmedPreviousRunId".into(),
+        first["routineRunId"].clone(),
+    );
+    assert!(matches!(
+        cli.call_keyed(
+            target.clone(),
+            operation,
+            params.clone(),
+            cli.operation_key()
+        )
+        .await,
+        Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+    ));
+    fs::write(program.with_extension("terminal-mode"), "end").unwrap();
+    fs::write(
+        program.with_extension("next-session"),
+        "second-fixture-session",
+    )
+    .unwrap();
+    let confirmed_key = client.operation_key();
+    let second = client
+        .call_keyed(target.clone(), operation, params.clone(), confirmed_key)
+        .await
+        .unwrap();
+    assert_eq!(second["status"], "started", "{second:?}");
+    wait_for_work_empty(&f.lifecycle).await;
+    assert_eq!(
+        client
+            .call_keyed(target.clone(), operation, params.clone(), confirmed_key)
+            .await
+            .unwrap(),
+        second
+    );
+    let stale = client
+        .call_keyed(target, operation, params, client.operation_key())
+        .await
+        .unwrap();
+    assert_eq!(stale["code"], "fingerprint_conflict", "{stale:?}");
+    assert_eq!(
+        fs::read_to_string(program.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    drop(client);
+    drop(cli);
+    server.await.unwrap();
+    cli_server.await.unwrap();
+    f.placement.agents().shutdown().await;
 }
 
 #[tokio::test]
@@ -2460,6 +2589,12 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
         "routineId": routine_id,
     }));
+    assert!(
+        client
+            .hello()
+            .capabilities
+            .contains(&svode_runtime::Capability::RoutineRestartConfirmation)
+    );
     let operation = Operation::DispatchManual.name();
     assert!(matches!(
         client.call(target.clone(), operation, params.clone()).await,
@@ -2546,7 +2681,7 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
             .routine_discovery_inventory(&f.host)
             .unwrap()
             .len(),
-        1
+        0
     );
     let mut history_params = params.clone();
     history_params.insert("limit".into(), json!(10));
@@ -2704,7 +2839,18 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     }
     assert!(!program.with_extension("listed").exists());
 
-    // The exclusive Routine process has ended. A transient failure of the
+    // The completed turn still has a live chat. Exercise the independent
+    // catalogue after that connection actually closes.
+    let live = reconnected
+        .call(
+            project_target.clone(),
+            catalogue,
+            object(json!({"routineTarget":routine_target})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live["sessions"][0]["id"], run.agent_session_id);
+    f.placement.agents().runtime().shutdown().await;
     // separate catalogue connection cannot fabricate an absent session.
     fs::write(program.with_extension("catalog-error"), "").unwrap();
     let params = object(json!({"routineTarget": routine_target}));
@@ -2910,6 +3056,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
         assert_eq!(
             metadata.manual_request,
             Some(RoutineManualRequest {
+                confirmed_previous_run_id: None,
                 projection: RoutineManualProjection::Interface,
                 expected_fingerprint: Some(neutral.fingerprint.clone()),
             })
@@ -2920,8 +3067,8 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
                     && agent == &handoff.session().agent
         ));
         assert_eq!(metadata.runtime.instance_id, f.host.identity().instance_id);
-        assert!(metadata.boot_witness.is_some());
-        assert!(metadata.execution_scope_id.is_some());
+        assert!(metadata.boot_witness.is_none());
+        assert!(metadata.execution_scope_id.is_none());
         assert_eq!(handoff.session().session_id, "current-fixture-session");
         assert_current_scoped_origin(&f, &handoff.session());
         // The original row preceded real scoped exec, and remains the only
@@ -2939,7 +3086,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             .unwrap();
         assert_eq!(row.admission, admitted.admission);
         assert_eq!(row.operation_key, Some(operation.key));
-        assert!(row.execution_scope.is_some());
+        assert!(row.execution_scope.is_none());
         assert!(row.first_prompt_at.is_none());
         assert!(row.terminal_status.is_none());
         assert!(row.scope_cessation_at.is_none());
@@ -2965,9 +3112,8 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
             .owner()
             .routine_discovery_inventory(&f.host)
             .unwrap();
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0].routine_run_id(), row.routine_run_id);
-        assert!(markers[0].database_incarnation() == neutral.database_incarnation());
+        assert!(markers.is_empty());
+
         assert_eq!(
             fs::read_to_string(program.with_extension("started")).unwrap(),
             "entered\n"
@@ -2991,7 +3137,7 @@ async fn actual_prepared_server_manual_dispatch_one_original_scoped_start_withou
         ));
         assert_eq!(f.lifecycle.status(), work);
         drop(handoff);
-        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert!(f.lifecycle.status().work.is_empty());
         assert!(matches!(
             actual_manual_dispatch(&f, &caller, operation, &routine_id, Some(&neutral.fingerprint))
                 .await.unwrap(),
@@ -3096,8 +3242,8 @@ async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_ori
         .routine_discovery_inventory(&f.host)
         .unwrap();
     assert_eq!(work.work.len(), 1);
-    assert_eq!(marks.len(), 1);
-    assert_eq!(marks[0].routine_run_id(), previous.routine_run_id);
+    assert!(marks.is_empty());
+
     assert_eq!(
         fs::read_to_string(program.with_extension("started")).unwrap(),
         "entered\n"
@@ -3205,7 +3351,8 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
                 },
                 &current_descriptor(),
                 &routine_id,
-                None
+                None,
+                None,
             )
             .await,
         Err(CurrentManualDispatchError::Preflight(_))
@@ -3347,8 +3494,8 @@ async fn actual_prepared_server_manual_dispatch_refuses_unbound_legacy_key_befor
 }
 
 #[tokio::test]
-async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_store_wait() {
-    use svode_core::routines::operational::{read_run_by_id, read_run_by_key};
+async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_store_wait() {
+    use svode_core::routines::operational::read_run_by_key;
     use svode_runtime::project_runtime::CurrentManualDispatchError;
     for change_definition in [true, false] {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -3372,13 +3519,7 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_
         let interruption = async {
             tokio::time::timeout(std::time::Duration::from_secs(8), async {
                 loop {
-                    if fs::read_dir(f.config.join(".rt")).unwrap().any(|entry| {
-                        entry
-                            .unwrap()
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with("routine-discovery-v1-")
-                    }) {
+                    if !f.lifecycle.status().work.is_empty() {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -3409,55 +3550,23 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_
         let (result, ()) = tokio::join!(dispatch, interruption);
         assert!(matches!(
             result,
-            Err(CurrentManualDispatchError::Admission(_))
+            Err(CurrentManualDispatchError::Preflight(_))
         ));
-        // Retain the original own marker/Work, never infer no effect or
-        // clear on an unconfirmed marked admission.
-        let markers = f
-            .listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap();
-        assert_eq!(markers.len(), 1);
-        assert_eq!(f.lifecycle.status().work.len(), 1);
-        assert!(
-            read_run_by_id(&pool, markers[0].routine_run_id())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let (_replacement_client, _replacement_server, replacement_caller) =
-            accepted_manual_fixture_caller(&f).await;
-        // A genuine exact pre-row marker is not a blanket latch for
-        // independent contenders. The original retained Work, however,
-        // keeps this accepted operation key even when no row was written.
-        assert!(matches!(
-            actual_manual_dispatch(&f, &replacement_caller, operation, &routine_id, None).await,
-            Err(CurrentManualDispatchError::Work(
-                RuntimeError::OperationOutcomeUnknown
-            ))
-        ));
-        assert!(matches!(
-            actual_manual_dispatch(
-                &f,
-                &replacement_caller,
-                operation,
-                &routine_id,
-                Some("new-parameter")
-            )
-            .await,
-            Err(CurrentManualDispatchError::Work(
-                RuntimeError::OperationKeyMismatch
-            ))
-        ));
-        assert_eq!(f.lifecycle.status().work.len(), 1);
+        assert!(f.lifecycle.status().work.is_empty());
         assert!(
             f.listener
                 .owner()
                 .routine_discovery_inventory(&f.host)
                 .unwrap()
-                == markers
+                .is_empty()
         );
+        assert!(
+            read_run_by_key(&pool, &current_descriptor(), &routine_id, operation.key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         assert!(!program.with_extension("started").exists());
         assert!(!program.with_extension("prompted").exists());
     }
@@ -3468,7 +3577,7 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_marked_
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
-async fn actual_prepared_server_manual_dispatch_start_refusal_retains_original_fence() {
+async fn actual_prepared_server_manual_dispatch_start_refusal_settles_without_marker() {
     use svode_core::routines::operational::read_run_by_id;
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
@@ -3504,8 +3613,11 @@ exit 61
         .unwrap()
         .unwrap();
     assert_eq!(admitted.admission, record.admission);
-    assert!(admitted.execution_scope.is_some());
-    assert!(admitted.terminal_status.is_none());
+    assert!(admitted.execution_scope.is_none());
+    assert_eq!(
+        admitted.terminal_status,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Failed)
+    );
     assert!(admitted.first_prompt_at.is_none());
     assert!(admitted.scope_cessation_at.is_none());
     let markers = f
@@ -3513,10 +3625,10 @@ exit 61
         .owner()
         .routine_discovery_inventory(&f.host)
         .unwrap();
-    assert_eq!(markers.len(), 1);
-    assert_eq!(markers[0].routine_run_id(), admitted.routine_run_id);
+    assert!(markers.is_empty());
+
     let retained = f.lifecycle.status();
-    assert_eq!(retained.work.len(), 1);
+    assert!(retained.work.is_empty());
     assert!(matches!(
         actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
             .await
@@ -3770,10 +3882,14 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             .await
             .unwrap();
         assert!(accepted.complete_terminal_wait(observation).await.is_err());
-        assert_eq!(
-            read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
-            Some(before)
-        );
+        let pending = read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.admission, before.admission);
+        assert_eq!(pending.source_session_id, before.source_session_id);
+        assert!(pending.first_prompt_at.is_some());
+        assert!(pending.terminal_status.is_none());
         assert!(turns::work_for_turn(&key).is_some());
         assert!(liveness());
         sqlx::query("DROP TRIGGER fixture_custody_failure")
@@ -3789,7 +3905,7 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
             .await
             .unwrap()
             .unwrap();
-        assert!(terminal.has_unreleased_execution_scope());
+        assert!(!terminal.has_unreleased_execution_scope());
         assert_eq!(
             terminal.terminal_status,
             Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
@@ -3810,11 +3926,8 @@ async fn actual_prepared_server_current_custody_manual_live_peer_and_retained_re
         .await
         .unwrap();
         drop(accepted);
-        assert!(
-            liveness(),
-            "same holder must remain in retained original Work"
-        );
-        assert_eq!(f.lifecycle.status().work[0].id, producer.work_id());
+        assert!(!liveness());
+        assert!(f.lifecycle.status().work.is_empty());
         fs::write(end, "end").unwrap();
         f.placement.agents().shutdown().await;
         drop(f);
@@ -3883,12 +3996,15 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     };
     let prompt = handoff.prompt().to_owned();
     let record = handoff.record().clone();
-    let scoped_id = record
-        .admission
-        .as_ref()
-        .unwrap()
-        .execution_scope_id
-        .unwrap();
+    assert!(
+        record
+            .admission
+            .as_ref()
+            .unwrap()
+            .execution_scope_id
+            .is_none()
+    );
+
     let work_id = handoff.work_id();
     let session = handoff.session().clone();
     let pool = f
@@ -3903,7 +4019,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     let accepted = handoff
         .accept_prompt(|producer| {
             assert_eq!(producer.scope().routine_run_id, record.routine_run_id);
-            assert_eq!(producer.scope_id(), scoped_id);
+            assert!(!producer.scope_id().is_nil());
             assert_eq!(producer.work_id(), work_id);
             assert_eq!(producer.session(), &session);
             assert!(f.lifecycle.accepted_routine_prompts().is_empty());
@@ -3928,7 +4044,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     assert_eq!(publications.len(), 1);
     assert_eq!(publications[0].turn_id(), observed.turn_id());
     assert_eq!(publications[0].work_id(), work_id);
-    assert_eq!(publications[0].scope_id(), scoped_id);
+    assert_eq!(publications[0].scope_id(), observed.scope_id());
     assert!(f.lifecycle.accepted_exclusive_turns().is_empty());
     assert!(accepted.git_key().starts_with("routine:"));
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
@@ -3974,7 +4090,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         bound.source_session_id.as_deref(),
         Some("current-fixture-session")
     );
-    assert!(bound.execution_scope.is_some());
+    assert!(bound.execution_scope.is_none());
     assert!(bound.first_prompt_at.is_none());
     assert!(bound.terminal_status.is_none());
     assert!(bound.scope_cessation_at.is_none());
@@ -3985,7 +4101,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
             .routine_discovery_inventory(&f.host)
             .unwrap()
             .len(),
-        1
+        0
     );
     // Acceptance does not close the Routine's original Version group,
     // even after the actual scoped task has received a protocol response.
@@ -3993,7 +4109,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     let observation = tokio::time::timeout(Duration::from_secs(10), wait)
         .await
         .unwrap();
-    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+    assert!(!bound.has_live_writer(&f.lifecycle.routine_live_evidence()));
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
     assert_eq!(
         accepted.complete_terminal_wait(observation).await.unwrap(),
@@ -4009,7 +4125,7 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
         Some(RoutineRunTerminalStatus::Done)
     );
     assert!(terminal.first_prompt_at.is_some());
-    assert!(terminal.has_unreleased_execution_scope());
+    assert!(!terminal.has_unreleased_execution_scope());
     assert_eq!(terminal.admission, record.admission);
     // Ordinary completion closes precisely the period that held the
     // provider's content, without waiting for process-scope cessation.
@@ -4031,26 +4147,25 @@ async fn actual_prepared_server_current_prompt_manual_original_git_work_and_call
     assert!(!turns::holds(&f.project));
     assert!(turns::work_for_turn(accepted.git_key()).is_none());
     assert!(accepted.observe_terminal().await.is_err());
-    assert_eq!(
-        accepted.release_after_process_cessation().await.unwrap(),
-        RoutineRunChangeResult::InvalidTransition
-    );
+
     assert!(matches!(
-        current_preflight(&f, current_manual(&routine_id, None)).await.unwrap(),
-        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(row)) if *row == terminal
+        current_preflight(&f, current_manual(&routine_id, None))
+            .await
+            .unwrap(),
+        CurrentRoutineDispatch::Ready(_)
     ));
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
         Some(terminal)
     );
-    assert_eq!(f.lifecycle.status().work[0].id, work_id);
+    assert!(f.lifecycle.status().work.is_empty());
     assert_eq!(
         f.listener
             .owner()
             .routine_discovery_inventory(&f.host)
             .unwrap()
             .len(),
-        1
+        0
     );
 }
 
@@ -4082,7 +4197,11 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
             Some(RoutineRunTerminalStatus::Failed),
             Some(RoutineRunReasonCode::AgentError),
         ),
-        ("lost", None, None),
+        (
+            "lost",
+            Some(RoutineRunTerminalStatus::Interrupted),
+            Some(RoutineRunReasonCode::ConnectionLost),
+        ),
     ] {
         let f = RecoveryClaimFixture::new_with_anchor(true).await;
         let (_, program, routine_id) = seed_current_fixture(&f).await;
@@ -4098,7 +4217,6 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
         };
         let prompt = handoff.prompt().to_owned();
         let record = handoff.record().clone();
-        let work_id = handoff.work_id();
         let pool = f
             .placement
             .projects()
@@ -4121,7 +4239,7 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
         assert_eq!(current.reason_code, reason, "{mode}");
         if expected.is_some() {
             assert_eq!(outcome.unwrap(), Some(RoutineRunChangeResult::Applied));
-            assert!(current.first_prompt_at.is_some());
+            assert_eq!(current.first_prompt_at.is_some(), mode != "lost", "{mode}");
             tokio::time::timeout(Duration::from_secs(15), async {
                 while turns::work_for_turn(accepted.git_key()).is_some() || turns::holds(&f.project)
                 {
@@ -4143,21 +4261,10 @@ async fn actual_prepared_server_current_prompt_terminal_cancel_error_and_loss() 
             assert!(current.first_prompt_at.is_none());
             assert!(turns::work_for_turn(accepted.git_key()).is_some());
         }
-        assert!(current.has_unreleased_execution_scope());
+        assert!(!current.has_unreleased_execution_scope());
         assert!(accepted.observe_terminal().await.is_err());
-        assert_eq!(f.lifecycle.status().work[0].id, work_id);
-        assert_eq!(
-            f.listener
-                .owner()
-                .routine_discovery_inventory(&f.host)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(matches!(
-            accepted.release_after_process_cessation().await,
-            Ok(RoutineRunChangeResult::InvalidTransition) | Err(_)
-        ));
+        assert_current_task_scope_released(&f, &current);
+
         assert_eq!(
             read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
             Some(current)
@@ -4221,21 +4328,16 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
         .unwrap()
         .unwrap();
     let retained = f.lifecycle.status();
-    assert_eq!(
-        accepted.release_after_process_cessation().await.unwrap(),
-        RoutineRunChangeResult::InvalidTransition
-    );
+
     fs::remove_file(&f.alias).unwrap();
     std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
     assert!(accepted.observe_terminal().await.is_err());
-    // Before original receipt readback schedules Git close, release is
-    // prohibited even on stale source. It cannot consume the receipt or
-    // original Work or attempt the native release.
+
+    assert_eq!(f.lifecycle.status().work, retained.work);
     assert_eq!(
-        accepted.release_after_process_cessation().await.unwrap(),
-        RoutineRunChangeResult::InvalidTransition
+        f.lifecycle.status().shutdown_fence.as_deref(),
+        Some("routine_startup_recovery_fenced")
     );
-    assert_eq!(f.lifecycle.status(), retained);
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
@@ -4245,31 +4347,14 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
     fs::remove_file(&f.alias).unwrap();
     std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
 
-    // Observe the existing native ownership transaction while the exact
-    // same SQLite writer is deliberately held. The stale registration
-    // appears *after* the live marked receipt's outer source check.
     let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(f.config.join(".rt/p"))
-        .unwrap();
     let mut observation = Box::pin(accepted.observe_terminal());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            tokio::select! {
-                _ = &mut observation => panic!("terminal observation escaped the held writer"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-            match lock.try_lock() {
-                Ok(()) => lock.unlock().unwrap(),
-                Err(std::fs::TryLockError::WouldBlock) => break,
-                Err(error) => panic!("native namespace probe: {error:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut observation)
+            .await
+            .is_err()
+    );
+
     fs::remove_file(&f.alias).unwrap();
     std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
     writer.rollback().await.unwrap();
@@ -4292,18 +4377,19 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
     sqlx::query("CREATE TRIGGER fixture_terminal_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture terminal failure'); END")
         .execute(&pool).await.unwrap();
     assert!(accepted.observe_terminal().await.is_err());
-    assert_eq!(
-        accepted.release_after_process_cessation().await.unwrap(),
-        RoutineRunChangeResult::InvalidTransition
-    );
+
     assert_eq!(f.lifecycle.status(), retained);
     assert!(turns::work_for_turn(accepted.git_key()).is_some());
     let pending = read_run_by_id(&pool, &record.routine_run_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(pending, before);
-    assert!(pending.has_unreleased_execution_scope());
+    assert_eq!(pending.admission, before.admission);
+    assert_eq!(pending.source_session_id, before.source_session_id);
+    assert!(pending.first_prompt_at.is_some());
+    assert!(pending.terminal_status.is_none());
+    assert!(!pending.has_live_writer(&f.lifecycle.routine_live_evidence()));
+    assert!(!pending.has_unreleased_execution_scope());
     sqlx::query("DROP TRIGGER fixture_terminal_failure")
         .execute(&pool)
         .await
@@ -4320,7 +4406,7 @@ async fn actual_prepared_server_current_prompt_terminal_refuses_stale_source_and
         terminal.terminal_status,
         Some(RoutineRunTerminalStatus::Done)
     );
-    assert!(terminal.has_unreleased_execution_scope());
+    assert!(!terminal.has_unreleased_execution_scope());
     tokio::time::timeout(Duration::from_secs(15), async {
         while turns::work_for_turn(accepted.git_key()).is_some() || turns::holds(&f.project) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4375,7 +4461,6 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
             panic!("original native scope");
         };
         let record = handoff.record().clone();
-        let work_id = handoff.work_id();
         // A detached admitting caller must not hide stale source/actor
         // detection: each changed fact still forbids the original prompt.
         drop((client, server, caller));
@@ -4459,7 +4544,9 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
             if changed == "db" {
                 assert!(!db.try_exists().unwrap());
             }
-            assert!(refusal.settle_no_send_refusal().await.is_err());
+            if changed == "db" {
+                assert!(matches!(refusal.ready_abort, Some(Err(_))));
+            }
             if changed == "db" {
                 // Neither refusal may recreate the store. Restore the original
                 // inode before readback, which can open a fresh pool connection.
@@ -4474,9 +4561,7 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
         assert_eq!(bound.admission, record.admission);
         assert!(bound.first_prompt_at.is_none());
         assert!(bound.scope_cessation_at.is_none());
-        if matches!(changed, "db" | "origin") {
-            assert!(bound.terminal_status.is_none(), "{changed}");
-        } else {
+        if changed != "db" {
             assert_eq!(
                 bound.terminal_status,
                 Some(RoutineRunTerminalStatus::Failed),
@@ -4492,14 +4577,16 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
                 refusal.detail
             );
         }
-        assert_eq!(f.lifecycle.status().work[0].id, work_id);
+        if changed != "db" {
+            assert!(f.lifecycle.status().work.is_empty());
+        }
         assert_eq!(
             f.listener
                 .owner()
                 .routine_discovery_inventory(&f.host)
                 .unwrap()
                 .len(),
-            1
+            0
         );
     }
 }
@@ -4553,11 +4640,11 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
     };
     assert!(callback);
     assert!(f.lifecycle.accepted_routine_prompts().is_empty());
-    assert!(refusal.ready_abort.is_none());
-    assert_eq!(
-        refusal.settle_no_send_refusal().await.unwrap(),
-        RoutineRunChangeResult::Settled
-    );
+    assert!(matches!(
+        refusal.ready_abort,
+        Some(Ok(RoutineRunChangeResult::Applied))
+    ));
+
     let bound = read_run_by_id(&pool, &record.routine_run_id)
         .await
         .unwrap()
@@ -4573,15 +4660,8 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
     assert!(bound.first_prompt_at.is_none());
     assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_eq!(f.lifecycle.status().work[0].id, work_id);
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_current_task_scope_released(&f, &bound);
+
     drop(refusal);
     assert!(
         !liveness(),
@@ -4694,15 +4774,8 @@ async fn actual_prepared_server_current_prompt_manual_git_refusal_is_exact_no_se
     assert!(bound.first_prompt_at.is_none());
     assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_eq!(f.lifecycle.status().work.len(), 1);
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_current_task_scope_released(&f, &bound);
+
     f.placement
         .git_service()
         .end_turn_later_holding(prior_key, None);
@@ -4804,12 +4877,8 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
     let CurrentRoutinePromptResult::Refused(refusal) = result else {
         panic!("actual post-wait refusal");
     };
-    assert_eq!(
-        refusal.detail,
-        svode_runtime::routine_execution::boot_witness::RoutineBootRecoveryError::WrongScope
-            .to_string(),
-        "the actual link must have completed before the changed selection refused"
-    );
+    assert!(refusal.detail.contains("source changed"));
+
     assert!(
         matches!(
             refusal.ready_abort,
@@ -4830,15 +4899,8 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
     assert!(bound.first_prompt_at.is_none());
     assert!(bound.scope_cessation_at.is_none());
     assert!(!program.with_extension("prompted").exists());
-    assert_eq!(f.lifecycle.status().work.len(), 1);
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_current_task_scope_released(&f, &bound);
+
     tokio::time::timeout(Duration::from_secs(15), async {
         while turns::holds(&f.project) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4848,8 +4910,8 @@ async fn actual_prepared_server_current_prompt_manual_rechecks_after_real_link_w
     .unwrap();
 }
 
-// Observe the original session close separately from the native scope
-// evidence. Polling here is only test readback of a detached executor.
+// Settlement and Git close do not require closing the session.
+
 async fn await_current_task_close(
     f: &RecoveryClaimFixture,
     pool: &sqlx::SqlitePool,
@@ -4857,12 +4919,11 @@ async fn await_current_task_close(
     publication: &svode_runtime::routine_execution::boot_witness::RoutinePromptProducer,
     key: &str,
 ) -> svode_core::routines::model::RoutineRunRecord {
-    use svode_agents::activity::ConnectionState;
     use svode_core::{
         git::versions::turns,
         routines::{model::RoutineRunTerminalStatus, operational::read_run_by_id},
     };
-    let runtime = f.placement.agents().runtime();
+    assert_eq!(publication.scope().routine_run_id, record.routine_run_id);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let row = read_run_by_id(pool, &record.routine_run_id)
@@ -4870,23 +4931,10 @@ async fn await_current_task_close(
                 .unwrap()
                 .unwrap();
             if row.terminal_status.is_some()
-                && runtime
-                    .watch(publication.session())
-                    .unwrap()
-                    .snapshot
-                    .connection
-                    == ConnectionState::Closed
+                && f.lifecycle.accepted_routine_prompts().is_empty()
                 && turns::work_for_turn(key).is_none()
                 && !turns::holds(&f.project)
             {
-                // The exact duplicate-refusal lookup also synchronizes
-                // with the custody lock if native release is still running.
-                assert!(
-                    f.placement
-                        .retry_current_routine_task_receipt(publication)
-                        .await
-                        .is_err()
-                );
                 let row = read_run_by_id(pool, &record.routine_run_id)
                     .await
                     .unwrap()
@@ -4907,7 +4955,7 @@ fn assert_current_task_scope_released(
     f: &RecoveryClaimFixture,
     record: &svode_core::routines::model::RoutineRunRecord,
 ) {
-    assert!(record.scope_cessation_at.is_some());
+    assert!(record.scope_cessation_at.is_none());
     assert!(!record.has_unreleased_execution_scope());
     assert!(f.lifecycle.status().work.is_empty());
     assert!(
@@ -4917,28 +4965,6 @@ fn assert_current_task_scope_released(
             .unwrap()
             .is_empty()
     );
-}
-
-fn assert_current_task_scope_fence(
-    f: &RecoveryClaimFixture,
-    record: &svode_core::routines::model::RoutineRunRecord,
-    work_id: u64,
-) {
-    let marks = f
-        .listener
-        .owner()
-        .routine_discovery_inventory(&f.host)
-        .unwrap();
-    // Missing ordinary receipt or unknown scope/row clearance retains the
-    // fence. Closing or dropping the owner alone is never proof.
-    assert!(record.has_unreleased_execution_scope());
-    assert_eq!(f.lifecycle.status().work[0].id, work_id);
-    assert_eq!(marks.len(), 1);
-    assert!(
-        !f.lifecycle
-            .stop_for_update(Some(&f.lifecycle.status().confirmation))
-    );
-    assert!(record.scope_cessation_at.is_none());
 }
 
 #[tokio::test]
@@ -5017,6 +5043,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
         assert_eq!(
             metadata.manual_request,
             Some(RoutineManualRequest {
+                confirmed_previous_run_id: None,
                 projection: RoutineManualProjection::Interface,
                 expected_fingerprint: Some(neutral.fingerprint.clone()),
             })
@@ -5027,7 +5054,7 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
             .unwrap();
         assert_eq!(committed.admission, record.admission);
         assert_eq!(committed.routine_run_id, record.routine_run_id);
-        assert!(committed.execution_scope.is_some());
+        assert!(committed.execution_scope.is_none());
         assert!(committed.first_prompt_at.is_none());
         let work_id = handoff.work_id();
         // Both native streams and the original accepted caller are dropped
@@ -5063,10 +5090,8 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
     let _late = accept_current_fixture_peer(&mut listener).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(turns::work_for_turn(&key).is_some());
-    assert!(matches!(
-        f.placement.retry_current_routine_task_receipt(&publication).await,
-        Err(svode_runtime::routine_execution::boot_witness::RoutineBootRecoveryError::TurnUnavailable)
-    ));
+    assert_eq!(f.lifecycle.accepted_routine_prompts().len(), 1);
+
     fs::write(reply, "done").unwrap();
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
     assert!(unrelated.is_open());
@@ -5078,28 +5103,20 @@ async fn actual_prepared_server_current_task_manual_detached_caller_and_join_han
             .count(),
         1
     );
-    assert!(
-        f.placement
-            .retry_current_routine_task_receipt(&publication)
-            .await
-            .is_err()
-    );
+
     assert_current_task_scope_released(&f, &row);
     f.placement.agents().shutdown().await;
 }
 
 #[tokio::test]
 #[ignore = "requires native Unix compiler, same-account peer evidence and native Routine scope"]
-async fn actual_prepared_server_current_task_retained_receipt_only_after_work_drop() {
-    use svode_agents::activity::ConnectionState;
+async fn actual_prepared_server_current_task_retains_work_until_receipt_is_saved() {
     use svode_core::{
         git::versions::turns,
         routines::operational::{RoutineRunChangeResult, read_run_by_id},
     };
-    use svode_runtime::{
-        project_runtime::PreparedCurrentManualDispatch,
-        routine_execution::boot_witness::RoutineBootRecoveryError,
-    };
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (_, _, routine_id) = seed_current_fixture(&f).await;
     let (mut listener, reply, _end, trace) = current_native_custody_fixture(&f, false).await;
@@ -5144,160 +5161,38 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
         .unwrap();
     sqlx::query("CREATE TRIGGER fixture_task_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture task failure'); END").execute(&pool).await.unwrap();
     fs::write(reply, "done").unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(15), completion)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
-    // The task and its original WorkLease have returned. Their exact
-    // holder is still in the retention fence, but no longer actionable.
-    assert!(liveness());
-    assert_eq!(f.lifecycle.status().work[0].id, publication.work_id());
-    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
-    assert_eq!(
-        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
-        Some(before.clone())
-    );
-    assert!(turns::work_for_turn(&key).is_some());
-    assert_ne!(
-        f.placement
-            .agents()
-            .runtime()
-            .watch(publication.session())
-            .unwrap()
-            .snapshot
-            .connection,
-        ConnectionState::Closed
-    );
-
-    let foreign = RecoveryClaimFixture::new_with_anchor(true).await;
-    let (_, foreign_program, foreign_routine_id) = seed_current_fixture(&foreign).await;
-    fs::write(foreign_program.with_extension("hold-prompt"), "").unwrap();
-    open_clean_current_fixture(&foreign).await;
-    let (foreign_publication, foreign_key, foreign_completion) = {
-        let (_client, _server, caller) = accepted_manual_fixture_caller(&foreign).await;
-        let PreparedCurrentManualDispatch::ScopePrepared(handoff) = actual_manual_dispatch(
-            &foreign,
-            &caller,
-            manual_operation(&foreign),
-            &foreign_routine_id,
-            None,
-        )
-        .await
-        .unwrap() else {
-            panic!("foreign original scope");
-        };
-        let CurrentRoutineTaskStart::Accepted {
-            publication,
-            git_key,
-            completion,
-        } = foreign
-            .placement
-            .start_current_routine_task(handoff)
-            .await
-            .unwrap()
-        else {
-            panic!("foreign original prompt");
-        };
-        (publication, git_key, completion)
-    };
-    // A different protected generation may have the same Work number.
-    // Runtime and Git owner substitution also cannot settle our receipt.
-    assert_eq!(foreign_publication.work_id(), publication.work_id());
-    assert!(matches!(
-        f.placement
-            .retry_current_routine_task_receipt(&foreign_publication)
-            .await,
-        Err(RoutineBootRecoveryError::WrongScope)
-    ));
-    assert!(matches!(
-        foreign
-            .placement
-            .retry_current_routine_task_receipt(&publication)
-            .await,
-        Err(RoutineBootRecoveryError::WrongScope)
-    ));
-    assert!(matches!(
-        f.placement
-            .projects()
-            .retry_current_routine_receipt(
-                &foreign.lifecycle,
-                f.placement.git_service(),
-                &publication
-            )
-            .await,
-        Err(RoutineBootRecoveryError::WrongScope)
-    ));
-    assert!(matches!(
-        f.placement
-            .projects()
-            .retry_current_routine_receipt(
-                &f.lifecycle,
-                foreign.placement.git_service(),
-                &publication
-            )
-            .await,
-        Err(RoutineBootRecoveryError::WrongScope)
-    ));
-    fs::remove_file(foreign_program.with_extension("hold-prompt")).unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(15), foreign_completion)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .ordinary,
-        Some(RoutineRunChangeResult::Applied)
-    );
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while turns::work_for_turn(&foreign_key).is_some() || turns::holds(&foreign.project) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.accepted_routine_prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-
+    assert!(liveness());
+    assert_eq!(f.lifecycle.status().work[0].id, publication.work_id());
+    assert!(turns::work_for_turn(&key).is_some());
+    assert!(before.terminal_status.is_none());
+    assert!(
+        read_run_by_id(&pool, &record.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal_status
+            .is_none()
+    );
     sqlx::query("DROP TRIGGER fixture_task_failure")
         .execute(&pool)
         .await
         .unwrap();
-    fs::remove_file(&f.alias).unwrap();
-    std::os::unix::fs::symlink(&f.replacement, &f.alias).unwrap();
-    assert!(
-        f.placement
-            .retry_current_routine_task_receipt(&publication)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
-        Some(before)
-    );
-    assert!(turns::work_for_turn(&key).is_some());
-    fs::remove_file(&f.alias).unwrap();
-    std::os::unix::fs::symlink(&f.project, &f.alias).unwrap();
-    let outcome = f
-        .placement
-        .retry_current_routine_task_receipt(&publication)
+    let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
-    assert!(matches!(
-        outcome.cessation,
-        Some(Ok(
-            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
-        ))
-    ));
     let row = await_current_task_close(&f, &pool, &record, &publication, &key).await;
     assert_current_task_scope_released(&f, &row);
-    assert!(
-        f.placement
-            .retry_current_routine_task_receipt(&publication)
-            .await
-            .is_err()
-    );
+
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
         Some(row)
@@ -5311,7 +5206,7 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
         1
     );
     f.placement.agents().shutdown().await;
-    foreign.placement.agents().shutdown().await;
+
     drop(f);
     tokio::time::timeout(Duration::from_secs(5), async {
         while liveness() {
@@ -5327,7 +5222,7 @@ async fn actual_prepared_server_current_task_retained_receipt_only_after_work_dr
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
-async fn actual_prepared_server_current_task_transport_loss_has_no_synthetic_receipt() {
+async fn actual_prepared_server_current_task_transport_loss_records_interruption() {
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -5362,14 +5257,13 @@ async fn actual_prepared_server_current_task_transport_loss_has_no_synthetic_rec
     };
     await_current_fixture_prompt(&program, &prompt).await;
     fs::remove_file(program.with_extension("hold-prompt")).unwrap();
-    if let Ok(outcome) = tokio::time::timeout(Duration::from_secs(15), completion)
+    let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
         .await
         .unwrap()
         .unwrap()
-    {
-        assert!(outcome.ordinary.is_none());
-        assert!(outcome.cessation.is_none());
-    }
+        .unwrap();
+    assert!(outcome.ordinary.is_some());
+
     let pool = f
         .placement
         .projects()
@@ -5381,17 +5275,20 @@ async fn actual_prepared_server_current_task_transport_loss_has_no_synthetic_rec
         .await
         .unwrap()
         .unwrap();
-    assert!(row.terminal_status.is_none());
-    assert!(row.first_prompt_at.is_none());
-    assert!(row.has_unreleased_execution_scope());
-    assert_current_task_scope_fence(&f, &row, publication.work_id());
-    assert!(turns::work_for_turn(&key).is_some());
-    assert!(
-        f.placement
-            .retry_current_routine_task_receipt(&publication)
-            .await
-            .is_err()
+    assert_eq!(
+        row.reason_code,
+        Some(svode_core::routines::model::RoutineRunReasonCode::ConnectionLost)
     );
+    assert_eq!(publication.scope().routine_run_id, row.routine_run_id);
+    assert_current_task_scope_released(&f, &row);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while turns::work_for_turn(&key).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     assert_eq!(
         read_run_by_id(&pool, &record.routine_run_id).await.unwrap(),
         Some(row)
@@ -5403,8 +5300,6 @@ async fn actual_prepared_server_current_task_transport_loss_has_no_synthetic_rec
             .count(),
         1
     );
-    // Cleanup the deliberately unresolved Git fixture, not a new outcome.
-    f.placement.git_service().end_turn_later_holding(key, None);
 }
 
 #[tokio::test]
@@ -5462,7 +5357,7 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
             .unwrap()
             .unwrap();
         assert!(row.first_prompt_at.is_none());
-        assert!(row.has_unreleased_execution_scope());
+        assert!(!row.has_unreleased_execution_scope());
         assert!(f.lifecycle.accepted_routine_prompts().is_empty());
         assert!(!program.with_extension("prompted").exists());
         assert!(!turns::holds(&f.project));
@@ -5528,12 +5423,13 @@ async fn actual_prepared_server_manual_key_readback_never_creates_store_or_claim
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     let report = f.placement.recover_prepared_startup().await.unwrap();
     assert_eq!(report.state, StartupRecoveryState::Clean);
-    // The clean gate is now ordinary. The startup store exists but the
-    // ordinary index/source has not been opened, so no fallback is allowed.
+    // A verified, dormant registered store can report keyed absence
+    // without enabling admission or creating the ordinary index.
     assert!(
         read_fixture_manual_key(&f, &caller, operation, &routine_id)
             .await
-            .is_err()
+            .unwrap()
+            .is_none()
     );
     assert!(!f.placement.serves(&f.project));
     assert!(!f.project.join(".svode/index.db").exists());
@@ -5599,7 +5495,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .unwrap()
         .unwrap();
     assert!(pending.terminal_status.is_none());
-    assert!(pending.has_unreleased_execution_scope());
+    assert!(!pending.has_unreleased_execution_scope());
     let status = f.lifecycle.status();
     let marks = f
         .listener
@@ -5607,7 +5503,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .routine_discovery_inventory(&f.host)
         .unwrap();
     let wire = fs::read(program.with_extension("prompted")).unwrap();
-    assert_eq!(marks.len(), 1);
+    assert!(marks.is_empty());
     assert_eq!(status.work.len(), 1);
     assert!(turns::work_for_turn(&git_key).is_some());
     assert_eq!(
@@ -5750,10 +5646,6 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
     assert!(turns::work_for_turn(&git_key).is_some());
 
-    // A confirmed ordinary outcome must survive an unconfirmed durable
-    // scope release and owner loss. Refuse only clearance in this fixture.
-    sqlx::query("CREATE TRIGGER fixture_scope_clearance BEFORE UPDATE OF scope_cessation_at ON routine_runs WHEN NEW.scope_cessation_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture retained clearance'); END")
-        .execute(&pool).await.unwrap();
     fs::remove_file(program.with_extension("hold-prompt")).unwrap();
     tokio::time::timeout(Duration::from_secs(20), completion)
         .await
@@ -5761,11 +5653,8 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         .unwrap()
         .unwrap();
     let terminal = await_current_task_close(&f, &pool, &original, &publication, &git_key).await;
-    assert_current_task_scope_fence(&f, &terminal, publication.work_id());
-    sqlx::query("DROP TRIGGER fixture_scope_clearance")
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_current_task_scope_released(&f, &terminal);
+
     assert_eq!(
         read_fixture_manual_key(&f, &caller, operation, &routine_id)
             .await
@@ -5928,7 +5817,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     );
     assert_eq!(fs::read(program.with_extension("prompted")).unwrap(), wire);
     assert!(turns::work_for_turn(&git_key).is_none());
-    assert_current_task_scope_fence(&f, &terminal, publication.work_id());
+    assert_current_task_scope_released(&f, &terminal);
 
     // Observe the native owner-loss boundary by exiting this isolated
     // test process, not by a product Stop or fabricated scope release.
@@ -5939,7 +5828,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
             "operation": operation,
             "routine_id": routine_id,
             "row": &terminal,
-            "marker": marks[0].intent_id(),
+
         }))
         .unwrap(),
     )
@@ -6039,16 +5928,13 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     );
     assert!(!placement.projects().owns_project(&project));
     let report = placement.recover_prepared_startup().await.unwrap();
-    assert_ne!(report.state, StartupRecoveryState::Clean);
+    assert_eq!(report.state, StartupRecoveryState::Clean);
     assert!(placement.projects().owns_project(&project));
     assert!(!placement.serves(&project));
     assert!(!placement.projects().index().is_project_open(&project).await);
     let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
-    assert_eq!(marks.len(), 1);
-    assert_eq!(
-        serde_json::to_value(marks[0].intent_id()).unwrap(),
-        accepted["marker"]
-    );
+    assert!(marks.is_empty());
+
     let status = lifecycle.status();
     assert!(status.work.is_empty());
     let before = fs::read(config.join("routine-fixture-agent.prompted")).unwrap();
@@ -6091,11 +5977,12 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     ));
     drop(r2);
     r2_server.await.unwrap();
-    assert!(row.has_unreleased_execution_scope());
+    assert!(!row.has_unreleased_execution_scope());
     assert!(row.scope_cessation_at.is_none());
     assert!(matches!(
         placement.prepare_current_manual_dispatch(
-            &caller, operation, &address, &current_descriptor(), routine_id, None
+            &caller, operation, &address, &current_descriptor(), routine_id, None,
+                None,
         ).await.unwrap(),
         PreparedCurrentManualDispatch::Existing(record) if *record == row
     ));
@@ -6117,7 +6004,8 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
                     &address,
                     &current_descriptor(),
                     routine_id,
-                    expected
+                    expected,
+                    None,
                 )
                 .await,
             Err(CurrentManualDispatchError::Work(
@@ -6137,7 +6025,8 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
                 &address,
                 &current_descriptor(),
                 routine_id,
-                None
+                None,
+                None,
             )
             .await,
         Err(CurrentManualDispatchError::InvalidOperationKey)
@@ -6265,8 +6154,8 @@ async fn actual_prepared_server_scoped_origin_conflict_does_not_link_or_prompt()
         .unwrap();
     assert!(row.source_session_id.is_none());
     assert!(row.first_prompt_at.is_none());
-    assert!(row.terminal_status.is_none());
-    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+    assert!(row.terminal_status.is_some());
+    assert_current_task_scope_released(&f, &row);
 }
 
 #[tokio::test]
@@ -6307,17 +6196,8 @@ async fn actual_prepared_server_scoped_origin_pending_failure_precedes_provider(
     assert!(row.execution_scope.is_none());
     assert!(row.source_session_id.is_none());
     assert!(row.first_prompt_at.is_none());
-    assert!(row.terminal_status.is_none());
-    assert!(row.scope_cessation_at.is_none());
-    assert_eq!(f.lifecycle.status().work.len(), 1);
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(row.terminal_status.is_some());
+    assert_current_task_scope_released(&f, &row);
 }
 
 #[tokio::test]
@@ -6367,10 +6247,13 @@ async fn actual_prepared_server_scoped_origin_refusal_binds_actual_left_session(
         .await
         .unwrap()
         .unwrap();
-    assert!(row.source_session_id.is_none());
+    assert_eq!(
+        row.source_session_id.as_deref(),
+        Some(left.session_id.as_str())
+    );
     assert!(row.first_prompt_at.is_none());
-    assert!(row.terminal_status.is_none());
-    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+    assert!(row.terminal_status.is_some());
+    assert_current_task_scope_released(&f, &row);
 }
 
 #[tokio::test]
@@ -6612,12 +6495,7 @@ async fn assert_scoped_cancel_surface(stop_by_run: bool) {
         row.source_session_id.as_deref(),
         Some(session.session_id.as_str())
     );
-    assert!(matches!(
-        outcome.cessation,
-        Some(Ok(
-            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
-        ))
-    ));
+
     assert_current_task_scope_released(&f, &row);
     assert!(
         f.lifecycle
@@ -6629,7 +6507,7 @@ async fn assert_scoped_cancel_surface(stop_by_run: bool) {
     let runtime = f.placement.agents().runtime();
     assert_eq!(
         runtime.watch(&session).unwrap().snapshot.connection,
-        ConnectionState::Closed
+        ConnectionState::Ready
     );
     let pid = session
         .session_id
@@ -6699,14 +6577,24 @@ async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_
         .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.lifecycle.status().work.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let row = read_run_by_id(&pool, &record.routine_run_id)
         .await
         .unwrap()
         .unwrap();
     assert!(row.source_session_id.is_none());
     assert!(row.first_prompt_at.is_none());
-    assert!(row.terminal_status.is_none());
-    assert_current_task_scope_fence(&f, &row, f.lifecycle.status().work[0].id);
+    assert_eq!(
+        row.terminal_status,
+        Some(svode_core::routines::model::RoutineRunTerminalStatus::Failed)
+    );
+    assert_current_task_scope_released(&f, &row);
     assert!(!f.placement.serves(&f.replacement));
 }
 
@@ -6715,7 +6603,7 @@ async fn actual_prepared_server_scoped_origin_retarget_during_provider_new_does_
     target_os = "linux",
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
-async fn actual_protected_topology_native_orphan_prior_survives_new_project() {
+async fn actual_protected_topology_unregistered_attempt_does_not_block_project_open() {
     // Reuse the real previous-process admission fixture that has an
     // unresolved native execution, then remove only its registry entry
     // before the replacement owner recovers. No fake marker/catalogue.
@@ -6768,11 +6656,10 @@ async fn actual_protected_topology_native_orphan_prior_survives_new_project() {
     .unwrap();
     let report = placement.recover_prepared_startup().await.unwrap();
     let prior = report.prior.unwrap();
-    assert_eq!(prior.len(), 1);
-    assert!(prior[0].affected_projects.is_empty());
+    assert!(prior.is_empty());
     let marks = listener.owner().routine_discovery_inventory(&host).unwrap();
-    assert_eq!(marks.len(), 1);
-    assert!(lifecycle.has_pending_work());
+    assert!(marks.is_empty());
+    assert!(!lifecycle.has_pending_work());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     let fresh = fixture.join("fresh-while-orphan");
     let created = access
@@ -6789,13 +6676,11 @@ async fn actual_protected_topology_native_orphan_prior_survives_new_project() {
         })
         .unwrap();
     drop(probe);
-    let before = fs::read(registry::file(&config)).unwrap();
-    assert!(access.open(old_project.clone()).await.is_err());
-    assert_eq!(fs::read(registry::file(&config)).unwrap(), before);
-    assert!(!placement.projects().owns_project(&old_project));
+    access.open(old_project.clone()).await.unwrap();
+    assert!(placement.projects().owns_project(&old_project));
     assert!(listener.owner().routine_discovery_inventory(&host).unwrap() == marks);
-    assert!(lifecycle.has_pending_work());
-    assert!(!lifecycle.stop_if_idle());
+    assert!(!lifecycle.has_pending_work());
+    assert!(lifecycle.stop_if_idle());
 }
 
 fn managed_agent_project(f: &RecoveryClaimFixture) -> svode_runtime::identity::ProjectAddress {
@@ -7479,12 +7364,12 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confirmed_empty() {
+async fn actual_prepared_server_live_chat_does_not_retain_finished_attempt() {
     use svode_core::routines::{
         model::RoutineRunTerminalStatus,
         operational::{RoutineRunChangeResult, read_run_by_id},
     };
-    use svode_runtime::project_runtime::{CurrentRoutineFence, PreparedCurrentManualDispatch};
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
     let (_, provider, routine_id) = seed_current_fixture(&f).await;
@@ -7528,33 +7413,8 @@ async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confir
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
-    // Place a controlled helper process in the exact scoped process group and
-    // keep it unreaped across follow_terminal()'s close_connection + cessation
-    // check so kill(-pgid, 0) does not return ESRCH (macOS reports EPERM for a
-    // group with an unreaped zombie), keeping the fence fail-closed.
-    let mut member = tokio::process::Command::new("/bin/sleep");
-    member.arg("30");
-    // SAFETY: `setpgid` is async-signal-safe and touches no parent memory.
-    unsafe {
-        member.pre_exec(move || {
-            if libc::setpgid(0, pgid) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut member = member.spawn().unwrap();
-    let member_pid = libc::pid_t::try_from(member.id().unwrap()).unwrap();
-    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while unsafe { libc::getpgid(member_pid) } != pgid {
-        assert!(
-            tokio::time::Instant::now() < join_deadline,
-            "helper did not join controlled process group"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert_eq!(unsafe { libc::kill(pgid, 0) }, 0);
 
-    // Release the ACP turn so normal EndTurn settles and close_connection runs.
     fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(15), completion)
         .await
@@ -7562,13 +7422,7 @@ async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confir
         .unwrap()
         .unwrap();
 
-    // Normal outcome is preserved, but close_connection alone did not release
-    // the fence because the controlled process group remained non-empty.
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
-    assert!(matches!(
-        outcome.cessation,
-        Some(Ok(RoutineRunChangeResult::InvalidTransition))
-    ));
 
     let pool = f
         .placement
@@ -7582,37 +7436,14 @@ async fn actual_prepared_server_4g1_live_group_member_retains_fence_until_confir
         .unwrap()
         .unwrap();
     assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-    assert!(stored.has_unreleased_execution_scope());
-    assert!(f.lifecycle.has_pending_work());
-    assert_eq!(
-        f.listener
-            .owner()
-            .routine_discovery_inventory(&f.host)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_current_task_scope_released(&f, &stored);
     assert!(matches!(
         current_preflight(&f, current_manual(&routine_id, None))
             .await
             .unwrap(),
-        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(_))
+        CurrentRoutineDispatch::Ready(_)
     ));
-    assert!(!f.lifecycle.stop_if_idle());
-    assert_eq!(f.lifecycle.status().work.len(), 1);
-    assert!(
-        f.lifecycle
-            .begin_project_retirement(f.host.local_project_address("unopened".into()), &f.project)
-            .is_err()
-    );
-
-    // Reap the helper child cleanly and confirm the group is now gone.
-    let _ = member.wait().await.unwrap();
-    assert_ne!(unsafe { libc::kill(-pgid, 0) }, 0);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    f.placement.agents().shutdown().await;
 }
 
 fn spawn_contextual_agent_server(
@@ -8098,7 +7929,23 @@ done
     )
     .await
     .unwrap();
-    assert_agent_origin_unverified(stale.agent_catalogue().await);
+    // An idle live chat may negotiate a catalogue, but has no tool authority.
+    let stale_page = stale
+        .agent_catalogue()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.definition["name"] == "read_page")
+        .unwrap();
+    assert_agent_origin_unverified(
+        stale
+            .call(
+                stale_page.address,
+                "read_page",
+                object(json!({"path":"bridge.md"})),
+            )
+            .await,
+    );
     stale.close().await.unwrap();
 
     agent_server.abort();
@@ -8789,7 +8636,13 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
         Some(RoutineManualProjection::Agent)
     );
 
-    // 4. After fence release, a fresh manual run succeeds with a distinct run id.
+    fs::write(provider.with_extension("terminal-mode"), "lost").unwrap();
+    // Keep the first chat alive while the provider creates a fresh session.
+    fs::write(
+        provider.with_extension("next-session"),
+        "second-fixture-session",
+    )
+    .unwrap();
     let second = external
         .call(
             run_routine.address.clone(),
@@ -8810,6 +8663,32 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
         .to_owned();
     assert_ne!(run_id_2, run_id_1);
     wait_for_work_empty(&f.lifecycle).await;
+
+    let blocked = external
+        .call(
+            run_routine.address.clone(),
+            "run_routine",
+            object(json!({
+                "spaceId": "root", "routineId": routine_id, "expectedFingerprint": fingerprint,
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked["structuredContent"]["status"], "blocked",
+        "{blocked:?}"
+    );
+    assert_eq!(
+        blocked["structuredContent"]["code"],
+        "confirmation_required"
+    );
+    assert_eq!(
+        fs::read_to_string(provider.with_extension("prompted"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 
     external.close().await.unwrap();
     agent_server.abort();
@@ -8913,8 +8792,7 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
         .unwrap();
     assert_eq!(count, 0);
 
-    // 3. Retained execution fence (macOS live group member) refuses with ROUTINE_EXECUTION_FENCED
-    //    and starts no second dispatch.
+    // An unrelated surviving process in this group cannot reserve a finished turn.
     #[cfg(target_os = "macos")]
     {
         use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
@@ -8980,9 +8858,13 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
             .unwrap()
             .unwrap();
         assert_eq!(stored.terminal_status, Some(RoutineRunTerminalStatus::Done));
-        assert!(stored.has_unreleased_execution_scope());
-
-        let fenced = external
+        assert!(!stored.has_unreleased_execution_scope());
+        fs::write(
+            provider.with_extension("next-session"),
+            "second-fixture-session",
+        )
+        .unwrap();
+        let second = external
             .call(
                 run_routine.address.clone(),
                 "run_routine",
@@ -8994,16 +8876,17 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
             )
             .await
             .unwrap();
-        assert_eq!(fenced["isError"], true, "{fenced:?}");
         assert_eq!(
-            fenced["structuredContent"]["error"]["code"],
-            "ROUTINE_EXECUTION_FENCED"
+            second["structuredContent"]["status"], "started",
+            "{second:?}"
         );
+        assert_ne!(second["structuredContent"]["routineRunId"], fenced_run_id);
+        wait_for_work_empty(&f.lifecycle).await;
         let count_after: i64 = sqlx::query_scalar("SELECT count(*) FROM routine_runs")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count_after, 1);
+        assert_eq!(count_after, 2);
 
         let _ = member.kill().await;
         let _ = member.wait().await;

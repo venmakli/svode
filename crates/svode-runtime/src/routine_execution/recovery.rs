@@ -24,11 +24,24 @@ pub(crate) async fn reconcile_run(
     observed_at: DateTime<Utc>,
     current: impl FnOnce(&RoutineRunRecord) -> ExecutionEvidence,
 ) -> Result<(RoutineRunRecord, RunState), RoutineStoreError> {
-    let unavailable =
-        || RoutineStoreError::General(format!("Cannot verify Routine execution {id}"));
     let store = stores
         .hold_verified_discovery_store(&source.index_key, &source.space_path)
         .await?;
+    reconcile_held_run(host, owner, lease, &store, source, id, observed_at, current).await
+}
+
+pub(crate) async fn reconcile_held_run(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    store: &svode_core::routines::store_state::VerifiedDiscoveryStore<'_>,
+    source: &ResolvedRoutineOwner,
+    id: &str,
+    observed_at: DateTime<Utc>,
+    current: impl FnOnce(&RoutineRunRecord) -> ExecutionEvidence,
+) -> Result<(RoutineRunRecord, RunState), RoutineStoreError> {
+    let unavailable =
+        || RoutineStoreError::General(format!("Cannot verify Routine execution {id}"));
     let record = store.read_run(id).await?.ok_or_else(unavailable)?;
     let Some(admission) = &record.admission else {
         let state = record.run_state(ExecutionEvidence::Unverified);

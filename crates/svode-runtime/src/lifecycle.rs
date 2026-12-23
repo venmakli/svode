@@ -299,6 +299,7 @@ impl WorkEntry {
 /// The existing work entry retains the original claim and exact prepared
 /// scope. Neither this entry nor its token can own a WorkLease back-reference.
 struct RetainedRoutineWork {
+    release_with_work: bool,
     generation: Arc<()>,
     claim: ProjectLease,
     project_root: PathBuf,
@@ -592,31 +593,6 @@ impl Lifecycle {
         state.check_admission(Some(project))
     }
 
-    /// Neutral read of the same retained generations as actual marked
-    /// admission. No candidate exists to exclude and no Work is created.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn observe_current_routine_protections(
-        &self,
-        claim: &ProjectLease,
-        project_root: &Path,
-        source: &RoutineClearanceSource<'_>,
-        database: DatabaseIncarnation,
-    ) -> Option<ObservedRoutineProtections> {
-        let state = self.0.state.lock().ok()?;
-        if self.0.instance_id != source.runtime.instance_id
-            || self.0.startup.is_none()
-            || state
-                .check_admission(Some(&ProjectAddress {
-                    machine_id: source.runtime.machine_id,
-                    project_id: source.project_id.to_owned(),
-                }))
-                .is_err()
-        {
-            return None;
-        }
-        Some(state.observe_routine_protections(claim, project_root, source, database, None))
-    }
-
     /// Only a matching retained original current Work is live authority.
     /// A row with this instance ID but no such Work is an unknown fence.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -652,7 +628,8 @@ impl Lifecycle {
                                     && scope.routine_id == record.routine_id
                                     && scope.routine_run_id == record.routine_run_id
                                     && scope.launch_id == record.launch_id
-                                    && Some(*scope_id) == admission.execution_scope_id
+                                    && (protection.release_with_work
+                                        || Some(*scope_id) == admission.execution_scope_id)
                             }
                             RetainedRoutineIntent::Property(intent) => {
                                 intent.admission == *admission
@@ -1057,6 +1034,41 @@ impl Lifecycle {
     /// The retained execution fence is not a publication after it is
     /// deactivated. Always recheck the exact current turn/source/row
     /// outside this lock; inventory alone grants no caller authority.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
+        use svode_core::routines::{lifecycle::ExecutionEvidence, model::RoutineLiveEvidence};
+        // Copy publications before consulting agent state. Publication takes
+        // the writer lock first, so State must never nest that lock.
+        let attempts = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .work
+            .values()
+            .filter_map(|entry| {
+                let p = entry.protection.as_ref().filter(|p| p.release_with_work)?;
+                let id = match &p.intent {
+                    RetainedRoutineIntent::Agent { scope, .. } => scope.routine_run_id.clone(),
+                    RetainedRoutineIntent::Property(property) => property.run_id.clone(),
+                };
+                Some((id, p.actionable, entry.routine_prompt.clone()))
+            })
+            .collect::<Vec<_>>();
+        RoutineLiveEvidence::from_attempts(attempts.into_iter().map(
+            |(id, actionable, publication)| {
+                let evidence = if !actionable {
+                    ExecutionEvidence::Finalizing
+                } else if let Some(publication) = publication {
+                    publication.evidence()
+                } else {
+                    ExecutionEvidence::Work
+                };
+                (id, evidence)
+            },
+        ))
+    }
+
     pub fn accepted_routine_prompts(&self) -> Vec<RoutinePromptProducer> {
         let Ok(state) = self.0.state.lock() else {
             return Vec::new();
@@ -1087,21 +1099,6 @@ impl Lifecycle {
     )> {
         let state = self.0.state.lock().ok()?;
         state.agent_work(publication.work_id())?;
-        Self::match_routine_custody(&state, publication)
-    }
-
-    /// Receipt settlement alone may find the original protected entry after
-    /// its task and WorkLease are gone. This is not a live producer lookup
-    /// and never reactivates the Work or supplies new dispatch authority.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn retained_routine_custody(
-        &self,
-        publication: &RoutinePromptProducer,
-    ) -> Option<(
-        Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
-        ProjectLease,
-    )> {
-        let state = self.0.state.lock().ok()?;
         Self::match_routine_custody(&state, publication)
     }
 
@@ -1453,11 +1450,11 @@ impl Lifecycle {
             || expected_project.machine_id != intent.admission.runtime.machine_id
             || expected_project.project_id != intent.admission.project_id
             || intent.intent_id.is_nil()
-            || !intent
+            || intent
                 .admission
                 .property_owner_boot_witness
                 .as_ref()
-                .is_some_and(|witness| witness.matches_intent(intent.intent_id))
+                .is_some_and(|witness| !witness.matches_intent(intent.intent_id))
             || !matches!(expected_work, Work::Operation { operation, address: RequestAddress::Space { project, space_id } }
                 if operation == crate::routine_execution::property_action::PROPERTY_ACTION_WORK_OPERATION
                     && project == expected_project
@@ -1472,7 +1469,11 @@ impl Lifecycle {
             claim,
             project_root,
             RetainedRoutineIntent::Property(Box::new(intent.clone())),
-            RoutineMarkerStage::BeforeAttempt(intent.intent_id),
+            if intent.admission.property_owner_boot_witness.is_some() {
+                RoutineMarkerStage::BeforeAttempt(intent.intent_id)
+            } else {
+                RoutineMarkerStage::Unmarked
+            },
         )
     }
 
@@ -1521,6 +1522,7 @@ impl Lifecycle {
             generation: Arc::downgrade(&generation),
         };
         entry.protection = Some(RetainedRoutineWork {
+            release_with_work: false,
             generation,
             claim: claim.clone(),
             project_root: project_root.to_path_buf(),
@@ -2133,6 +2135,27 @@ impl RetainedRoutineIntent {
 }
 
 impl RoutineWorkProtection {
+    pub(crate) fn release_with_work(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let Ok(mut state) = owner.state.lock() else {
+            return false;
+        };
+        if self.entry(&state).is_none() {
+            return false;
+        }
+        state
+            .work
+            .get_mut(&self.work_id)
+            .unwrap()
+            .protection
+            .as_mut()
+            .unwrap()
+            .release_with_work = true;
+        true
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn original_work_id(&self) -> u64 {
         self.work_id
@@ -2440,27 +2463,6 @@ pub struct WorkLease {
     id: u64,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-impl WorkLease {
-    /// Receipt-only custody for the actual original task owner, not a
-    /// producer lookup: terminal or unknown fences no longer authorize live
-    /// agent operations, but retain the same unsettled execution state.
-    pub(crate) fn retains_routine_custody(
-        &self,
-        custody: &Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
-    ) -> bool {
-        self.owner.0.state.lock().ok().is_some_and(|state| {
-            state.work.get(&self.id).is_some_and(|entry| {
-                entry.protection.is_some()
-                    && entry
-                        .routine_custody
-                        .as_ref()
-                        .is_some_and(|held| Arc::ptr_eq(held, custody))
-            })
-        })
-    }
-}
-
 impl Drop for WorkLease {
     fn drop(&mut self) {
         let removed = {
@@ -2478,6 +2480,7 @@ impl Drop for WorkLease {
                 .work
                 .get_mut(&self.id)
                 .and_then(|entry| entry.protection.as_mut())
+                && !protection.release_with_work
             {
                 protection.actionable = false;
                 return;

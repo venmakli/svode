@@ -396,7 +396,11 @@ impl ExpectedRemoteAutomatic<'_> {
         row: &JournalRow,
         record: &RoutineRunRecord,
     ) -> Result<bool, RoutineStoreError> {
-        validate_marked_automatic_request(self.request)?;
+        if self.request.admission.boot_witness.is_some()
+            || self.request.admission.property_owner_boot_witness.is_some()
+        {
+            validate_marked_automatic_request(self.request)?;
+        }
         self.matches_claim(connection, row, record).await
     }
 

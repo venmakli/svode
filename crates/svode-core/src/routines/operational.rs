@@ -770,6 +770,8 @@ pub enum RoutineRunAdmitResult {
     Unsettled(RoutineRunRecord),
     /// Confirmed terminal outcome with no positive release of its scope.
     Fenced(RoutineRunRecord),
+    ConfirmationRequired(String),
+    StaleConfirmation,
     KeyMismatch,
 }
 
@@ -1098,6 +1100,60 @@ async fn read_run_admission_refusal(
         } else {
             Unsettled(previous)
         }));
+    }
+
+    if matches!(run.admission.trigger, RoutineExecutionTrigger::Manual) {
+        // The last accepted local attempt is the predecessor. Remote claims
+        // carry a timestamp only. Insertion order also disambiguates two
+        // admissions within the same second and survives a clock rollback.
+        let previous = sqlx::query(&format!(
+            "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND admission_json IS NOT NULL ORDER BY rowid DESC LIMIT 1"
+        ))
+        .bind(owner_path)
+        .bind(run.routine_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(routine_run_from_row)
+        .transpose()?;
+        let required = if let Some(record) = previous {
+            validate_inventory_admission(&record)?;
+            if record.admission.as_ref().is_none_or(|a| {
+                a.project_id != run.admission.project_id
+                    || a.owner != run.admission.owner
+                    || a.runtime.machine_id != run.admission.runtime.machine_id
+            }) {
+                return Err(RoutineStoreError::General(
+                    "Routine predecessor belongs to a different owner".into(),
+                ));
+            }
+            matches!(
+                record.run_state(super::lifecycle::ExecutionEvidence::Unverified),
+                super::lifecycle::RunState::Finished {
+                    confirm_manual: true,
+                    ..
+                }
+            )
+            .then_some(record.routine_run_id)
+        } else {
+            None
+        };
+        let confirmation = run
+            .admission
+            .manual_request
+            .as_ref()
+            .and_then(|r| r.confirmed_previous_run_id.as_ref());
+        if let Some(id) = confirmation {
+            if Some(id) != required.as_ref()
+                || !run.admission.manual_request.as_ref().is_some_and(|r| {
+                    r.projection == super::model::RoutineManualProjection::Interface
+                        && r.expected_fingerprint.is_some()
+                })
+            {
+                return Ok(Some(StaleConfirmation));
+            }
+        } else if let Some(id) = required {
+            return Ok(Some(ConfirmationRequired(id)));
+        }
     }
 
     Ok(None)
@@ -1652,7 +1708,19 @@ pub async fn change_admitted_run(
     observed_at: DateTime<Utc>,
     change: RoutineRunChange<'_>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
-    change_admitted_run_inner(pool, id, writer, observed_at, change, None).await
+    change_admitted_run_checked(pool, id, writer, observed_at, change, || Ok(())).await
+}
+
+/// Verify the original source after waiting for the writer and before commit.
+pub async fn change_admitted_run_checked(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    change: RoutineRunChange<'_>,
+    verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    change_admitted_run_inner(pool, id, writer, observed_at, change, None, verify).await
 }
 
 /// Terminal settlement of a released scoped run requires the exact live
@@ -1678,6 +1746,7 @@ pub async fn settle_admitted_run_after_process_cessation(
         observed_at,
         change,
         Some(witness.observation()),
+        || Ok(()),
     )
     .await
 }
@@ -1689,9 +1758,11 @@ async fn change_admitted_run_inner(
     observed_at: DateTime<Utc>,
     change: RoutineRunChange<'_>,
     scope_proof: Option<&crate::process::execution_scope::ExecutionScopeObservation>,
+    verify: impl Fn() -> Result<(), RoutineStoreError> + Sync,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    verify()?;
     let Some(record) = run_by_id(&mut transaction, id).await? else {
         return Ok(NotFound);
     };
@@ -1752,6 +1823,7 @@ async fn change_admitted_run_inner(
         scope_proof.is_some(),
     )
     .await?;
+    verify()?;
     transaction.commit().await?;
     Ok(result)
 }
@@ -2863,12 +2935,12 @@ pub fn remote_claim_is_latest(
 /// One bounded, read-only page and its latest/skip projection from the same
 /// SQLite snapshot. Scope and liveness come from the accepting host, never
 /// from a current definition, a historic agent ID or a caller claim.
-pub(super) async fn read_history_page(
+pub(super) async fn read_history_page<E: Into<super::lifecycle::ExecutionEvidence>>(
     pool: &SqlitePool,
     source: RoutineHistorySource,
     cursor: Option<&RoutineHistoryCursor>,
     limit: u32,
-    is_live: impl Fn(&RoutineRunRecord) -> bool,
+    is_live: impl Fn(&RoutineRunRecord) -> E,
 ) -> Result<RoutineHistoryPage, RoutineStoreError> {
     if !(1..=100).contains(&limit)
         || source.routine_id.is_empty()
@@ -2958,10 +3030,10 @@ pub(super) async fn read_history_page(
     })
 }
 
-fn project_history_entry(
+fn project_history_entry<E: Into<super::lifecycle::ExecutionEvidence>>(
     source: &RoutineHistorySource,
     row: RoutineRunRecord,
-    is_live: &impl Fn(&RoutineRunRecord) -> bool,
+    is_live: &impl Fn(&RoutineRunRecord) -> E,
 ) -> Result<RoutineHistoryEntry, RoutineStoreError> {
     if row.routine_id != source.routine_id
         || row.owner_path != source.owner.owner_path
@@ -2975,18 +3047,16 @@ fn project_history_entry(
             "Routine history source mismatch".into(),
         ));
     }
-    let live = row.terminal_status.is_none() && is_live(&row);
-    let outcome = row.terminal_status.or_else(|| {
-        (row.admission.is_none() && !live).then_some(RoutineRunTerminalStatus::Unknown)
-    });
-    let live_state = if live {
-        match row.session_status.as_deref() {
-            Some("requires_action") => Some(RoutineRunLiveState::RequiresAction),
-            Some("running") => Some(RoutineRunLiveState::Running),
-            _ => None,
-        }
-    } else {
-        None
+    use super::lifecycle::RunState;
+    let state = row.run_state(is_live(&row).into());
+    let outcome = match state {
+        RunState::Finished { outcome, .. } => Some(outcome),
+        _ => None,
+    };
+    let live_state = match state {
+        RunState::Starting => Some(RoutineRunLiveState::Running),
+        RunState::Active(state) => Some(state),
+        _ => None,
     };
     // A legacy record may retain a definition snapshot, but must not
     // pretend the current definition or serving participant admitted it.
@@ -3576,11 +3646,26 @@ mod tests {
         let temp = tempdir().unwrap();
         let db_path = temp.path().join("routines.db");
         let pool = routines_pool(&db_path).await;
+        for index in [
+            "idx_routine_runs_operation_key",
+            "idx_routine_runs_unsettled",
+        ] {
+            sqlx::query(&format!("DROP INDEX {index}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         for column in [
             "launch_transport",
             "terminal_choice",
             "terminal_choice_detail",
             "launch_refusal",
+            "admission_json",
+            "operation_key",
+            "first_prompt_at",
+            "reason_code_json",
+            "execution_scope_json",
+            "scope_cessation_at",
         ] {
             sqlx::query(&format!("ALTER TABLE routine_runs DROP COLUMN {column}"))
                 .execute(&pool)
@@ -3636,7 +3721,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_live_acp_session_blocks_a_relaunch() {
+    async fn legacy_acp_history_cannot_block_a_relaunch() {
         let temp = tempdir().unwrap();
         let pool = routines_pool(&temp.path().join("routines.db")).await;
         let id = "2026-10-05T10:00:00Z";
@@ -3651,8 +3736,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let live = RoutineLiveEvidence::new(HashSet::from([id.to_string()]));
-        assert!(run.blocks_relaunch(&live));
-        assert!(run.to_ref(&live).active);
+        assert!(!run.blocks_relaunch(&live));
+        assert!(!run.to_ref(&live).active);
         assert!(!run.blocks_relaunch(&RoutineLiveEvidence::default()));
 
         reconcile_agent_session(&pool, id, "source-one", "codex:source-one", "done", id)

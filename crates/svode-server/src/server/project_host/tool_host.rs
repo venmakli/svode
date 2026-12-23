@@ -16,8 +16,8 @@ use svode_core::index::{
 use svode_core::routines::{
     model::{
         ResolvedRoutineOwner, RoutineDispatchResult, RoutineInvalidationPayload,
-        RoutineLiveEvidence, RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunReasonCode,
-        RoutineRunRecord, RoutineRunTerminalStatus,
+        RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunReasonCode, RoutineRunRecord,
+        RoutineRunTerminalStatus,
     },
     operational::{RoutineRunAdmitResult, RoutineRunChangeResult},
 };
@@ -726,9 +726,7 @@ impl ToolHost for ServerToolHost<'_> {
     fn routine_runtime(&self) -> Result<RoutineRuntime<'_>, ToolError> {
         Ok(RoutineRuntime {
             stores: self.placement.projects().routines(),
-            // For scoped admissions, persisted protection, not volatile
-            // old terminal/ACP launch bookkeeping, controls relaunch.
-            live_evidence: RoutineLiveEvidence::default(),
+            live_evidence: self.placement.0.lifecycle.routine_live_evidence(),
         })
     }
 
@@ -956,6 +954,14 @@ impl RoutineRunner for ServerToolHost<'_> {
                     }
                     match refusal {
                         CurrentManualAdmissionRefusal::Ordinary(result) => match *result {
+                            RoutineRunAdmitResult::ConfirmationRequired(_)
+                            | RoutineRunAdmitResult::StaleConfirmation => Ok(RoutineDispatchResult::Blocked {
+                                routine_id,
+                                code: svode_core::routines::model::RoutineDispatchBlockedCode::ConfirmationRequired,
+                                message: "The previous agent may still be running. Confirm the restart in Svode Desktop.".into(),
+                                current_fingerprint: None,
+                                refusal: None,
+                            }),
                             RoutineRunAdmitResult::Fenced(_)
                             | RoutineRunAdmitResult::Unsettled(_) => Err(routine_fenced_error()),
                             _ => Err(ToolError::new(

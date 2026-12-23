@@ -11,8 +11,8 @@ use svode_core::{
     routines::{
         authority,
         model::{
-            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineExecutionAgent,
-            RoutineHistoryCursor, RoutineHistoryPage, RoutineLaunchLink,
+            ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineDispatchBlockedCode,
+            RoutineExecutionAgent, RoutineHistoryCursor, RoutineHistoryPage, RoutineLaunchLink,
             RoutineManualDispatchResult, RoutineOwnerDescriptor, RoutineOwnerInputKind,
             RoutineOwnerKind, RoutineRunLaunch, RoutineRunReasonCode, RoutineRunRecord,
             RoutineRunTerminalStatus,
@@ -52,8 +52,16 @@ fn manual_result_error(error: CurrentManualDispatchError) -> RuntimeError {
 
 // A durable record identifies the original launch, but not until an actual
 // correlated first-prompt observation or a definite before-prompt refusal.
-fn durable_result(record: &RoutineRunRecord) -> Option<RoutineManualDispatchResult> {
-    if record.first_prompt_at.is_some()
+fn durable_result(
+    record: &RoutineRunRecord,
+    lifecycle: &svode_runtime::lifecycle::Lifecycle,
+) -> Option<RoutineManualDispatchResult> {
+    // Connection loss is an observation of the original accepted turn,
+    // even if the provider never acknowledged receipt of its prompt.
+    if (record.first_prompt_at.is_some()
+        || (record.terminal_status == Some(RoutineRunTerminalStatus::Interrupted)
+            && record.reason_code == Some(RoutineRunReasonCode::ConnectionLost))
+        || record.has_live_writer(&lifecycle.routine_live_evidence()))
         && record.source_session_id.is_some()
         && !record.agent_session_id.is_empty()
     {
@@ -437,6 +445,8 @@ impl RoutineExecutionOperations for ClientPlacement {
         owner_kind: RoutineOwnerInputKind,
         routine_id: String,
         expected_fingerprint: Option<String>,
+        supports_confirmation: Option<bool>,
+        confirmed_previous_run_id: Option<String>,
         context: Option<&ChannelCallContext>,
     ) -> Result<RoutineManualDispatchResult, RuntimeError> {
         let context = self.routine_context(context)?;
@@ -456,6 +466,9 @@ impl RoutineExecutionOperations for ClientPlacement {
         let descriptor =
             routine_descriptor(&project_path, &space_path, space_id, owner_path, owner_kind)?;
 
+        if confirmed_previous_run_id.is_some() && supports_confirmation != Some(true) {
+            return Err(RuntimeError::ProjectionDenied);
+        }
         match Box::pin(self.placement.prepare_current_manual_dispatch(
             context.caller(),
             operation,
@@ -463,12 +476,14 @@ impl RoutineExecutionOperations for ClientPlacement {
             &descriptor,
             &routine_id,
             expected_fingerprint.as_deref(),
+            confirmed_previous_run_id.as_deref(),
         ))
         .await
         .map_err(manual_result_error)?
         {
             PreparedCurrentManualDispatch::Existing(record) => {
-                durable_result(&record).ok_or(RuntimeError::OperationOutcomeUnknown)
+                durable_result(&record, &self.lifecycle)
+                    .ok_or(RuntimeError::OperationOutcomeUnknown)
             }
             PreparedCurrentManualDispatch::NotReady(CurrentRoutineDispatch::Blocked {
                 code,
@@ -476,6 +491,7 @@ impl RoutineExecutionOperations for ClientPlacement {
                 refusal,
                 ..
             }) => Ok(RoutineManualDispatchResult::Blocked {
+                previous_run_id: None,
                 routine_id,
                 code,
                 message,
@@ -523,6 +539,29 @@ impl RoutineExecutionOperations for ClientPlacement {
                 }
                 match refusal {
                     CurrentManualAdmissionRefusal::Ordinary(result) => match *result {
+                        RoutineRunAdmitResult::ConfirmationRequired(id) => {
+                            let supported = supports_confirmation == Some(true);
+                            Ok(RoutineManualDispatchResult::Blocked {
+                                routine_id,
+                                previous_run_id: supported.then_some(id),
+                                code: if supported {
+                                    RoutineDispatchBlockedCode::ConfirmationRequired
+                                } else {
+                                    RoutineDispatchBlockedCode::InvalidRoutine
+                                },
+                                message: "The previous agent may still be running. Confirm the restart in Svode.".into(),
+                                refusal: None,
+                            })
+                        }
+                        RoutineRunAdmitResult::StaleConfirmation => {
+                            Ok(RoutineManualDispatchResult::Blocked {
+                                routine_id,
+                                previous_run_id: None,
+                                code: RoutineDispatchBlockedCode::FingerprintConflict,
+                                message: "The previous attempt changed. Refresh the Routine before starting again.".into(),
+                                refusal: None,
+                            })
+                        }
                         RoutineRunAdmitResult::KeyMismatch => {
                             Err(RuntimeError::OperationKeyMismatch)
                         }
@@ -570,13 +609,14 @@ impl RoutineExecutionOperations for ClientPlacement {
                             .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                         record
                             .as_ref()
-                            .and_then(durable_result)
+                            .and_then(|row| durable_result(row, &self.lifecycle))
                             .ok_or(RuntimeError::OperationOutcomeUnknown)
                     }
                 }
             }
             PreparedCurrentManualDispatch::StartUnconfirmed { record, .. } => {
-                durable_result(&record).ok_or(RuntimeError::OperationOutcomeUnknown)
+                durable_result(&record, &self.lifecycle)
+                    .ok_or(RuntimeError::OperationOutcomeUnknown)
             }
             // Neutral Ready is not an admitted launch.
             _ => Err(RuntimeError::OperationOutcomeUnknown),
@@ -606,7 +646,10 @@ impl RoutineExecutionOperations for ClientPlacement {
                 error => return Err(error),
             },
         };
-        match record.as_ref().and_then(durable_result) {
+        match record
+            .as_ref()
+            .and_then(|row| durable_result(row, &self.lifecycle))
+        {
             Some(result) => Ok(OperationOutcome::Completed {
                 value: serde_json::to_value(result).map_err(|error| {
                     RuntimeError::ResponseEncoding {

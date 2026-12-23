@@ -1164,6 +1164,7 @@ impl ProtectedTopology<'_> {
                     && let Some(identity) = identity
                 {
                     let hold = StartupStoreHold {
+                        clean: false,
                         gate: Arc::downgrade(self.gate),
                         address: address.clone(),
                         registrations: registrations.clone(),

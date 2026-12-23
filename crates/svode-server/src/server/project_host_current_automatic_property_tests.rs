@@ -63,7 +63,7 @@ impl AutomaticRoutineFixture {
             metadata.trigger,
             neutral.admission_intent().run().unwrap().admission.trigger
         );
-        assert!(metadata.property_owner_boot_witness.is_some());
+        assert!(metadata.property_owner_boot_witness.is_none());
         assert!(metadata.boot_witness.is_none());
         assert!(metadata.execution_scope_id.is_none());
         assert!(record.execution_scope.is_none());
@@ -135,19 +135,7 @@ impl AutomaticRoutineFixture {
                 },
             }
         );
-        let markers = self
-            .f
-            .listener
-            .owner()
-            .routine_discovery_inventory(&self.f.host)
-            .unwrap();
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0].routine_run_id(), record.routine_run_id);
-        assert!(markers[0].database_incarnation() == neutral.ready().database_incarnation());
-        assert_eq!(
-            markers[0].property_owner_boot_witness(),
-            metadata.property_owner_boot_witness.as_deref()
-        );
+        assert_eq!(self.marker_count(), 0);
         // The actual original Work must still be actionable; simply
         // dropping its lease and retaining a blocked fence is not a handoff.
         handoff
@@ -213,8 +201,8 @@ async fn actual_prepared_server_property_local_event_holds_original_operation_wi
     );
     assert_eq!(x.f.lifecycle.status(), before);
     drop(handoff);
-    assert_eq!(x.f.lifecycle.status().work.len(), 1);
-    assert_eq!(x.marker_count(), 1);
+    assert_eq!(x.f.lifecycle.status().work.len(), 0);
+    assert_eq!(x.marker_count(), 0);
     assert_eq!(x.run_count().await, 1);
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
@@ -280,8 +268,8 @@ async fn actual_prepared_server_property_remote_winner_loss_and_no_local_fallbac
     ));
     assert_eq!(remote_refs(&winner, &bare).await, refs);
     drop(handoff);
-    assert_eq!(winner.f.lifecycle.status().work.len(), 1);
-    assert_eq!(winner.marker_count(), 1);
+    assert_eq!(winner.f.lifecycle.status().work.len(), 0);
+    assert_eq!(winner.marker_count(), 0);
     winner.assert_no_property_effect().await;
 }
 
@@ -316,15 +304,15 @@ done
                 result,
                 Ok(PropertyDispatch::RemoteRefused {
                     refusal: PreparedRemoteRefusal::Unresolved(_),
-                    never_started_cleared: false,
+                    never_started_cleared: true,
                 }) | Err(CurrentAutomaticDispatchError::PropertyAdmission(_))
             ));
         }
         let pending = pending_remote_claims(&x.pool).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].may_have_submitted, !before_cas);
-        assert_eq!(x.marker_count(), 1);
-        assert_eq!(x.f.lifecycle.status().work.len(), 1);
+        assert_eq!(x.marker_count(), 0);
+        assert_eq!(x.f.lifecycle.status().work.len(), 0);
         x.assert_property_no_admission().await;
         x.assert_original_coordination().await;
         assert!(remote_refs(&x, &bare).await.is_empty());
@@ -334,12 +322,17 @@ done
                 .await
                 .unwrap();
         }
-        assert!(matches!(
-            x.property_dispatch().await.unwrap(),
-            PropertyDispatch::NotReady(CurrentRoutineDispatch::Fenced(
-                CurrentRoutineFence::PendingAutomaticIntent
-            ))
-        ));
+        if before_cas {
+            let _fresh = x.neutral().await;
+            assert!(pending_remote_claims(&x.pool).await.unwrap().is_empty());
+        } else {
+            assert!(matches!(
+                x.property_dispatch().await.unwrap(),
+                PropertyDispatch::NotReady(CurrentRoutineDispatch::Fenced(
+                    CurrentRoutineFence::PendingAutomaticIntent
+                ))
+            ));
+        }
         if !before_cas {
             assert_eq!(
                 fs::read_to_string(bare.join("hooks/pre-receive.attempts"))
@@ -349,19 +342,20 @@ done
                 1
             );
         }
-        assert_eq!(x.f.lifecycle.status().work.len(), 1);
-        assert_eq!(x.marker_count(), 1);
+        assert_eq!(x.f.lifecycle.status().work.len(), 0);
+        assert_eq!(x.marker_count(), 0);
         assert!(remote_refs(&x, &bare).await.is_empty());
         x.assert_no_property_effect().await;
     }
 }
 
 #[tokio::test]
-async fn actual_prepared_server_property_changed_event_after_marker_is_definite_stale_no_effect() {
+async fn actual_prepared_server_property_changed_event_during_admission_is_definite_stale_no_effect()
+ {
     let x = AutomaticRoutineFixture::new_property().await;
     let mut writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
-        x.await_marker().await;
+        x.await_work().await;
         sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.sourceKind','changed')")
             .execute(&mut *writer).await.unwrap();
         writer.commit().await.unwrap();
@@ -381,7 +375,7 @@ async fn actual_prepared_server_property_changed_event_after_marker_is_definite_
 }
 
 #[tokio::test]
-async fn actual_prepared_server_property_pre_row_consent_loss_refuses_original_and_changed_key() {
+async fn actual_prepared_server_property_pre_row_consent_loss_releases_provisional_work() {
     let x = AutomaticRoutineFixture::new_property().await;
     authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
     assert!(matches!(
@@ -392,7 +386,7 @@ async fn actual_prepared_server_property_pre_row_consent_loss_refuses_original_a
     authority::set_key(&x.f.project, &x.owner.identity(), true).unwrap();
     let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
-        x.await_marker().await;
+        x.await_work().await;
         authority::set_key(&x.f.project, &x.owner.identity(), false).unwrap();
         writer.rollback().await.unwrap();
     };
@@ -402,30 +396,20 @@ async fn actual_prepared_server_property_pre_row_consent_loss_refuses_original_a
         Err(CurrentAutomaticDispatchError::PropertyAdmission(_))
     ));
     let retained = x.f.lifecycle.status();
-    assert_eq!(retained.work.len(), 1);
-    assert_eq!(x.marker_count(), 1);
+    assert_eq!(retained.work.len(), 0);
+    assert_eq!(x.marker_count(), 0);
     x.assert_original_coordination().await;
     x.assert_property_no_admission().await;
     authority::set_key(&x.f.project, &x.owner.identity(), true).unwrap();
-    assert!(matches!(
-        x.property_dispatch().await,
-        Err(CurrentAutomaticDispatchError::Work(
-            RuntimeError::OperationOutcomeUnknown
-        ))
-    ));
-    // Same durable automatic run key, but the selected full payload is
-    // now a conflicting operation identity, never a second Work.
-    sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.sourceKind','changed')")
-        .execute(&x.pool).await.unwrap();
-    assert!(matches!(
-        x.property_dispatch().await,
-        Err(CurrentAutomaticDispatchError::Work(
-            RuntimeError::OperationKeyMismatch
-        ))
-    ));
-    assert_eq!(x.f.lifecycle.status(), retained);
-    assert_eq!(x.marker_count(), 1);
-    x.assert_property_no_admission().await;
+    let _fresh = x.neutral().await;
+    let PropertyDispatch::Admitted(handoff) = x.property_dispatch().await.unwrap() else {
+        panic!("renewed consent must permit first admission");
+    };
+    assert_eq!(x.run_count().await, 1);
+    drop(handoff);
+    assert_eq!(x.f.lifecycle.status().work, retained.work);
+    assert_eq!(x.marker_count(), 0);
+    x.assert_no_property_effect().await;
 }
 
 #[tokio::test]
@@ -435,7 +419,7 @@ async fn actual_prepared_server_property_changed_source_repository_and_access_ge
         let bare = disposable_remote(&x).await;
         let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let interruption = async {
-            x.await_marker().await;
+            x.await_work().await;
             let cli = x.f.placement.git_runtime().require_cli().unwrap();
             match changed {
                 "source" => {
@@ -482,8 +466,8 @@ async fn actual_prepared_server_property_changed_source_repository_and_access_ge
         );
         x.assert_original_coordination().await;
         x.assert_property_no_admission().await;
-        assert_eq!(x.marker_count(), 1);
-        assert_eq!(x.f.lifecycle.status().work.len(), 1);
+        assert_eq!(x.marker_count(), 0);
+        assert_eq!(x.f.lifecycle.status().work.len(), 0);
         assert!(pending_remote_claims(&x.pool).await.unwrap().is_empty());
         assert!(remote_refs(&x, &bare).await.is_empty());
         assert!(!x.f.placement.projects().owns_project(&x.f.replacement));
@@ -492,13 +476,14 @@ async fn actual_prepared_server_property_changed_source_repository_and_access_ge
 }
 
 #[tokio::test]
-async fn actual_prepared_server_property_replaced_database_after_marker_retains_original_fence() {
+async fn actual_prepared_server_property_replaced_database_during_admission_retains_original_fence()
+{
     let x = AutomaticRoutineFixture::new_property().await;
     let database = database_path(&x.f.project);
     let original = database.with_extension("original-fixture");
     let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let interruption = async {
-        x.await_marker().await;
+        x.await_work().await;
         fs::rename(&database, &original).unwrap();
         fs::write(&database, b"replacement fixture").unwrap();
         writer.rollback().await.unwrap();
@@ -513,8 +498,8 @@ async fn actual_prepared_server_property_replaced_database_after_marker_retains_
     fs::rename(&original, &database).unwrap();
     x.assert_property_no_admission().await;
     x.assert_original_coordination().await;
-    assert_eq!(x.marker_count(), 1);
-    assert_eq!(x.f.lifecycle.status().work.len(), 1);
+    assert_eq!(x.marker_count(), 0);
+    assert_eq!(x.f.lifecycle.status().work.len(), 0);
 }
 
 #[tokio::test]
@@ -603,10 +588,10 @@ async fn actual_prepared_server_property_local_repository_witness_survives_hando
         "admitted"
     );
     assert!(remote_refs(&x, &bare).await.is_empty());
-    assert_eq!(x.marker_count(), 1);
+    assert_eq!(x.marker_count(), 0);
     x.assert_no_property_effect().await;
     drop(handoff);
-    assert_eq!(x.f.lifecycle.status().work.len(), 1);
+    assert_eq!(x.f.lifecycle.status().work.len(), 0);
 }
 
 // Actual elected placement consumes the exact opaque handoff; fixtures below
@@ -670,9 +655,9 @@ impl AutomaticRoutineFixture {
                 .as_ref()
                 .unwrap()
                 .property_owner_boot_witness
-                .is_some()
+                .is_none()
         );
-        assert_eq!(self.marker_count(), usize::from(!cleared));
+        assert_eq!(self.marker_count(), 0);
         assert_eq!(self.f.lifecycle.status().work.len(), usize::from(!cleared));
         assert_eq!(self.run_count().await, 1);
         assert_eq!(
@@ -743,16 +728,16 @@ impl AutomaticRoutineFixture {
         );
     }
 
-    async fn assert_retained_property_uncertainty(&self, id: &str, work: u64, phase: &str) {
+    async fn assert_retained_property_uncertainty(&self, id: &str, _work: u64, phase: &str) {
         let row = read_run_by_id(&self.pool, id).await.unwrap().unwrap();
         assert!(row.terminal_status.is_none());
         assert!(row.first_prompt_at.is_none());
         assert!(row.execution_scope.is_none());
         assert_eq!(self.event_state().await, ("active".into(), Some(id.into())));
-        assert_eq!(self.marker_count(), 1);
+        assert_eq!(self.marker_count(), 0);
         let status = self.f.lifecycle.status();
-        assert_eq!(status.work.len(), 1);
-        assert_eq!(status.work[0].id, work);
+        assert_eq!(status.work.len(), 0);
+
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
                 .fetch_one(&self.pool)
@@ -765,7 +750,7 @@ impl AutomaticRoutineFixture {
             Ok(PropertyDispatch::NotReady(_)) | Err(_)
         ));
         assert_eq!(self.run_count().await, 1);
-        assert_eq!(self.marker_count(), 1);
+        assert_eq!(self.marker_count(), 0);
         assert_eq!(self.f.lifecycle.status(), status);
     }
 }

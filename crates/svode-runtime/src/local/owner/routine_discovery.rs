@@ -47,7 +47,7 @@ use svode_core::{
             DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult,
             clearance_pending::{
                 MarkedAdmissionClearance, OtherRoutineClearanceEvidence, OtherRoutineMarker,
-                RoutineClearanceBlocker, RoutineClearanceSource,
+                RoutineClearanceSource,
             },
             validate_admission,
         },
@@ -68,7 +68,7 @@ use crate::{
 };
 #[cfg(any(unix, windows))]
 use crate::{
-    lifecycle::{Lifecycle, ObservedRoutineProtections, RoutineWorkProtection},
+    lifecycle::{ObservedRoutineProtections, RoutineWorkProtection},
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{
         observe_local_boot_session, resolve_registered_routine_source,
@@ -1506,69 +1506,6 @@ impl LocalOwner {
             },
         )
         .await
-    }
-
-    /// Observe other relevant markers and retained Work from the same
-    /// transaction that will enter the existing core admission writer.
-    /// The original candidate's opaque Work generation is required, not
-    /// a caller's bool or a reconstructed run ID.
-    /// Read the same actual clearance evidence as marked admission, but
-    /// with no own candidate or write. The caller holds the ordinary
-    /// verified store; keep its existing namespace transaction through
-    /// the SQLite read and both exact source/protection rechecks.
-    pub(crate) async fn current_routine_clearance_blocker(
-        &self,
-        host: &RuntimeHost,
-        lifecycle: &Lifecycle,
-        lease: &ProjectLease,
-        project_root: &std::path::Path,
-        source: RoutineClearanceSource<'_>,
-        verified: &VerifiedDiscoveryStore<'_>,
-        current: impl Fn(&HeldRoutineDiscovery<'_>) -> bool + Sync,
-    ) -> Result<Option<RoutineClearanceBlocker>, RoutineDiscoveryError> {
-        let transaction = self.try_discovery_transaction(host)?;
-        let namespace = self.checked_discovery_namespace(host, &transaction)?;
-        let inventory = namespace.verify_continuity()?;
-        let cut = HeldRoutineDiscovery {
-            owner: self,
-            inventory: &inventory,
-            _transaction: &transaction,
-        };
-        let check = || {
-            self.recheck_verified_discovery_namespace(
-                host,
-                &transaction,
-                &namespace,
-                &inventory.anchor,
-            )?;
-            if !current(&cut) {
-                return Err(RoutineDiscoveryError::Unverified);
-            }
-            verified.recheck_incarnation()?;
-            Ok(())
-        };
-        check()?;
-        let database = verified.incarnation();
-        let observe = || {
-            lifecycle.observe_current_routine_protections(lease, project_root, &source, database)
-        };
-        let retained = observe().ok_or(RoutineDiscoveryError::Unverified)?;
-        let works = retained.evidence();
-        let markers = relevant_clearance_markers(&source, cut.markers(), None);
-        let evidence = MarkedAdmissionClearance {
-            source,
-            retained_unknown: retained_clearance_unknown(&source, database, &retained, &markers),
-            other: OtherRoutineClearanceEvidence {
-                markers: &markers,
-                retained_work: &works,
-            },
-        };
-        let blocker = verified.clearance_admission_blocker(&evidence).await?;
-        check()?;
-        if !observe().is_some_and(|after| retained.same_as(&after)) {
-            return Ok(Some(RoutineClearanceBlocker::Unknown));
-        }
-        Ok(blocker)
     }
 
     async fn with_marked_admission<T>(

@@ -764,6 +764,7 @@ pub struct StartedLocalRoutineExecution {
 /// the terminal receipt and owns neither a Work, scope, route nor process.
 #[derive(Clone)]
 pub struct RoutinePromptProducer {
+    agents: AgentRuntime,
     scope: RoutineBootScope,
     scope_id: uuid::Uuid,
     work_id: u64,
@@ -772,6 +773,42 @@ pub struct RoutinePromptProducer {
 }
 
 impl RoutinePromptProducer {
+    pub(crate) fn original(
+        agents: AgentRuntime,
+        scope: RoutineBootScope,
+        scope_id: uuid::Uuid,
+        work_id: u64,
+        generation: RoutineProducerGeneration,
+        turn: SessionTurnWitness,
+    ) -> Self {
+        Self {
+            agents,
+            scope,
+            scope_id,
+            work_id,
+            generation,
+            turn,
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> svode_core::routines::lifecycle::ExecutionEvidence {
+        use svode_agents::status::SessionState;
+        use svode_core::routines::{lifecycle::ExecutionEvidence, model::RoutineRunLiveState};
+        match self.agents.current_turn_state(&self.turn) {
+            Some(SessionState::Running) => {
+                ExecutionEvidence::OriginalTurn(RoutineRunLiveState::Running)
+            }
+            Some(SessionState::RequiresAction { .. }) => {
+                ExecutionEvidence::OriginalTurn(RoutineRunLiveState::RequiresAction)
+            }
+            _ => ExecutionEvidence::Finalizing,
+        }
+    }
+
+    pub(crate) fn cancel_original(&self) -> bool {
+        self.agents.cancel_current_turn(&self.turn)
+    }
+
     pub fn scope(&self) -> &RoutineBootScope {
         &self.scope
     }
@@ -843,24 +880,6 @@ impl RoutinePromptProducer {
             || !execution.protected.matches_producer_publication(self)
         {
             return Err(RoutineBootRecoveryError::WrongScope);
-        }
-        Ok(())
-    }
-
-    /// Request cancellation from the original accepted producer only
-    /// after revalidating its exact Work, store and current scoped turn.
-    pub(crate) async fn cancel_current(
-        &self,
-        execution: &StartedLocalRoutineExecution,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        project_runtime: &ProjectRuntime,
-    ) -> Result<(), RoutineBootRecoveryError> {
-        self.validate(execution, host, owner, lease, project_runtime)
-            .await?;
-        if !execution.agents.cancel_current_scoped_turn(&self.turn) {
-            return Err(RoutineBootRecoveryError::TurnUnavailable);
         }
         Ok(())
     }
@@ -1014,13 +1033,9 @@ impl StartedLocalRoutineExecution {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[cfg(test)]
     pub(crate) fn original_work_id(&self) -> u64 {
         self.accepted.work_id()
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn accepted_agent_work(&self) -> &AcceptedHostWorkWitness {
-        &self.accepted
     }
 
     pub fn connection(&self) -> &ConnectionLease {
@@ -1231,11 +1246,6 @@ impl StartedLocalRoutineExecution {
                 .is_some_and(|scope| scope.id == scope_id)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn ready_for_first_prompt(&self) -> bool {
-        matches!(self.turn, LocalRoutineTurn::Ready)
-    }
-
     /// Explicit actual local owner abort before attempting the one prompt.
     /// Later GitWork preparation failures use this path, not a fabricated
     /// ACP terminal response. Cancellation/unknown during verification
@@ -1435,67 +1445,6 @@ impl StartedLocalRoutineExecution {
             .await?)
     }
 
-    /// The actual original Prepared handoff observes the current unprompted
-    /// scope and the same Work, never a newly admitted lifecycle entry.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) async fn verify_ready_prompt(
-        &self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        project_runtime: &ProjectRuntime,
-        lifecycle: &Lifecycle,
-        work: &WorkLease,
-        automatic: Option<&MarkedAutomaticStart<'_>>,
-    ) -> Result<(), RoutineBootRecoveryError> {
-        if !matches!(self.turn, LocalRoutineTurn::Ready) || !self.connection.is_open() {
-            return Err(RoutineBootRecoveryError::TurnUnavailable);
-        }
-        let record = self
-            .verified_record(host, owner, lease, project_runtime)
-            .await?;
-        self.verify_current_prompt_work(host, owner, lease, lifecycle, work)?;
-        if let Some(automatic) = automatic
-            && !automatic.verify_bound_action(&self.pool, &record).await?
-        {
-            return Err(RoutineBootRecoveryError::UnboundExecution);
-        }
-        if record.source_session_id.is_some() {
-            self.require_link(&record, &self.catalog_session_id()?)?;
-        }
-        self.require_session_origin(host)?;
-        self.observe_actionable_source(host, owner, lease, &record)?;
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn verify_current_prompt_work(
-        &self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        lifecycle: &Lifecycle,
-        work: &WorkLease,
-    ) -> Result<(), RoutineBootRecoveryError> {
-        let actual = host
-            .observe_accepted_agent_work(lifecycle, owner, work, lease)
-            .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
-        if actual.work_id() != self.accepted.work_id() || actual.work() != self.accepted.work() {
-            return Err(RoutineBootRecoveryError::WrongScope);
-        }
-        host.validate_accepted_agent_work(lifecycle, owner, lease, &self.accepted)
-            .map_err(|_| RoutineBootRecoveryError::WrongScope)
-    }
-
-    #[cfg(all(
-        feature = "test-support",
-        any(target_os = "macos", target_os = "linux", windows)
-    ))]
-    pub(crate) fn observe_link_wait_for_test(&mut self, notify: Arc<tokio::sync::Notify>) {
-        assert!(matches!(self.turn, LocalRoutineTurn::Ready));
-        assert!(self.link_wait_for_test.replace(notify).is_none());
-    }
-
     /// Bind the actual canonical session before accepting the one prompt
     /// from this connection. No first-prompt time is fabricated at accept:
     /// only the exact terminal protocol receipt can confirm it was sent.
@@ -1551,39 +1500,6 @@ impl StartedLocalRoutineExecution {
             None,
             Some(observe),
             async |_, _| Ok(()),
-        )
-        .await
-    }
-
-    /// Prepared current dispatch adds a final current-source/action
-    /// observation after the actual canonical link writer has waited.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) async fn accept_current_prompt_observed(
-        &mut self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        project_runtime: &ProjectRuntime,
-        parts: &[PromptPart],
-        hold: Option<TurnHold>,
-        custody: Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
-        observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
-        recheck: impl AsyncFnOnce(
-            &SqlitePool,
-            &RoutineRunRecord,
-        ) -> Result<(), RoutineBootRecoveryError>,
-    ) -> Result<String, RoutineBootRecoveryError> {
-        self.accept_prompt_inner(
-            host,
-            owner,
-            lease,
-            project_runtime,
-            parts,
-            None,
-            hold,
-            Some(custody),
-            Some(observe),
-            recheck,
         )
         .await
     }
@@ -1694,6 +1610,7 @@ impl StartedLocalRoutineExecution {
                         .filter(|observed| generation.matches(observed))
                         .ok_or(AgentRuntimeError::WriterRequired)?;
                     let producer = RoutinePromptProducer {
+                        agents: self.agents.clone(),
                         scope: self.scope.clone(),
                         scope_id,
                         work_id: self.accepted.work_id(),
@@ -2028,31 +1945,6 @@ impl StartedLocalRoutineExecution {
             ));
         }
         Ok(Some(result))
-    }
-
-    /// After this execution's actual ordinary receipt has been durably
-    /// settled, end only its original scoped connection. Closing a
-    /// connection is not proof of process cessation; the existing release
-    /// owner must independently observe that native scope's proof.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) async fn close_confirmed_terminal_connection(
-        &self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        project_runtime: &ProjectRuntime,
-    ) -> Result<(), RoutineBootRecoveryError> {
-        let record = self
-            .verified_record(host, owner, lease, project_runtime)
-            .await?;
-        self.require_link(&record, &self.catalog_session_id()?)?;
-        if !matches!(self.turn, LocalRoutineTurn::Consumed) || record.terminal_status.is_none() {
-            return Err(RoutineBootRecoveryError::TurnUnavailable);
-        }
-        self.agents
-            .close_connection(self.connection.connection())
-            .await?;
-        Ok(())
     }
 
     /// Only the actual current retained process witness may release an

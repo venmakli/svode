@@ -86,7 +86,12 @@ impl RoutineRunRecord {
                 outcome,
                 confirm_manual: self.launch == RoutineRunLaunch::Acp
                     && outcome == Status::Interrupted
-                    && self.reason_code == Some(RoutineRunReasonCode::OwnerLost),
+                    && matches!(
+                        self.reason_code,
+                        Some(
+                            RoutineRunReasonCode::OwnerLost | RoutineRunReasonCode::ConnectionLost
+                        )
+                    ),
             };
         }
         match evidence {
@@ -109,6 +114,16 @@ impl RoutineRunRecord {
             ExecutionEvidence::Finalizing => RunState::Finalizing,
             ExecutionEvidence::OwnerLost => RunState::Interrupt(Interruption::OwnerLost),
             ExecutionEvidence::RuntimeStopped => RunState::Interrupt(Interruption::RuntimeStopped),
+        }
+    }
+}
+
+impl From<bool> for ExecutionEvidence {
+    fn from(active: bool) -> Self {
+        if active {
+            Self::OriginalTurn(RoutineRunLiveState::Running)
+        } else {
+            Self::Unverified
         }
     }
 }

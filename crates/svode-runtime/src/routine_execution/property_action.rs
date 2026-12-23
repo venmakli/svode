@@ -168,7 +168,7 @@ struct AcceptingSource<'a> {
 struct RetainedProperty<'a> {
     protection: RoutineWorkProtection,
     intent: PropertyRoutineIntent,
-    marker: RoutineDiscoveryMarker,
+    marker: Option<RoutineDiscoveryMarker>,
     space: PropertySpace,
     collection_key: String,
     store: Arc<RoutineStoreState>,
@@ -314,7 +314,7 @@ pub(crate) enum PreparedPropertyResult<'a> {
 /// fence; an ordinary saved-row read cannot recreate this handoff.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub struct AdmittedPreparedPropertyExecution<'a> {
-    action: MarkedAdmittedPropertyAction,
+    action: PropertyAdmission,
     retained: RetainedProperty<'a>,
 }
 
@@ -420,7 +420,7 @@ impl AdmittedPreparedPropertyExecution<'_> {
             Box::pin(execute_property_action_on(
                 source,
                 space,
-                PropertyAdmission::Marked(Box::new(self.action)),
+                self.action,
                 nonces,
                 Some(cli),
                 |paths| async move {
@@ -512,7 +512,7 @@ impl AdmittedPreparedPropertyExecution<'_> {
         Box::pin(execute_property_action_on(
             source,
             space,
-            PropertyAdmission::Marked(Box::new(self.action)),
+            self.action,
             nonces,
             git_dates,
             authorize,
@@ -844,6 +844,100 @@ async fn admit_prepared_property_action<'a>(
             )
         }
     };
+    if let Some(selected) = current {
+        use svode_core::routines::automatic_admission::CurrentAutomaticResult;
+        let unavailable = || PropertyActionError::Unavailable;
+        let repository = repository.ok_or_else(unavailable)?;
+        if repository.repository_id() != selected.intent().repository_id()
+            || repository.repository_path() != selected.repository()
+            || !original_source_is_current()
+            || !selected_is_current()
+        {
+            return Err(unavailable());
+        }
+        let intent = PropertyRoutineIntent {
+            intent_id: uuid::Uuid::new_v4(),
+            routine_id: run.routine_id.into(),
+            run_id: run.routine_run_id.into(),
+            admission: admission.clone(),
+        };
+        let protection = lifecycle
+            .protect_property_routine_work(
+                work,
+                project,
+                &expected_work,
+                lease,
+                &space.project,
+                &intent,
+            )
+            .filter(RoutineWorkProtection::release_with_work)
+            .ok_or_else(unavailable)?;
+        let store = runtime
+            .routines()
+            .hold_verified_discovery_store(&space.key, &space.space)
+            .await?;
+        if store.incarnation() != selected.database() {
+            return Err(unavailable());
+        }
+        let result = Box::pin(store.admit_current_automatic(
+            selected.intent(),
+            &repository,
+            expires_at.is_none(),
+            || {
+                protection.matches_property(lease, &intent)
+                    && selected_is_current()
+                    && source.observe_space().is_ok_and(|s| s == space)
+                    && LocalOwner::physical_directory_key(&collection.owner_root)
+                        .is_ok_and(|key| key == collection_key)
+            },
+        ))
+        .await?;
+        drop(store);
+        let refused = |result| PreparedPropertyResult::Refused {
+            result,
+            never_started_cleared: true,
+        };
+        let remote = |reason| refused(PreparedPropertyRefusal::Remote(reason));
+        let action = match result {
+            CurrentAutomaticResult::Admitted(action) => action,
+            CurrentAutomaticResult::Local(result) => {
+                return Ok(refused(PreparedPropertyRefusal::Local(result)));
+            }
+            CurrentAutomaticResult::Remote(reason) => {
+                return Ok(remote(PreparedRemoteRefusal::Prepare(reason)));
+            }
+            CurrentAutomaticResult::Lost => return Ok(remote(PreparedRemoteRefusal::ResolvedLoss)),
+            CurrentAutomaticResult::Unresolved(reason) => {
+                return Ok(remote(PreparedRemoteRefusal::Unresolved(reason)));
+            }
+        };
+        let repository = match action.candidate() {
+            Some(candidate) => PropertyRepositoryBinding::Remote {
+                repository,
+                candidate: candidate.clone(),
+            },
+            None => PropertyRepositoryBinding::Local(repository),
+        };
+        let action = action
+            .into_property()
+            .filter(|action| source.belongs(&space, action))
+            .ok_or_else(unavailable)?;
+        return Ok(PreparedPropertyResult::Admitted(Box::new(
+            AdmittedPreparedPropertyExecution {
+                action: PropertyAdmission::Ordinary(Box::new(action)),
+                retained: RetainedProperty {
+                    protection,
+                    intent,
+                    marker: None,
+                    space,
+                    collection_key,
+                    store: runtime.routines().clone(),
+                    repository: Some(repository),
+                    current: None,
+                },
+            },
+        )));
+    }
     let discovery = RoutineDiscoveryIntent::generate();
     let physical = space
         .physical_binding()
@@ -1005,7 +1099,7 @@ async fn admit_prepared_property_action<'a>(
     let mut retained = RetainedProperty {
         protection,
         intent,
-        marker,
+        marker: Some(marker),
         space,
         collection_key,
         store: runtime.routines().clone(),
@@ -1047,7 +1141,7 @@ async fn admit_prepared_property_action<'a>(
             }
             Ok(PreparedPropertyResult::Admitted(Box::new(
                 AdmittedPreparedPropertyExecution {
-                    action: *action,
+                    action: PropertyAdmission::Marked(action),
                     retained,
                 },
             )))
@@ -1167,13 +1261,26 @@ impl AcceptingSource<'_> {
                 && retained.intent.admission.project_id == self.address.project_id
                 && retained.intent.admission.runtime == self.execution_owner()
                 && Arc::ptr_eq(&retained.store, self.runtime.routines())
-                && retained
-                    .intent
-                    .admission
-                    .property_owner_boot_witness
-                    .as_deref()
-                    == retained.marker.property_owner_boot_witness()
-                && self.matches_property_boot(&retained.intent.admission, &retained.space)
+                && match &retained.marker {
+                    Some(marker) => {
+                        retained
+                            .intent
+                            .admission
+                            .property_owner_boot_witness
+                            .as_deref()
+                            == marker.property_owner_boot_witness()
+                            && self
+                                .matches_property_boot(&retained.intent.admission, &retained.space)
+                    }
+                    None => {
+                        retained
+                            .intent
+                            .admission
+                            .property_owner_boot_witness
+                            .is_none()
+                            && retained.current.is_some()
+                    }
+                }
                 && self
                     .observe_space()
                     .is_ok_and(|current| current == retained.space)
@@ -1224,9 +1331,20 @@ impl AcceptingSource<'_> {
                     return Err(PropertyActionError::Unavailable);
                 }
             }
-            self.owner
-                .verify_routine_discovery(self.host, self.lease, self.runtime, &retained.marker)
-                .await?;
+            if let Some(marker) = &retained.marker {
+                self.owner
+                    .verify_routine_discovery(self.host, self.lease, self.runtime, marker)
+                    .await?;
+            } else if let Some(current) = &retained.current
+                && self
+                    .runtime
+                    .routines()
+                    .observe_verified_incarnation(&retained.space.key, &retained.space.space)
+                    .await?
+                    != current.selection.database()
+            {
+                return Err(PropertyActionError::Unavailable);
+            }
             if !self.current_retained() {
                 return Err(PropertyActionError::Unavailable);
             }
@@ -1397,7 +1515,10 @@ impl AcceptingSource<'_> {
                         self.host,
                         self.lease,
                         self.runtime,
-                        &retained.marker,
+                        retained
+                            .marker
+                            .as_ref()
+                            .ok_or(PropertyActionError::Unavailable)?,
                         MarkedPropertySettlement::BeforeAction { action, detail },
                         retained.repository(),
                         || self.current_retained(),
@@ -1522,7 +1643,10 @@ where
                     source.host,
                     source.lease,
                     runtime,
-                    &retained.marker,
+                    retained
+                        .marker
+                        .as_ref()
+                        .ok_or(PropertyActionError::Unavailable)?,
                     *action,
                     retained.repository(),
                     || source.current_retained() && source.current_selection_before_action(),
@@ -1680,14 +1804,19 @@ async fn settle_property_execution(
         Some(error) => Err(error),
     };
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Some(retained) = source.retained {
+    if let Some(retained) = source.retained
+        && retained.marker.is_some()
+    {
         source
             .owner
             .settle_marked_property_action(
                 source.host,
                 source.lease,
                 source.runtime,
-                &retained.marker,
+                retained
+                    .marker
+                    .as_ref()
+                    .ok_or(PropertyActionError::Unavailable)?,
                 MarkedPropertySettlement::Permitted {
                     permit: Box::new(permit),
                     outcome,

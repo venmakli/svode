@@ -55,7 +55,7 @@ impl FrozenProducer {
             Self::Routine(publication) => {
                 let (custody, _) = lifecycle.current_routine_custody(publication)?;
                 let custody = custody.lock().await;
-                let source = custody.execution.accepted_agent_work();
+                let source = &custody.accepted;
                 Some((
                     source.project().clone(),
                     source.space_id().map(str::to_owned),
@@ -330,8 +330,8 @@ impl ProjectRuntime {
                 .current_routine_custody(&publication)
                 .ok_or_else(unverified)?;
             let custody = custody.lock().await;
-            publication
-                .validate(&custody.execution, &gate.host, &gate.owner, &claim, self)
+            custody
+                .validate(&publication, gate, &claim, self)
                 .await
                 .map_err(|_| unverified())?;
             matched.push(FrozenProducer::Routine(Arc::new(publication)));

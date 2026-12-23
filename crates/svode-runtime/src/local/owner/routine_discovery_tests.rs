@@ -1935,7 +1935,7 @@ async fn startup_recovery_prior_normal_outcome_keeps_fence() {
             .await
             .unwrap()
             .len(),
-        1
+        0
     );
     assert_eq!(
         startup
@@ -2042,7 +2042,7 @@ async fn startup_recovery_missing_or_corrupt_anchor_store_is_not_empty() {
 }
 
 #[tokio::test]
-async fn startup_recovery_unmarked_run_and_pending_remote_intent_are_read_as_blockers() {
+async fn startup_publishes_unmarked_runs_and_pending_claims_for_targeted_reconciliation() {
     use svode_core::routines::automatic_admission::{
         PrepareRemoteResult, pending_remote_claims, permit_remote_cas, prepare_remote_automatic,
     };
@@ -2184,13 +2184,12 @@ async fn startup_recovery_unmarked_run_and_pending_remote_intent_are_read_as_blo
         assert!(f.inventory().unwrap().is_empty());
         let startup = StartupFixture::restart(f, id).await;
         assert!(
-            !startup
+            startup
                 .runtime
                 .observe_startup_project(&startup.address)
                 .await
                 .unwrap()
         );
-        startup.assert_fenced().await;
         assert!(
             startup
                 .owner

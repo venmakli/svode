@@ -294,6 +294,7 @@ impl ProjectPlacement {
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         routine_id: &str,
         expected_fingerprint: Option<&str>,
+        confirmed_previous_run_id: Option<&str>,
     ) -> Result<
         svode_runtime::project_runtime::PreparedCurrentManualDispatch<'a>,
         svode_runtime::project_runtime::CurrentManualDispatchError,
@@ -310,6 +311,7 @@ impl ProjectPlacement {
             descriptor,
             routine_id,
             expected_fingerprint,
+            confirmed_previous_run_id,
         ))
         .await
     }
@@ -422,21 +424,6 @@ impl ProjectPlacement {
     }
 
     /// Explicit retained receipt settlement only for an exact observation
-    /// of this placement's original accepted task, not another dispatch.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "prepared receipt retry; no published route")
-    )]
-    pub(super) async fn retry_current_routine_task_receipt(
-        &self,
-        publication: &RoutinePromptProducer,
-    ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
-        self.projects()
-            .retry_current_routine_receipt(&self.0.lifecycle, self.git_service(), publication)
-            .await
-    }
-
     /// Prepared short-owner composition with this placement's actual
     /// existing operational handles; Work admission follows separately.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

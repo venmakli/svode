@@ -149,6 +149,11 @@ pub(super) async fn reopen_existing_pool(db_path: &Path) -> Result<SqlitePool, R
             .chain(run_admission_indexes().iter().map(String::as_str))
             .chain(AUTOMATIC_ADMISSION_DDL)
         {
+            if normalized(required) == normalized(&unsettled_index(ADMISSION_BLOCKER_PREDICATE))
+                && definitions.contains(&normalized(&unsettled_index(LEGACY_SCOPE_PREDICATE)))
+            {
+                continue;
+            }
             if !definitions.contains(&normalized(required)) {
                 return Err(unavailable());
             }
@@ -386,7 +391,7 @@ const RUN_COLUMNS: [&str; 10] = [
 
 // A structurally invalid release timestamp is not evidence either. The
 // row decoder additionally validates the typed admission and scope binding.
-pub(super) const ADMISSION_BLOCKER_PREDICATE: &str = "admission_json IS NOT NULL AND (terminal_status IS NULL OR (execution_scope_json IS NOT NULL AND (
+const LEGACY_SCOPE_PREDICATE: &str = "admission_json IS NOT NULL AND (terminal_status IS NULL OR (execution_scope_json IS NOT NULL AND (
     scope_cessation_at IS NULL
     OR scope_cessation_at IS NOT strftime('%Y-%m-%dT%H:%M:%SZ', scope_cessation_at)
     OR terminal_status NOT IN ('done', 'failed', 'stopped', 'interrupted', 'needs_input')
@@ -419,19 +424,31 @@ fn unsettled_index(predicate: &str) -> String {
 fn run_admission_indexes() -> [String; 2] {
     [
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_operation_key ON routine_runs(owner_path, routine_id, operation_key) WHERE operation_key IS NOT NULL".into(),
-        // Retain the historical index name for older readers of v1 stores,
-        // but enforce one blocking row over both lifecycle facts.
         unsettled_index(ADMISSION_BLOCKER_PREDICATE),
     ]
 }
 
-// Activated with the new admission queries and writer in DF-400C. Neither
-// normal opening nor offline legacy import may switch writers ahead of it.
-#[cfg(test)]
-pub(super) const PENDING_RUN_PREDICATE: &str =
+pub(super) const ADMISSION_BLOCKER_PREDICATE: &str =
     "admission_json IS NOT NULL AND terminal_status IS NULL";
 
-#[cfg(test)]
+pub(super) async fn has_legacy_scope_index(pool: &SqlitePool) -> Result<bool, RoutineStoreError> {
+    let sql = sqlx::query_scalar::<_, String>(
+        "SELECT sql FROM sqlite_master WHERE name='idx_routine_runs_unsettled'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let actual = normalized(&sql);
+    if actual == normalized(&unsettled_index(ADMISSION_BLOCKER_PREDICATE)) {
+        Ok(false)
+    } else if actual == normalized(&unsettled_index(LEGACY_SCOPE_PREDICATE)) {
+        Ok(true)
+    } else {
+        Err(RoutineStoreError::General(
+            "Unknown Routine admission index".into(),
+        ))
+    }
+}
+
 pub(super) async fn migrate_pending_runs(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> Result<(), RoutineStoreError> {
@@ -440,8 +457,8 @@ pub(super) async fn migrate_pending_runs(
             "Cannot change Routine admission: unrecognized routines.db schema or indexes".into(),
         )
     };
-    let [key, previous] = run_admission_indexes();
-    let pending = unsettled_index(PENDING_RUN_PREDICATE);
+    let [key, pending] = run_admission_indexes();
+    let previous = unsettled_index(LEGACY_SCOPE_PREDICATE);
     let mut catalog = sqlx::query_scalar::<_, String>(
         "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
     )
@@ -537,7 +554,29 @@ pub(super) const LATEST_SKIP_DDL: &str = r#"CREATE TABLE IF NOT EXISTS routine_l
 async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     // Serialise additive migration across independent processes.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let has_scope_column = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('routine_runs') WHERE name='scope_cessation_at')"
+    ).fetch_one(&mut *transaction).await?;
+    if has_scope_column {
+        migrate_pending_runs(&mut transaction).await?;
+    } else {
+        let prior = sqlx::query_scalar::<_, String>(
+            "SELECT sql FROM sqlite_master WHERE name='idx_routine_runs_unsettled'",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if prior.is_some_and(|sql| {
+            normalized(&sql) != normalized(&unsettled_index(ADMISSION_BLOCKER_PREDICATE))
+        }) {
+            return Err(RoutineStoreError::General(
+                "Unknown Routine admission index".into(),
+            ));
+        }
+    }
     add_run_columns_in(&mut transaction).await?;
+    if !has_scope_column {
+        migrate_pending_runs(&mut transaction).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -557,15 +596,6 @@ async fn add_run_columns_in(
             .execute(&mut *transaction)
             .await?;
         }
-    }
-    if !present.iter().any(|name| name == "scope_cessation_at") {
-        // The old partial index excluded terminal scoped rows. Replace it
-        // in the same transaction as the new column. If historical rows
-        // violate the stronger invariant, opening fails without dropping
-        // the former index or manufacturing cessation evidence.
-        sqlx::query("DROP INDEX IF EXISTS idx_routine_runs_unsettled")
-            .execute(&mut *transaction)
-            .await?;
     }
     for statement in run_admission_indexes() {
         sqlx::query(&statement).execute(&mut *transaction).await?;
@@ -714,6 +744,20 @@ pub fn database_path(space_dir: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(super) async fn install_legacy_scope_index(pool: &SqlitePool) {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("DROP INDEX idx_routine_runs_unsettled")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&unsettled_index(LEGACY_SCOPE_PREDICATE))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -722,6 +766,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("routines.db");
         let db = open_pool(&path, false).await.unwrap().pool;
+        install_legacy_scope_index(&db).await;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
         migrate_pending_runs(&mut tx).await.unwrap();
         assert!(
@@ -746,7 +791,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             normalized(&sql),
-            normalized(&unsettled_index(PENDING_RUN_PREDICATE))
+            normalized(&unsettled_index(ADMISSION_BLOCKER_PREDICATE))
         );
     }
 
@@ -759,7 +804,7 @@ mod tests {
         for statement in [
             "DROP INDEX idx_routine_runs_unsettled",
             "ALTER TABLE routine_runs DROP COLUMN scope_cessation_at",
-            &unsettled_index(PENDING_RUN_PREDICATE),
+            &unsettled_index(ADMISSION_BLOCKER_PREDICATE),
         ] {
             sqlx::query(statement).execute(&mut *tx).await.unwrap();
         }

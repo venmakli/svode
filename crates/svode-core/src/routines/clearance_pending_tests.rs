@@ -441,7 +441,7 @@ async fn neutral_host_unknown_keeps_existing_sql_priority_without_false_clearanc
 }
 
 #[tokio::test]
-async fn active_and_unreleased_typed_blockers_keep_precedence_inside_same_writer_snapshot() {
+async fn active_only_takes_precedence_over_legacy_clearance() {
     let f = Fixture::new().await;
     let mut admission = metadata();
     let (old_scope, old_id, _) = f.released(&mut admission, "old").await;
@@ -471,9 +471,9 @@ async fn active_and_unreleased_typed_blockers_keep_precedence_inside_same_writer
     let terminal = record(&f.db, "current").await;
     assert_eq!(
         f.read(&source, &markers, &[]).await.unwrap(),
-        Some(RoutineClearanceBlocker::Existing(
-            RoutineAdmissionBlocker::RetainedExecutionFence(Box::new(terminal.clone()))
-        ))
+        Some(RoutineClearanceBlocker::ClearancePending(Box::new(
+            record(&f.db, "old").await
+        )))
     );
     let current_marker = f.agent_marker(&active, admission.execution_scope_id.unwrap());
     let mut transaction = f.db.begin_with("BEGIN IMMEDIATE").await.unwrap();

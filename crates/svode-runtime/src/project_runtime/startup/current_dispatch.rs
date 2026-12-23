@@ -12,11 +12,7 @@ use crate::{
     lifecycle::{CurrentManualOperation, Work, WorkLease},
     routine_execution::{
         boot_witness::{
-            AdmittedPreparedRoutineExecution, MarkedAutomaticStart,
-            PreparedAutomaticAdmissionResult, PreparedLocalRoutineExecution,
-            PreparedManualAdmissionResult, PreparedRemoteAdmissionResult, PreparedRemoteRefusal,
-            PreparedRoutineAdmissionError, RoutinePromptProducer, RoutineTerminalObservation,
-            RoutineTerminalWait, StartedLocalRoutineExecution,
+            PreparedRemoteRefusal, PreparedRoutineAdmissionError, RoutinePromptProducer,
         },
         dispatch_preflight::{
             Readiness, ReadyExecutor, executor_readiness, property_dispatch_paths,
@@ -30,12 +26,20 @@ use crate::{
     },
     routines::host::{RoutineMutationRuntime, authorize_mutation_snapshot, mutation_repository},
 };
+use crate::{
+    agent_sessions::{
+        begin_accepted_work_origin, bind_session_origin, matches_accepted_work_origin,
+    },
+    identity::AcceptedHostWorkWitness,
+    lifecycle::RoutineWorkProtection,
+    routine_execution::original_turn::{OriginalObservation, OriginalTurn, OriginalWait},
+};
+use svode_agents::{AgentRuntime, ConnectionLease, identity::SessionKey};
 use svode_agents::{
     AgentRuntimeError, LaunchRefused, LaunchValues,
     host::{AgentSetupHost, sessions::AgentSessionHost},
     prompt::PromptPart,
     registry::{AdapterRuntimeRegistry, ManualRoutineLaunchInput},
-    turns::TurnHold,
 };
 use svode_core::{
     agent_actors::executor::ExecutorResolution,
@@ -67,13 +71,20 @@ use svode_core::{
         observation::CollectionEventPayload,
         operational::{
             NewAdmittedRoutineRun, QueuedRoutineEvent, RoutineAdmissionBlocker,
-            RoutineRunAdmitResult, RoutineRunChangeResult, RoutineScopedNoSendReason,
-            clearance_pending::{RoutineClearanceBlocker, RoutineClearanceSource},
+            RoutineRunAdmitResult, RoutineRunChangeResult,
         },
         service,
         store_state::ScopedManualKeyRead,
     },
     runtime::identity::CallerIdentity,
+};
+use svode_core::{
+    git::access::PreparedRoutineRepository,
+    routines::{
+        automatic_admission::{CurrentAutomaticAction, CurrentAutomaticResult},
+        lifecycle::ExecutionEvidence,
+        operational::read_run_by_id,
+    },
 };
 
 // Only the actual accepting host maps its authenticated projection into
@@ -363,6 +374,14 @@ pub struct PreparedCurrentRoutineExecution<'a> {
     host: CurrentAcpHost<'a>,
     origin: CurrentAcpOrigin<'a>,
     work: WorkLease,
+    agents: AgentRuntime,
+    connection: ConnectionLease,
+    session: SessionKey,
+    protection: RoutineWorkProtection,
+    scope: RoutineBootScope,
+    generation: uuid::Uuid,
+    #[cfg(feature = "test-support")]
+    link_wait: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct CurrentAcpHost<'a> {
@@ -380,17 +399,13 @@ enum CurrentAcpOrigin<'a> {
         request: RoutineManualRequest,
         physical: PhysicalRoutineRepository,
     },
-    Automatic(Box<MarkedAutomaticStart<'a>>),
+    Automatic(
+        Box<CurrentAutomaticAction>,
+        Box<PreparedRoutineRepository<'a>>,
+    ),
 }
 
 impl CurrentAcpOrigin<'_> {
-    fn automatic(&self) -> Option<&MarkedAutomaticStart<'_>> {
-        match self {
-            Self::Manual { .. } => None,
-            Self::Automatic(automatic) => Some(automatic),
-        }
-    }
-
     fn authority_current(
         &self,
         gate: &StartupGate,
@@ -427,7 +442,7 @@ impl CurrentAcpOrigin<'_> {
                                 })
                     })
             }
-            Self::Automatic(_) => authority::read_key(
+            Self::Automatic(..) => authority::read_key(
                 &source.source.owner.space_path,
                 &source.source.owner.identity(),
             )
@@ -519,121 +534,150 @@ pub enum CurrentRoutinePromptResult<'a> {
     Refused(Box<CurrentRoutinePromptRefusal<'a>>),
 }
 
-/// One original scoped execution and its original Git settlement state. The
-/// protected Work retains this allocation only at successful prompt
-/// publication. It has no strong Lifecycle, ProjectRuntime, GitService or
-/// WorkLease back-reference; the accepted handoff owns the placement handles.
-/// The weak GitService identity is only for exact retained receipt settlement.
+/// Authority for a single publication. Never retains the Work lease or the
+/// terminal receiver. An open chat is insufficient to use this authority.
 pub(crate) struct CurrentRoutineExecutionCustody {
-    pub(crate) execution: StartedLocalRoutineExecution,
-    git_key: Option<Arc<str>>,
-    git_owner: Weak<GitService>,
+    pub(crate) accepted: AcceptedHostWorkWitness,
     pub(crate) version_work: Option<VersionWork>,
-    git_close_scheduled: bool,
-}
-
-/// A prepared task's ordinary receipt result is independent of its later
-/// scoped connection close and native cessation determination. A verified
-/// ordinary result must not become an error if that separate fence remains.
-#[derive(Debug)]
-pub struct CurrentRoutineTaskOutcome {
-    pub ordinary: Option<RoutineRunChangeResult>,
-    pub cessation: Option<Result<RoutineRunChangeResult, RoutineBootRecoveryError>>,
+    database: DatabaseIncarnation,
 }
 
 impl CurrentRoutineExecutionCustody {
-    async fn settle_received(
-        &mut self,
-        gate: &StartupGate,
-        claim: &ProjectLease,
-        runtime: &ProjectRuntime,
-        git: &GitService,
-    ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        let observe =
-            self.execution
-                .settle_received_terminal(&gate.host, &gate.owner, claim, runtime);
-        let result =
-            crate::identity::scope_version_work(self.version_work.clone(), observe).await?;
-        self.close_git_for_terminal(result.as_ref(), git, claim);
-        Ok(result)
-    }
-
-    /// Scope release follows only an ordinary receipt's confirmed write and
-    /// its exact Git once-close. A close or release error cannot revise the
-    /// ordinary result or imply that the native scope ceased.
-    async fn finish_task(
+    pub(crate) async fn validate(
         &self,
-        ordinary: Option<RoutineRunChangeResult>,
+        producer: &RoutinePromptProducer,
         gate: &StartupGate,
         claim: &ProjectLease,
         runtime: &ProjectRuntime,
-    ) -> CurrentRoutineTaskOutcome {
-        let cessation = if matches!(
-            ordinary,
-            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
-        ) && self.git_close_scheduled
+    ) -> Result<(), RoutineBootRecoveryError> {
+        let denied = || RoutineBootRecoveryError::WrongScope;
+        let scope = producer.scope();
+        let (source, _) = resolve_registered_routine_source(
+            &gate.host,
+            &gate.owner,
+            claim,
+            &scope.project_id,
+            scope.runtime.machine_id,
+            &scope.owner,
+        )?;
+        let store = runtime
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        let row = store
+            .read_run(&scope.routine_run_id)
+            .await?
+            .ok_or_else(denied)?;
+        if self.database != store.incarnation()
+            || self.accepted.work_id() != producer.work_id()
+            || row.routine_id != scope.routine_id
+            || row.launch_id != scope.launch_id
+            || row.source_session_id.as_ref() != Some(&producer.session().session_id)
+            || row.source != producer.session().agent
+            || row.terminal_status.is_some()
+            || !row.admission.is_some_and(|a| {
+                a.project_id == scope.project_id
+                    && a.runtime == scope.runtime
+                    && a.owner == scope.owner
+            })
+            || !matches_accepted_work_origin(&gate.host, &self.accepted, producer.session())
+                .unwrap_or(false)
+            || !matches!(producer.evidence(), ExecutionEvidence::OriginalTurn(_))
         {
-            let closed = self
-                .execution
-                .close_confirmed_terminal_connection(&gate.host, &gate.owner, claim, runtime)
-                .await;
-            // An already closed connection may no longer be in the
-            // runtime table. Only the independently verified retained
-            // witness can prove native cessation, whatever close returns.
-            let released = self
-                .execution
-                .release_after_process_cessation(&gate.host, &gate.owner, claim, runtime)
-                .await;
-            Some(
-                if matches!(
-                    released,
-                    Ok(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
-                ) {
-                    released
-                } else {
-                    closed.and(released)
-                },
-            )
-        } else {
-            None
-        };
-        CurrentRoutineTaskOutcome {
-            ordinary,
-            cessation,
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct CurrentRoutineTaskOutcome {
+    pub ordinary: Option<RoutineRunChangeResult>,
+}
+
+/// The server task retains the only result and the original physical claim.
+/// Reopening a replaced database cannot grant settlement authority.
+struct PendingSettlement {
+    turn: OriginalTurn,
+    runtime: Arc<ProjectRuntime>,
+    claim: ProjectLease,
+    scope: RoutineBootScope,
+    database: DatabaseIncarnation,
+    protection: RoutineWorkProtection,
+}
+
+impl PendingSettlement {
+    async fn settle(&mut self) -> Result<(), RoutineBootRecoveryError> {
+        if !self.turn.finalizing() {
+            return Err(RoutineBootRecoveryError::TurnUnavailable);
+        }
+        self.protection.deactivate_producer();
+        let gate = self
+            .runtime
+            .startup
+            .as_ref()
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        let (source, _) = resolve_registered_routine_source(
+            &gate.host,
+            &gate.owner,
+            &self.claim,
+            &self.scope.project_id,
+            self.scope.runtime.machine_id,
+            &self.scope.owner,
+        )?;
+        let pool = self
+            .runtime
+            .routines()
+            .reopen_current_verified(&source.index_key, &source.space_path)
+            .await?;
+        let store = self
+            .runtime
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        if store.incarnation() != self.database {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        self.turn
+            .settle_checked(&pool, || {
+                store.recheck_incarnation()?;
+                resolve_registered_routine_source(
+                    &gate.host,
+                    &gate.owner,
+                    &self.claim,
+                    &self.scope.project_id,
+                    self.scope.runtime.machine_id,
+                    &self.scope.owner,
+                )
+                .map(|_| ())
+                .map_err(|_| RoutineStoreError::General("Routine source changed".into()))
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn persist(&mut self) {
+        let mut delay = std::time::Duration::from_millis(100);
+        while let Err(error) = self.settle().await {
+            tracing::warn!(%error,run=%self.scope.routine_run_id,"Retrying Routine result persistence");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(10));
         }
     }
 
-    fn close_git_for_terminal(
-        &mut self,
-        result: Option<&RoutineRunChangeResult>,
-        git: &GitService,
-        claim: &ProjectLease,
-    ) {
-        if matches!(
-            result,
-            Some(RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled)
-        ) && !self.git_close_scheduled
-        {
-            // The original receipt was consumed on successful exact
-            // settlement. Retain the physical claim through ordinary Git
-            // close, independently of the different execution fence.
-            let key = self.git_key.as_ref().expect("accepted original Git group");
-            git.end_turn_later_holding(key.to_string(), Some(Arc::new(claim.clone())));
-            self.git_close_scheduled = true;
-            // The existing turn job owns the grouped Git context until
-            // close. A retained terminal fence must not keep this extra
-            // VersionWork admission indefinitely after ordinary close.
-            self.version_work = None;
+    async fn settle_refusal(mut self) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+        if let Err(error) = self.settle().await {
+            tokio::spawn(async move {
+                self.persist().await;
+            });
+            return Err(error);
         }
+        Ok(RoutineRunChangeResult::Applied)
     }
 }
 
 pub struct AcceptedCurrentRoutineExecution {
-    custody: Arc<tokio::sync::Mutex<CurrentRoutineExecutionCustody>>,
-    runtime: Arc<ProjectRuntime>,
-    git: Arc<GitService>,
-    claim: ProjectLease,
-    work: WorkLease,
+    pending: PendingSettlement,
     git_key: Arc<str>,
     turn_id: String,
 }
@@ -642,161 +686,54 @@ impl AcceptedCurrentRoutineExecution {
     pub fn turn_id(&self) -> &str {
         &self.turn_id
     }
-
     pub fn git_key(&self) -> &str {
         &self.git_key
     }
 
-    fn gate(&self) -> &Arc<StartupGate> {
-        self.runtime
-            .startup
-            .as_ref()
-            .expect("original startup gate")
+    pub async fn begin_terminal_wait(&mut self) -> Result<OriginalWait, RoutineBootRecoveryError> {
+        self.pending
+            .turn
+            .take_wait()
+            .ok_or(RoutineBootRecoveryError::TurnUnavailable)
     }
-
-    fn ensure_retained_custody(&self) -> Result<(), RoutineBootRecoveryError> {
-        if self.work.retains_routine_custody(&self.custody) {
-            Ok(())
-        } else {
-            Err(RoutineBootRecoveryError::WrongScope)
-        }
-    }
-
-    /// Transfer the original receipt receiver to the host's waiter without
-    /// keeping this execution's validation lock over the provider wait.
-    pub async fn begin_terminal_wait(
-        &mut self,
-    ) -> Result<RoutineTerminalWait, RoutineBootRecoveryError> {
-        self.ensure_retained_custody()?;
-        let gate = self.gate();
-        self.custody
-            .lock()
-            .await
-            .execution
-            .begin_terminal_wait(&gate.host, &gate.owner, &self.claim, &self.runtime)
-            .await
-    }
-
-    /// Settle only the completed original wait in the existing Git group
-    /// context, with the same exactly-once close as the direct observer.
     pub async fn complete_terminal_wait(
         &mut self,
-        observation: RoutineTerminalObservation,
+        observation: OriginalObservation,
     ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        self.ensure_retained_custody()?;
-        let gate = self.gate();
-        let mut custody = self.custody.lock().await;
-        let version_work = custody.version_work.clone();
-        let observe = custody.execution.complete_terminal_wait(
-            &gate.host,
-            &gate.owner,
-            &self.claim,
-            &self.runtime,
-            observation,
-        );
-        let result = crate::identity::scope_version_work(version_work, observe).await?;
-        custody.close_git_for_terminal(result.as_ref(), &self.git, &self.claim);
-        Ok(result)
+        self.pending.turn.complete(observation)?;
+        self.pending.settle().await?;
+        Ok(Some(RoutineRunChangeResult::Applied))
     }
-
-    /// Observe the original receipt once or retry only its retained
-    /// settlement. Even a direct observer never holds the custody lock
-    /// while waiting for the provider response.
     pub async fn observe_terminal(
         &mut self,
     ) -> Result<Option<RoutineRunChangeResult>, RoutineBootRecoveryError> {
-        self.ensure_retained_custody()?;
-        let wait = {
-            let gate = self.gate();
-            let mut custody = self.custody.lock().await;
-            match custody
-                .execution
-                .begin_terminal_wait(&gate.host, &gate.owner, &self.claim, &self.runtime)
-                .await
-            {
-                Ok(wait) => wait,
-                Err(RoutineBootRecoveryError::TurnUnavailable) => {
-                    // Under this same lock no Accepted state can appear
-                    // between the missing-wait check and a receipt-only retry.
-                    return custody
-                        .settle_received(gate, &self.claim, &self.runtime, &self.git)
-                        .await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        let observation = wait.observe().await;
-        self.complete_terminal_wait(observation).await
+        if let Some(wait) = self.pending.turn.take_wait() {
+            self.pending.turn.complete(wait.observe().await)?;
+        }
+        self.pending.settle().await?;
+        Ok(Some(RoutineRunChangeResult::Applied))
     }
-
-    /// Consume the lifetime-free original accepted handoff in the actual
-    /// placement's task. The sole WorkLease moves with it. Waiting for the
-    /// one-shot observation happens outside custody, and losing the task
-    /// cannot fabricate an ordinary outcome or release its fence.
     pub async fn follow_terminal(
         mut self: Box<Self>,
     ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
-        let observation = self.begin_terminal_wait().await?.observe().await;
-        let ordinary = self.complete_terminal_wait(observation).await?;
-        let custody = self.custody.lock().await;
-        Ok(custody
-            .finish_task(ordinary, self.gate(), &self.claim, &self.runtime)
-            .await)
-    }
-
-    /// Separately recheck the exact process scope and marked durable
-    /// release. Ordinary history, Git close and root exit are not proof.
-    pub async fn release_after_process_cessation(
-        &self,
-    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
-        self.ensure_retained_custody()?;
-        let custody = self.custody.lock().await;
-        // A terminal write may have committed while its exact receipt
-        // readback failed. Only the same retained receipt can schedule
-        // its own Git close before positive scope release.
-        if !custody.git_close_scheduled {
-            return Ok(RoutineRunChangeResult::InvalidTransition);
-        }
-        let gate = self.gate();
-        custody
-            .execution
-            .release_after_process_cessation(&gate.host, &gate.owner, &self.claim, &self.runtime)
-            .await
+        let result = self.begin_terminal_wait().await?.observe().await;
+        self.pending.turn.complete(result)?;
+        self.pending.persist().await;
+        Ok(CurrentRoutineTaskOutcome {
+            ordinary: Some(RoutineRunChangeResult::Applied),
+        })
     }
 }
 
 pub struct CurrentRoutinePromptRefusal<'a> {
-    prepared: Box<PreparedCurrentRoutineExecution<'a>>,
+    record: RoutineRunRecord,
+    _runtime: &'a ProjectRuntime,
     pub detail: String,
-    /// Present only when the actual original Ready owner consumed its
-    /// abort. An error preserves unknown settlement; attempted prompt
-    /// failures may instead retain their own exact .2a refusal proof.
     pub ready_abort: Option<Result<RoutineRunChangeResult, RoutineBootRecoveryError>>,
 }
-
 impl CurrentRoutinePromptRefusal<'_> {
     pub fn record(&self) -> &RoutineRunRecord {
-        self.prepared.record()
-    }
-
-    /// Settlement-only retry of the actual original retained refusal.
-    pub async fn settle_no_send_refusal(
-        &self,
-    ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
-        let prepared = &self.prepared;
-        let gate = prepared.host.gate();
-        prepared
-            .custody
-            .lock()
-            .await
-            .execution
-            .settle_no_send_refusal(
-                &gate.host,
-                &gate.owner,
-                &prepared.selected.common.source.lease,
-                prepared.host.runtime,
-            )
-            .await
+        &self.record
     }
 }
 
@@ -831,22 +768,14 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
     }
 
     pub fn session(&self) -> svode_agents::identity::SessionKey {
-        // Prepared still has exclusive custody; this is display identity,
-        // not an additional execution or a copy of its authority.
-        self.custody
-            .try_lock()
-            .expect("exclusive preprompt custody")
-            .execution
-            .session()
-            .clone()
+        self.session.clone()
     }
-
     pub fn work_id(&self) -> u64 {
         self.custody
             .try_lock()
-            .expect("exclusive preprompt custody")
-            .execution
-            .original_work_id()
+            .expect("unpublished")
+            .accepted
+            .work_id()
     }
 
     pub fn owner(&self) -> &ResolvedRoutineOwner {
@@ -866,69 +795,29 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
             .verify_selection(&self.selected, &self.origin, &self.record)
             .await?;
         let gate = self.host.gate();
-        self.custody
-            .lock()
-            .await
-            .execution
-            .verify_ready_prompt(
-                &gate.host,
-                &gate.owner,
-                &self.selected.common.source.lease,
-                self.host.runtime,
+        let custody = self.custody.lock().await;
+        let claim = &self.selected.common.source.lease;
+        gate.host
+            .validate_accepted_agent_work(
                 self.host.lifecycle,
-                &self.work,
-                self.origin.automatic(),
+                &gate.owner,
+                claim,
+                &custody.accepted,
             )
-            .await?;
-        if !self
-            .host
-            .selection_current(&self.selected, &self.origin, &self.record)
+            .map_err(|_| CurrentRoutinePreflightError::SourceUnavailable)?;
+        if !self.connection.is_open()
+            || !matches_accepted_work_origin(&gate.host, &custody.accepted, &self.session)?
+            || !self
+                .agents
+                .session_workdir(&self.session)
+                .is_ok_and(|dir| custody.accepted.matches_workdir(&dir))
+            || !self
+                .host
+                .selection_current(&self.selected, &self.origin, &self.record)
         {
             return Err(CurrentRoutinePreflightError::SourceUnavailable);
         }
         Ok(())
-    }
-
-    async fn refuse(
-        self: Box<Self>,
-        detail: String,
-        git_key: Option<String>,
-    ) -> CurrentRoutinePromptResult<'a> {
-        let gate = self.host.gate();
-        // Only the actual original Ready owner can prove a no-send before
-        // its attempt. The acceptance path already retains its own exact
-        // pre-task refusal if proved; never infer it from this error.
-        let ready_abort = {
-            let mut custody = self.custody.lock().await;
-            if custody.execution.ready_for_first_prompt() {
-                Some(
-                    custody
-                        .execution
-                        .abort_before_prompt(
-                            &gate.host,
-                            &gate.owner,
-                            &self.selected.common.source.lease,
-                            self.host.runtime,
-                            RoutineScopedNoSendReason::DispatchFailed,
-                            &detail,
-                        )
-                        .await,
-                )
-            } else {
-                None
-            }
-        };
-        if let Some(key) = git_key {
-            self.host.git.end_turn_later_holding(
-                key,
-                Some(Arc::new(self.selected.common.source.lease.clone())),
-            );
-        }
-        CurrentRoutinePromptResult::Refused(Box::new(CurrentRoutinePromptRefusal {
-            prepared: self,
-            detail,
-            ready_abort,
-        }))
     }
 
     /// Non-owning test observation of this exact allocation, not a Work
@@ -944,11 +833,7 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
     /// wait on this original scope, without modifying its transaction.
     #[cfg(feature = "test-support")]
     pub fn observe_link_wait_for_test(&mut self, notify: Arc<tokio::sync::Notify>) {
-        self.custody
-            .try_lock()
-            .expect("exclusive preprompt custody")
-            .execution
-            .observe_link_wait_for_test(notify);
+        self.link_wait = Some(notify);
     }
 
     /// Consume the exact elected prepared execution once. The same
@@ -959,113 +844,182 @@ impl<'a> PreparedCurrentRoutineExecution<'a> {
         self: Box<Self>,
         observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
     ) -> CurrentRoutinePromptResult<'a> {
-        let before_git = async {
-            let _project = self
-                .host
-                .runtime
-                .lifecycle_gate(&self.owner().project_path)
-                .lock_owned()
-                .await;
-            let _repository = self
-                .host
+        let git_start = async {
+            self.verify_current().await.map_err(|e| e.to_string())?;
+            self.host
                 .git
-                .runtime()
-                .get_lock(self.repository())
+                .routine_began(self.repository())
                 .await
-                .lock_owned()
-                .await;
-            self.verify_current().await
+                .map_err(|e| e.to_string())
         }
         .await;
-        if let Err(error) = before_git {
-            return self.refuse(error.to_string(), None).await;
-        }
-        let (git_key, version_work) = match self.host.git.routine_began(self.repository()).await {
-            Ok(work) => work,
-            Err(error) => return self.refuse(error.to_string(), None).await,
+        let (key, version_work, refusal) = match git_start {
+            Ok((key, work)) => (Some(key), work, None),
+            Err(error) => (None, None, Some(error)),
         };
-        let git_key: Arc<str> = git_key.into();
-        let accept = async {
-            // Never recursively hold the repository lock during the
-            // common Git preparation. Re-enter the same project/repo
-            // boundary after its waits, including the canonical link.
-            let _project = self
-                .host
+        let claim = self.selected.common.source.lease.clone();
+        let held = claim.clone();
+        let git = self.host.git.clone();
+        let close = key.clone();
+        let mut turn = OriginalTurn::new(&self.record, self.work, move || {
+            if let Some(key) = close {
+                git.end_turn_later_holding(key, Some(Arc::new(held)));
+            }
+        })
+        .expect("fresh unlinked admission");
+        let mut turn_id = None;
+        let host = &self.host;
+        let source = &self.selected.common;
+        let owner = &source.source.owner;
+        let session = &self.session;
+        let dispatch = async {
+            if let Some(error) = refusal {
+                return Err(error);
+            }
+            let _project = host
                 .runtime
-                .lifecycle_gate(&self.owner().project_path)
+                .lifecycle_gate(&owner.project_path)
                 .lock_owned()
                 .await;
-            let _repository = self
-                .host
+            let _repository = host
                 .git
                 .runtime()
-                .get_lock(self.repository())
+                .get_lock(&source.repository)
                 .await
                 .lock_owned()
                 .await;
-            self.verify_current()
+            let pool = host
+                .runtime
+                .routines()
+                .reopen_current_verified(&owner.index_key, &owner.space_path)
                 .await
-                .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
-            let host = &self.host;
-            let gate = host.gate();
-            let selected = &self.selected;
-            let origin = &self.origin;
-            let record = &self.record;
-            let claim = &selected.common.source.lease;
-            let hold: TurnHold = Arc::new(claim.clone());
-            let mut custody = self.custody.lock().await;
-            // This exact allocation is published with the original Work
-            // only on actual prompt acceptance. It already holds original
-            // Git settlement state when the provider can first send.
-            custody.git_key = Some(git_key.clone());
-            custody.version_work = version_work.clone();
-            custody
-                .execution
-                .accept_current_prompt_observed(
-                    &gate.host,
-                    &gate.owner,
-                    claim,
-                    host.runtime,
-                    &[PromptPart::text(self.prompt.clone())],
-                    Some(hold),
-                    self.custody.clone(),
-                    observe,
-                    async |pool, linked| {
-                        host.verify_selection(selected, origin, record)
-                            .await
-                            .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
-                        if let Some(automatic) = origin.automatic()
-                            && !automatic.verify_bound_action(pool, linked).await?
-                        {
-                            return Err(RoutineBootRecoveryError::UnboundExecution);
-                        }
-                        if !host.selection_current(selected, origin, record) {
-                            return Err(RoutineBootRecoveryError::WrongScope);
-                        }
-                        Ok(())
-                    },
-                )
-                .await
+                .map_err(|e| e.to_string())?;
+            let verify = async |linked: bool| {
+                let invalid =
+                    || RoutineStoreError::General("Routine dispatch source changed".into());
+                host.verify_selection(&self.selected, &self.origin, &self.record)
+                    .await
+                    .map_err(|_| invalid())?;
+                let row = read_run_by_id(&pool, &self.record.routine_run_id)
+                    .await?
+                    .ok_or_else(invalid)?;
+                if row.admission != self.record.admission
+                    || row.launch_id != self.record.launch_id
+                    || row.routine_id != self.record.routine_id
+                    || row.definition_fingerprint != self.record.definition_fingerprint
+                    || row.terminal_status.is_some()
+                    || row.first_prompt_at.is_some()
+                    || row.source_session_id.as_ref() != linked.then_some(&session.session_id)
+                {
+                    return Err(invalid());
+                }
+                if let CurrentAcpOrigin::Automatic(action, repository) = &self.origin
+                    && (!repository
+                        .verify_current(action.candidate())
+                        .await
+                        .unwrap_or(false)
+                        || !action.verify(&pool, &row).await?)
+                {
+                    return Err(invalid());
+                }
+                let custody = self.custody.lock().await;
+                let gate = host.gate();
+                gate.host
+                    .validate_accepted_agent_work(
+                        host.lifecycle,
+                        &gate.owner,
+                        &claim,
+                        &custody.accepted,
+                    )
+                    .map_err(|_| invalid())?;
+                if !self.connection.is_open()
+                    || !matches_accepted_work_origin(&gate.host, &custody.accepted, session)
+                        .unwrap_or(false)
+                    || !host.selection_current(&self.selected, &self.origin, &self.record)
+                {
+                    return Err(invalid());
+                }
+                Ok(())
+            };
+            verify(false).await.map_err(|e| e.to_string())?;
+            self.custody.lock().await.version_work = version_work.clone();
+            #[cfg(feature = "test-support")]
+            if let Some(notify) = &self.link_wait {
+                notify.notify_one();
+            }
+            turn.dispatch(
+                &pool,
+                &self.agents,
+                self.connection.connection(),
+                session.clone(),
+                &[PromptPart::text(self.prompt.clone())],
+                Arc::new(claim.clone()),
+                async || verify(true).await,
+                |witness| {
+                    let custody = self
+                        .custody
+                        .try_lock()
+                        .map_err(|_| AgentRuntimeError::WriterRequired)?;
+                    let accepted = &custody.accepted;
+                    let generation = accepted
+                        .observe_routine_producer(
+                            &self.protection,
+                            &claim,
+                            &self.scope,
+                            self.generation,
+                        )
+                        .ok_or(AgentRuntimeError::WriterRequired)?;
+                    let producer = RoutinePromptProducer::original(
+                        self.agents.clone(),
+                        self.scope.clone(),
+                        self.generation,
+                        accepted.work_id(),
+                        generation,
+                        witness,
+                    );
+                    turn_id = Some(producer.turn_id().to_owned());
+                    observe(producer.clone())?;
+                    if !self.protection.publish_producer(
+                        accepted.agent_work_witness(),
+                        &claim,
+                        producer,
+                        Some(self.custody.clone()),
+                    ) {
+                        return Err(AgentRuntimeError::WriterRequired);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
         };
-        let result = match &version_work {
-            Some(work) => work.scope(accept).await,
-            None => accept.await,
+        let result =
+            crate::identity::scope_version_work(version_work.clone(), Box::pin(dispatch)).await;
+        let mut pending = PendingSettlement {
+            turn,
+            runtime: host.runtime.clone(),
+            claim,
+            scope: self.scope,
+            database: source.database,
+            protection: self.protection,
         };
         match result {
-            Ok(turn_id) => {
+            Ok(()) => {
                 CurrentRoutinePromptResult::Accepted(Box::new(AcceptedCurrentRoutineExecution {
-                    custody: self.custody,
-                    runtime: self.host.runtime.clone(),
-                    git: self.host.git.clone(),
-                    claim: self.selected.common.source.lease.clone(),
-                    work: self.work,
-                    git_key,
-                    turn_id,
+                    pending,
+                    git_key: key.unwrap().into(),
+                    turn_id: turn_id.unwrap(),
                 }))
             }
-            Err(error) => {
-                self.refuse(error.to_string(), Some(git_key.to_string()))
-                    .await
+            Err(detail) => {
+                pending.turn.abort(self.session);
+                let ready_abort = Some(pending.settle_refusal().await);
+                CurrentRoutinePromptResult::Refused(Box::new(CurrentRoutinePromptRefusal {
+                    record: self.record,
+                    _runtime: host.runtime,
+                    detail,
+                    ready_abort,
+                }))
             }
         }
     }
@@ -1585,51 +1539,127 @@ impl CurrentAcpSelection {
         self,
         host: CurrentAcpHost<'a>,
         agents: &AgentSessionHost,
-        admitted: Box<AdmittedPreparedRoutineExecution<'a>>,
+        record: RoutineRunRecord,
+        scope: RoutineBootScope,
         work: WorkLease,
         prompt: String,
-        manual: Option<CurrentAcpOrigin<'a>>,
+        origin: CurrentAcpOrigin<'a>,
     ) -> Result<Box<PreparedCurrentRoutineExecution<'a>>, CurrentScopeStartRefusal> {
         let gate = host.gate();
-        let record = admitted.record().clone();
+        let claim = &self.common.source.lease;
+        let denied = || LaunchRefused {
+            error: AgentRuntimeError::WriterRequired,
+            left: None,
+        };
+        let rejected = || CurrentScopeStartRefusal {
+            record: Box::new(record.clone()),
+            refusal: denied(),
+        };
+        let accepted = gate
+            .host
+            .observe_accepted_agent_work(host.lifecycle, &gate.owner, &work, claim)
+            .map_err(|_| rejected())?;
+        let generation = uuid::Uuid::new_v4();
+        let protection = host
+            .lifecycle
+            .protect_routine_work(
+                &work,
+                &self.common.address,
+                &self.provisional_work(),
+                claim,
+                &self.common.source.owner.project_path,
+                &scope,
+                generation,
+            )
+            .filter(RoutineWorkProtection::release_with_work)
+            .ok_or_else(rejected)?;
         let values = LaunchValues {
             portable: setting_values(&self.plan.executor.portable_settings),
             device: setting_values(&self.plan.executor.device_settings),
         };
-        match Box::pin(admitted.start_retaining_automatic(
-            &gate.host,
-            &gate.owner,
-            &self.common.source.lease,
-            host.runtime,
-            host.lifecycle,
-            &work,
-            agents,
-            self.plan.launch.clone(),
-            &values,
-        ))
-        .await
-        {
-            Ok((execution, automatic)) => {
-                let origin = match (manual, automatic) {
-                    (Some(origin @ CurrentAcpOrigin::Manual { .. }), None) => origin,
-                    (None, Some(automatic)) => CurrentAcpOrigin::Automatic(Box::new(automatic)),
-                    _ => {
-                        return Err(CurrentScopeStartRefusal {
-                            record: Box::new(record),
-                            refusal: LaunchRefused {
-                                error: AgentRuntimeError::WriterRequired,
-                                left: None,
-                            },
-                        });
-                    }
-                };
+        let launch = async {
+            let recheck = async || {
+                host.verify_selection(&self, &origin, &record)
+                    .await
+                    .map_err(|_| denied())?;
+                gate.host
+                    .validate_accepted_agent_work(host.lifecycle, &gate.owner, claim, &accepted)
+                    .map_err(|_| denied())?;
+                let source = &self.common.source.owner;
+                let pool = host
+                    .runtime
+                    .routines()
+                    .reopen_current_verified(&source.index_key, &source.space_path)
+                    .await
+                    .map_err(|_| denied())?;
+                if read_run_by_id(&pool, &record.routine_run_id)
+                    .await
+                    .map_err(|_| denied())?
+                    .as_ref()
+                    != Some(&record)
+                {
+                    return Err(denied());
+                }
+                if let CurrentAcpOrigin::Automatic(action, repository) = &origin
+                    && (!repository
+                        .verify_current(action.candidate())
+                        .await
+                        .unwrap_or(false)
+                        || !action.verify(&pool, &record).await.unwrap_or(false))
+                {
+                    return Err(denied());
+                }
+                if !host.selection_current(&self, &origin, &record) {
+                    return Err(denied());
+                }
+                Ok(())
+            };
+            recheck().await?;
+            let pending = begin_accepted_work_origin(&gate.host, &accepted)
+                .await
+                .map_err(|_| denied())?;
+            recheck().await?;
+            let result = agents
+                .launch_session(
+                    &scope.launch_id,
+                    self.plan.launch.clone(),
+                    &self.plan.launch.cwd,
+                    &values,
+                )
+                .await;
+            recheck().await?;
+            let session = match &result {
+                Ok((key, _)) => Some(key),
+                Err(reason) => reason.left.as_ref(),
+            };
+            if let Some(key) = session {
+                if key.agent != self.plan.launch.agent
+                    || result.is_ok()
+                        && !agents
+                            .runtime()
+                            .session_workdir(key)
+                            .is_ok_and(|dir| accepted.matches_workdir(&dir))
+                {
+                    return Err(denied());
+                }
+                bind_session_origin(Some(pending), key)
+                    .await
+                    .map_err(|_| denied())?;
+                if !matches_accepted_work_origin(&gate.host, &accepted, key).unwrap_or(false) {
+                    return Err(denied());
+                }
+            }
+            result
+        }
+        .await;
+        match launch {
+            Ok((session, connection)) => {
+                let database = self.common.database;
                 Ok(Box::new(PreparedCurrentRoutineExecution {
                     custody: Arc::new(tokio::sync::Mutex::new(CurrentRoutineExecutionCustody {
-                        execution,
-                        git_key: None,
-                        git_owner: Arc::downgrade(host.git),
+                        accepted,
                         version_work: None,
-                        git_close_scheduled: false,
+                        database,
                     })),
                     record,
                     prompt,
@@ -1637,14 +1667,53 @@ impl CurrentAcpSelection {
                     host,
                     origin,
                     work,
+                    agents: agents.runtime().clone(),
+                    connection,
+                    session,
+                    protection,
+                    scope,
+                    generation,
+                    #[cfg(feature = "test-support")]
+                    link_wait: None,
                 }))
             }
-            // Existing marked protection survives Work drop. A start
-            // refusal is not an outcome or cessation observation.
-            Err(refusal) => Err(CurrentScopeStartRefusal {
-                record: Box::new(record),
-                refusal,
-            }),
+            Err(refusal) => {
+                let mut turn = OriginalTurn::new(&record, work, || {}).map_err(|_| rejected())?;
+                let reason = crate::routine_execution::dispatch_preflight::launch_refusal(
+                    &refusal.error,
+                    self.plan.executor.source,
+                    &self.plan.executor.agent,
+                );
+                turn.refused(refusal.left.clone(), reason)
+                    .map_err(|_| rejected())?;
+                let pending = PendingSettlement {
+                    turn,
+                    runtime: host.runtime.clone(),
+                    claim: claim.clone(),
+                    scope,
+                    database: self.common.database,
+                    protection,
+                };
+                let mut record = record;
+                if pending.settle_refusal().await.is_ok()
+                    && let Ok(store) = host
+                        .runtime
+                        .routines()
+                        .hold_verified_discovery_store(
+                            &self.common.source.owner.index_key,
+                            &self.common.source.owner.space_path,
+                        )
+                        .await
+                    && store.incarnation() == self.common.database
+                    && let Ok(Some(settled)) = store.read_run(&record.routine_run_id).await
+                {
+                    record = settled;
+                }
+                Err(CurrentScopeStartRefusal {
+                    record: Box::new(record),
+                    refusal,
+                })
+            }
         }
     }
 }
@@ -1776,6 +1845,88 @@ impl StartupGate {
 /// Candidates from one exact scheduler owner. They are not admission
 /// tokens: the original protected dispatcher reselects the same pending
 /// head or saved schedule under its own current-source locks.
+async fn current_blocker(
+    gate: &StartupGate,
+    lifecycle: &Lifecycle,
+    address: &ProjectAddress,
+    owner: &ResolvedRoutineOwner,
+    claim: &ProjectLease,
+    store: &svode_core::routines::store_state::VerifiedDiscoveryStore<'_>,
+    routine_id: &str,
+    repository: Option<(&GitRuntime, &RepositoryAccessState, &Path)>,
+) -> Result<Option<RoutineAdmissionBlocker>, CurrentRoutinePreflightError> {
+    let read = || store.admission_blocker(&owner.descriptor.owner_path, routine_id);
+    let mut blocker = read().await?;
+    if matches!(
+        blocker,
+        Some(RoutineAdmissionBlocker::PendingAutomaticIntent)
+    ) && let Some((git, access, path)) = repository
+    {
+        let access_path = gate.host.config_dir().join(ACCESS_STORE_FILE);
+        let cli = git.require_cli().map_err(AppError::from)?;
+        let snapshot = authorize_mutation_snapshot(git, access, &access_path, path).await?;
+        if let Some(repository) = PreparedRoutineRepository::observe(
+            access,
+            &cli,
+            &owner.space_path,
+            &access_path,
+            &snapshot,
+        )
+        .await
+        .map_err(AppError::from)?
+            && repository.repository_path() == path
+        {
+            store
+                .reconcile_pending_claim(&owner.descriptor, routine_id, &repository, |admission| {
+                    let invalid =
+                        || RoutineStoreError::General("Cannot verify automatic claim owner".into());
+                    gate.owner
+                        .physical_project_keys(
+                            &gate.host,
+                            claim,
+                            &owner.project_path,
+                            &owner.space_path,
+                        )
+                        .map_err(|_| invalid())?;
+                    Ok(admission.project_id == address.project_id
+                        && admission.runtime.machine_id == address.machine_id
+                        && (admission.runtime.instance_id == gate.host.identity().instance_id
+                            || !gate
+                                .owner
+                                .instance_alive(admission.runtime.instance_id)
+                                .map_err(|_| invalid())?))
+                })
+                .await?;
+            blocker = read().await?;
+        }
+    }
+    if let Some(RoutineAdmissionBlocker::Nonterminal(run)) = &blocker {
+        let (_, state) = crate::routine_execution::recovery::reconcile_held_run(
+            &gate.host,
+            &gate.owner,
+            claim,
+            store,
+            owner,
+            &run.routine_run_id,
+            chrono::Utc::now(),
+            |record| {
+                if lifecycle.has_current_routine_work(address, record, claim) {
+                    lifecycle
+                        .routine_live_evidence()
+                        .for_run(&record.routine_run_id)
+                } else {
+                    ExecutionEvidence::Unverified
+                }
+            },
+        )
+        .await?;
+        if !state.reserved() {
+            return Ok(read().await?);
+        }
+    }
+    Ok(blocker)
+}
+
 pub struct CurrentSchedulerDispatches {
     pub event: Option<(QueuedRoutineEvent, RoutineAction)>,
     pub schedules: Vec<String>,
@@ -1905,33 +2056,28 @@ impl ProjectRuntime {
             store.recheck_incarnation()
         };
         let blocker = async |routine_id: &str| {
-            gate.owner
-                .current_routine_clearance_blocker(
-                    &gate.host,
-                    lifecycle,
-                    &original.lease,
-                    &owner.project_path,
-                    RoutineClearanceSource {
-                        project_id: &address.project_id,
-                        owner: descriptor,
-                        routine_id,
-                        runtime: RoutineExecutionOwner {
-                            machine_id: address.machine_id,
-                            instance_id: gate.host.identity().instance_id,
-                        },
-                        physical: &original.binding,
-                    },
-                    &store,
-                    |held| current_at(Some(held)).is_ok(),
-                )
-                .await
-                .map_err(|error| match error {
-                    RoutineDiscoveryError::Store(store) => {
-                        CurrentRoutinePreflightError::Store(store)
-                    }
-                    _ => denied(),
-                })
+            recheck(false)?;
+            let result = current_blocker(
+                gate,
+                lifecycle,
+                address,
+                owner,
+                &original.lease,
+                &store,
+                routine_id,
+                Some((git, access, &repository)),
+            )
+            .await?;
+            recheck(false)?;
+            Ok::<_, CurrentRoutinePreflightError>(result)
         };
+        // A crash can leave an active event with no pending successor.
+        // Reconcile it before looking for the next pending event.
+        for routine in &catalog.routines {
+            if let Some(id) = &routine.routine_id {
+                let _ = blocker(id).await?;
+            }
+        }
         let mut plan = CurrentSchedulerDispatches {
             event: None,
             schedules: Vec::new(),
@@ -2000,9 +2146,9 @@ impl ProjectRuntime {
             };
             let active = match blocker(routine_id).await? {
                 None => None,
-                Some(RoutineClearanceBlocker::Existing(RoutineAdmissionBlocker::Nonterminal(
-                    row,
-                ))) if lifecycle.has_current_routine_work(address, &row, &original.lease) => {
+                Some(RoutineAdmissionBlocker::Nonterminal(row))
+                    if row.has_live_writer(&lifecycle.routine_live_evidence()) =>
+                {
                     Some(row)
                 }
                 _ => continue,
@@ -2125,35 +2271,6 @@ impl ProjectRuntime {
 }
 
 impl ProjectRuntime {
-    /// Explicit receipt-only retry for an original publication already
-    /// observed at acceptance. The retained Work may now be nonactionable;
-    /// neither its publication nor its custody grants any new admission.
-    /// Match under State and release it before locking the original holder.
-    pub async fn retry_current_routine_receipt(
-        &self,
-        lifecycle: &Lifecycle,
-        git: &Arc<GitService>,
-        publication: &RoutinePromptProducer,
-    ) -> Result<CurrentRoutineTaskOutcome, RoutineBootRecoveryError> {
-        let gate = self
-            .startup
-            .as_ref()
-            .filter(|gate| lifecycle.has_startup_gate(gate))
-            .ok_or(RoutineBootRecoveryError::WrongScope)?;
-        let (custody, claim) = lifecycle
-            .retained_routine_custody(publication)
-            .ok_or(RoutineBootRecoveryError::WrongScope)?;
-        let mut custody = custody.lock().await;
-        if !custody.git_owner.ptr_eq(&Arc::downgrade(git)) {
-            return Err(RoutineBootRecoveryError::WrongScope);
-        }
-        // Never begin a waiter or invoke the prompt owner from this path.
-        // Only the original Received state is eligible; the receipt owner
-        // rechecks the exact current physical source, row, claim and store.
-        let ordinary = custody.settle_received(gate, &claim, self, git).await?;
-        Ok(custody.finish_task(ordinary, gate, &claim, self).await)
-    }
-
     /// Read the original durable manual key on an actually accepted local
     /// Interface connection. An old instance key is a history lookup, not
     /// authority to launch in this instance. Never fall back between the
@@ -2253,10 +2370,17 @@ impl ProjectRuntime {
             }
             Ok(())
         };
-        let store = original
-            .hold_store(self.routines())
-            .await
-            .map_err(CurrentRoutinePreflightError::from)?;
+        let source = &original.source;
+        let dormant =
+            original.ordinary && !self.index().is_project_open(&source.project_path).await;
+        let store = if dormant {
+            self.routines()
+                .hold_dormant_discovery_store(&source.index_key, &source.space_path)
+                .await
+        } else {
+            original.hold_store(self.routines()).await
+        }
+        .map_err(CurrentRoutinePreflightError::from)?;
         recheck()?;
         let runtime = RoutineExecutionOwner {
             machine_id: address.machine_id,
@@ -2296,6 +2420,30 @@ impl ProjectRuntime {
         store
             .recheck_incarnation()
             .map_err(CurrentRoutinePreflightError::from)?;
+        if original.ordinary
+            && !dormant
+            && let ScopedManualKeyRead::Existing(row) = &record
+            && row.terminal_status.is_none()
+            && let Some(admission) = &row.admission
+            && admission.runtime.instance_id != gate.host.identity().instance_id
+        {
+            drop(store);
+            let resolved = CurrentRoutineReadSource::observe(gate, address, &admission.owner)?;
+            let (row, _) = crate::routine_execution::recovery::reconcile_run(
+                &gate.host,
+                &gate.owner,
+                &resolved.lease,
+                self.routines(),
+                &resolved.source,
+                &row.routine_run_id,
+                chrono::Utc::now(),
+                |_| ExecutionEvidence::Unverified,
+            )
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+            recheck()?;
+            return Ok(ScopedManualKeyRead::Existing(Box::new(row)));
+        }
         Ok(record)
     }
 
@@ -2335,10 +2483,14 @@ impl ProjectRuntime {
         if !caller.is_current_local_interface(&gate.host) {
             return Err(RuntimeError::ProjectionDenied);
         }
-        producer
-            .cancel_current(&custody.execution, &gate.host, &gate.owner, &claim, self)
+        custody
+            .validate(&producer, gate, &claim, self)
             .await
-            .map_err(|_| RuntimeError::AddressDenied)
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        producer
+            .cancel_original()
+            .then_some(())
+            .ok_or(RuntimeError::AddressDenied)
     }
 
     /// Read an already linked run from its exact admitted physical source.
@@ -2406,6 +2558,20 @@ impl ProjectRuntime {
         };
         let store = original.hold_store(self.routines()).await?;
         recheck()?;
+        if original.ordinary {
+            current_blocker(
+                gate,
+                lifecycle,
+                address,
+                &original.source,
+                &original.lease,
+                &store,
+                routine_id,
+                None,
+            )
+            .await?;
+        }
+        let live = lifecycle.routine_live_evidence();
         let page = store
             .read_history(
                 RoutineHistorySource {
@@ -2416,7 +2582,7 @@ impl ProjectRuntime {
                 },
                 cursor,
                 limit,
-                |record| lifecycle.has_current_routine_work(address, record, &original.lease),
+                |record| live.for_run(&record.routine_run_id),
             )
             .await?;
         recheck()?;
@@ -2514,6 +2680,7 @@ impl ProjectRuntime {
         descriptor: &RoutineOwnerDescriptor,
         routine_id: &str,
         expected_fingerprint: Option<&str>,
+        confirmed_previous_run_id: Option<&str>,
     ) -> Result<PreparedCurrentManualDispatch<'a>, CurrentManualDispatchError> {
         Box::pin(self.prepare_current_manual_dispatch_inner(
             lifecycle,
@@ -2526,6 +2693,7 @@ impl ProjectRuntime {
             descriptor,
             routine_id,
             expected_fingerprint,
+            confirmed_previous_run_id,
         ))
         .await
     }
@@ -2599,6 +2767,7 @@ impl ProjectRuntime {
             descriptor,
             routine_id,
             Some(expected_fingerprint),
+            None,
         ))
         .await
     }
@@ -2615,6 +2784,7 @@ impl ProjectRuntime {
         descriptor: &RoutineOwnerDescriptor,
         routine_id: &str,
         expected_fingerprint: Option<&str>,
+        confirmed_previous_run_id: Option<&str>,
     ) -> Result<PreparedCurrentManualDispatch<'a>, CurrentManualDispatchError> {
         let git = git_service.runtime().as_ref();
         let host = CurrentAcpHost {
@@ -2637,6 +2807,7 @@ impl ProjectRuntime {
         }
         let caller_identity = caller.identity(gate);
         let request = RoutineManualRequest {
+            confirmed_previous_run_id: confirmed_previous_run_id.map(str::to_owned),
             projection: caller.projection(),
             expected_fingerprint: expected_fingerprint.map(str::to_owned),
         };
@@ -2787,12 +2958,6 @@ impl ProjectRuntime {
         // This single Work is provisional until the existing scoped start
         // can bind it to the real session. No second Work/Git owner or
         // earlier neutral observation grants the execution.
-        let prepared = PreparedLocalRoutineExecution::prepare(
-            &gate.host,
-            &gate.owner,
-            &selected.common.source.lease,
-            scope.clone(),
-        )?;
         let work = match lifecycle
             .admit_current_manual_work(selected.provisional_work(), manual_operation)
         {
@@ -2808,58 +2973,60 @@ impl ProjectRuntime {
             }
             Err(error) => return Err(CurrentManualDispatchError::Work(error)),
         };
-        let result = Box::pin(prepared.admit_current_manual(
-            &gate.host,
-            &gate.owner,
-            &selected.common.source.lease,
-            self,
-            lifecycle,
-            &work,
-            NewAdmittedRoutineRun {
-                routine_run_id: &scope.routine_run_id,
-                routine_id: &scope.routine_id,
-                definition_fingerprint: &selected.common.candidate.execution_fingerprint,
-                definition: &selected.common.candidate.definition,
-                admission: &admission,
-                operation_key: Some(operation.key),
-                launch_id: Some(&scope.launch_id),
-                accepted_at: chrono::Utc::now(),
-            },
-            selected.common.database,
-            &still_current,
-        ))
-        .await?;
+        let store = self
+            .routines()
+            .hold_verified_discovery_store(
+                &selected.common.source.owner.index_key,
+                &selected.common.source.owner.space_path,
+            )
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+        if store.incarnation() != selected.common.database {
+            return Err(denied().into());
+        }
+        let result = store
+            .admit_current_manual(
+                NewAdmittedRoutineRun {
+                    routine_run_id: &scope.routine_run_id,
+                    routine_id: &scope.routine_id,
+                    definition_fingerprint: &selected.common.candidate.execution_fingerprint,
+                    definition: &selected.common.candidate.definition,
+                    admission: &admission,
+                    operation_key: Some(operation.key),
+                    launch_id: Some(&scope.launch_id),
+                    accepted_at: chrono::Utc::now(),
+                },
+                || {
+                    still_current()
+                        && selected
+                            .common
+                            .matches_source(gate, lifecycle, descriptor)
+                            .unwrap_or(false)
+                        && access
+                            .routine_access_is_current(
+                                &selected.common.repository,
+                                &selected.common.access,
+                            )
+                            .unwrap_or(false)
+                },
+            )
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+        drop(store);
         let admitted = match result {
-            PreparedManualAdmissionResult::Admitted(admitted) => admitted,
-            PreparedManualAdmissionResult::Refused {
-                result,
-                never_started_cleared,
-            } => {
-                if matches!(*result, RoutineRunAdmitResult::Existing(_)) {
-                    // The store transaction is the final key comparator.
-                    // Only the same verified original record is returnable,
-                    // and a failed own no-effect clearance stays unknown.
-                    if let Some(record) = lookup().await? {
-                        if never_started_cleared {
-                            return Ok(PreparedCurrentManualDispatch::Existing(record));
-                        }
-                    }
-                    return Err(CurrentManualDispatchError::Work(
+            RoutineRunAdmitResult::Admitted(record) => record,
+            RoutineRunAdmitResult::Existing(_) => {
+                return lookup()
+                    .await?
+                    .map(PreparedCurrentManualDispatch::Existing)
+                    .ok_or(CurrentManualDispatchError::Work(
                         RuntimeError::OperationOutcomeUnknown,
                     ));
-                }
-                return Ok(PreparedCurrentManualDispatch::Refused {
-                    refusal: CurrentManualAdmissionRefusal::Ordinary(result),
-                    never_started_cleared,
-                });
             }
-            PreparedManualAdmissionResult::ClearancePending {
-                record,
-                never_started_cleared,
-            } => {
+            refusal => {
                 return Ok(PreparedCurrentManualDispatch::Refused {
-                    refusal: CurrentManualAdmissionRefusal::ClearancePending(record),
-                    never_started_cleared,
+                    refusal: CurrentManualAdmissionRefusal::Ordinary(Box::new(refusal)),
+                    never_started_cleared: true,
                 });
             }
         };
@@ -2877,14 +3044,15 @@ impl ProjectRuntime {
             host,
             agents,
             admitted,
+            scope,
             work,
             prompt,
-            Some(CurrentAcpOrigin::Manual {
+            CurrentAcpOrigin::Manual {
                 caller: caller_identity,
                 operation,
                 request,
                 physical,
-            }),
+            },
         ))
         .await
         {
@@ -2996,12 +3164,6 @@ impl ProjectRuntime {
         {
             return Ok(PreparedCurrentAutomaticAcpDispatch::NotReady(result));
         }
-        let prepared = PreparedLocalRoutineExecution::prepare(
-            &gate.host,
-            &gate.owner,
-            &selected.common.source.lease,
-            scope,
-        )?;
         // This is the single provisional AgentTurn Work and original
         // retained claim. No manual operation key or second executor.
         let work = lifecycle
@@ -3012,87 +3174,99 @@ impl ProjectRuntime {
                 service_approved,
             )
             .map_err(CurrentAutomaticDispatchError::Work)?;
-        let admitted = match selected.common.access.status {
+        let source = &selected.common.source.owner;
+        let remote = selected.common.access.status == RepositoryAccessStatus::Writable;
+        let access_path = gate.host.config_dir().join(ACCESS_STORE_FILE);
+        let repository = match selected.common.access.status {
             RepositoryAccessStatus::Local => {
-                match Box::pin(prepared.admit_current_local_automatic(
-                    &gate.host,
-                    &gate.owner,
-                    &selected.common.source.lease,
-                    self,
-                    lifecycle,
-                    &work,
-                    intent,
-                    &selected.common.repository,
+                PreparedRoutineRepository::observe_local(
                     access,
                     cli,
+                    &source.space_path,
+                    &access_path,
                     &selected.common.access,
-                    selected.common.database,
-                    &still_current,
-                ))
-                .await?
-                {
-                    PreparedAutomaticAdmissionResult::Admitted(admitted) => admitted,
-                    PreparedAutomaticAdmissionResult::Refused {
-                        result,
-                        never_started_cleared,
-                    } => {
-                        return Ok(PreparedCurrentAutomaticAcpDispatch::LocalRefused {
-                            refusal: CurrentLocalAutomaticRefusal::Ordinary(result),
-                            never_started_cleared,
-                        });
-                    }
-                    PreparedAutomaticAdmissionResult::ClearancePending {
-                        record,
-                        never_started_cleared,
-                    } => {
-                        return Ok(PreparedCurrentAutomaticAcpDispatch::LocalRefused {
-                            refusal: CurrentLocalAutomaticRefusal::ClearancePending(record),
-                            never_started_cleared,
-                        });
-                    }
-                }
+                )
+                .await
             }
             RepositoryAccessStatus::Writable => {
-                // The actual remote owner borrows the existing Git/access
-                // owner, compares the original repository and intent, and
-                // exclusively controls its one-use candidate/CAS. It does
-                // not acquire GitRuntime's repository guard recursively.
-                match Box::pin(prepared.admit_current_remote_automatic(
-                    &gate.host,
-                    &gate.owner,
-                    &selected.common.source.lease,
-                    self,
-                    lifecycle,
-                    &work,
-                    intent,
-                    &selected.common.repository,
+                PreparedRoutineRepository::prepare_fresh_remote_claim(
                     access,
                     cli,
+                    &source.project_path,
+                    &source.space_path,
+                    &access_path,
                     &selected.common.access,
-                    selected.common.database,
-                    &still_current,
-                ))
-                .await?
-                {
-                    PreparedRemoteAdmissionResult::Admitted(admitted) => admitted,
-                    PreparedRemoteAdmissionResult::Refused {
-                        result,
-                        never_started_cleared,
-                    } => {
-                        return Ok(PreparedCurrentAutomaticAcpDispatch::RemoteRefused {
-                            refusal: result,
-                            never_started_cleared,
-                        });
-                    }
-                }
+                    Some((&selected.common.repository, intent.repository_id())),
+                    // The repository validates its own snapshot under the
+                    // publication lock. Re-entering access here would deadlock.
+                    || {
+                        selected
+                            .common
+                            .matches_source(gate, lifecycle, descriptor)
+                            .unwrap_or(false)
+                            && selected.matches_current_launch(setup)
+                            && selected.common.matches_current_definition()
+                            && authority::read_key(&source.space_path, &source.identity())
+                                .unwrap_or(false)
+                    },
+                )
+                .await
             }
             _ => return Err(denied().into()),
+        }
+        .map_err(AppError::from)
+        .map_err(CurrentRoutinePreflightError::from)?
+        .filter(|r| r.repository_path() == selected.common.repository)
+        .ok_or_else(denied)?;
+        let store = self
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await
+            .map_err(CurrentRoutinePreflightError::from)?;
+        if store.incarnation() != selected.common.database {
+            return Err(denied().into());
+        }
+        let result = Box::pin(
+            store.admit_current_automatic(intent, &repository, remote, || {
+                still_current()
+                    && selected
+                        .common
+                        .matches_source(gate, lifecycle, descriptor)
+                        .unwrap_or(false)
+            }),
+        )
+        .await
+        .map_err(CurrentRoutinePreflightError::from)?;
+        drop(store);
+        let remote_refusal = |refusal| PreparedCurrentAutomaticAcpDispatch::RemoteRefused {
+            refusal,
+            never_started_cleared: true,
         };
+        let action = match result {
+            CurrentAutomaticResult::Admitted(action) => action,
+            CurrentAutomaticResult::Local(result) => {
+                return Ok(PreparedCurrentAutomaticAcpDispatch::LocalRefused {
+                    refusal: CurrentLocalAutomaticRefusal::Ordinary(result),
+                    never_started_cleared: true,
+                });
+            }
+            CurrentAutomaticResult::Remote(reason) => {
+                return Ok(remote_refusal(PreparedRemoteRefusal::Prepare(reason)));
+            }
+            CurrentAutomaticResult::Lost => {
+                return Ok(remote_refusal(PreparedRemoteRefusal::ResolvedLoss));
+            }
+            CurrentAutomaticResult::Unresolved(reason) => {
+                return Ok(remote_refusal(PreparedRemoteRefusal::Unresolved(reason)));
+            }
+        };
+        let admitted = action.record().clone();
+        let origin = CurrentAcpOrigin::Automatic(action, Box::new(repository));
         // Only the positively admitted and permitted attempt starts;
         // no neutral lock, prompt, Git turn or public Launched here.
         drop(repo_guard);
         drop(project_guard);
-        match Box::pin(selected.start(host, agents, admitted, work, prompt, None)).await {
+        match Box::pin(selected.start(host, agents, admitted, scope, work, prompt, origin)).await {
             Ok(execution) => Ok(PreparedCurrentAutomaticAcpDispatch::ScopePrepared(
                 execution,
             )),
@@ -3521,61 +3695,28 @@ impl ProjectRuntime {
         };
         let read_blocker = || async {
             recheck_selection().await?;
-            let blocker = Box::pin(gate.owner.current_routine_clearance_blocker(
-                &gate.host,
+            let blocker = current_blocker(
+                gate,
                 lifecycle,
+                address,
+                &owner,
                 &source.lease,
-                &source.owner.project_path,
-                RoutineClearanceSource {
-                    project_id: &address.project_id,
-                    owner: &owner.descriptor,
-                    routine_id: &candidate.routine_id,
-                    runtime: RoutineExecutionOwner {
-                        machine_id: address.machine_id,
-                        instance_id: gate.host.identity().instance_id,
-                    },
-                    physical: &source.binding,
-                },
                 &store,
-                |held| current_at(Some(held)).is_ok(),
-            ))
-            .await;
+                &candidate.routine_id,
+                Some((git, access, &repository)),
+            )
+            .await?;
             current()?;
-            let blocker = blocker.map_err(|error| match error {
-                RoutineDiscoveryError::Store(store) => CurrentRoutinePreflightError::Store(store),
-                _ => denied(),
-            })?;
-            Ok::<_, CurrentRoutinePreflightError>(blocker.map(|blocker| {
-                let exact = |record: &RoutineRunRecord| {
-                    record.admission.as_ref().is_some_and(|run| {
-                        run.project_id == address.project_id
-                            && run.owner == owner.descriptor
-                            && run.runtime.machine_id == address.machine_id
-                    })
-                };
-                match blocker {
-                    RoutineClearanceBlocker::Existing(RoutineAdmissionBlocker::Nonterminal(
-                        run,
-                    )) if exact(&run)
-                        && lifecycle.has_current_routine_work(address, &run, &source.lease) =>
-                    {
-                        CurrentRoutineDispatch::AlreadyRunning(run)
-                    }
-                    RoutineClearanceBlocker::Existing(
-                        RoutineAdmissionBlocker::RetainedExecutionFence(run),
-                    ) if exact(&run) => {
-                        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::RetainedExecution(run))
-                    }
-                    RoutineClearanceBlocker::ClearancePending(run) if exact(&run) => {
-                        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::ClearancePending(run))
-                    }
-                    RoutineClearanceBlocker::Existing(
-                        RoutineAdmissionBlocker::PendingAutomaticIntent,
-                    ) => {
-                        CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
-                    }
-                    _ => CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown),
+            Ok::<_, CurrentRoutinePreflightError>(blocker.map(|blocker| match blocker {
+                RoutineAdmissionBlocker::Nonterminal(run)
+                    if run.has_live_writer(&lifecycle.routine_live_evidence()) =>
+                {
+                    CurrentRoutineDispatch::AlreadyRunning(run)
                 }
+                RoutineAdmissionBlocker::PendingAutomaticIntent => {
+                    CurrentRoutineDispatch::Fenced(CurrentRoutineFence::PendingAutomaticIntent)
+                }
+                _ => CurrentRoutineDispatch::Fenced(CurrentRoutineFence::Unknown),
             }))
         };
         if let Some(blocker) = read_blocker().await? {

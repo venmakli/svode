@@ -20,6 +20,15 @@ pub trait RoutineStoreScopeGuard: Send + Sync {
         space_dir: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>>;
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn hold_dormant(
+        &self,
+        _key: &IndexKey,
+        _space_dir: &Path,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        Err(unavailable_file())
+    }
+
     /// Default/ordinary hosts cannot authorize startup-only source recovery.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn hold_startup(
@@ -105,6 +114,7 @@ pub struct VerifiedDiscoveryStore<'a> {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _scope: Option<Box<dyn Send + Sync>>,
     startup_scope: Option<Box<dyn StartupRoutineStoreHold>>,
+    dormant: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -171,21 +181,98 @@ impl VerifiedDiscoveryStore<'_> {
     }
 
     fn require_startup(&self) -> Result<(), RoutineStoreError> {
-        if self.startup_scope.is_none() {
+        if self.dormant || self.startup_scope.is_none() {
             return Err(unavailable_file());
         }
         Ok(())
     }
 
+    fn execution_pool(&self) -> Result<&SqlitePool, RoutineStoreError> {
+        self.require_ordinary()?;
+        self.recheck_incarnation()?;
+        Ok(&self.entry.pool)
+    }
+
+    async fn ensure_current_admission_index(&self) -> Result<(), RoutineStoreError> {
+        let pool = self.execution_pool()?;
+        if super::storage::has_legacy_scope_index(pool).await? {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            self.recheck_incarnation()?;
+            super::storage::migrate_pending_runs(&mut tx).await?;
+            self.recheck_incarnation()?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn admit_current_automatic(
+        &self,
+        request: &super::automatic_admission::AutomaticAdmission,
+        repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        remote: bool,
+        current: impl Fn() -> bool + Sync,
+    ) -> Result<super::automatic_admission::CurrentAutomaticResult, RoutineStoreError> {
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.ensure_current_admission_index().await?;
+        super::automatic_admission::current::admit_current(
+            self.execution_pool()?,
+            request,
+            repository,
+            remote,
+            || {
+                self.recheck_incarnation()?;
+                if !current() {
+                    return Err(unavailable_file());
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    pub async fn admit_current_manual(
+        &self,
+        run: super::operational::NewAdmittedRoutineRun<'_>,
+        current: impl Fn() -> bool,
+    ) -> Result<super::operational::RoutineRunAdmitResult, RoutineStoreError> {
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        self.ensure_current_admission_index().await?;
+        let mut tx = self.execution_pool()?.begin_with("BEGIN IMMEDIATE").await?;
+        let verify = || {
+            self.recheck_incarnation()?;
+            if !current() {
+                return Err(unavailable_file());
+            }
+            Ok(())
+        };
+        verify()?;
+        let result = super::operational::admit_run_in_transaction(&mut tx, run).await?;
+        verify()?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn admission_blocker(
+        &self,
+        owner: &str,
+        routine: &str,
+    ) -> Result<Option<super::operational::RoutineAdmissionBlocker>, RoutineStoreError> {
+        let mut tx = self.execution_pool()?.begin().await?;
+        let result = super::operational::read_admission_blocker(&mut tx, owner, routine).await?;
+        tx.commit().await?;
+        self.recheck_incarnation()?;
+        Ok(result)
+    }
+
     /// Read history under the original verified physical store hold. Both
     /// startup and ordinary observations use this same reader, not an
     /// admission, migration or store initializer.
-    pub async fn read_history(
+    pub async fn read_history<E: Into<super::lifecycle::ExecutionEvidence>>(
         &self,
         source: super::model::RoutineHistorySource,
         cursor: Option<&super::model::RoutineHistoryCursor>,
         limit: u32,
-        is_live: impl Fn(&super::model::RoutineRunRecord) -> bool,
+        is_live: impl Fn(&super::model::RoutineRunRecord) -> E,
     ) -> Result<super::model::RoutineHistoryPage, RoutineStoreError> {
         let _scope = if self.startup_scope.is_none() {
             Some(self.store.hold_scope(&self.key, self.space_dir).await?)
@@ -406,11 +493,11 @@ impl VerifiedDiscoveryStore<'_> {
                     &admission.executor,
                     RoutineExecutionAgent::Agent { agent: Some(_), .. }
                 )
-                && admission.execution_scope_id.is_some()
-                && admission
-                    .boot_witness
-                    .as_ref()
-                    .is_some_and(|witness| witness.matches_physical(binding))
+                && match (&admission.boot_witness, admission.execution_scope_id) {
+                    (None, None) => true,
+                    (Some(witness), Some(_)) => witness.matches_physical(binding),
+                    _ => false,
+                }
         }) {
             Ok(ScopedManualKeyRead::Existing(Box::new(record)))
         } else {
@@ -577,6 +664,23 @@ impl VerifiedDiscoveryStore<'_> {
         let _current_scope = self.store.hold_scope(&self.key, self.space_dir).await?;
         self.recheck_incarnation()?;
         Ok(current)
+    }
+
+    /// Unmarked attempts are reconciled by their ordinary owner on access.
+    /// They cannot prevent publication of the project needed to do that.
+    pub async fn has_marked_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {
+        self.recheck_incarnation()?;
+        let marked = super::operational::read_recovery_blockers(&self.entry.pool)
+            .await?
+            .iter()
+            .any(|run| {
+                run.admission.as_ref().is_some_and(|a| {
+                    a.boot_witness.is_some() || a.property_owner_boot_witness.is_some()
+                })
+            })
+            || super::automatic_admission::has_marked_pending_claim(&self.entry.pool).await?;
+        self.recheck_incarnation()?;
+        Ok(marked)
     }
 
     /// Read both existing recovery inventories under this same verified
@@ -1904,7 +2008,7 @@ impl RoutineStoreState {
         check()?;
         let page =
             super::operational::read_history_page(&entry.pool, source, cursor, limit, |record| {
-                record.has_live_writer(live)
+                live.for_run(&record.routine_run_id)
             })
             .await?;
         check()?;
@@ -1998,6 +2102,7 @@ impl RoutineStoreState {
             _guard: guard,
             _scope: scope,
             startup_scope: None,
+            dormant: false,
         };
         store.recheck_incarnation()?;
         Ok(store)
@@ -2020,6 +2125,39 @@ impl RoutineStoreState {
             .as_ref()
             .ok_or_else(unavailable_file)?
             .hold_startup(key, space_dir)?;
+        self.hold_registered_discovery_store(key, space_dir, scope, false)
+            .await
+    }
+
+    /// Keep a verified registered source readable across owner restart
+    /// before the ordinary project index has been opened. This guard
+    /// cannot authorize admission or ordinary mutations.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub async fn hold_dormant_discovery_store<'a>(
+        &'a self,
+        key: &IndexKey,
+        space_dir: &'a Path,
+    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+        let scope = self
+            .protected_scope
+            .as_ref()
+            .ok_or_else(unavailable_file)?
+            .hold_dormant(key, space_dir)?;
+        self.hold_registered_discovery_store(key, space_dir, scope, true)
+            .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn hold_registered_discovery_store<'a>(
+        &'a self,
+        key: &IndexKey,
+        space_dir: &'a Path,
+        scope: Box<dyn StartupRoutineStoreHold>,
+        dormant: bool,
+    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
+        if !self.startup_existing_only {
+            return Err(unavailable_file());
+        }
         scope.recheck()?;
         let identity = inspect_database_file(space_dir)?.ok_or_else(unavailable_file)?;
         if !identity.matches_existing_recovery_store(space_dir) {
@@ -2069,6 +2207,7 @@ impl RoutineStoreState {
             _guard: guard,
             _scope: None,
             startup_scope: Some(scope),
+            dormant,
         };
         store.recheck_incarnation()?;
         Ok(store)
@@ -2876,6 +3015,14 @@ mod prepared_tests {
             })
         }
 
+        fn hold_dormant(
+            &self,
+            key: &IndexKey,
+            space_dir: &Path,
+        ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+            self.hold_startup(key, space_dir)
+        }
+
         fn hold_startup(
             &self,
             key: &IndexKey,
@@ -3207,6 +3354,11 @@ mod prepared_tests {
             other: OtherRoutineClearanceEvidence::default(),
             retained_unknown: false,
         };
+        let dormant = store.hold_dormant_discovery_store(&key, dir).await.unwrap();
+        assert!(dormant.incarnation() == original);
+        assert!(dormant.require_ordinary().is_err());
+        assert!(dormant.require_startup().is_err());
+        drop(dormant);
         let verified = store.hold_startup_discovery_store(&key, dir).await.unwrap();
         assert!(verified.incarnation() == original);
         assert!(!verified.has_recovery_blockers().await.unwrap());
@@ -3337,6 +3489,7 @@ mod prepared_tests {
             trigger: RoutineExecutionTrigger::Manual,
             initiator: RoutineRunInitiator::Explicit { caller },
             manual_request: Some(RoutineManualRequest {
+                confirmed_previous_run_id: None,
                 projection: RoutineManualProjection::Interface,
                 expected_fingerprint: None,
             }),

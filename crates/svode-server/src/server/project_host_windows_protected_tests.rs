@@ -57,10 +57,8 @@ fn powershell_exe() -> String {
 }
 
 fn write_windows_acp_script(path: &Path) {
-    // Runs inside the Windows Job Object created by ProcessTree. Spawns a
-    // long-lived child ping process in the same Job so normal settlement
-    // must terminate the Job and observe ActiveProcesses == 0 before
-    // releasing the execution fence, live Work, and discovery marker.
+    // A long-lived child in the same Windows Job must not extend
+    // Routine Work beyond settlement of the original turn.
     let script = r#"$ErrorActionPreference = 'Stop'
 # Console.In is a synchronized TextReader. Its ReadLineAsync blocks until
 # the next request, so it cannot watch both cancellation and hold removal.
@@ -335,9 +333,9 @@ async fn run_in_private_profile(test: &str) -> bool {
 }
 
 #[tokio::test]
-async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_cessation() {
+async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_settle_turn() {
     if run_in_private_profile(
-        "actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_cessation",
+        "actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_settle_turn",
     )
     .await
     {
@@ -458,8 +456,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
             .unwrap();
         assert!(matches!(outcome, OperationOutcome::Completed { value } if value == launched));
 
-        // Release the ACP turn; Windows Job Object termination and confirmed
-        // ActiveProcesses == 0 must clear Work, fence, and discovery marker.
+        // Release the ACP turn with the child still in its Job.
         fs::remove_file(&hold_prompt).unwrap();
         let release_deadline = tokio::time::Instant::now() + FIXTURE_TRANSITION;
         loop {
@@ -468,7 +465,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_job_c
             }
             assert!(
                 tokio::time::Instant::now() < release_deadline,
-                "Windows Job cessation did not clear live Routine Work"
+                "The settled turn did not release its Routine Work"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -563,11 +560,12 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
             &descriptor,
             &f.routine_id,
             None,
+            None,
         ))
         .await
         .unwrap()
     else {
-        panic!("Windows manual dispatch must prepare a scoped execution");
+        panic!("Windows manual dispatch must prepare an original turn");
     };
     let run_id = handoff.record().routine_run_id.clone();
 
@@ -596,10 +594,7 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
         .unwrap()
         .unwrap();
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
-    assert!(matches!(
-        outcome.cessation,
-        Some(Ok(RoutineRunChangeResult::Applied))
-    ));
+    assert!(lifecycle.accepted_routine_prompts().is_empty());
     assert!(!lifecycle.has_pending_work());
     assert!(
         listener

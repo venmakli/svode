@@ -143,6 +143,7 @@ impl Target {
 /// A non-index store hold retains the exact registered recovery-only
 /// generation and complete target; it cannot keep a replaced gate alive.
 struct StartupStoreHold {
+    clean: bool,
     gate: Weak<StartupGate>,
     address: ProjectAddress,
     registrations: RegistrationCut,
@@ -159,12 +160,14 @@ fn unavailable_startup_source() -> RoutineStoreError {
 impl StartupRoutineStoreHold for StartupStoreHold {
     fn recheck(&self) -> Result<(), RoutineStoreError> {
         let gate = self.gate.upgrade().ok_or_else(unavailable_startup_source)?;
-        if gate
+        let clean = gate
             .inventory
             .lock()
             .unwrap()
             .clean
-            .contains_key(&self.address)
+            .contains_key(&self.address);
+        if clean != self.clean
+            || (self.clean && !gate.allows_project(&self.address))
             || !gate
                 .observe_registrations()
                 .is_ok_and(|current| current == self.registrations)
@@ -449,6 +452,15 @@ impl StartupGate {
         key: &IndexKey,
         space_dir: &Path,
     ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        self.hold_registered_store(key, space_dir, false)
+    }
+
+    pub(super) fn hold_registered_store(
+        self: &Arc<Self>,
+        key: &IndexKey,
+        space_dir: &Path,
+        clean: bool,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
         let denied = unavailable_startup_source;
         let registrations = self.observe_registrations().map_err(|_| denied())?;
         let registration = registrations
@@ -469,6 +481,7 @@ impl StartupGate {
             return Err(denied());
         }
         let hold = StartupStoreHold {
+            clean,
             gate: Arc::downgrade(self),
             address,
             registrations,
@@ -1006,7 +1019,7 @@ impl StartupGate {
             let store = routines
                 .hold_startup_discovery_store(&source.key, &source.dir)
                 .await?;
-            blocked |= store.has_recovery_blockers().await?;
+            blocked |= store.has_marked_recovery_blockers().await?;
             stores.push(store);
         }
         // Marker write and startup publication use the same actual namespace

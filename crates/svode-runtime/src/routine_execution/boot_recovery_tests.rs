@@ -1763,10 +1763,10 @@ async fn scoped_receipt_records_normal_protocol_mapping_then_releases_verified_s
             fs::read_to_string(&x.trace).unwrap(),
             "actual-receipt-session|scripted:actual-receipt-session|1\n"
         );
-        assert_eq!(
+        assert!(matches!(
             x.next_admit().await,
-            RoutineRunAdmitResult::Fenced(terminal.clone())
-        );
+            RoutineRunAdmitResult::Admitted(_)
+        ));
         assert!(matches!(
             x.execution
                 .accept_prompt(
@@ -2126,10 +2126,10 @@ async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fen
         Some(RoutineRunTerminalStatus::Done)
     );
     assert!(terminal.has_unreleased_execution_scope());
-    assert_eq!(
+    assert!(matches!(
         x.next_admit().await,
-        RoutineRunAdmitResult::Fenced(terminal)
-    );
+        RoutineRunAdmitResult::Admitted(_)
+    ));
     assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
     assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
     assert!(
@@ -2377,7 +2377,10 @@ async fn scoped_receipt_presend_cancel_does_not_invent_prompt_and_loss_does_not_
     assert!(stopped.first_prompt_at.is_none());
     assert!(stopped.has_unreleased_execution_scope());
     assert!(!x.trace.exists());
-    assert_eq!(x.next_admit().await, RoutineRunAdmitResult::Fenced(stopped));
+    assert!(matches!(
+        x.next_admit().await,
+        RoutineRunAdmitResult::Admitted(_)
+    ));
     x.close_connection().await;
 
     let mut x = ScopedReceiptFixture::new().await;
@@ -2800,10 +2803,10 @@ async fn scoped_receipt_retains_actual_result_for_explicit_settlement_retry_with
             assert_eq!(terminal.terminal_observed_at, observed.first_prompt_at);
             assert!(terminal.has_unreleased_execution_scope());
             assert!(matches!(x.execution.turn, LocalRoutineTurn::Consumed));
-            assert_eq!(
+            assert!(matches!(
                 x.next_admit().await,
-                RoutineRunAdmitResult::Fenced(terminal)
-            );
+                RoutineRunAdmitResult::Admitted(_)
+            ));
         }
         assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
         assert!(matches!(

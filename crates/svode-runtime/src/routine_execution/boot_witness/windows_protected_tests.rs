@@ -175,6 +175,7 @@ impl Fixture {
             },
             runtime: scope.runtime,
             manual_request: operation_key.map(|_| RoutineManualRequest {
+                confirmed_previous_run_id: None,
                 projection: RoutineManualProjection::Interface,
                 expected_fingerprint: None,
             }),

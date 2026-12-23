@@ -727,6 +727,8 @@ pub enum RoutineManualProjection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutineManualRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_previous_run_id: Option<String>,
     pub projection: RoutineManualProjection,
     // Bound metadata must contain the original optional parameter,
     // including explicit null. Only the outer value may be absent.
@@ -938,27 +940,37 @@ pub struct RoutineHistoryPage {
     pub next_cursor: Option<RoutineHistoryCursor>,
 }
 
-/// The host's evidence of live launches: runs whose ACP session holds its
-/// writer in the writer registry.
+/// Snapshot taken by the accepting host from the exact Work and original turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutineLiveEvidence {
-    live_acp_run_ids: HashSet<String>,
+    attempts: BTreeMap<String, super::lifecycle::ExecutionEvidence>,
 }
-
 impl RoutineLiveEvidence {
-    pub fn new(live_acp_run_ids: HashSet<String>) -> Self {
-        Self { live_acp_run_ids }
+    pub fn new(ids: HashSet<String>) -> Self {
+        Self::from_attempts(ids.into_iter().map(|id| {
+            (
+                id,
+                super::lifecycle::ExecutionEvidence::OriginalTurn(RoutineRunLiveState::Running),
+            )
+        }))
+    }
+    pub fn from_attempts(
+        attempts: impl IntoIterator<Item = (String, super::lifecycle::ExecutionEvidence)>,
+    ) -> Self {
+        Self {
+            attempts: attempts.into_iter().collect(),
+        }
+    }
+    pub fn for_run(&self, id: &str) -> super::lifecycle::ExecutionEvidence {
+        self.attempts
+            .get(id)
+            .copied()
+            .unwrap_or(super::lifecycle::ExecutionEvidence::Unverified)
     }
 }
-
 impl RoutineRunRecord {
-    /// A live ACP session of this run's launch. A terminal run of an
-    /// earlier version has no live writer: its terminal ended with that app.
     pub fn has_live_writer(&self, live: &RoutineLiveEvidence) -> bool {
-        match self.launch {
-            RoutineRunLaunch::Acp => live.live_acp_run_ids.contains(&self.routine_run_id),
-            RoutineRunLaunch::Terminal { .. } | RoutineRunLaunch::Runtime => false,
-        }
+        self.run_state(live.for_run(&self.routine_run_id)).active()
     }
 
     /// A bound scope without positive cessation retains the execution
@@ -968,38 +980,18 @@ impl RoutineRunRecord {
     }
 
     pub fn blocks_relaunch(&self, live: &RoutineLiveEvidence) -> bool {
-        if self.admission.is_some() {
-            // A terminal outcome does not prove that a bound scope ceased.
-            // Absence of an in-memory writer is not cessation evidence.
-            return self.terminal_status.is_none() || self.has_unreleased_execution_scope();
-        }
-        match self.session_status.as_deref() {
-            Some("done" | "failed" | "stopped") => false,
-            Some(_) => self.has_live_writer(live),
-            None => match self.terminal_status {
-                Some(
-                    RoutineRunTerminalStatus::Done
-                    | RoutineRunTerminalStatus::Failed
-                    | RoutineRunTerminalStatus::Stopped
-                    | RoutineRunTerminalStatus::Interrupted
-                    | RoutineRunTerminalStatus::NeedsInput,
-                ) => false,
-                Some(RoutineRunTerminalStatus::Unknown) | None => self.has_live_writer(live),
-            },
-        }
+        self.run_state(live.for_run(&self.routine_run_id))
+            .reserved()
     }
 
-    /// For historical readers an unfinished legacy row without current
-    /// liveness evidence is unknown, never a fabricated successful outcome.
-    /// An unresolved durable row is not a legacy unknown.
     pub fn historical_outcome(
         &self,
         live: &RoutineLiveEvidence,
     ) -> Option<RoutineRunTerminalStatus> {
-        self.terminal_status.or_else(|| {
-            (self.admission.is_none() && !self.has_live_writer(live))
-                .then_some(RoutineRunTerminalStatus::Unknown)
-        })
+        match self.run_state(live.for_run(&self.routine_run_id)) {
+            super::lifecycle::RunState::Finished { outcome, .. } => Some(outcome),
+            _ => None,
+        }
     }
 
     pub fn to_ref(&self, live: &RoutineLiveEvidence) -> RoutineRunRef {
@@ -1008,11 +1000,7 @@ impl RoutineRunRecord {
             launch_id: self.launch_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             source_session_id: self.source_session_id.clone(),
-            active: if self.admission.is_some() {
-                self.terminal_status.is_none() && self.has_live_writer(live)
-            } else {
-                self.blocks_relaunch(live)
-            },
+            active: self.has_live_writer(live),
             refusal: self.launch_refusal.clone(),
         }
     }
@@ -1057,6 +1045,7 @@ pub struct RoutineRunRef {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutineDispatchBlockedCode {
+    ConfirmationRequired,
     InvalidRoutine,
     RoutineNotFound,
     FingerprintConflict,
@@ -1073,6 +1062,7 @@ pub enum RoutineDispatchBlockedCode {
 impl RoutineDispatchBlockedCode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ConfirmationRequired => "confirmation_required",
             Self::InvalidRoutine => "invalid_routine",
             Self::RoutineNotFound => "ROUTINE_NOT_FOUND",
             Self::FingerprintConflict => "ROUTINE_FINGERPRINT_CONFLICT",
@@ -1147,6 +1137,8 @@ pub enum RoutineManualDispatchResult {
         source_session_id: Option<String>,
     },
     Blocked {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        previous_run_id: Option<String>,
         routine_id: String,
         code: RoutineDispatchBlockedCode,
         message: String,
@@ -1200,6 +1192,7 @@ impl RoutineManualDispatchResult {
                 refusal,
                 ..
             } => Self::Blocked {
+                previous_run_id: None,
                 routine_id,
                 code,
                 message,

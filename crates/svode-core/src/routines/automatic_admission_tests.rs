@@ -658,6 +658,10 @@ async fn legacy_expired_local_lease_consumes_key_without_inventing_run_or_skip()
         .execute(&db)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE routine_runs DROP COLUMN scope_cessation_at")
+        .execute(&db)
+        .await
+        .unwrap();
     seed_schedule(&db).await;
     let mut req = schedule_request("repo", "old-claim", runtime());
     seed_coalesced_request(&db, &mut req).await;
@@ -1769,7 +1773,7 @@ async fn boot_recovery_settles_permitted_automatic_event_atomically_and_never_re
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn terminal_scope_fences_local_and_remote_automatic_admission_until_exact_release() {
+async fn terminal_scope_no_longer_blocks_remote_automatic_admission() {
     use crate::process::execution_scope::ExecutionScopePlan;
     use std::ffi::OsStr;
 
@@ -1873,9 +1877,6 @@ async fn terminal_scope_fences_local_and_remote_automatic_admission_until_exact_
     // A live scope observation does not edit the durable fence by itself.
     // Exercise the prior-owner recovery path without publishing that proof.
 
-    // A later event is pending and otherwise current. Neither a local
-    // lease nor a shared CAS intent may be created while the preceding
-    // terminal outcome retains its scope fence.
     sqlx::query("INSERT INTO routine_event_queue (queue_key, event_key, owner_path, routine_id, definition_fingerprint, event_type, entry_path, property_key, payload_json, observed_at, state) SELECT 'next-queue', 'next-event', owner_path, routine_id, definition_fingerprint, event_type, entry_path, property_key, json_remove(payload_json, '$.executionRunId'), observed_at, 'pending' FROM routine_event_queue WHERE queue_key = 'queue'")
         .execute(&db).await.unwrap();
     let next = event_request(&repo, "next", owner);
@@ -1916,104 +1917,11 @@ async fn terminal_scope_fences_local_and_remote_automatic_admission_until_exact_
             .unwrap(),
         AutomaticAdmitResult::Consumed
     );
-    assert_eq!(
-        admit_local_automatic(&db, &next, date(NEXT).unwrap())
-            .await
-            .unwrap(),
-        AutomaticAdmitResult::Blocked
-    );
     assert!(matches!(
         prepare_remote_automatic(&db, &next, &attempt)
             .await
             .unwrap(),
-        PrepareRemoteResult::Blocked
-    ));
-    assert!(pending_remote_claims(&db).await.unwrap().is_empty());
-    assert_eq!(run_count(&db).await, 1);
-    assert_eq!(local_claim_count(&db).await, 1);
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT state FROM routine_event_queue WHERE queue_key = 'next-queue'"
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap(),
-        "pending"
-    );
-
-    // A persisted intent prepared by the old v1 writer could coexist
-    // with the terminal scope before this schema recognized its fence.
-    // An existing unsubmitted intent is not fresh CAS permission either.
-    sqlx::query("INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, attempt_json, intent_json, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, ?, 'prepared')")
-        .bind(next.run_key()).bind(next.owner_path()).bind(&next.routine_id)
-        .bind(encode(&attempt).unwrap()).bind(encode(&next).unwrap()).bind(next.queue_key())
-        .execute(&db).await.unwrap();
-    assert!(
-        permit_remote_cas(&db, &attempt, owner)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let pending = pending_remote_claims(&db).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].candidate, attempt);
-    assert!(!pending[0].may_have_submitted);
-
-    let changed = LocalBootObservation::from_macos_read(owner.machine_id, Uuid::new_v4());
-    // The positive physical reboot proof does not erase an inconsistent
-    // automatic queue journal. Both durable facts must remain consistent.
-    sqlx::query("UPDATE routine_event_queue SET state = 'active' WHERE queue_key = 'queue'")
-        .execute(&db)
-        .await
-        .unwrap();
-    assert!(
-        operational::release_admitted_scope_after_boot(
-            &db,
-            &scope,
-            &physical_binding(),
-            changed,
-            date(NEXT).unwrap()
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(
-        operational::read_run_by_id(&db, "agent").await.unwrap(),
-        Some(terminal.clone())
-    );
-    sqlx::query("UPDATE routine_event_queue SET state = 'completed' WHERE queue_key = 'queue'")
-        .execute(&db)
-        .await
-        .unwrap();
-    assert_eq!(
-        operational::release_admitted_scope_after_boot(
-            &db,
-            &scope,
-            &physical_binding(),
-            changed,
-            date(NEXT).unwrap()
-        )
-        .await
-        .unwrap(),
-        RoutineRunChangeResult::Applied
-    );
-    let released = RoutineRunRecord {
-        scope_cessation_at: Some(NEXT.into()),
-        ..terminal
-    };
-    assert_eq!(
-        operational::read_run_by_id(&db, "agent").await.unwrap(),
-        Some(released)
-    );
-    assert_eq!(
-        event_state(&db).await,
-        ("completed".into(), Some("agent".into()))
-    );
-    assert!(matches!(
-        prepare_remote_automatic(&db, &next, &attempt)
-            .await
-            .unwrap(),
-        PrepareRemoteResult::Pending
+        PrepareRemoteResult::Prepared
     ));
     assert!(
         permit_remote_cas(&db, &attempt, owner)

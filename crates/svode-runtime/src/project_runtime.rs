@@ -256,6 +256,18 @@ impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
         })
     }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn hold_dormant(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+    ) -> Result<Box<dyn StartupRoutineStoreHold>, RoutineStoreError> {
+        self.startup
+            .upgrade()
+            .ok_or_else(|| RoutineStoreError::General("Registered source is unavailable".into()))?
+            .hold_registered_store(key, space_dir, true)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn hold_startup(
         &self,
         key: &IndexKey,

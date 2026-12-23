@@ -344,21 +344,12 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
     );
     assert!(terminal.scope_cessation_at.is_none());
     let retained = x.lifecycle.status().work;
-    let next_scope = x.scope("terminal-fenced-next");
-    let next_work = x.work(&next_scope);
-    let PreparedManualAdmissionResult::Refused {
-        result,
-        never_started_cleared,
-    } = x
-        .admit(&next_scope, &next_work, None, "fixture")
-        .await
-        .unwrap()
-    else {
-        panic!("ordinary terminal outcome must not release the original fence");
-    };
-    assert!(never_started_cleared);
-    assert!(matches!(*result, RoutineRunAdmitResult::Fenced(ref row) if row == &terminal));
-    drop(next_work);
+    assert!(
+        svode_core::routines::operational::read_recovery_blockers(&x.pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(x.lifecycle.status().work, retained);
     assert_eq!(x.marker_ids(), vec!["manual-real"]);
     // An ordinary receipt with the original process still running must
@@ -1104,7 +1095,7 @@ async fn run_prepared_local_automatic_native(event: bool) {
     let prior = x.lifecycle.status().work;
     for (repo, expected) in [
         ("repo", AutomaticAdmitResult::Consumed),
-        ("another-repo", AutomaticAdmitResult::Blocked),
+        ("another-repo", AutomaticAdmitResult::Stale),
     ] {
         let next = x.automatic_scope(
             if repo == "repo" {
@@ -3275,25 +3266,13 @@ impl MarkedNoSendFixture {
             self.x.lifecycle.status().work[0].id,
             self.execution.original_work_id()
         );
-        // The actual same marked owner refuses a new action even after
-        // definitive history; it may clear only the never-started new intent.
-        let next = self.x.scope("no-send-next");
-        let next_work = self.x.work(&next);
-        let PreparedManualAdmissionResult::Refused {
-            result,
-            never_started_cleared,
-        } = self
-            .x
-            .admit(&next, &next_work, None, "fixture")
-            .await
-            .unwrap()
-        else {
-            panic!("retained original scope must block a new action")
-        };
-        assert!(never_started_cleared);
-        assert!(matches!(*result, RoutineRunAdmitResult::Fenced(ref existing) if existing == &row));
-        drop(next_work);
-        assert_eq!(self.x.marker_ids(), vec![self.scope.routine_run_id.clone()]);
+        // A legacy marker can survive without reserving the terminal row.
+        assert!(
+            svode_core::routines::operational::read_recovery_blockers(&self.x.pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         self.assert_no_prompt();
     }
 }

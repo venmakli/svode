@@ -160,9 +160,11 @@ async fn history_page_keeps_qualified_cursor_same_timestamp_legacy_skip_and_remo
     assert!(
         matches!(&page.latest, Some(RoutineHistoryLatest::Local { run }) if **run == page.entries[0])
     );
-    let live = read_history_page(&db, scope.clone(), None, 1, |_| true)
-        .await
-        .unwrap();
+    let live = read_history_page(&db, scope.clone(), None, 1, |_| {
+        crate::routines::lifecycle::ExecutionEvidence::Work
+    })
+    .await
+    .unwrap();
     assert_eq!(
         live.entries[0].live_state,
         Some(RoutineRunLiveState::Running)
@@ -342,6 +344,7 @@ async fn bound_manual_key_compares_original_parameters_not_today_definition() {
         let def = definition();
         let mut admission = metadata();
         admission.manual_request = Some(RoutineManualRequest {
+            confirmed_previous_run_id: None,
             projection: RoutineManualProjection::Interface,
             expected_fingerprint: expected_fingerprint.clone(),
         });
@@ -467,6 +470,7 @@ async fn bound_manual_key_never_acquires_authority_from_legacy_or_invalid_metada
     }
     let mut bound = legacy.clone();
     bound.manual_request = Some(RoutineManualRequest {
+        confirmed_previous_run_id: None,
         projection: RoutineManualProjection::Interface,
         expected_fingerprint: None,
     });
@@ -500,6 +504,7 @@ async fn bound_manual_key_never_acquires_authority_from_legacy_or_invalid_metada
     };
     assert!(validate_admission(&run("automatic", &schedule, &automatic, None)).is_ok());
     automatic.manual_request = Some(RoutineManualRequest {
+        confirmed_previous_run_id: None,
         projection: RoutineManualProjection::Interface,
         expected_fingerprint: None,
     });
@@ -1477,7 +1482,10 @@ async fn windows_uptime_reset_recovery_requires_bound_exact_scope_and_strictly_l
         let db = pool(&path).await;
         let original = record(&db, "accepted").await;
         assert_eq!(original.admission.as_ref(), Some(&admission));
-        assert!(original.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert_eq!(
+            original.blocks_relaunch(&RoutineLiveEvidence::default()),
+            !terminal
+        );
 
         let recover = async |scope: &RoutineBootScope,
                              physical: &RoutinePhysicalBootBinding,
@@ -2332,9 +2340,7 @@ async fn neutral_admission_read_observes_original_blocker_not_latest_history() {
         read_admission_blocker(&mut *db.acquire().await.unwrap(), ".", "routine")
             .await
             .unwrap(),
-        Some(RoutineAdmissionBlocker::RetainedExecutionFence(Box::new(
-            terminal.clone()
-        )))
+        None
     );
     assert_eq!(record(&db, "old-retained").await, terminal);
     let changed = BootPlatform::MacOs.observe(scope.runtime.machine_id, Uuid::new_v4());
@@ -2401,6 +2407,7 @@ async fn pending_run_index_keeps_history_consent_and_keys_but_only_reserves_unfi
         .execute(&db).await.unwrap();
     let queue = "SELECT json_array(queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,property_key,payload_json,observed_at,state) FROM routine_event_queue";
     let queued: String = sqlx::query_scalar(queue).fetch_one(&db).await.unwrap();
+    storage::install_legacy_scope_index(&db).await;
     assert!(!attempt(&db, "before", Uuid::new_v4()).await);
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     storage::migrate_pending_runs(&mut tx).await.unwrap();
@@ -2444,7 +2451,7 @@ async fn pending_run_index_keeps_history_consent_and_keys_but_only_reserves_unfi
 }
 
 #[tokio::test]
-async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_preserves_history() {
+async fn old_scoped_terminal_row_does_not_block_after_schema_upgrade() {
     for platform in BootPlatform::ALL {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("routines.db");
@@ -2465,7 +2472,7 @@ async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_pre
         let a = pool(&path).await;
         let terminal = record(&a, "old").await;
         assert!(terminal.has_unreleased_execution_scope());
-        assert!(terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert!(!terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
         assert!(!terminal.to_ref(&RoutineLiveEvidence::default()).active);
         assert_eq!(
             terminal.historical_outcome(&RoutineLiveEvidence::default()),
@@ -2485,34 +2492,13 @@ async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_pre
         let mut next = admission.clone();
         next.boot_witness = None;
         next.execution_scope_id = None;
-        assert_eq!(
-            admit_run(&a, run("new", &definition(), &next, None))
-                .await
-                .unwrap(),
-            RoutineRunAdmitResult::Fenced(terminal.clone())
-        );
-
-        // Independent connections cannot bypass the same DB invariant.
-        let raw_duplicate = "INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, admission_json, session_status) SELECT 'raw', routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, 'raw', source, agent_session_id, created_at, updated_at, launch_transport, admission_json, 'running' FROM routine_runs WHERE routine_run_id = 'old'";
         let b = pool(&path).await;
-        assert!(sqlx::query(raw_duplicate).execute(&b).await.is_err());
-        // A malformed non-null release timestamp is still a blocking row,
-        // and its durable reader refuses it instead of inventing proof.
-        sqlx::query("UPDATE routine_runs SET scope_cessation_at = 'not-a-time' WHERE routine_run_id = 'old'")
-            .execute(&b).await.unwrap();
-        assert!(read_run_by_id(&b, "old").await.is_err());
         assert!(
-            admit_run(&b, run("new", &definition(), &next, None))
+            read_admission_blocker(&mut *b.acquire().await.unwrap(), ".", "routine")
                 .await
-                .is_err()
+                .unwrap()
+                .is_none()
         );
-        sqlx::query(
-            "UPDATE routine_runs SET scope_cessation_at = NULL WHERE routine_run_id = 'old'",
-        )
-        .execute(&b)
-        .await
-        .unwrap();
-
         let changed = platform.observe(scope.runtime.machine_id, Uuid::new_v4());
         let other_machine = platform.observe(Uuid::new_v4(), Uuid::new_v4());
         let foreign_kernel = platform
@@ -2707,18 +2693,16 @@ async fn unsettled_bound_boot_recovery_settles_and_releases_atomically_before_ne
     assert_eq!(recovered.scope_cessation_at.as_deref(), Some(ENDED));
     assert!(!recovered.blocks_relaunch(&RoutineLiveEvidence::default()));
     match attempt.unwrap() {
-        RoutineRunAdmitResult::Admitted(_) => {}
-        RoutineRunAdmitResult::Unsettled(blocker) => {
-            assert_eq!(blocker, original);
-            assert!(matches!(
-                admit_run(&b, run("next", &definition(), &next, None))
-                    .await
-                    .unwrap(),
-                RoutineRunAdmitResult::Admitted(_)
-            ));
-        }
+        RoutineRunAdmitResult::ConfirmationRequired(id) => assert_eq!(id, "lost"),
+        RoutineRunAdmitResult::Unsettled(blocker) => assert_eq!(blocker, original),
         other => panic!("unexpected admission after recovery: {other:?}"),
     }
+    assert_eq!(
+        admit_run(&b, run("next", &next_definition, &next, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::ConfirmationRequired("lost".into())
+    );
 }
 
 #[tokio::test]
@@ -2918,7 +2902,7 @@ async fn live_marked_protocol_outcome_checks_original_row_and_rolls_back_both_fa
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn live_exact_prepared_scope_releases_fence_only_after_confirmed_cessation() {
+async fn live_exact_prepared_scope_keeps_final_result_without_cessation() {
     use crate::process::execution_scope::ExecutionScopePlan;
     use std::ffi::OsStr;
     for (outcome, status, reason) in [
@@ -3175,11 +3159,12 @@ async fn live_exact_prepared_scope_releases_fence_only_after_confirmed_cessation
         let mut next = admission.clone();
         next.boot_witness = None;
         next.execution_scope_id = None;
-        assert_eq!(
-            admit_run(&db, run("retry", &definition(), &next, None))
+        assert!(!terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert!(
+            read_admission_blocker(&mut *db.acquire().await.unwrap(), ".", "routine")
                 .await
-                .unwrap(),
-            RoutineRunAdmitResult::Fenced(terminal.clone())
+                .unwrap()
+                .is_none()
         );
         assert_eq!(
             release_admitted_scope_after_process_cessation(
@@ -3343,7 +3328,6 @@ async fn recovery_inventory_keeps_every_admitted_blocker_but_not_released_or_leg
     }
     tx.commit().await.unwrap();
     let expected = vec![
-        record(&db, "a-terminal-fenced").await,
         record(&db, "m-crash-bound").await,
         record(&db, "x-property").await,
         record(&db, "y-ordinary").await,
@@ -3856,6 +3840,11 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
         (Interrupted, Some(Interruption::OwnerLost.reason()), true),
         (
             Interrupted,
+            Some(RoutineRunReasonCode::ConnectionLost),
+            true,
+        ),
+        (
+            Interrupted,
             Some(Interruption::RuntimeStopped.reason()),
             false,
         ),
@@ -3982,7 +3971,148 @@ async fn reconcile_attempt_returns_original_key_before_and_after_prompt_or_resta
             )
             .await
             .unwrap(),
-            RoutineRunAdmitResult::Admitted(_)
+            RoutineRunAdmitResult::ConfirmationRequired(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn manual_confirmation_tracks_local_attempt_across_remote_claim_key_replay_and_race() {
+    use crate::routines::model::{RoutineManualProjection, RoutineManualRequest};
+    use RoutineRunAdmitResult::*;
+    for reason in [
+        RoutineRunReasonCode::OwnerLost,
+        RoutineRunReasonCode::ConnectionLost,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let a = pool(&path).await;
+        let b = pool(&path).await;
+        let def = definition();
+        let mut metadata = metadata();
+        metadata.manual_request = Some(RoutineManualRequest {
+            projection: RoutineManualProjection::Interface,
+            expected_fingerprint: Some("fp".into()),
+            confirmed_previous_run_id: None,
+        });
+        let old_key = Uuid::new_v4();
+        assert!(matches!(
+            admit_run(&a, run("z-old", &def, &metadata, Some(old_key)))
+                .await
+                .unwrap(),
+            Admitted(_)
+        ));
+        assert_eq!(
+            change_admitted_run(
+                &a,
+                "z-old",
+                metadata.runtime,
+                time(LATER),
+                RoutineRunChange::Settle {
+                    status: RoutineRunTerminalStatus::Interrupted,
+                    reason: Some(reason),
+                    detail: None,
+                    refusal: None
+                }
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        record_remote_claim(
+            &a,
+            ".",
+            "routine",
+            "another-machine",
+            "fingerprint",
+            "other",
+            ENDED,
+        )
+        .await
+        .unwrap();
+        let history = read_history_page(
+            &a,
+            RoutineHistorySource {
+                project_id: metadata.project_id.clone(),
+                machine_id: metadata.runtime.machine_id,
+                owner: owner(),
+                routine_id: "routine".into(),
+            },
+            None,
+            10,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            history.latest,
+            Some(RoutineHistoryLatest::Remote { .. })
+        ));
+        assert_eq!(
+            admit_run(&a, run("a", &def, &metadata, Some(Uuid::new_v4())))
+                .await
+                .unwrap(),
+            ConfirmationRequired("z-old".into())
+        );
+        let mut confirmed = metadata.clone();
+        confirmed
+            .manual_request
+            .as_mut()
+            .unwrap()
+            .confirmed_previous_run_id = Some("z-old".into());
+        let mut tool = confirmed.clone();
+        tool.manual_request.as_mut().unwrap().projection = RoutineManualProjection::Agent;
+        assert_eq!(
+            admit_run(&b, run("tool", &def, &tool, Some(Uuid::new_v4())))
+                .await
+                .unwrap(),
+            StaleConfirmation
+        );
+        let (one, two) = tokio::join!(
+            admit_run(&a, run("a", &def, &confirmed, Some(Uuid::new_v4()))),
+            admit_run(&b, run("b", &def, &confirmed, Some(Uuid::new_v4())))
+        );
+        let current = match (one.unwrap(), two.unwrap()) {
+            (Admitted(run), Unsettled(other)) | (Unsettled(other), Admitted(run)) => {
+                assert_eq!(run, other);
+                run
+            }
+            _ => panic!("only one client may confirm"),
+        };
+        assert_eq!(
+            change_admitted_run(
+                &a,
+                &current.routine_run_id,
+                metadata.runtime,
+                time(ENDED),
+                RoutineRunChange::Settle {
+                    status: RoutineRunTerminalStatus::Done,
+                    reason: None,
+                    detail: None,
+                    refusal: None
+                }
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        assert!(matches!(
+            admit_run(&a, run("replay", &def, &confirmed, current.operation_key))
+                .await
+                .unwrap(),
+            Existing(_)
+        ));
+        assert_eq!(
+            admit_run(&a, run("stale", &def, &confirmed, Some(Uuid::new_v4())))
+                .await
+                .unwrap(),
+            StaleConfirmation
+        );
+        assert!(matches!(
+            admit_run(&a, run("new", &def, &metadata, Some(Uuid::new_v4())))
+                .await
+                .unwrap(),
+            Admitted(_)
         ));
     }
 }

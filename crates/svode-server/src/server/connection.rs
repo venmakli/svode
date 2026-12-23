@@ -675,13 +675,7 @@ impl svode_runtime::routines::host::RoutineDefinitionHost for ClientPlacement {
         self.placement.projects().routines().as_ref()
     }
     fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
-        svode_core::routines::model::RoutineLiveEvidence::new(
-            self.lifecycle
-                .accepted_routine_prompts()
-                .into_iter()
-                .map(|producer| producer.scope().routine_run_id.clone())
-                .collect(),
-        )
+        self.lifecycle.routine_live_evidence()
     }
     fn defines_only(&self) -> bool {
         !self.authority.is_local()

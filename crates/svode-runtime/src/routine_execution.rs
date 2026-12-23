@@ -1,10 +1,10 @@
 //! Routines' execution and authority (not enabled on a headless project until phase 4).
 pub mod boot_witness;
 pub mod dispatch_preflight;
-#[cfg(test)]
-mod original_turn;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) mod original_turn;
 pub mod property_action;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod recovery;
 
 use crate::{Address, RuntimeError, error::AppError, registry::operations};
@@ -54,7 +54,7 @@ operations! {
           @channel ["spacePath" => space_path];
         DispatchManual => routines_dispatch_manual(project_path: String, space_path: String,
           space_id: String, owner_path: String, owner_kind: RoutineOwnerInputKind, routine_id: String,
-          expected_fingerprint: Option<String>)
+          expected_fingerprint: Option<String>, supports_confirmation: Option<bool>, confirmed_previous_run_id: Option<String>)
           -> RoutineManualDispatchResult, RuntimeError; Space, Create; |p| routine_space!(p);
           @channel ["projectPath" => project_path, "spacePath" => space_path];
           @call_context context;

@@ -715,6 +715,11 @@ pub enum AutomaticAdmitResult {
     Stale,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) mod current;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use current::{CurrentAutomaticAction, CurrentAutomaticResult};
+
 pub async fn admit_local_automatic(
     pool: &SqlitePool,
     request: &AutomaticAdmission,
@@ -1202,6 +1207,21 @@ pub struct PendingRemoteClaim {
     pub may_have_submitted: bool,
 }
 
+pub(super) async fn has_marked_pending_claim(pool: &SqlitePool) -> Result<bool, RoutineStoreError> {
+    let rows=sqlx::query(&format!("SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE phase IN ('prepared','intent')")).fetch_all(pool).await?;
+    for row in rows {
+        let row = journal_row(row)?;
+        let admission = row
+            .intent
+            .ok_or_else(|| invalid("missing claim intent"))?
+            .admission;
+        if admission.boot_witness.is_some() || admission.property_owner_boot_witness.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub async fn pending_remote_claims(
     pool: &SqlitePool,
 ) -> Result<Vec<PendingRemoteClaim>, RoutineStoreError> {
@@ -1336,12 +1356,14 @@ impl ExpectedRemoteResolution<'_> {
     }
 }
 
-async fn recover_unsubmitted_claim_inner(
+async fn recover_unsubmitted_claim_inner<
+    F: std::future::Future<Output = Result<(), RoutineStoreError>> + Send,
+>(
     pool: &SqlitePool,
     candidate: &RoutineClaimAttempt,
     ended: EndedRoutineOwner,
     expected: Option<ExpectedRemoteResolution<'_>>,
-    recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+    recheck: impl Fn() -> F + Send + Sync,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;

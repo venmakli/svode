@@ -3403,7 +3403,7 @@ mod tests {
             local.routines[0].last_run_origin,
             Some(RoutineRunOrigin::Local)
         );
-        assert!(local.routines[0].last_run.as_ref().unwrap().active);
+        assert!(!local.routines[0].last_run.as_ref().unwrap().active);
         assert!(
             local.routines[0]
                 .diagnostics

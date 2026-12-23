@@ -178,6 +178,7 @@ done
         key.clone(),
         &[PromptPart::text("run")],
         Arc::new(()),
+        async || Ok(()),
         |bound| {
             assert_eq!(bound.session(), &key);
             witness = Some(bound);
@@ -203,6 +204,7 @@ done
             key,
             &[PromptPart::text("duplicate")],
             Arc::new(()),
+            async || Ok(()),
             |_| panic!()
         )
         .await

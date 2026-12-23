@@ -248,7 +248,7 @@ impl ProjectPlacement {
                     // Dropping its handle detaches observation, not execution.
                     Ok(CurrentRoutineTaskStart::Accepted { .. }) => {}
                     Ok(CurrentRoutineTaskStart::Refused(refusal)) => {
-                        if let Err(error) = refusal.settle_no_send_refusal().await {
+                        if let Some(Err(error)) = refusal.ready_abort {
                             tracing::debug!(%error, "routine pre-prompt refusal settlement unconfirmed");
                         }
                     }

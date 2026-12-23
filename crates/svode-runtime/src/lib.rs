@@ -231,6 +231,8 @@ pub enum Capability {
     AgentContext,
     Actors,
     Routines,
+    /// A Desktop client may opt in to keyed restart confirmation.
+    RoutineRestartConfirmation,
     RoutineDefinitions,
     Projects,
     Spaces,

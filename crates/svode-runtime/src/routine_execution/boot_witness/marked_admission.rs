@@ -153,22 +153,6 @@ pub(crate) enum MarkedAutomaticStart<'a> {
 }
 
 impl MarkedAutomaticStart<'_> {
-    pub(crate) async fn verify_bound_action(
-        &self,
-        pool: &SqlitePool,
-        record: &RoutineRunRecord,
-    ) -> Result<bool, RoutineStoreError> {
-        Ok(match self {
-            Self::Local { automatic, repository } => repository.is_some()
-                && self.verify_repository().await
-                && svode_core::routines::automatic_admission::verify_scoped_marked_local_automatic_action(
-                    pool, &automatic.0, automatic.1, record,
-                ).await?,
-            Self::Remote { action, .. } => self.verify_repository().await
-                && action.verify_scoped_action(pool, record).await?,
-        })
-    }
-
     pub(super) async fn verify_repository(&self) -> bool {
         match self {
             Self::Local { repository, .. } => match repository {
@@ -502,38 +486,6 @@ impl PreparedLocalRoutineExecution {
             .await
     }
 
-    /// Bind the same marked manual writer to the exact DB and definition
-    /// selected by the accepting current dispatcher. The check remains
-    /// active across the actual store and namespace waits.
-    pub(crate) async fn admit_current_manual(
-        self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        runtime: &ProjectRuntime,
-        lifecycle: &Lifecycle,
-        work: &WorkLease,
-        run: NewAdmittedRoutineRun<'_>,
-        database: DatabaseIncarnation,
-        still_current: &(dyn Fn() -> bool + Sync),
-    ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
-        self.admit_manual_with_selection(
-            host,
-            owner,
-            lease,
-            runtime,
-            lifecycle,
-            work,
-            run,
-            Some(CurrentRoutineSelection {
-                database,
-                still_current,
-                automatic: None,
-            }),
-        )
-        .await
-    }
-
     async fn admit_manual_with_selection(
         self,
         host: &RuntimeHost,
@@ -617,53 +569,6 @@ impl PreparedLocalRoutineExecution {
             expires_at,
             None,
             None,
-        )
-        .await
-    }
-
-    /// The elected dispatcher's original exact locked automatic selection
-    /// enters the same marked local admission and one-use action permit.
-    pub(crate) async fn admit_current_local_automatic<'a>(
-        self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        runtime: &ProjectRuntime,
-        lifecycle: &Lifecycle,
-        work: &WorkLease,
-        intent: &AutomaticAdmission,
-        repository: &std::path::Path,
-        access: &'a RepositoryAccessState,
-        cli: &'a GitCli,
-        snapshot: &RepositoryAccessSnapshot,
-        database: DatabaseIncarnation,
-        still_current: &(dyn Fn() -> bool + Sync),
-    ) -> Result<PreparedAutomaticAdmissionResult<'a>, PreparedRoutineAdmissionError> {
-        let run = intent.run()?;
-        let expires_at = svode_core::routines::automatic_admission::local_automatic_lease_expiry(
-            run.accepted_at,
-        );
-        self.admit_local_automatic_with_selection(
-            host,
-            owner,
-            lease,
-            runtime,
-            lifecycle,
-            work,
-            run,
-            intent.repository_id(),
-            intent.coordination().clone(),
-            expires_at,
-            Some(SelectedLocalRepository {
-                access,
-                cli,
-                snapshot: Box::new(snapshot.clone()),
-            }),
-            Some(CurrentRoutineSelection {
-                database,
-                still_current,
-                automatic: Some((intent, repository)),
-            }),
         )
         .await
     }
@@ -761,46 +666,6 @@ impl PreparedLocalRoutineExecution {
             snapshot,
             coordination,
             None,
-        )
-        .await
-    }
-
-    /// Use the existing actual remote owner, but do not let its fresh
-    /// observation substitute a different repository or coordination
-    /// intent for the original current selection.
-    pub(crate) async fn admit_current_remote_automatic<'a>(
-        self,
-        host: &RuntimeHost,
-        owner: &LocalOwner,
-        lease: &ProjectLease,
-        runtime: &ProjectRuntime,
-        lifecycle: &Lifecycle,
-        work: &WorkLease,
-        intent: &AutomaticAdmission,
-        repository: &std::path::Path,
-        access: &'a RepositoryAccessState,
-        cli: &'a GitCli,
-        snapshot: &RepositoryAccessSnapshot,
-        database: DatabaseIncarnation,
-        still_current: &(dyn Fn() -> bool + Sync),
-    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
-        self.admit_remote_automatic_with_selection(
-            host,
-            owner,
-            lease,
-            runtime,
-            lifecycle,
-            work,
-            intent.run()?,
-            access,
-            cli,
-            snapshot,
-            intent.coordination().clone(),
-            Some(CurrentRoutineSelection {
-                database,
-                still_current,
-                automatic: Some((intent, repository)),
-            }),
         )
         .await
     }
