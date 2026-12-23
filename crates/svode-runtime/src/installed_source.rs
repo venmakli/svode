@@ -52,15 +52,56 @@ pub enum InstalledSourceError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeRoot {
+    #[cfg(windows)]
+    package: std::sync::Arc<svode_install::windows_installed::DesktopPackageObservation>,
     root: PathBuf,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     owner_uid: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeInstallation {
     current: CurrentNativeSource,
     root: NativeRoot,
+}
+
+impl NativeRoot {
+    fn recheck(&self, executable: &Path) -> Result<(), InstalledSourceError> {
+        #[cfg(windows)]
+        return platform::recheck(self, executable);
+        #[cfg(unix)]
+        if platform::resolve(executable)? == *self {
+            Ok(())
+        } else {
+            Err(InstalledSourceError::UnverifiedSource)
+        }
+    }
+
+    async fn package_image(
+        &self,
+        binaries: &Path,
+        payload: &Path,
+    ) -> Result<String, InstalledSourceError> {
+        #[cfg(windows)]
+        {
+            if binaries != self.root || payload != self.root.join(platform::RUNTIME_PAYLOAD) {
+                return Err(InstalledSourceError::UnverifiedSource);
+            }
+            self.package
+                .recheck_registered()
+                .map_err(|_| InstalledSourceError::UnverifiedPackage)?;
+            Ok(self.package.image_sha256().to_owned())
+        }
+        #[cfg(unix)]
+        {
+            let image = image_digest(binaries, payload).await?;
+            platform::verify_declared_package(self, svode_install::VERSION).await?;
+            if image_digest(binaries, payload).await? != image {
+                return Err(InstalledSourceError::UnverifiedPackage);
+            }
+            Ok(image)
+        }
+    }
 }
 
 impl NativeInstallation {
@@ -71,8 +112,8 @@ impl NativeInstallation {
     }
 
     fn require_current(&self) -> Result<(), InstalledSourceError> {
-        if current_source()? != self.current || platform::resolve(self.current.path())? != self.root
-        {
+        self.root.recheck(self.current.path())?;
+        if current_source()? != self.current {
             return Err(InstalledSourceError::UnverifiedSource);
         }
         Ok(())
@@ -81,6 +122,7 @@ impl NativeInstallation {
 
 /// The exact native Desktop runtime image observed across the package
 /// check. This is source evidence, not legacy retirement or serving proof.
+#[derive(Clone)]
 pub(crate) struct VerifiedDesktopSource {
     installation: NativeInstallation,
     binaries: PathBuf,
@@ -93,7 +135,7 @@ impl VerifiedDesktopSource {
         &self,
         layout: &svode_install::Layout,
         first_open: bool,
-    ) -> Result<(PathBuf, Option<String>), svode_install::InstallError> {
+    ) -> Result<(PathBuf, Option<String>, bool), svode_install::InstallError> {
         self.installation.require_current().map_err(|error| {
             svode_install::InstallError::new("INSTALL_SOURCE_UNVERIFIED", error.to_string())
         })?;
@@ -108,7 +150,11 @@ impl VerifiedDesktopSource {
             &self.image,
             first_open,
         )?;
-        Ok((server, ownership.replaced_version(runtime.version)))
+        Ok((
+            server,
+            ownership.replaced_version(runtime.version),
+            matches!(ownership, svode_install::Ownership::Pending { .. }),
+        ))
     }
 }
 
@@ -175,11 +221,7 @@ async fn observe_current_installed_component(
         installation.root.root.join(platform::BINARIES)
     };
     let payload = installation.root.root.join(platform::RUNTIME_PAYLOAD);
-    let image = image_digest(&binaries, &payload).await?;
-    platform::verify_declared_package(&installation.root, svode_install::VERSION).await?;
-    if image_digest(&binaries, &payload).await? != image {
-        return Err(InstalledSourceError::UnverifiedPackage);
-    }
+    let image = installation.root.package_image(&binaries, &payload).await?;
     installation.require_current()?;
     Ok(VerifiedDesktopSource {
         installation,
@@ -291,9 +333,8 @@ impl InstalledFirstOpen {
             return Err(InstalledSourceError::UnverifiedSource.into());
         }
         let payload = origin.root.join(platform::RUNTIME_PAYLOAD);
-        let image = image_digest(&binaries, &payload).await?;
-        platform::verify_declared_package(&origin, svode_install::VERSION).await?;
-        if image_digest(&binaries, &payload).await? != image || current_source()? != current {
+        let image = origin.package_image(&binaries, &payload).await?;
+        if current_source()? != current {
             return Err(InstalledSourceError::UnverifiedPackage.into());
         }
         let lease = layout.acquire_first_open_lease(current.path(), &binaries, &image)?;
@@ -376,9 +417,7 @@ impl InstalledFirstOpen {
         }
         match &self.origin {
             FirstOpenOrigin::Desktop { root, .. } => {
-                if platform::resolve(&self.binaries.join(DESKTOP_EXECUTABLE))? != *root {
-                    return Err(InstalledSourceError::UnverifiedSource.into());
-                }
+                root.recheck(&self.binaries.join(DESKTOP_EXECUTABLE))?;
                 self.layout.verify_first_open_lease(
                     &self.lease,
                     self.current.path(),
@@ -404,8 +443,7 @@ impl InstalledFirstOpen {
         self.recheck()?;
         match &self.origin {
             FirstOpenOrigin::Desktop { root, payload } => {
-                platform::verify_declared_package(root, svode_install::VERSION).await?;
-                if image_digest(&self.binaries, payload).await? != self.image {
+                if root.package_image(&self.binaries, payload).await? != self.image {
                     return Err(InstalledSourceError::UnverifiedPackage.into());
                 }
                 self.recheck()
@@ -514,7 +552,6 @@ pub(crate) async fn prepare_controlled_generation(
     config: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use svode_core::runtime::device;
-    svode_install::guard_effective_account_ingress()?;
     let home = svode_install::effective_home()?;
     let layout = svode_install::Layout::user()?;
     if layout.root() != home.join(".svode")
@@ -530,7 +567,6 @@ pub(crate) async fn prepare_controlled_generation(
         source.installation.current.path(),
         &FirstOpenScan::Strict,
     )?;
-    source.installation.require_current()?;
     source.prepare(&layout, true)?;
     source.installation.require_current()?;
     require_no_known_live_source(
@@ -543,6 +579,7 @@ pub(crate) async fn prepare_controlled_generation(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn image_digest(binaries: &Path, payload: &Path) -> Result<String, InstalledSourceError> {
     let binaries = binaries.to_owned();
     let payload = payload.to_owned();

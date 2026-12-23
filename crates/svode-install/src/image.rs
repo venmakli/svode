@@ -26,6 +26,29 @@ pub(crate) use platform::{Metadata, metadata, open_file};
 use platform::{image_mode, observed_file};
 
 pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallError> {
+    observed_digest(binaries, payload).map(|(digest, _)| digest)
+}
+
+/// Short-lived evidence for one native check across a handshake. Record
+/// the identities seen by the hash reader, including directory changes.
+#[derive(Debug)]
+#[cfg_attr(windows, derive(PartialEq, Eq))]
+pub(crate) struct Observation(Vec<(std::path::PathBuf, Metadata)>);
+
+impl Observation {
+    pub(crate) fn recheck(&self) -> Result<(), InstallError> {
+        for (path, before) in &self.0 {
+            require_same(path, before, &metadata(path)?)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn observed_digest(
+    binaries: &Path,
+    payload: &Path,
+) -> Result<(String, Observation), InstallError> {
+    let mut observation = Observation(Vec::new());
     let bin = directory(binaries)?;
     let mut digest = Sha256::new();
     for name in RUNTIME_BINARIES {
@@ -36,14 +59,16 @@ pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallE
         #[cfg(windows)]
         let name = Path::new(&name);
         hash_file(
+            &mut observation,
             &mut digest,
             &binaries.join(name),
             &Path::new("bin").join(name),
         )?;
     }
     require_same(binaries, &bin, &metadata(binaries)?)?;
-    hash_tree(&mut digest, payload, Path::new(PAYLOAD))?;
-    Ok(format!("{:x}", digest.finalize()))
+    observation.0.push((binaries.into(), bin));
+    hash_tree(&mut observation, &mut digest, payload, Path::new(PAYLOAD))?;
+    Ok((format!("{:x}", digest.finalize()), observation))
 }
 
 /// Build only inside the existing generation staging directory. Neither a
@@ -65,7 +90,12 @@ pub(crate) fn fill(
     Ok(())
 }
 
-fn hash_tree(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), InstallError> {
+fn hash_tree(
+    observation: &mut Observation,
+    digest: &mut Sha256,
+    path: &Path,
+    name: &Path,
+) -> Result<(), InstallError> {
     let before = directory(path)?;
     field(digest, b"directory");
     field(digest, name.as_os_str().as_encoded_bytes());
@@ -78,20 +108,28 @@ fn hash_tree(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), Instal
         let name = name.join(entry.file_name());
         let meta = metadata(&path)?;
         if meta.is_dir() {
-            hash_tree(digest, &path, &name)?;
+            hash_tree(observation, digest, &path, &name)?;
         } else {
-            hash_file(digest, &path, &name)?;
+            hash_file(observation, digest, &path, &name)?;
         }
     }
-    require_same(path, &before, &metadata(path)?)
+    require_same(path, &before, &metadata(path)?)?;
+    observation.0.push((path.into(), before));
+    Ok(())
 }
 
-fn hash_file(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), InstallError> {
+fn hash_file(
+    observation: &mut Observation,
+    digest: &mut Sha256,
+    path: &Path,
+    name: &Path,
+) -> Result<(), InstallError> {
     let (meta, content) = hash_contents(path)?;
     field(digest, b"file");
     field(digest, name.as_os_str().as_encoded_bytes());
     field(digest, &image_mode(&meta).to_le_bytes());
     field(digest, &content);
+    observation.0.push((path.into(), meta));
     Ok(())
 }
 
@@ -220,6 +258,26 @@ fn changed(path: &Path) -> InstallError {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_rechecks_every_hashed_member_without_rereading_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let payload = temp.path().join("payload");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&payload).unwrap();
+        for name in RUNTIME_BINARIES {
+            svode_testkit::write_executable(bin.join(name), b"before").unwrap();
+        }
+        let manifest = payload.join("manifest");
+        fs::write(&manifest, b"before").unwrap();
+        let (_, image) = observed_digest(&bin, &payload).unwrap();
+        assert_eq!(image.0.len(), RUNTIME_BINARIES.len() + 3);
+        image.recheck().unwrap();
+        fs::rename(&manifest, temp.path().join("old")).unwrap();
+        fs::write(&manifest, b"before").unwrap();
+        assert!(image.recheck().is_err());
+    }
 
     #[test]
     fn changed_source_cannot_publish_the_observed_generation() {

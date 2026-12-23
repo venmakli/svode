@@ -14,7 +14,6 @@ mod update;
 mod windows_service;
 
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,21 +25,23 @@ use serde_json::{Map, json};
 use svode_core::project::registry;
 use svode_core::runtime::device;
 use svode_install::Layout;
+use svode_runtime::channel::ChannelError;
 use svode_runtime::channel::{
     ChannelClient, ChannelResources, ClientClass, ClientHello, RequestAddress,
     SUPPORTED_GENERATIONS, serve_channel_with_registry,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+#[cfg(unix)]
+use svode_runtime::lifecycle::StopOutcome;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
 };
 #[cfg(unix)]
-use svode_runtime::local::control::{connect_existing, request_stop, status};
+use svode_runtime::local::control::request_stop;
+use svode_runtime::local::control::{connect_existing, status};
 #[cfg(unix)]
 use svode_runtime::local::lock_startup;
 use svode_runtime::local::{LocalError, LocalListener, LocalStart, ProjectLease, start_or_connect};
-#[cfg(unix)]
-use svode_runtime::{channel::ChannelError, lifecycle::StopOutcome};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -105,7 +106,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             // stdio) must classify the account before socket, host or
             // installation effects. A refusal is not a failed ordinary
             // restart: return before entering the rollback-coupled handoff.
-            svode_install::guard_effective_account_ingress()?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if matches!(
                 command,
@@ -118,6 +118,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
                     .enable_all()
                     .build()?;
                 return executor.block_on(prepare_protected_startup(args));
+            }
+            if matches!(command, Some("status" | "update")) {
+                guard_installation_command()?;
+            } else {
+                svode_install::guard_effective_account_ingress()?;
             }
             let mut restart = update::Restart::from_environment()?;
             if command == Some("stdio-bridge") {
@@ -163,26 +168,45 @@ async fn prepare_protected_startup(args: impl Iterator<Item = OsString>) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(unix)]
-async fn run_installation(
+// Even while work keeps the candidate waiting, the serving process
+// briefly holds the writer lock on each retirement check. Retry only
+// contention, before opening a channel or applying any confirmation.
+fn guard_installation_command() -> Result<()> {
+    // Stay below a single 250 ms retirement poll. A persistent writer
+    // remains a prehost refusal, including during first publication.
+    let deadline = std::time::Instant::now() + Duration::from_millis(150);
+    loop {
+        match svode_install::guard_effective_account_ingress() {
+            Err(error)
+                if error.code == "INSTALL_UPDATE_IN_PROGRESS"
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            result => return result.map_err(Into::into),
+        }
+    }
+}
+
+async fn installation_command(
+    config: &Path,
     mut args: std::iter::Peekable<impl Iterator<Item = OsString>>,
-    restart: &mut Option<update::Restart>,
 ) -> Result<ExitCode> {
-    let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
-    let command = args.peek().and_then(|value| value.to_str());
-    match command {
-        Some("service") => return service::control(&config, args.skip(1)).await,
+    match args.peek().and_then(|value| value.to_str()) {
         Some("status") => {
             if args.count() != 1 {
                 return Err("status takes no arguments".into());
             }
-            let lifecycle = match join(&config).await? {
+            let lifecycle = match join(config).await? {
                 Some(client) => Some(status(&client).await?),
                 None => None,
             };
-            let mut report = update::inspect(lifecycle.as_ref())?;
+            let report = update::inspect(lifecycle.as_ref())?;
+            #[cfg(unix)]
+            let mut report = report;
+            #[cfg(unix)]
             if lifecycle.is_none() {
-                let record = service::Config::read(&config)?;
+                let record = service::Config::read(config)?;
                 if record.enabled() {
                     report["guarantees"] = json!(record.configured_guarantees().await?);
                 }
@@ -198,8 +222,23 @@ async fn run_installation(
                 }
                 _ => return Err("Use update [--confirm <token>]".into()),
             };
-            return update::apply(&config, confirmation).await;
+            return update::apply(config, confirmation).await;
         }
+        _ => return Err("Expected status or update".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(unix)]
+async fn run_installation(
+    mut args: std::iter::Peekable<impl Iterator<Item = OsString>>,
+    restart: &mut Option<update::Restart>,
+) -> Result<ExitCode> {
+    let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
+    let command = args.peek().and_then(|value| value.to_str());
+    match command {
+        Some("service") => return service::control(&config, args.skip(1)).await,
+        Some("status" | "update") => return installation_command(&config, args).await,
         Some("stop") => {
             let confirmation = match args.skip(1).collect::<Vec<_>>().as_slice() {
                 [] => None,
@@ -272,21 +311,43 @@ async fn run_installation(
 // Explicit isolated fixtures and guarded installed Desktop preparations share
 // the single common protected placement without promoting FixtureInstall into production.
 #[cfg(windows)]
+fn installed_config() -> Result<PathBuf> {
+    let home = svode_install::effective_home()?;
+    let layout = Layout::user()?;
+    let config = device::installed_config_dir(&home)
+        .filter(|path| Some(path) == device::config_dir().as_ref())
+        .ok_or("No verified installed Svode configuration directory is available")?;
+    if layout.root() != home.join(".svode") {
+        return Err("Installed Svode layout does not match the effective account".into());
+    }
+    Ok(config)
+}
+
+#[cfg(windows)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|command| command.to_str());
     match command {
         Some("--help" | "-h") => println!(
-            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --installed-on-demand\n  svode-server prepare-protected-startup [--confirm-offline-retirement]\n  svode-server prepare-protected-generation --confirm-offline-retirement\n  svode-server --version"
+            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --installed-on-demand\n  svode-server status\n  svode-server update [--confirm <token>]\n  svode-server prepare-protected-startup [--confirm-offline-retirement]\n  svode-server prepare-protected-generation --confirm-offline-retirement\n  svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
         Some("prepare-protected-startup" | "prepare-protected-generation") => {
-            svode_install::guard_effective_account_ingress()?;
+            // The preparation owners guard ingress before opening any scope.
             update::refuse_preparation_restart()?;
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             return executor.block_on(prepare_protected_startup(args));
+        }
+        Some("status" | "update") => {
+            guard_installation_command()?;
+            update::refuse_preparation_restart()?;
+            let config = installed_config()?;
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(installation_command(&config, args));
         }
         Some("--installed-on-demand") => {
             let _ = args.next();
@@ -295,14 +356,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             }
             svode_install::guard_effective_account_ingress()?;
             let mut restart = update::Restart::from_environment()?;
-            let home = svode_install::effective_home()?;
+            let config = installed_config()?;
             let layout = Layout::user()?;
-            let config = device::installed_config_dir(&home)
-                .filter(|path| Some(path) == device::config_dir().as_ref())
-                .ok_or("No verified installed Svode configuration directory is available")?;
-            if layout.root() != home.join(".svode") {
-                return Err("Installed Svode layout does not match the effective account".into());
-            }
             let current = std::env::current_exe()?.canonicalize()?;
             let selected = svode_install::select_installed_server(&layout)?.canonicalize()?;
             if current != selected {
@@ -476,12 +531,10 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
     .await??)
 }
 
-#[cfg(unix)]
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
     join_with_welcome_timeout(config, CONNECT_TIMEOUT).await
 }
 
-#[cfg(unix)]
 async fn join_with_welcome_timeout(
     config: &Path,
     welcome_timeout: Duration,
@@ -491,7 +544,13 @@ async fn join_with_welcome_timeout(
     };
 
     match tokio::time::timeout(welcome_timeout, ChannelClient::connect(io, hello())).await? {
-        Ok(client) => Ok(Some(client)),
+        Ok(client) => {
+            #[cfg(windows)]
+            svode_runtime::local::control::LocalControl::new(config, BUILD)
+                .verify(&client)
+                .await?;
+            Ok(Some(client))
+        }
         Err(ChannelError::Closed) => Ok(None),
         Err(ChannelError::Frame(svode_runtime::framing::FrameError::Io(error)))
             if matches!(

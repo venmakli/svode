@@ -17,20 +17,19 @@ pub(super) fn resolve(executable: &Path) -> Result<NativeRoot, InstalledSourceEr
     {
         return Err(error);
     }
-    Ok(NativeRoot { root })
+    Ok(NativeRoot {
+        root,
+        package: std::sync::Arc::new(observed),
+    })
 }
 
-pub(super) async fn verify_declared_package(
-    root: &NativeRoot,
-    version: &str,
-) -> Result<(), InstalledSourceError> {
-    if version != svode_install::VERSION {
-        return Err(InstalledSourceError::UnverifiedPackage);
+pub(super) fn recheck(root: &NativeRoot, executable: &Path) -> Result<(), InstalledSourceError> {
+    if executable.parent() != Some(&root.root)
+        || std::fs::canonicalize(executable).ok().as_deref() != Some(executable)
+    {
+        return Err(InstalledSourceError::UnverifiedSource);
     }
-    let root = root.root.clone();
-    tokio::task::spawn_blocking(move || DesktopPackageObservation::verify_registered_root(&root))
-        .await
-        .map_err(|_| InstalledSourceError::UnverifiedPackage)?
-        .map_err(|_| InstalledSourceError::UnverifiedPackage)?;
-    Ok(())
+    root.package
+        .recheck_registered()
+        .map_err(|_| InstalledSourceError::UnverifiedPackage)
 }

@@ -16,19 +16,15 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::process::ExitCode;
 use std::process::{Command, Stdio};
 
-#[cfg(unix)]
 use serde_json::{Value, json};
 use svode_install::{Layout, RuntimeLease, ServingBundle};
 use svode_runtime::lifecycle::Lifecycle;
-#[cfg(unix)]
 use svode_runtime::lifecycle::LifecycleStatus;
 
 use super::Result;
-#[cfg(unix)]
 use super::{join, print_json, status};
 
 #[cfg(unix)]
@@ -359,9 +355,14 @@ pub(super) async fn enter_selected_generation(replacing: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn inspect(lifecycle: Option<&LifecycleStatus>) -> Result<Value> {
-    let installation = Layout::user()?.install_status()?;
+    report(Layout::user()?.install_status()?, lifecycle)
+}
+
+fn report(
+    installation: svode_install::InstallStatus,
+    lifecycle: Option<&LifecycleStatus>,
+) -> Result<Value> {
     let mut value = if let Some(lifecycle) = lifecycle {
         serde_json::to_value(lifecycle)?
     } else {
@@ -370,6 +371,7 @@ pub(super) fn inspect(lifecycle: Option<&LifecycleStatus>) -> Result<Value> {
     if let (Some(pending), Some(lifecycle)) = (&installation.pending, lifecycle)
         && !pending.restarting
         && pending.error.is_none()
+        && lifecycle.shutdown_fence.is_none()
         && !lifecycle.stopping
     {
         value["updateConfirmation"] = json!(format!("{}:{}", pending.id, lifecycle.confirmation));
@@ -378,7 +380,6 @@ pub(super) fn inspect(lifecycle: Option<&LifecycleStatus>) -> Result<Value> {
     Ok(value)
 }
 
-#[cfg(unix)]
 pub(super) async fn apply(config: &Path, confirmation: Option<&str>) -> Result<ExitCode> {
     let layout = Layout::user()?;
     let lifecycle = match join(config).await? {
@@ -432,12 +433,67 @@ pub(super) async fn apply(config: &Path, confirmation: Option<&str>) -> Result<E
         layout.apply_idle_update()?;
     }
     let state = inspect(lifecycle.as_ref())?;
-    let confirm = state.get("updateConfirmation").is_some()
-        && lifecycle.is_some_and(|status| !status.work.is_empty());
+    let blocked = !state["installation"]["pending"].is_null()
+        && lifecycle.is_some_and(|status| {
+            status.shutdown_fence.is_some() || status.stopping || !status.work.is_empty()
+        });
     print_json(&state)?;
-    Ok(if confirm {
+    Ok(if blocked {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svode_install::{InstallStatus, PendingUpdate, RuntimeKind, RuntimeRecord};
+
+    #[test]
+    fn cli_never_issues_a_confirmation_for_fenced_or_stopping_work() {
+        let installation = || InstallStatus {
+            active: None,
+            active_id: None,
+            pending: Some(PendingUpdate {
+                id: "update".into(),
+                candidate: RuntimeRecord {
+                    kind: RuntimeKind::Desktop,
+                    version: "2".into(),
+                    binaries: None,
+                    ssh_bridge: true,
+                },
+                restarting: false,
+                confirmation_queued: false,
+                error: None,
+            }),
+        };
+        let mut status = Lifecycle::new(
+            Default::default(),
+            super::super::foreground_spec(Vec::new()).guarantees,
+        )
+        .status();
+        let state = report(installation(), Some(&status)).unwrap();
+        assert_eq!(
+            state["updateConfirmation"],
+            format!("update:{}", status.confirmation)
+        );
+        for cause in [
+            "routine_execution_fenced",
+            "routine_startup_recovery_fenced",
+        ] {
+            status.shutdown_fence = Some(cause.into());
+            let state = report(installation(), Some(&status)).unwrap();
+            assert_eq!(state["shutdownFence"], cause);
+            assert!(state.get("updateConfirmation").is_none());
+        }
+        status.shutdown_fence = None;
+        status.stopping = true;
+        assert!(
+            report(installation(), Some(&status))
+                .unwrap()
+                .get("updateConfirmation")
+                .is_none()
+        );
+    }
 }

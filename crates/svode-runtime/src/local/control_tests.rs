@@ -199,14 +199,14 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
     const PER_GENERATION: Duration = Duration::from_secs(30);
     let (first, executable, hidden) = timeout(PER_GENERATION, async {
         let (first, observed) = lose_peer(&control, &layout, None).await;
-        let check = || control.check_image(&layout, &observed, None, Some(&first));
+        let check = || control.check_image(&layout, &observed, Some(&first));
         assert!(matches!(
             check().await,
             Err(ControlError::Channel(ChannelError::Closed))
         ));
         // A passive or first join never inherits this retry evidence.
         assert!(matches!(
-            control.check_image(&layout, &observed, None, None).await,
+            control.check_image(&layout, &observed, None).await,
             Err(ControlError::UnknownOwner)
         ));
         let instance = first.hello().instance_id;
@@ -244,15 +244,11 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
         assert_ne!(second.hello().instance_id, first.hello().instance_id);
         // Same installation, executable and account, different generation.
         assert!(matches!(
-            control
-                .check_image(&layout, &other, None, Some(&first))
-                .await,
+            control.check_image(&layout, &other, Some(&first)).await,
             Err(ControlError::UnknownOwner)
         ));
         assert!(matches!(
-            control
-                .check_image(&layout, &other, None, Some(&second))
-                .await,
+            control.check_image(&layout, &other, Some(&second)).await,
             Err(ControlError::Channel(ChannelError::Closed))
         ));
         // The very same bytes at the very same path do not identify the
@@ -260,9 +256,7 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
         fs::copy(&executable, &hidden).unwrap();
         fs::rename(&hidden, &executable).unwrap();
         assert!(matches!(
-            control
-                .check_image(&layout, &other, None, Some(&second))
-                .await,
+            control.check_image(&layout, &other, Some(&second)).await,
             Err(ControlError::UnknownOwner)
         ));
         assert!(connect_existing(&control.config).await.unwrap().is_none());

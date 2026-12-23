@@ -90,7 +90,7 @@ impl Layout {
             true,
         )?
         .ok_or_else(update_in_progress)?;
-        Ok(RuntimeLease(lock))
+        Ok(RuntimeLease(lock, Default::default()))
     }
 
     pub(super) fn guard_prehost_ingress(&self) -> Result<(), InstallError> {

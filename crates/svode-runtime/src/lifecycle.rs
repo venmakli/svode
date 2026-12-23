@@ -157,6 +157,8 @@ pub struct LifecycleStatus {
     pub work: Vec<ActiveWork>,
     /// Confirms exactly this instance and interruptible work inventory.
     pub confirmation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_fence: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1711,6 +1713,7 @@ impl Lifecycle {
                 })
                 .collect(),
             confirmation: self.confirmation(state),
+            shutdown_fence: self.shutdown_fence(state).map(str::to_owned),
         }
     }
 
@@ -1764,6 +1767,16 @@ impl Lifecycle {
             .await;
     }
 
+    fn shutdown_fence(&self, state: &State) -> Option<&'static str> {
+        if self.startup_blocks_shutdown() {
+            Some("routine_startup_recovery_fenced")
+        } else if state.work.values().any(|entry| entry.protection.is_some()) {
+            Some("routine_execution_fenced")
+        } else {
+            None
+        }
+    }
+
     fn request_stop(
         &self,
         confirmation: Option<String>,
@@ -1784,17 +1797,8 @@ impl Lifecycle {
                 None,
             ));
         }
-        if self.startup_blocks_shutdown() {
-            return Err(RuntimeError::operation(
-                "routine_startup_recovery_fenced",
-                self.snapshot(&state),
-            ));
-        }
-        if state.work.values().any(|entry| entry.protection.is_some()) {
-            return Err(RuntimeError::operation(
-                "routine_execution_fenced",
-                self.snapshot(&state),
-            ));
+        if let Some(reason) = self.shutdown_fence(&state) {
+            return Err(RuntimeError::operation(reason, self.snapshot(&state)));
         }
 
         state.stopping = true;

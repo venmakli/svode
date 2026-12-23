@@ -50,11 +50,11 @@ pub struct InstallStatus {
 }
 
 /// Prevents a launcher from switching the serving installation under a process.
-#[cfg(unix)]
-pub struct RuntimeLease(File);
-/// Prevents a launcher from switching the serving installation under a process.
-#[cfg(windows)]
-pub struct RuntimeLease(windows_update::IdleLock);
+pub struct RuntimeLease(
+    #[cfg(unix)] File,
+    #[cfg(windows)] windows_update::IdleLock,
+    std::sync::OnceLock<(PathBuf, String, crate::image::Observation)>,
+);
 
 /// The installation transaction, held across fresh
 /// publication, a restart handoff, or shared by short topology writers.
@@ -199,7 +199,7 @@ impl Layout {
     fn first_open_lease(&self) -> Result<RuntimeLease, InstallError> {
         let lease = self
             .try_idle_installation()?
-            .map(RuntimeLease)
+            .map(|file| RuntimeLease(file, Default::default()))
             .ok_or_else(update_in_progress)?;
         // Both admission paths hold the installation transaction here. Later
         // lease verification may run without it and must remain read-only.
@@ -346,7 +346,21 @@ impl Layout {
         {
             return Err(refusal());
         }
-        layout::check_installed(&active)?;
+        layout::check_installed_files(&active)?;
+        // Bind the digest to this exact exclusive first-open lease. Recheck
+        // all observed members, selectors and ownership on every use.
+        if let Some((dir, digest, observed)) = lease.1.get() {
+            if dir != &active.dir || digest != image || !active.has_canonical_server() {
+                return Err(refusal());
+            }
+            observed.recheck()?;
+        } else {
+            let observed = active.observe_image()?.ok_or_else(refusal)?;
+            lease
+                .1
+                .set((active.dir, image.to_owned(), observed))
+                .map_err(|_| refusal())?;
+        }
         #[cfg(unix)]
         crate::descriptor::require_same_open(self.root(), &lease.0)?;
         #[cfg(windows)]
@@ -448,7 +462,10 @@ impl Layout {
             let file = open(self.root())?;
             file.lock_shared()
                 .map_err(|error| InstallError::io(self.root(), error))?;
-            Ok(ServingBundle::Installed(RuntimeLease(file)))
+            Ok(ServingBundle::Installed(RuntimeLease(
+                file,
+                Default::default(),
+            )))
         }
         #[cfg(windows)]
         {
@@ -460,6 +477,18 @@ impl Layout {
 
     pub fn install_status(&self) -> Result<InstallStatus, InstallError> {
         let _transaction = self.installation_lock()?;
+        self.locked_status()
+    }
+
+    /// The client waits on its own deadline while publication owns the lock.
+    pub fn try_install_status(&self) -> Result<InstallStatus, InstallError> {
+        let _transaction = self
+            .try_installation_lock()?
+            .ok_or_else(update_in_progress)?;
+        self.locked_status()
+    }
+
+    fn locked_status(&self) -> Result<InstallStatus, InstallError> {
         self.recover_abandoned_restart()?;
         let active = self.active();
         let active_id = active
@@ -728,7 +757,7 @@ impl Layout {
         idle.downgrade_to_shared()?;
         Ok((
             InstallationTransaction { _lock: transaction },
-            RuntimeLease(idle),
+            RuntimeLease(idle, Default::default()),
             executable,
         ))
     }
@@ -981,6 +1010,18 @@ impl Layout {
 
     fn read_pending(&self) -> Result<Option<Pending>, InstallError> {
         self.read_pending_journal()
+    }
+
+    /// A peer cannot authenticate against a selector that is in flight.
+    /// The replacement process itself can still select its launch image.
+    pub(crate) fn guard_peer_selection(&self) -> Result<(), InstallError> {
+        if self
+            .read_pending()?
+            .is_some_and(|p| matches!(p.phase, Phase::Retiring | Phase::Booting))
+        {
+            return Err(update_in_progress());
+        }
+        Ok(())
     }
 
     /// Validate the local selectors and installation records before serving.
@@ -1591,7 +1632,9 @@ mod tests {
         let next = open(root).unwrap();
         assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
 
-        RuntimeLease(retiring).release(root).unwrap();
+        RuntimeLease(retiring, Default::default())
+            .release(root)
+            .unwrap();
         assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
         other.unlock().unwrap();
         assert!(next.try_lock().is_ok());

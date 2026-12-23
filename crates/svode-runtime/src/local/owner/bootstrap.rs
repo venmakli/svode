@@ -226,9 +226,13 @@ pub async fn prepare_installed_first_open(
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        installed
-            .require_no_known_live_source()
-            .map_err(|error| RoutineDiscoveryError::Io(io::Error::other(error.to_string())))?;
+        // Offline migration must also exclude a legacy writer across each
+        // imported source. Clean startup only samples at the boundaries.
+        if mode.legacy() {
+            installed
+                .require_no_known_live_source()
+                .map_err(|error| RoutineDiscoveryError::Io(io::Error::other(error.to_string())))?;
+        }
         Ok(())
     };
     let (host, projects, lifecycle) =
@@ -239,7 +243,6 @@ pub async fn prepare_installed_first_open(
     // there is no remote recovery/claim to perform. No project service,
     // scheduler, Agent endpoint, writer or client capability is started.
     installed.recheck_native_package().await?;
-    installed.require_no_known_live_source()?;
     namespace_recheck()?;
     let access = svode_core::git::access::RepositoryAccessState::default();
     let report = projects.recover_complete_startup(&access, None).await?;
@@ -249,6 +252,9 @@ pub async fn prepare_installed_first_open(
         return Err(RoutineDiscoveryError::Unverified.into());
     }
     namespace_recheck()?;
+    if !mode.legacy() {
+        installed.require_no_known_live_source()?;
+    }
     // Keep the runtime's exact native claims until the proof/readback is
     // complete. No new runtime authority is persisted except the anchor.
     drop((projects, lifecycle, host));

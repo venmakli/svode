@@ -258,6 +258,8 @@ pub struct DesktopPackageObservation {
     executable: PathBuf,
     executable_identity: image::Metadata,
     image_sha256: String,
+    image: image::Observation,
+    speech_identity: image::Metadata,
 }
 
 impl DesktopPackageObservation {
@@ -310,7 +312,7 @@ impl DesktopPackageObservation {
         let members = payload_members(&payload)?;
         let speech = ordinary_path(&before.root.join("svode-speech.exe"), false)?;
         let speech_identity = image::metadata(&speech)?;
-        let image_sha256 = image::digest(&before.root, &payload)?;
+        let (image_sha256, image) = image::observed_digest(&before.root, &payload)?;
         if Registration::read()? != before
             || crate::windows_native::require_same_open(
                 &before.root,
@@ -323,7 +325,7 @@ impl DesktopPackageObservation {
             || image::metadata(&executable)? != executable_identity
             || image::metadata(&speech)? != speech_identity
             || payload_members(&payload)? != members
-            || image::digest(&before.root, &payload)? != image_sha256
+            || image.recheck().is_err()
         {
             return Err(package_unverified());
         }
@@ -332,6 +334,8 @@ impl DesktopPackageObservation {
             executable,
             executable_identity,
             image_sha256,
+            image,
+            speech_identity,
         })
     }
 
@@ -345,6 +349,25 @@ impl DesktopPackageObservation {
 
     pub fn image_sha256(&self) -> &str {
         &self.image_sha256
+    }
+
+    /// Revalidate the observed NSIS package in this admission only.
+    pub fn recheck_registered(&self) -> Result<(), InstallError> {
+        let owner = crate::windows_native::owner_sid()?;
+        let root = self.root();
+        let (handle, _) = crate::windows_native::open_dir_handle(root, &owner, false)?;
+        let executable = image::open_file(&self.executable)?;
+        crate::windows_native::verify_handle(&executable, &self.executable, &owner, false, false)?;
+        payload_members(&root.join(PAYLOAD))?;
+        self.image.recheck()?;
+        if Registration::read()? != self.registration
+            || image::metadata(&self.executable)? != self.executable_identity
+            || image::metadata(&root.join("svode-speech.exe"))? != self.speech_identity
+        {
+            return Err(package_unverified());
+        }
+        crate::windows_native::require_same_open(root, &handle, &owner, true, false)?;
+        Ok(())
     }
 
     pub fn recheck(&self) -> Result<(), InstallError> {

@@ -4537,6 +4537,22 @@ async fn exercise_installation_update(desktop: bool) {
         .unwrap();
     assert_eq!(turn["outcome"], "started");
     wait_for_file(&release.with_extension("entered")).await;
+    // A newer Desktop fails admission, but can still stage the image
+    // and request confirmation through the incumbent's own CLI.
+    let next = SUPPORTED_GENERATIONS.max + 1;
+    let incompatible = svode_runtime::channel::Generations {
+        min: next,
+        max: next,
+    };
+    assert!(matches!(
+        ChannelClient::connect(local::connect(installation.config()).await.unwrap(), ClientHello {
+            generations: incompatible,
+            client_class: ClientClass::Desktop,
+            build: "next".into(),
+        }).await,
+        Err(ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime }))
+            if client == incompatible && runtime == SUPPORTED_GENERATIONS
+    ));
     assert!(install(&update, "1.3.0"));
     phase("next image staged with live work");
     let stale = command()

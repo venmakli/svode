@@ -53,6 +53,20 @@ pub enum ControlError {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[error(transparent)]
     Installation(#[from] svode_install::InstallError),
+    #[error("The previous Desktop installation requires offline migration")]
+    LegacyMigrationRequired,
+    #[error("The first protected opening did not complete")]
+    FirstOpenIncomplete,
+    #[error("The installed update is waiting for running work")]
+    UpdateWaitingForWork,
+    #[error("The installed runtime is restarting")]
+    UpdateRestarting,
+    #[error("Starting this version would downgrade the local runtime")]
+    DowngradeRefused,
+    #[error("The installed runtime source could not be verified")]
+    SourceUnverified,
+    #[error("Startup preparation failed: {0}")]
+    StartupPreparationFailed(String),
     #[error("The runtime has an owner but no verified ready channel")]
     OwnerUnavailable,
     #[error("The local runtime did not authenticate the expected installation and instance")]
@@ -356,7 +370,7 @@ impl LocalControl {
             #[cfg(windows)]
             let peer = super::windows::observe_native_server_peer(&io)
                 .ok_or(ControlError::UnknownOwner)?;
-            let check = || self.check_image(&layout, &peer, None, previous);
+            let check = || self.check_image(&layout, &peer, previous);
             #[cfg(windows)]
             let source = check_initial_image(intent, peer.pid(), check).await?;
             #[cfg(not(windows))]
@@ -367,25 +381,43 @@ impl LocalControl {
         };
 
         #[cfg(windows)]
-        let mut client = connect_interface(
+        let result = connect_interface(
             io,
             self.hello(),
             intent,
             installed.as_ref().map(|(_, peer, _)| peer.pid()),
         )
-        .await?;
+        .await;
         #[cfg(not(windows))]
-        let mut client =
-            timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello())).await??;
-        self.verify(&client).await?;
-        if let Some((layout, process, source)) = installed {
-            let same_instance =
-                previous.filter(|old| old.hello().instance_id == client.hello().instance_id);
-            let source = self
-                .check_image(&layout, &process, Some(source), same_instance)
-                .await?;
-            client.installed_peer = Some(Box::new(InstalledPeer { process, source }));
+        let result = timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, self.hello()))
+            .await?
+            .map_err(ControlError::from);
+        if let Ok(client) = &result {
+            self.verify(client).await?;
+        } else if !matches!(&result, Err(error) if incompatible(error)) {
+            return result;
         }
+        // Recheck even a generation rejection before allowing the installed
+        // startup path to consult the incumbent's own CLI.
+        let installed_peer = if let Some((layout, process, (source, image))) = installed {
+            let process = tokio::task::spawn_blocking(move || {
+                if NativeExecutableSource::observe(image.executable()).as_ref() != Some(&source) {
+                    return Err(ControlError::UnknownOwner);
+                }
+                image.recheck(&layout)?;
+                if !source.matches_loaded(&process) {
+                    return Err(ControlError::UnknownOwner);
+                }
+                Ok(InstalledPeer { process, source })
+            })
+            .await
+            .map_err(LocalError::Task)??;
+            Some(Box::new(process))
+        } else {
+            None
+        };
+        let mut client = result?;
+        client.installed_peer = installed_peer;
         // Only a fully authenticated replacement can prove that the local
         // machine changed. The previous caller must never regain access
         // through a different identity.
@@ -404,9 +436,8 @@ impl LocalControl {
         &self,
         layout: &svode_install::Layout,
         process: &NativeProcessObservation,
-        expected: Option<NativeExecutableSource>,
         previous: Option<&ChannelClient>,
-    ) -> Result<NativeExecutableSource, ControlError> {
+    ) -> Result<(NativeExecutableSource, svode_install::InstalledPeerImage), ControlError> {
         let prior = previous
             .filter(|client| client.is_closed())
             .and_then(|client| client.installed_peer.as_deref())
@@ -418,19 +449,16 @@ impl LocalControl {
             // Selection verifies the entire immutable generation. The old
             // server can finish shutting down while those bytes are read.
             let exited = prior.as_ref().map(|_| process.exit_probe());
-            let executable = svode_install::select_installed_server(&layout)?;
-            let source =
-                NativeExecutableSource::observe(&executable).ok_or(ControlError::UnknownOwner)?;
-            if expected.is_some_and(|expected| expected != source) {
-                return Err(ControlError::UnknownOwner);
-            }
+            let image = svode_install::observe_installed_peer(&layout)?;
+            let source = NativeExecutableSource::observe(image.executable())
+                .ok_or(ControlError::UnknownOwner)?;
             if prior.as_ref() == Some(&source) && exited.is_some_and(|probe| probe()) {
                 return Ok(None);
             }
             if !source.matches_loaded(&process) {
                 return Err(ControlError::UnknownOwner);
             }
-            Ok(Some(source))
+            Ok(Some((source, image)))
         })
         .await
         .map_err(LocalError::Task)??;
@@ -493,73 +521,127 @@ impl LocalControl {
     /// route and does not establish the one-time legacy transition.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn start_or_join_installed(&self) -> Result<ChannelClient, ControlError> {
+        self.start_installed().await.map_err(classify_startup)
+    }
+
+    async fn start_installed(&self) -> Result<ChannelClient, ControlError> {
         let layout = self.installed_layout()?;
         let source = crate::installed_source::observe_current_installed_desktop().await?;
+        let (executable, fresh, pending) = retry_handoff(|| self.stage(&layout, &source)).await?;
+        if fresh {
+            prepare_startup(&executable).await?;
+        }
+        retry_handoff(|| self.join_selected(&layout, pending)).await
+    }
+
+    async fn stage(
+        &self,
+        layout: &svode_install::Layout,
+        source: &crate::installed_source::VerifiedDesktopSource,
+    ) -> Result<(PathBuf, bool, bool), ControlError> {
         tokio::task::spawn_blocking(svode_install::guard_effective_account_ingress)
             .await
             .map_err(LocalError::Task)??;
-        // An unreachable, incompatible or externally served owner cannot
-        // authorize changing the active installation. Hold a compatible
-        // proved serving channel while preparing its update.
-        let before = self.wait_existing().await?;
-        // The initial native leaf creation must happen in the selected
-        // server, before any startup lock (which creates config/.rt).
-        // An existing scope without its anchor is never this fresh case.
         let fresh = match std::fs::symlink_metadata(&self.config) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => return Err(ControlError::Bootstrap(error)),
             Ok(_) => {
+                if super::LocalOwner::require_existing_discovery_anchor(&self.config).is_err() {
+                    return Err(unprepared_profile(&self.config));
+                }
                 svode_install::OwnedAppConfigDirectory::open(&self.config)?;
-                super::LocalOwner::require_existing_discovery_anchor(&self.config)
-                    .map_err(|_| ControlError::InvalidBootstrap)?;
                 false
             }
         };
-        if fresh && before.is_some() {
-            return Err(ControlError::InvalidBootstrap);
-        }
+        // Do not create a fresh config directory by taking the startup lock.
         let startup = if fresh {
             None
         } else {
             Some(super::lock_startup(&self.config).await?)
         };
-        let incumbent = self.wait_existing().await?;
-        drop(before);
-        let layout_after = self.installed_layout()?;
-        if layout_after.root() != layout.root() {
+        let incumbent = admit_staging(self.join_only().await, fresh, || {
+            self.incumbent_status(layout)
+        })
+        .await?;
+        if fresh && incumbent.is_some() || self.installed_layout()?.root() != layout.root() {
             return Err(ControlError::InvalidBootstrap);
         }
-        let (executable, updated_from) = tokio::task::spawn_blocking(move || {
-            svode_install::guard_effective_account_ingress()?;
-            source.prepare(&layout, fresh).map_err(ControlError::from)
-        })
-        .await
-        .map_err(LocalError::Task)??;
+        let layout = layout.clone();
+        let source = source.clone();
+        let (executable, updated_from, pending) =
+            tokio::task::spawn_blocking(move || source.prepare(&layout, fresh))
+                .await
+                .map_err(LocalError::Task)??;
         if let Some(version) = updated_from {
             let _ = self.updated_from.set(version);
         }
-        // The server's existing bootstrap owns the startup lock itself.
-        drop(startup);
-        if fresh {
-            let mut child = Command::new(&executable)
-                .arg("prepare-protected-startup")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(ControlError::Bootstrap)?;
-            // Native package verification and source readback have their own
-            // bounded operations. Never fall back if first admission fails.
-            let status = timeout(Duration::from_secs(180), child.wait())
-                .await?
-                .map_err(ControlError::Bootstrap)?;
-            if !status.success() {
-                return Err(ControlError::InvalidBootstrap);
-            }
-        }
-        let result = self.start_or_join_selected(&executable).await;
         drop(incumbent);
-        result
+        drop(startup);
+        Ok((executable, fresh, pending))
+    }
+
+    // Only an already image-checked peer with a genuine generation mismatch
+    // can reach this path. Its own CLI can speak its protocol. Verify the
+    // resulting instance against the installation's server election.
+    async fn incumbent_status(
+        &self,
+        layout: &svode_install::Layout,
+    ) -> Result<LifecycleStatus, ControlError> {
+        let executable = selected_server(layout).await?;
+        let output = timeout(
+            BOOTSTRAP_TIMEOUT,
+            Command::new(executable)
+                .arg("status")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await?
+        .map_err(ControlError::Bootstrap)?;
+        if !output.status.success() {
+            return Err(ControlError::UnknownOwner);
+        }
+        let report: LifecycleStatus =
+            serde_json::from_slice(&output.stdout).map_err(|_| ControlError::UnknownOwner)?;
+        if !verify_server_instance(&self.config, report.instance_id).await? {
+            return Err(ControlError::UnknownOwner);
+        }
+        Ok(report)
+    }
+
+    async fn join_selected(
+        &self,
+        layout: &svode_install::Layout,
+        staged: bool,
+    ) -> Result<ChannelClient, ControlError> {
+        // The retiring server, never this client, chooses the new generation.
+        let waiting = if staged {
+            let layout = layout.clone();
+            let state = tokio::task::spawn_blocking(move || layout.try_install_status())
+                .await
+                .map_err(LocalError::Task)??;
+            if state.pending.as_ref().is_some_and(|p| p.restarting) {
+                return Err(ControlError::UpdateRestarting);
+            }
+            state.pending.is_some_and(|p| p.error.is_none())
+        } else {
+            false
+        };
+        match self.join_only().await {
+            Ok(Some(client)) => {
+                let report = status(&client).await?;
+                update_admission(waiting, true, &report)?;
+                Ok(client)
+            }
+            Err(error) if waiting && incompatible(&error) => {
+                let report = self.incumbent_status(layout).await?;
+                update_admission(true, false, &report)?;
+                Err(error)
+            }
+            Ok(None) if waiting => Err(ControlError::UpdateRestarting),
+            Ok(None) => self.bootstrap(&selected_server(layout).await?).await,
+            Err(error) => Err(error),
+        }
     }
 
     /// Explicit, host-only startup using a known pinned isolated same-revision
@@ -719,6 +801,142 @@ impl LocalControl {
     }
 }
 
+async fn admit_staging<F: Future<Output = Result<LifecycleStatus, ControlError>>>(
+    joined: Result<Option<ChannelClient>, ControlError>,
+    fresh: bool,
+    probe: impl FnOnce() -> F,
+) -> Result<Option<ChannelClient>, ControlError> {
+    match joined {
+        Ok(client) => {
+            if let Some(client) = &client
+                && status(client).await?.stopping
+            {
+                return Err(ControlError::UpdateRestarting);
+            }
+            Ok(client)
+        }
+        Err(error) if !fresh && incompatible(&error) => {
+            if probe().await?.stopping {
+                return Err(ControlError::UpdateRestarting);
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn update_admission(
+    waiting: bool,
+    compatible: bool,
+    report: &LifecycleStatus,
+) -> Result<(), ControlError> {
+    if report.stopping || waiting && report.work.is_empty() && report.shutdown_fence.is_none() {
+        return Err(ControlError::UpdateRestarting);
+    }
+    if waiting && !compatible {
+        return Err(ControlError::UpdateWaitingForWork);
+    }
+    Ok(())
+}
+
+fn incompatible(error: &ControlError) -> bool {
+    matches!(error, ControlError::Channel(ChannelError::Rejected(
+        crate::channel::Rejection::IncompatibleGenerations { client, runtime }
+    )) if *client == SUPPORTED_GENERATIONS && runtime.min <= runtime.max
+        && (runtime.max < client.min || client.max < runtime.min))
+}
+
+// Remove the legacy case after both v0.0.11 users migrate and v0.0.12 ships.
+fn unprepared_profile(config: &Path) -> ControlError {
+    if svode_core::project::registry::file(config).is_file()
+        && std::fs::symlink_metadata(config.join(".rt"))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        ControlError::LegacyMigrationRequired
+    } else {
+        ControlError::FirstOpenIncomplete
+    }
+}
+
+fn classify_startup(error: ControlError) -> ControlError {
+    match error {
+        ControlError::InstalledSource(_) => ControlError::SourceUnverified,
+        ControlError::Installation(ref e) => match e.code {
+            "INSTALL_DOWNGRADE" => ControlError::DowngradeRefused,
+            "INSTALL_LEGACY_DESKTOP" => ControlError::LegacyMigrationRequired,
+            "INSTALL_FIRST_OPEN_UNVERIFIED" => ControlError::FirstOpenIncomplete,
+            "INSTALL_SOURCE_UNVERIFIED" | "INSTALL_IMAGE_CHANGED" => ControlError::SourceUnverified,
+            _ => error,
+        },
+        _ => error,
+    }
+}
+
+async fn selected_server(layout: &svode_install::Layout) -> Result<PathBuf, ControlError> {
+    let layout = layout.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || svode_install::select_installed_server(&layout))
+            .await
+            .map_err(LocalError::Task)??,
+    )
+}
+
+async fn retry_handoff<T, F: Future<Output = Result<T, ControlError>>>(
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, ControlError> {
+    let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+    loop {
+        let error = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let restarting = matches!(
+            error,
+            ControlError::UpdateRestarting | ControlError::Stopping
+        ) || matches!(&error, ControlError::Installation(e) if e.code == "INSTALL_UPDATE_IN_PROGRESS");
+        let disconnected = matches!(
+            &error, ControlError::Channel(ChannelError::Frame(crate::framing::FrameError::Io(e)))
+                if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+        );
+        if !restarting
+            && !disconnected
+            && !matches!(
+                error,
+                ControlError::OwnerUnavailable | ControlError::Channel(ChannelError::Closed)
+            )
+        {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err(if restarting {
+                ControlError::UpdateRestarting
+            } else {
+                error
+            });
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn prepare_startup(executable: &Path) -> Result<(), ControlError> {
+    let output = timeout(
+        Duration::from_secs(180),
+        Command::new(executable)
+            .arg("prepare-protected-startup")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await?
+    .map_err(ControlError::Bootstrap)?;
+    if !output.status.success() {
+        return Err(ControlError::StartupPreparationFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
     if status(&client).await?.stopping {
         return Err(ControlError::Stopping);
@@ -730,6 +948,171 @@ async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    fn report() -> LifecycleStatus {
+        use crate::lifecycle::{
+            BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction,
+            RuntimeMode, Supervisor,
+        };
+        Lifecycle::new(
+            uuid::Uuid::new_v4(),
+            Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            },
+        )
+        .status()
+    }
+
+    #[tokio::test]
+    async fn incompatible_interface_needs_the_verified_incumbent_before_staging() {
+        use crate::framing::{Frame, read_frame, write_frame};
+        let control = LocalControl::installed(PathBuf::new(), "newer");
+        let (client, mut old) = tokio::io::duplex(8192);
+        let old_server = async {
+            read_frame(&mut old).await.unwrap().unwrap();
+            let rejection = json!({"type":"rejected","error":{
+                "code":"incompatible_generations","client":SUPPORTED_GENERATIONS,
+                "runtime":{"min":0,"max":0}
+            }});
+            write_frame(
+                &mut old,
+                &Frame::Json(rejection.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        };
+        let (_, result) = tokio::join!(old_server, ChannelClient::connect(client, control.hello()));
+        let Err(error) = result else {
+            panic!("expected generation rejection")
+        };
+        assert!(
+            admit_staging(Err(error.into()), false, || ready(Ok(report())))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mismatch = || {
+            ControlError::Channel(ChannelError::Rejected(
+                crate::channel::Rejection::IncompatibleGenerations {
+                    client: SUPPORTED_GENERATIONS,
+                    runtime: crate::channel::Generations { min: 0, max: 0 },
+                },
+            ))
+        };
+        assert!(matches!(
+            admit_staging(Err(mismatch()), false, || ready(Err(
+                ControlError::UnknownOwner
+            )))
+            .await,
+            Err(ControlError::UnknownOwner)
+        ));
+        assert!(
+            admit_staging(Err(mismatch()), true, || ready(Ok(report())))
+                .await
+                .is_err()
+        );
+        assert!(
+            admit_staging(Err(ControlError::OwnerUnavailable), false, || ready(Ok(
+                report()
+            )))
+            .await
+            .is_err()
+        );
+        let mut state = report();
+        assert!(matches!(
+            update_admission(true, true, &state),
+            Err(ControlError::UpdateRestarting)
+        ));
+        state.work.push(crate::lifecycle::ActiveWork {
+            id: 1,
+            work: crate::lifecycle::Work::Operation {
+                operation: "test".into(),
+                address: RequestAddress::Host,
+            },
+        });
+        assert!(update_admission(true, true, &state).is_ok());
+        assert!(matches!(
+            update_admission(true, false, &state),
+            Err(ControlError::UpdateWaitingForWork)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_waits_for_reselection_and_never_uses_an_unknown_owner() {
+        let join = || async {
+            let mut steps = [
+                Err(ControlError::Stopping),
+                Err(contention()),
+                Err(ControlError::OwnerUnavailable),
+                Ok("replacement"),
+            ]
+            .into_iter();
+            retry_handoff(|| ready(steps.next().unwrap()))
+                .await
+                .unwrap()
+        };
+        assert_eq!(tokio::join!(join(), join()), ("replacement", "replacement"));
+        let start = Instant::now();
+        assert!(matches!(
+            retry_handoff(|| ready(Err::<(), _>(ControlError::UnknownOwner))).await,
+            Err(ControlError::UnknownOwner)
+        ));
+        assert_eq!(Instant::now(), start);
+        assert!(matches!(
+            retry_handoff(|| ready(Err::<(), _>(contention()))).await,
+            Err(ControlError::UpdateRestarting)
+        ));
+        assert!(Instant::now() - start <= BOOTSTRAP_TIMEOUT + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn legacy_and_partial_first_open_preserve_different_recovery_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            unprepared_profile(dir.path()),
+            ControlError::FirstOpenIncomplete
+        ));
+        std::fs::write(svode_core::project::registry::file(dir.path()), "{}").unwrap();
+        assert!(matches!(
+            unprepared_profile(dir.path()),
+            ControlError::LegacyMigrationRequired
+        ));
+        std::fs::create_dir(dir.path().join(".rt")).unwrap();
+        assert!(matches!(
+            unprepared_profile(dir.path()),
+            ControlError::FirstOpenIncomplete
+        ));
+        for (code, expected) in [
+            ("INSTALL_DOWNGRADE", ControlError::DowngradeRefused),
+            ("INSTALL_IMAGE_CHANGED", ControlError::SourceUnverified),
+        ] {
+            let error = classify_startup(svode_install::InstallError::new(code, "blocked").into());
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_startup_retains_the_selected_child_diagnostic() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("prepare");
+        svode_testkit::write_executable(
+            &executable,
+            "#!/bin/sh\necho 'project A, run 77' >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(prepare_startup(&executable).await, Err(ControlError::StartupPreparationFailed(message)) if message == "project A, run 77")
+        );
+    }
 
     #[test]
     fn installed_join_and_recovery_can_run_in_a_spawned_task() {

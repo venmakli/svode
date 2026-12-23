@@ -112,20 +112,31 @@ impl Runtime {
     }
 
     pub(crate) fn verify_image(&self) -> Result<(), InstallError> {
-        if let Some(expected) = &self.image_sha256
-            && (!self.has_canonical_server()
-                || crate::image::digest(&self.dir.join("bin"), &self.dir.join(PAYLOAD))?
-                    != *expected)
-        {
-            return Err(InstallError::new(
+        self.observe_image().map(|_| ())
+    }
+
+    pub(crate) fn observe_image(&self) -> Result<Option<crate::image::Observation>, InstallError> {
+        let Some(expected) = &self.image_sha256 else {
+            return Ok(None);
+        };
+        let changed = || {
+            InstallError::new(
                 "INSTALL_IMAGE_CHANGED",
                 format!(
                     "The prepared runtime image is incomplete or changed: {}",
                     self.dir.display()
                 ),
-            ));
+            )
+        };
+        if !self.has_canonical_server() {
+            return Err(changed());
         }
-        Ok(())
+        let (actual, image) =
+            crate::image::observed_digest(&self.dir.join("bin"), &self.dir.join(PAYLOAD))?;
+        if actual != *expected {
+            return Err(changed());
+        }
+        Ok(Some(image))
     }
 
     pub(crate) fn has_payload(&self) -> bool {

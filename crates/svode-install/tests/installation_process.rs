@@ -1929,10 +1929,26 @@ fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_ima
     // A subsequent package replacement cannot mutate either copied image.
     let (c_bin, _) = machine.desktop("C");
     replace_package_at_same_path(&bin, &c_bin);
+    let joining = svode_install::observe_installed_peer(&layout).unwrap();
+    let expect_handoff = || {
+        assert!(matches!(
+            svode_install::observe_installed_peer(&layout),
+            Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS"
+        ))
+    };
     let id = reserve_idle_restart(&layout);
+    assert_eq!(
+        joining.recheck(&layout).unwrap_err().code,
+        "INSTALL_UPDATE_IN_PROGRESS"
+    );
+    expect_handoff();
     assert_eq!(id, pending.id);
     let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
+    assert!(
+        matches!(layout.try_install_status(), Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS")
+    );
     drop(transaction);
+    expect_handoff();
     assert_eq!(
         candidate.canonicalize().unwrap(),
         layout
@@ -1946,6 +1962,12 @@ fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_ima
     assert_image(&layout.active().unwrap(), &files_b, "B");
     assert_image(&a, &files_a, "A");
     layout.finish_restart(&id).unwrap();
+    let selected = svode_install::observe_installed_peer(&layout).unwrap();
+    assert_eq!(
+        selected.executable().canonicalize().unwrap(),
+        candidate.canonicalize().unwrap()
+    );
+    selected.recheck(&layout).unwrap();
     drop(handoff);
     assert!(!a.dir.exists());
 }

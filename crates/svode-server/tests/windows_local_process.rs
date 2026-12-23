@@ -261,7 +261,7 @@ async fn installed_windows_update_transfers_the_private_interface_after_confirme
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let control = LocalControl::installed(config, "windows-installed-update");
+    let control = LocalControl::installed(&config, "windows-installed-update");
     let client = ready(&control).await;
     let instance = client.hello().instance_id;
     let machine = client.hello().machine.id;
@@ -276,6 +276,22 @@ async fn installed_windows_update_transfers_the_private_interface_after_confirme
     // Replace bytes in place at the same version. Neither detaching the
     // Desktop nor replaying an older inventory may stop the accepted work.
     fs::write(&manifest, br#"{"name":"svode","revision":2}"#).unwrap();
+    // A newer Desktop fails admission, but can still stage the image
+    // and request confirmation through the incumbent's own CLI.
+    let next = SUPPORTED_GENERATIONS.max + 1;
+    let incompatible = svode_runtime::channel::Generations {
+        min: next,
+        max: next,
+    };
+    assert!(matches!(
+        ChannelClient::connect(local::connect(&config).await.unwrap(), ClientHello {
+            generations: incompatible,
+            client_class: ClientClass::Desktop,
+            build: "next".into(),
+        }).await,
+        Err(ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime }))
+            if client == incompatible && runtime == SUPPORTED_GENERATIONS
+    ));
     let replacement = desktop.immutable_image_sha256().unwrap();
     assert_ne!(replacement, digest);
     assert!(matches!(
@@ -283,30 +299,40 @@ async fn installed_windows_update_transfers_the_private_interface_after_confirme
         Ownership::Pending { .. }
     ));
     let candidate = layout.install_status().unwrap().pending.unwrap().id;
-    layout
-        .confirm_update(&candidate, empty.confirmation)
+    let report = Command::new(&active).arg("status").output().await.unwrap();
+    assert!(report.status.success(), "{report:?}");
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["work"], json!(live.work));
+    let token = report["updateConfirmation"].as_str().unwrap();
+    let stale = Command::new(&active)
+        .args([
+            "update",
+            "--confirm",
+            &format!("{candidate}:{}", empty.confirmation),
+        ])
+        .output()
+        .await
         .unwrap();
-    timeout(Duration::from_secs(30), async {
-        while layout
+    assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+    assert!(
+        !layout
             .install_status()
             .unwrap()
             .pending
             .unwrap()
             .confirmation_queued
-        {
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("server rejects stale update confirmation");
+    );
     assert_eq!(select_installed_server(&layout).unwrap(), active);
     let retained = ready(&control).await;
     assert_eq!(retained.hello().instance_id, instance);
     let current = status(&retained).await.unwrap();
     assert_eq!(current.work, live.work);
-    layout
-        .confirm_update(&candidate, current.confirmation)
+    let confirmed = Command::new(&active)
+        .args(["update", "--confirm", token])
+        .output()
+        .await
         .unwrap();
+    assert!(confirmed.status.success(), "{confirmed:?}");
     drop(retained);
 
     let exit = timeout(Duration::from_secs(60), first.wait())
