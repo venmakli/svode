@@ -124,6 +124,19 @@ if (process.env.SVODE_ROUTINE_RUN_TOOL_DOM !== "1") {
     );
   });
 
+  test("before binding no provisional session or second start is available", async () => {
+    const m = await messages();
+    const starting = {
+      ...activeRun,
+      lastRun: { ...activeRun.lastRun!, sourceSessionId: null },
+    };
+    await withTool(starting, { status: "idle" }, async (tool) => {
+      expect(tool.button(m.routines_starting()).disabled).toBe(true);
+      expect(() => tool.button(m.routines_open_session())).toThrow();
+      expect(() => tool.button(m.routines_run_now())).toThrow();
+    });
+  });
+
   test("opening a previous session never invokes Run now", async () => {
     const m = await messages();
     const finished = {
@@ -165,7 +178,9 @@ if (process.env.SVODE_ROUTINE_RUN_TOOL_DOM !== "1") {
         <RoutineRunTool
           item={item}
           runState={runState}
-          onOpenSession={(target) => opened.push(target.lastRun!.agentSessionId)}
+          onOpenSession={(target) =>
+            opened.push(target.lastRun!.agentSessionId)
+          }
           onRun={async (target) => {
             runs.push(target.id);
           }}

@@ -98,6 +98,8 @@ export interface RoutineRunRef {
   launchId: string;
   agentSessionId: string;
   sourceSessionId: string | null;
+  awaitingOutcome?: boolean;
+  failure?: "agent" | "action" | "dispatch" | "unknown" | null;
   active: boolean;
   /** The run's launch was refused before its first prompt. */
   refusal: RoutineLaunchRefusal | null;

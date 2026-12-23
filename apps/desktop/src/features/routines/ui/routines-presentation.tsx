@@ -26,6 +26,7 @@ import * as m from "@/paraglide/messages.js";
 import {
   compareRoutinesByName,
   routineSearchText,
+  routineSessionRun,
 } from "../model/routine-values";
 import {
   applyRoutineTriggerDraft,
@@ -465,13 +466,23 @@ export function createRoutinesPresentationDescriptor({
         id: "run-routine",
         isVisible: (item) =>
           !item.lastRun?.active && item.definition?.trigger.type !== "event",
+        getLabel: (item) =>
+          actions.getRunState(item).status === "pending"
+            ? m.routines_starting()
+            : m.routines_run_now(),
         label: m.routines_run_now(),
         run: actions.onRun,
       },
       {
-        getState: () => ({ status: "idle" }),
+        getState: (item) => ({
+          status: routineSessionRun(item) ? "idle" : "pending",
+        }),
+        getLabel: (item) =>
+          routineSessionRun(item) ? m.routines_open_session() : m.routines_starting(),
         id: "open-routine-session",
-        isVisible: (item) => item.lastRun?.active === true,
+        isVisible: (item) =>
+          item.lastRun?.active === true &&
+          (item.definition?.action.type !== "update_properties" || !!routineSessionRun(item)),
         label: m.routines_open_session(),
         run: actions.onOpenSession,
       },

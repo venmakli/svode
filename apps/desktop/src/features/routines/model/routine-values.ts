@@ -2,6 +2,12 @@ import type { RoutineItem } from "./types";
 
 const EXECUTOR_UNAVAILABLE_CODE = "routine_executor_unavailable";
 
+/** The catalog id alone is provisional until the agent session is bound. */
+export function routineSessionRun(item: RoutineItem) {
+  const run = item.lastRun;
+  return run?.sourceSessionId && run.agentSessionId ? run : null;
+}
+
 export function routineDefinitionDiagnostics(item: RoutineItem) {
   return item.diagnostics.filter(
     (diagnostic) => diagnostic.code !== EXECUTOR_UNAVAILABLE_CODE,

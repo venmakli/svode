@@ -261,6 +261,26 @@ test("a manual run refused at readiness keeps its reason when the Routine opens 
   });
 });
 
+test("the refreshed card keeps the original turn failure without a stale launch refusal", () => {
+  const item = refusedRun(staleModel);
+  const markup = renderToStaticMarkup(
+    <RoutineDetailTestView
+      executors={executors}
+      item={{
+        ...item,
+        lastRun: {
+          ...item.lastRun!,
+          failure: "agent",
+          refusal: null,
+          sourceSessionId: "bound",
+        },
+      }}
+    />,
+  );
+  expect(markup).toContain("The agent failed.");
+  expect(markup).not.toContain("Launch refused");
+});
+
 test("the last run shows why its launch was refused, with no session to open", async () => {
   await loadAgentAdapterIdentities(async () => [
     { displayName: "Codex", id: "codex" },

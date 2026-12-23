@@ -1539,6 +1539,7 @@ impl CurrentAcpSelection {
         self,
         host: CurrentAcpHost<'a>,
         agents: &AgentSessionHost,
+        invalidate: &(dyn Fn(&ResolvedRoutineOwner) + Sync),
         record: RoutineRunRecord,
         scope: RoutineBootScope,
         work: WorkLease,
@@ -1573,6 +1574,8 @@ impl CurrentAcpSelection {
             )
             .filter(RoutineWorkProtection::release_with_work)
             .ok_or_else(rejected)?;
+        // Other clients can now observe the reserved attempt before ACP binds a session.
+        invalidate(&self.common.source.owner);
         let values = LaunchValues {
             portable: setting_values(&self.plan.executor.portable_settings),
             device: setting_values(&self.plan.executor.device_settings),
@@ -1709,6 +1712,7 @@ impl CurrentAcpSelection {
                 {
                     record = settled;
                 }
+                invalidate(&self.common.source.owner);
                 Err(CurrentScopeStartRefusal {
                     record: Box::new(record),
                     refusal,
@@ -2674,6 +2678,7 @@ impl ProjectRuntime {
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
+        invalidate: &(dyn Fn(&ResolvedRoutineOwner) + Sync),
         caller: &Connection,
         operation: OperationKey,
         address: &ProjectAddress,
@@ -2688,6 +2693,7 @@ impl ProjectRuntime {
             access,
             setup,
             agents,
+            invalidate,
             ManualDispatchCaller::LocalInterface { caller, operation },
             address,
             descriptor,
@@ -2709,6 +2715,7 @@ impl ProjectRuntime {
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
+        invalidate: &(dyn Fn(&ResolvedRoutineOwner) + Sync),
         request: &crate::project_sessions::AdmittedLocalMcpRequest,
         descriptor: &RoutineOwnerDescriptor,
         routine_id: &str,
@@ -2762,6 +2769,7 @@ impl ProjectRuntime {
             access,
             setup,
             agents,
+            invalidate,
             ManualDispatchCaller::AdmittedLocalAgent { request, operation },
             &address,
             descriptor,
@@ -2779,6 +2787,7 @@ impl ProjectRuntime {
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
+        invalidate: &(dyn Fn(&ResolvedRoutineOwner) + Sync),
         caller: ManualDispatchCaller<'_>,
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
@@ -3043,6 +3052,7 @@ impl ProjectRuntime {
         match Box::pin(selected.start(
             host,
             agents,
+            invalidate,
             admitted,
             scope,
             work,
@@ -3073,6 +3083,7 @@ impl ProjectRuntime {
         access: &'a RepositoryAccessState,
         setup: &'a AgentSetupHost,
         agents: &AgentSessionHost,
+        invalidate: &(dyn Fn(&ResolvedRoutineOwner) + Sync),
         address: &ProjectAddress,
         descriptor: &RoutineOwnerDescriptor,
         request: CurrentAutomaticRoutineRequest<'_>,
@@ -3266,7 +3277,11 @@ impl ProjectRuntime {
         // no neutral lock, prompt, Git turn or public Launched here.
         drop(repo_guard);
         drop(project_guard);
-        match Box::pin(selected.start(host, agents, admitted, scope, work, prompt, origin)).await {
+        match Box::pin(selected.start(
+            host, agents, invalidate, admitted, scope, work, prompt, origin,
+        ))
+        .await
+        {
             Ok(execution) => Ok(PreparedCurrentAutomaticAcpDispatch::ScopePrepared(
                 execution,
             )),

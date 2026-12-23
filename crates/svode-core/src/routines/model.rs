@@ -995,12 +995,30 @@ impl RoutineRunRecord {
     }
 
     pub fn to_ref(&self, live: &RoutineLiveEvidence) -> RoutineRunRef {
+        let state = self.run_state(live.for_run(&self.routine_run_id));
         RoutineRunRef {
             routine_run_id: self.routine_run_id.clone(),
             launch_id: self.launch_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             source_session_id: self.source_session_id.clone(),
-            active: self.has_live_writer(live),
+            active: state.active(),
+            awaiting_outcome: state.reserved() && !state.active(),
+            failure: match state {
+                super::lifecycle::RunState::Finished {
+                    outcome: RoutineRunTerminalStatus::Failed,
+                    ..
+                } if self.launch_refusal.is_none() => Some(match self.reason_code {
+                    Some(RoutineRunReasonCode::AgentError) => RoutineRunFailure::Agent,
+                    Some(RoutineRunReasonCode::ActionError) => RoutineRunFailure::Action,
+                    Some(
+                        RoutineRunReasonCode::DispatchFailed
+                        | RoutineRunReasonCode::DispatchBlocked { .. }
+                        | RoutineRunReasonCode::LaunchRefused { .. },
+                    ) => RoutineRunFailure::Dispatch,
+                    _ => RoutineRunFailure::Unknown,
+                }),
+                _ => None,
+            },
             refusal: self.launch_refusal.clone(),
         }
     }
@@ -1037,9 +1055,24 @@ pub struct RoutineRunRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
     pub active: bool,
+    /// The original turn is not known to be live, but admission is still reserved.
+    #[serde(default)]
+    pub awaiting_outcome: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RoutineRunFailure>,
     /// The run's launch was refused before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<RoutineLaunchRefusal>,
+}
+
+/// Catalog-safe category. Technical details stay in the run history.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunFailure {
+    Agent,
+    Action,
+    Dispatch,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

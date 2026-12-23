@@ -109,6 +109,8 @@ export function useRoutinesController(
   });
   const dispatch = useRoutineDispatch({
     onOpenSession,
+    readOnly,
+    refresh,
     owner: routineOwner,
     executionAvailable,
   });
@@ -223,13 +225,7 @@ export function useRoutinesController(
               : m.routines_invalid_edit_disabled(),
             status: "disabled",
           },
-    getRunState: (item) => {
-      if (!readOnly) return dispatch.getRunState(item);
-      return {
-        reason: m.repository_work_status_read_only(),
-        status: "disabled",
-      };
-    },
+    getRunState: dispatch.getRunState,
     onAdd: async () => {
       if (readOnly || state.phase !== "ready") return;
       await create.create(state.snapshot.items);
@@ -246,10 +242,7 @@ export function useRoutinesController(
       }));
     },
     onOpenSession: dispatch.openLastSession,
-    onRun: async (item) => {
-      if (readOnly) throw new Error(m.repository_work_status_read_only());
-      await dispatch.run(item);
-    },
+    onRun: dispatch.run,
     writeDefinition: async (item, change) => {
       if (readOnly) throw new Error(m.repository_work_status_read_only());
       await mutations.writeProperty(item, change);

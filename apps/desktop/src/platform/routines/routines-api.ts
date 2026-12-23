@@ -108,6 +108,8 @@ export interface RoutineRunRefDto {
   launchId: string;
   agentSessionId: string;
   sourceSessionId?: string | null;
+  awaitingOutcome?: boolean;
+  failure?: "agent" | "action" | "dispatch" | "unknown" | null;
   active: boolean;
   refusal?: RoutineLaunchRefusalDto | null;
 }

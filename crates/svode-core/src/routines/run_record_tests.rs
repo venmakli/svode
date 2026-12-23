@@ -3789,6 +3789,14 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
     .unwrap() else {
         panic!()
     };
+    let projection = |record: &RoutineRunRecord, evidence| {
+        record.to_ref(&RoutineLiveEvidence::from_attempts([(
+            record.routine_run_id.clone(),
+            evidence,
+        )]))
+    };
+    let before_binding = projection(&row, Evidence::Work);
+    assert!(before_binding.active && before_binding.source_session_id.is_none());
     let starting = row.run_state(Evidence::Work);
     assert_eq!(starting, RunState::Starting);
     assert!(starting.active() && starting.reserved());
@@ -3803,6 +3811,9 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
         let state = row.run_state(Evidence::OriginalTurn(live));
         assert_eq!(state, RunState::Active(live));
         assert!(state.active() && state.reserved());
+        let target = projection(&row, Evidence::OriginalTurn(live));
+        assert!(target.active && !target.awaiting_outcome);
+        assert_eq!(target.source_session_id.as_deref(), Some("session"));
     }
     for (evidence, expected) in [
         (Evidence::Unverified, RunState::Unverified),
@@ -3819,6 +3830,7 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
         let state = row.run_state(evidence);
         assert_eq!(state, expected);
         assert!(!state.active() && state.reserved());
+        assert!(projection(&row, evidence).awaiting_outcome);
     }
 
     // Neither a late reply nor a manual continuation in the same chat
@@ -3851,6 +3863,14 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
     ] {
         row.terminal_status = Some(outcome);
         row.reason_code = reason_code;
+        row.terminal_reason = Some("detail".into());
+        let target = projection(&row, Evidence::OriginalTurn(Running));
+        assert!(!target.active && !target.awaiting_outcome);
+        assert_eq!(
+            target.failure,
+            (outcome == Failed).then_some(crate::routines::model::RoutineRunFailure::Agent)
+        );
+        assert!(!serde_json::to_string(&target).unwrap().contains("detail"));
         let state = row.run_state(Evidence::OriginalTurn(Running));
         assert_eq!(
             state,

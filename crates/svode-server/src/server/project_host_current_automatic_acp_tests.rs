@@ -507,9 +507,11 @@ async fn actual_prepared_server_automatic_acp_local_due_and_event_one_original_s
         let x = AutomaticRoutineFixture::new(event).await;
         let neutral = x.neutral().await;
         assert_eq!(neutral.ready().access.status, RepositoryAccessStatus::Local);
+        let owners = observe_routine_owners(&x.f);
         let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
             panic!("actual marked automatic local start");
         };
+        assert_eq!(owners.try_recv().unwrap(), x.owner.descriptor.owner_path);
         x.assert_winner(&handoff, &neutral, false).await;
         let work = x.f.lifecycle.status();
         assert!(matches!(x.dispatch().await.unwrap(), Dispatch::NotReady(_)));

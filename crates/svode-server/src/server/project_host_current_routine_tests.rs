@@ -3572,6 +3572,33 @@ async fn actual_prepared_server_manual_dispatch_rechecks_selection_after_store_w
     }
 }
 
+fn observe_routine_owners(f: &RecoveryClaimFixture) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let placement = &f.placement;
+    let (sub, _) =
+        placement
+            .signals()
+            .connect(placement.executor(), "routine-launch", move |signal| {
+                if let Signal::Routine { payload, .. } = signal {
+                    let _ = tx.send(payload.owner_path.clone());
+                }
+            });
+    let project = f.project.to_string_lossy().into_owned();
+    placement
+        .signals()
+        .subscriber("routine-launch", sub)
+        .unwrap()
+        .set_signal_interest(
+            svode_runtime::signals::SignalScope::Space {
+                project: project.clone(),
+                space: project,
+            },
+            true,
+        )
+        .unwrap();
+    rx
+}
+
 #[tokio::test]
 #[cfg_attr(
     target_os = "linux",
@@ -3594,12 +3621,14 @@ exit 61
     open_clean_current_fixture(&f).await;
     let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
     let operation = manual_operation(&f);
+    let owners = observe_routine_owners(&f);
     let result = actual_manual_dispatch(&f, &caller, operation, &routine_id, None)
         .await
         .unwrap();
     let PreparedCurrentManualDispatch::StartUnconfirmed { record, .. } = result else {
         panic!("scoped process refusal must not fabricate a terminal or launched result");
     };
+    assert_eq!(owners.try_iter().collect::<Vec<_>>(), [".", "."]);
     assert_eq!(record.operation_key, Some(operation.key));
     let pool = f
         .placement

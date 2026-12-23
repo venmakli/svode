@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useAgentAdapterDictionary } from "@/features/agent-adapters";
 import type { CollectionActionState } from "@/features/collection";
@@ -10,7 +10,9 @@ import {
 } from "../api/routines-api";
 import { routineLaunchRefusalText } from "../lib/routine-launch-refusal";
 import { RoutineLaunchRefusedError } from "../model/launch-refusal";
+import { routineSessionRun } from "../model/routine-values";
 import type {
+  RoutineCatalogSnapshot,
   RoutineLaunchRefusal,
   RoutineItem,
   RoutineSessionTarget,
@@ -20,111 +22,158 @@ export function useRoutineDispatch({
   onOpenSession,
   owner,
   executionAvailable = true,
+  readOnly = false,
+  refresh,
 }: {
   onOpenSession(target: RoutineSessionTarget): void;
   owner: RoutineOwnerInput;
   executionAvailable?: boolean;
+  readOnly?: boolean;
+  refresh?(): Promise<RoutineCatalogSnapshot | null>;
 }) {
-  const [pendingRoutineId, setPendingRoutineId] = useState<string | null>(null);
+  const ownerKey = JSON.stringify(owner);
+  const currentOwner = useRef<string | null>(ownerKey);
+  useEffect(() => {
+    currentOwner.current = ownerKey;
+    return () => {
+      currentOwner.current = null;
+    };
+  }, [ownerKey]);
+  const inFlight = useRef(new Set<string>());
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const agents = useAgentAdapterDictionary();
   const [lastError, setLastError] = useState<{
-    routineId: string;
+    key: string;
+    previousRunId: string | undefined;
     message: string;
     refusal: RoutineLaunchRefusal | null;
   } | null>(null);
 
-  const getRunState = useCallback(
-    (item: RoutineItem): CollectionActionState => {
-      const disabledReason = executionAvailable
-        ? routineRunDisabledReason(item)
-        : m.routines_remote_definitions_only();
-      if (disabledReason) return { reason: disabledReason, status: "disabled" };
-      if (pendingRoutineId === item.id) return { status: "pending" };
-      if (lastError?.routineId === item.id) {
-        return { message: lastError.message, status: "error" };
-      }
-      return { status: "idle" };
-    },
-    [executionAvailable, lastError, pendingRoutineId],
+  const currentError = useCallback(
+    (item: RoutineItem) =>
+      lastError?.key === ownerKey + item.id &&
+      lastError.previousRunId === item.lastRun?.routineRunId
+        ? lastError
+        : null,
+    [lastError, ownerKey],
   );
 
-  /** Why the last manual run of the Routine was refused before its prompt. */
+  const getRunState = useCallback(
+    (item: RoutineItem): CollectionActionState => {
+      if (item.lastRun?.active) {
+        return { status: routineSessionRun(item) ? "idle" : "pending" };
+      }
+      if (pending.has(ownerKey + item.id)) return { status: "pending" };
+      const reason = readOnly
+        ? m.repository_work_status_read_only()
+        : executionAvailable
+          ? routineRunDisabledReason(item)
+          : m.routines_remote_definitions_only();
+      if (reason) return { reason, status: "disabled" };
+      const error = currentError(item);
+      if (error) return { message: error.message, status: "error" };
+      return { status: "idle" };
+    },
+    [currentError, executionAvailable, ownerKey, pending, readOnly],
+  );
+
   const getRunRefusal = useCallback(
-    (item: RoutineItem) =>
-      lastError?.routineId === item.id ? lastError.refusal : null,
-    [lastError],
+    (item: RoutineItem) => currentError(item)?.refusal ?? null,
+    [currentError],
   );
 
   const openRunSession = useCallback(
-    ({ launchId, agentSessionId, routineRunId }: {
+    ({
+      launchId,
+      agentSessionId,
+      routineRunId,
+    }: {
       launchId: string;
       agentSessionId: string;
       routineRunId: string;
-    }) => onOpenSession({
-      launchId,
-      sessionId: agentSessionId,
-      ...(executionAvailable && {
-        routine: {
-          projectPath: owner.projectPath,
-          routineRunId,
-          ownerKind: owner.ownerKind,
-          ownerPath: owner.ownerPath,
-          spaceId: owner.spaceId,
-        },
+    }) =>
+      onOpenSession({
+        launchId,
+        sessionId: agentSessionId,
+        ...(executionAvailable && {
+          routine: {
+            projectPath: owner.projectPath,
+            routineRunId,
+            ownerKind: owner.ownerKind,
+            ownerPath: owner.ownerPath,
+            spaceId: owner.spaceId,
+          },
+        }),
       }),
-    }),
     [executionAvailable, onOpenSession, owner],
   );
 
   const run = useCallback(
     async (item: RoutineItem) => {
-      const disabledReason = executionAvailable
-        ? routineRunDisabledReason(item)
-        : m.routines_remote_definitions_only();
-      if (disabledReason) throw new Error(disabledReason);
-      setPendingRoutineId(item.id);
-      setLastError((current) =>
-        current?.routineId === item.id ? null : current,
-      );
+      const key = ownerKey + item.id;
+      const state = getRunState(item);
+      if (state.status === "disabled") throw new Error(state.reason);
+      if (
+        item.lastRun?.active ||
+        state.status === "pending" ||
+        inFlight.current.has(key)
+      )
+        return;
+      inFlight.current.add(key);
+      setPending(new Set(inFlight.current));
+      setLastError((current) => (current?.key === key ? null : current));
+      const previousRunId = item.lastRun?.routineRunId;
       try {
         let result: Awaited<ReturnType<typeof dispatchManualRoutine>>;
         try {
           result = await dispatchManualRoutine(owner, item);
         } catch (cause) {
-          // The open Routine shows why its run failed, as a refused one.
+          if (currentOwner.current !== ownerKey) return;
+          await refresh?.();
+          if (currentOwner.current !== ownerKey) return;
           setLastError({
             message:
               cause instanceof Error && cause.message
                 ? cause.message
-                : m.routines_dispatch_failed(),
+                : m.runtime_error_outcome_unknown(),
             refusal: null,
-            routineId: item.id,
+            key,
+            previousRunId,
           });
           throw cause;
         }
+        if (currentOwner.current !== ownerKey) return;
+        const snapshot = await refresh?.();
+        if (currentOwner.current !== ownerKey) return;
         if (result.status === "blocked" || result.status === "failed") {
           const refusal = result.refusal;
           const message = refusal
             ? routineLaunchRefusalText(refusal, agents.label)
-            : result.message;
-          setLastError({ message, refusal, routineId: item.id });
+            : result.status === "failed"
+              ? m.routines_launch_failed()
+              : result.message;
+          setLastError({ message, refusal, key, previousRunId });
           throw refusal
             ? new RoutineLaunchRefusedError(message, refusal)
             : new Error(message);
         }
-        openRunSession(result);
+        const current = snapshot?.items.find((entry) => entry.id === item.id);
+        if (snapshot && current?.lastRun?.routineRunId !== result.routineRunId)
+          return;
+        if (result.sourceSessionId && result.agentSessionId)
+          openRunSession(result);
       } finally {
-        setPendingRoutineId((current) =>
-          current === item.id ? null : current,
-        );
+        inFlight.current.delete(key);
+        setPending(new Set(inFlight.current));
       }
     },
-    [agents, executionAvailable, openRunSession, owner],
+    [agents, getRunState, openRunSession, owner, ownerKey, refresh],
   );
 
   const openLastSession = useCallback(
     (item: RoutineItem) => {
-      if (item.lastRun) openRunSession(item.lastRun);
+      const session = routineSessionRun(item);
+      if (session) openRunSession(session);
     },
     [openRunSession],
   );
@@ -133,6 +182,7 @@ export function useRoutineDispatch({
 }
 
 function routineRunDisabledReason(item: RoutineItem) {
+  if (item.lastRun?.awaitingOutcome) return m.routines_awaiting_outcome();
   if (!item.valid || !item.definition) return m.routines_invalid_run_disabled();
   if (item.definition.trigger.type === "event") {
     return m.routines_manual_run_only();

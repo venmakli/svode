@@ -320,7 +320,7 @@ for (const readOnly of [false, true]) {
         launchId: "launch-one",
         refusal: null,
         routineRunId: "run-one",
-        sourceSessionId: null,
+        sourceSessionId: "bound",
       },
     };
     const descriptor = createRoutinesPresentationDescriptor({
@@ -344,6 +344,13 @@ for (const readOnly of [false, true]) {
     expect(open!.label).toBe("Open session");
     expect(open!.isVisible!(active)).toBe(true);
     expect(open!.getState(active)).toEqual({ status: "idle" });
+    const starting = {
+      ...active,
+      lastRun: { ...active.lastRun!, sourceSessionId: null },
+    };
+    expect(open!.getLabel!(starting)).toBe("Starting…");
+    expect(open!.getState(starting).status).toBe("pending");
+    expect(run!.isVisible!(starting)).toBe(false);
     await open!.run(active);
     const finished = {
       ...active,

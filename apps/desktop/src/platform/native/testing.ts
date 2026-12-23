@@ -182,6 +182,7 @@ export async function emitNativeTestEvent<T>(
     name === "space:status_changed" ||
     name === "content:relocation" ||
     name === "routines:invalidated" ||
+    name === "runtime:refresh" ||
     name === "actors:invalidated" ||
     name === "agent-actors:invalidated" ||
     name === "agent-context:changed" ||

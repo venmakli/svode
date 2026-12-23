@@ -59,6 +59,15 @@ export function RoutineLastRunDetail({
             refusal={item.lastRun.refusal}
           />
         </span>
+      ) : item.lastRun?.failure ? (
+        <span className="text-destructive [overflow-wrap:anywhere]">
+          {{
+            agent: m.routines_agent_failed,
+            action: m.routines_action_failed,
+            dispatch: m.routines_launch_failed,
+            unknown: m.routines_previous_failed,
+          }[item.lastRun.failure]()}
+        </span>
       ) : null}
     </span>
   );

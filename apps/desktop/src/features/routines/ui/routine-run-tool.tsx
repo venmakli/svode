@@ -12,6 +12,7 @@ import {
 import type { CollectionActionState } from "@/features/collection";
 import * as m from "@/paraglide/messages.js";
 
+import { routineSessionRun } from "../model/routine-values";
 import { routineAgentActorId } from "../model/launch-refusal";
 import type {
   RoutineLaunchRecoveryActions,
@@ -39,17 +40,15 @@ export function RoutineRunTool({
 }) {
   const manuallyRunnable = item.definition?.trigger.type !== "event";
   const active = item.lastRun?.active === true;
-  // A launch refused before its session leaves no session to open.
-  const lastSession =
-    item.lastRun && !(item.lastRun.refusal && !item.lastRun.sourceSessionId)
-      ? item.lastRun
-      : null;
-  const pending = runState.status === "pending";
+  const lastSession = routineSessionRun(item);
+  const pending = (active && !lastSession) || runState.status === "pending";
   const disabled = pending || runState.status === "disabled";
   const disabledReason =
     runState.status === "disabled" ? runState.reason : undefined;
 
-  if (!manuallyRunnable && item.definition && !item.lastRun) return null;
+  if (!manuallyRunnable && !lastSession && (!active || item.definition?.action.type !== "run_agent")) {
+    return null;
+  }
 
   return (
     <div className="flex items-center gap-1" data-routine-run-tool>
@@ -63,11 +62,11 @@ export function RoutineRunTool({
           {m.routines_open_session()}
         </Button>
       ) : null}
-      {active ? (
+      {active && lastSession ? (
         <Button type="button" size="sm" onClick={() => onOpenSession(item)}>
           {m.routines_open_session()}
         </Button>
-      ) : manuallyRunnable || !item.definition ? (
+      ) : manuallyRunnable || pending ? (
         <WithDisabledReason reason={disabledReason}>
           <Button
             type="button"
@@ -134,7 +133,7 @@ export function RoutineRunError({
   return (
     <Alert variant="destructive">
       <AlertTriangle />
-      <AlertDescription>
+      <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">
         {runRefusal ? (
           <RoutineLaunchRefusalNotice
             actorId={routineAgentActorId(item)}

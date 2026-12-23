@@ -20,15 +20,35 @@ const owner = {
   spacePath: "/repo",
 };
 
-test("routine invalidation matches the resolved owner before refreshing", async () => {
+test("owner invalidation and reconnection reread the original turn from the server", async () => {
   const dom = createDom();
   const restoreGlobals = installDomGlobals(dom);
   const calls: string[] = [];
+  let active = true;
+  function catalog() {
+    return {
+      ...snapshot(active ? "two" : "three"),
+      routines: [
+        {
+          routineId: "routine:review",
+          diagnostics: [],
+          lastRun: {
+            active,
+            routineRunId: "original",
+            launchId: "launch",
+            agentSessionId: "catalog",
+            sourceSessionId: "session",
+            failure: active ? null : "agent",
+          },
+        },
+      ],
+    };
+  }
   mockNativeIpc(
     (command) => {
       calls.push(command);
       if (command === "routines_list") return snapshot("one");
-      if (command === "routines_refresh") return snapshot("two");
+      if (command === "routines_refresh") return catalog();
       throw new Error(`Unexpected command: ${command}`);
     },
     { shouldMockEvents: true },
@@ -77,6 +97,21 @@ test("routine invalidation matches the resolved owner before refreshing", async 
     expect(
       dom.window.document.querySelector("[data-fingerprint]")?.textContent,
     ).toBe("two");
+    const run = () =>
+      dom.window.document
+        .querySelector("[data-fingerprint]")
+        ?.getAttribute("data-run");
+    expect(run()).toBe("original:active");
+    active = false;
+    await act(async () => {
+      await emitNativeTestEvent("runtime:refresh", {
+        projectPath: owner.projectPath,
+        spaces: [owner.spacePath],
+      });
+      await waitForDebounce();
+    });
+    expect(run()).toBe("original:agent");
+    expect(calls).not.toContain("routines_dispatch_manual");
   } finally {
     await act(async () => root.unmount());
     clearNativeMocks();
@@ -152,8 +187,16 @@ function Harness() {
       </>
     );
   }
+  const run = state.phase === "ready" ? state.snapshot.items[0]?.lastRun : null;
   return (
-    <span data-fingerprint>
+    <span
+      data-fingerprint
+      data-run={
+        run
+          ? run.routineRunId + ":" + (run.active ? "active" : run.failure)
+          : undefined
+      }
+    >
       {state.phase === "ready"
         ? state.snapshot.catalogFingerprint
         : state.phase}

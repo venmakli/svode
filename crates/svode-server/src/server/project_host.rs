@@ -200,6 +200,13 @@ impl ProjectPlacement {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn invalidate_routine(&self, owner: &svode_core::routines::model::ResolvedRoutineOwner) {
+        self.publish_signal(&Signal::routine(
+            svode_core::routines::model::RoutineInvalidationPayload::from_owner(owner),
+        ));
+    }
+
     /// Actual automatic ACP dispatch at this elected accepting placement.
     /// This prepared path is not a scheduler tick or published route.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -218,6 +225,7 @@ impl ProjectPlacement {
             self.actor_access(),
             self.setup(),
             self.agents(),
+            &|owner| self.invalidate_routine(owner),
             address,
             descriptor,
             request,
@@ -298,6 +306,7 @@ impl ProjectPlacement {
             self.actor_access(),
             self.setup(),
             self.agents(),
+            &|owner| self.invalidate_routine(owner),
             caller,
             operation,
             address,
@@ -328,6 +337,7 @@ impl ProjectPlacement {
             self.actor_access(),
             self.setup(),
             self.agents(),
+            &|owner| self.invalidate_routine(owner),
             request,
             descriptor,
             routine_id,
