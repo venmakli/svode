@@ -10,10 +10,8 @@ pub struct ProtectedConfigRepair<'a> {
     address: &'a ProjectAddress,
     registration: Registration,
     before: RegistrationCut,
-    anchor: Arc<RoutineDiscoveryCut>,
     lease: ProjectLease,
     file: same_file::Handle,
-    database: DatabaseIncarnation,
     _lifecycle: tokio::sync::OwnedMutexGuard<()>,
     _scan: tokio::sync::MutexGuard<'a, ()>,
 }
@@ -32,7 +30,7 @@ impl ProjectRuntime {
         let denied = || RuntimeError::AddressDenied;
         let lifecycle = self.lifecycle_gate(root).lock_owned().await;
         let scan = gate.scan.lock().await;
-        let (before, registration, anchor) = {
+        let (before, registration) = {
             let inventory = gate.inventory.lock().unwrap();
             let cut = inventory.registrations.as_ref().ok_or_else(denied)?;
             let entry = cut
@@ -49,24 +47,17 @@ impl ProjectRuntime {
             {
                 return Err(denied());
             }
-            (
-                cut.clone(),
-                entry.clone(),
-                inventory.anchor.clone().ok_or_else(denied)?,
-            )
+            (cut.clone(), entry.clone())
         };
-        let database = DatabaseIncarnation::existing_recovery_store(root).ok_or_else(denied)?;
         let repair = ProtectedConfigRepair {
             runtime: self,
             gate,
             address,
             registration,
             before,
-            anchor,
             lease,
             file: same_file::Handle::from_path(root.join(crate::git::config_repair::CONFIG_PATH))
                 .map_err(|_| denied())?,
-            database,
             _lifecycle: lifecycle,
             _scan: scan,
         };
@@ -85,7 +76,6 @@ impl ProtectedConfigRepair<'_> {
             && crate::git::config_repair::exact_file(&entry.root).is_ok()
             && same_file::Handle::from_path(entry.root.join(crate::git::config_repair::CONFIG_PATH))
                 .is_ok_and(|file| file == self.file)
-            && self.database.matches_existing_recovery_store(&entry.root)
     }
 
     pub(crate) fn file_current(&self, file: &same_file::Handle) -> bool {
@@ -131,23 +121,20 @@ impl ProtectedConfigRepair<'_> {
         {
             return Err(RuntimeError::AddressDenied);
         }
-        // Under the existing scan lock, publish only this project's proven
-        // change to the complete cut, after all existing stores are verified.
-        if !Box::pin(self.gate.observe_exact_source(
-            self.address,
-            self.runtime.routines(),
-            &cut,
-            &self.lease,
-            &target,
-            self.lease.observe_generation(),
-            Some((&self.anchor, &|| {})),
-            true,
-            Some(&current),
-        ))
-        .await
-        .map_err(denied)?
-            || !self.runtime.startup_allows_path(&self.registration.root)
-        {
+        self.gate
+            .publish_project(
+                self.address,
+                &cut,
+                &self.lease,
+                &target,
+                self.lease.observe_generation(),
+            )
+            .map_err(denied)?;
+        if !current() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.gate.inventory.lock().unwrap().registrations = Some(cut);
+        if !self.runtime.startup_allows_path(&self.registration.root) {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(())

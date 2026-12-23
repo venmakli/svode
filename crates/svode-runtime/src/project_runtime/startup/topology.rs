@@ -1,5 +1,4 @@
-//! Transition an already anchored complete cut at the existing topology
-//! consumer. No marker is repaired, settled or reclassified by topology.
+//! Serialize project and Space mutations under the retained physical claims.
 
 use super::*;
 use svode_core::index::{CurrentShortSourceGuard, IndexError};
@@ -50,7 +49,6 @@ impl StartupGate {
                             .clean
                             .iter()
                             .all(|(address, clean)| self.is_current(address, registrations, clean))
-                        && self.current_continuity(inventory, registrations)
                 })
     }
 
@@ -73,52 +71,30 @@ impl StartupGate {
         {
             return false;
         }
-        let (Some(anchor), Some(previous)) = (&inventory.anchor, &inventory.registrations) else {
+        let Some(previous) = &inventory.registrations else {
             return false;
         };
         let Ok(registrations) = self.registrations() else {
             return false;
         };
-        let Ok(physical) = LocalOwner::physical_directory_key(path) else {
-            return false;
-        };
-        if previous
+        previous
             .available
             .iter()
             .filter(|entry| entry.root != path)
-            .ne(registrations
+            .eq(registrations
                 .available
                 .iter()
                 .filter(|entry| entry.root != path))
-            || inventory.clean.iter().any(|(address, clean)| {
-                clean.target.registration.root != path
-                    && !self.is_current(address, &registrations, clean)
-            })
-        {
-            return false;
-        }
-        self.owner
-            .try_reobserve_routine_discovery_cut(&self.host, anchor)
-            .is_ok_and(|markers| {
-                !markers.iter().any(|marker| {
-                    marker.physical_binding().matches_project_key(&physical)
-                        || marker.physical_binding().matches_space_key(&physical)
-                        || previous
-                            .available
-                            .iter()
-                            .chain(&registrations.available)
-                            .filter(|entry| entry.root == path)
-                            .any(|entry| Self::matches_prior(marker, entry))
-                }) && markers
-                    .iter()
-                    .filter(|marker| self.is_prior(marker, &registrations, &inventory))
-                    .eq(inventory.prior.iter())
+            && inventory.clean.iter().all(|(address, clean)| {
+                clean.target.registration.root == path
+                    || self.is_current(address, &registrations, clean)
             })
     }
 }
 
 fn denied(error: impl std::fmt::Display) -> crate::error::AppError {
-    crate::error::AppError::General(format!("Protected project topology: {error}"))
+    tracing::warn!(%error, "Project topology verification failed");
+    crate::error::AppError::General("Protected project topology: Could not verify the current project structure. Check the Space list and project folder before retrying.".into())
 }
 
 fn unverified() -> RoutineDiscoveryError {
@@ -133,7 +109,6 @@ pub struct ProtectedTopology<'a> {
     _lifecycle: tokio::sync::OwnedMutexGuard<()>,
     _scan: tokio::sync::MutexGuard<'a, ()>,
     registrations: RegistrationCut,
-    anchor: Arc<RoutineDiscoveryCut>,
     root: PathBuf,
     registration: Option<Registration>,
     created: Option<(PathBuf, Arc<same_file::Handle>)>,
@@ -144,12 +119,11 @@ pub struct ProtectedTopology<'a> {
     finished: bool,
     publishing: bool,
     space_changes: Option<HashSet<String>>,
-    verified_spaces: HashMap<String, (PathBuf, DatabaseIncarnation)>,
+    verified_spaces: HashMap<String, (PathBuf, Arc<same_file::Handle>)>,
 }
 
 impl ProjectRuntime {
-    /// Begin only from an actual complete anchored cut. Unknown startup,
-    /// external retarget or removed protected source cannot become clean.
+    /// Start from a complete registration snapshot and retain its physical owners.
     pub async fn begin_protected_topology(
         &self,
         root: &Path,
@@ -177,19 +151,13 @@ impl ProjectRuntime {
         if !gate.topology_current() {
             return Err(denied(unverified()));
         }
-        let (registrations, anchor) = {
-            let inventory = gate.inventory.lock().unwrap();
-            (
-                inventory
-                    .registrations
-                    .clone()
-                    .ok_or_else(|| denied(unverified()))?,
-                inventory
-                    .anchor
-                    .clone()
-                    .ok_or_else(|| denied(unverified()))?,
-            )
-        };
+        let registrations = gate
+            .inventory
+            .lock()
+            .unwrap()
+            .registrations
+            .clone()
+            .ok_or_else(|| denied(unverified()))?;
         // Existing registration uses the native physical root. Missing
         // path candidates must have been resolved by the existing path
         // admission owner before this call.
@@ -229,7 +197,6 @@ impl ProjectRuntime {
             _lifecycle: lifecycle,
             _scan: scan,
             registrations,
-            anchor,
             root,
             registration,
             created: None,
@@ -261,8 +228,7 @@ impl ProjectRuntime {
             inventory.changing = Some(change.root.clone());
             inventory.preparation = existing.map(|generation| (change.root.clone(), generation));
         }
-        // A current marked writer and this scan compete under the actual
-        // anchor read. Recheck after closing new Work admission.
+        // Recheck after closing new Work admission.
         change.check_before().map_err(denied)?;
         Ok(Some(change))
     }
@@ -287,29 +253,8 @@ impl ProtectedTopology<'_> {
             && claim.is_none_or(|claim| self.runtime.recheck_local_mcp_claim(claim).is_ok())
     }
 
-    // The gate's admission checks read the same anchor under inventory.
-    // Order these reads with them so two observations in this server don't
-    // contend for the exclusive ownership file. A writer or another process
-    // holding that file must still cause an immediate refusal.
-    fn reobserve_markers(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
-        let _inventory = self.gate.inventory.lock().unwrap();
-        self.gate
-            .owner
-            .try_reobserve_routine_discovery_cut(&self.gate.host, &self.anchor)
-    }
-
     fn check_before(&self) -> Result<(), RoutineDiscoveryError> {
         if !self.gate.topology_current() || self.gate.registrations()? != self.registrations {
-            return Err(unverified());
-        }
-        let markers = self.reobserve_markers()?;
-        if self.registration.as_ref().is_some_and(|entry| {
-            markers
-                .iter()
-                .any(|marker| StartupGate::matches_prior(marker, entry))
-        }) {
-            // No source-changing operation may consume a live or retained
-            // Routine marker on this exact root, including physical aliases.
             return Err(unverified());
         }
         Ok(())
@@ -364,6 +309,13 @@ impl ProtectedTopology<'_> {
     }
 
     fn check_control(&self) -> Result<(), RoutineDiscoveryError> {
+        for (path, identity) in self.created.iter().chain(&self.cloned_children) {
+            if !path.symlink_metadata()?.is_dir()
+                || same_file::Handle::from_path(path)? != **identity
+            {
+                return Err(unverified());
+            }
+        }
         if let Some(identity) = &self.created_control {
             let control = self.root.join(".svode");
             if control.canonicalize()? != control
@@ -406,14 +358,6 @@ impl ProtectedTopology<'_> {
         {
             return Err(denied(unverified()));
         }
-        let physical = LocalOwner::physical_directory_key(&self.root)?;
-        let markers = self.reobserve_markers().map_err(denied)?;
-        if markers.iter().any(|marker| {
-            marker.physical_binding().matches_project_key(&physical)
-                || marker.physical_binding().matches_space_key(&physical)
-        }) {
-            return Err(denied(unverified()));
-        }
         let mut claims = self.runtime.claims.lock().unwrap();
         if claims.iter().any(|(path, entry)| {
             path.starts_with(&self.root)
@@ -439,14 +383,6 @@ impl ProtectedTopology<'_> {
             return Err(denied(unverified()));
         }
         let lease = self.gate.owner.claim_project(&self.root)?;
-        let physical = LocalOwner::physical_directory_key(&self.root)?;
-        let markers = self.reobserve_markers().map_err(denied)?;
-        if markers
-            .iter()
-            .any(|marker| marker.physical_binding().matches_project_key(&physical))
-        {
-            return Err(denied(unverified()));
-        }
         // This is observation of an existing known Svode source, not a
         // positive creation witness. No scaffolding or missing-store repair.
         match self.root.join(".svode").symlink_metadata() {
@@ -459,39 +395,14 @@ impl ProtectedTopology<'_> {
             Ok(_) => {}
         }
         svode_core::space_config::read(&self.root)?;
-        let mut directories = vec![self.root.clone()];
+        let mut directories = HashSet::from([LocalOwner::physical_directory_key(&self.root)?]);
         for space in observe_space_registrations(&self.root).map_err(denied)? {
-            if space.readiness == SpaceReadiness::Ready {
-                directories.push(self.root.join(space.path));
-            }
-        }
-        for dir in directories {
-            let physical = LocalOwner::physical_directory_key(&dir)?;
-            if markers.iter().any(|marker| {
-                marker.physical_binding().matches_space_key(&physical)
-                    || marker.physical_binding().matches_project_key(&physical)
-            }) {
+            if space.readiness == SpaceReadiness::Ready
+                && !directories.insert(LocalOwner::physical_directory_key(
+                    &self.root.join(space.path),
+                )?)
+            {
                 return Err(denied(unverified()));
-            }
-            let mut missing = false;
-            for file in [
-                dir.join(".svode/local.json"),
-                svode_core::routines::storage::database_path(&dir),
-            ] {
-                match file.symlink_metadata() {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        missing = true;
-                    }
-                    Err(error) => return Err(error.into()),
-                    Ok(metadata) if !metadata.is_file() => return Err(denied(unverified())),
-                    Ok(_) => {}
-                }
-            }
-            if svode_core::routines::authority::recovery_required(&dir)? {
-                return Err(denied(unverified()));
-            }
-            if missing || !svode_core::routines::authority::storage_was_created(&dir)? {
-                return Err(crate::error::AppError::ProjectRoutineHistoryMissing);
             }
         }
         let mut claims = self.runtime.claims.lock().unwrap();
@@ -541,16 +452,15 @@ impl ProtectedTopology<'_> {
             .map(|(_, identity)| identity.as_ref())
     }
 
-    /// The shared Space creation owner made the exclusive directory before
-    /// scaffold; retain its original handle, not a new observation of a path.
     pub fn expect_space(&mut self, id: &str) {
         self.space_changes
             .get_or_insert_with(HashSet::new)
             .insert(id.to_owned());
     }
 
+    /// Keep the exclusive creator's handle through registration readback.
     pub fn created_space(&mut self, id: &str, path: &Path, identity: Arc<same_file::Handle>) {
-        self.expect_space(id);
+        self.bind_verified_space(id, (path.to_path_buf(), identity.clone()));
         self.created = Some((path.to_path_buf(), identity));
     }
 
@@ -679,18 +589,6 @@ impl ProtectedTopology<'_> {
                 };
                 let child = open_child()?;
                 let identity = same_file::Handle::from_file(child.try_clone()?)?;
-                let physical = LocalOwner::physical_directory_key(&path)?;
-                if self
-                    .reobserve_markers()
-                    .map_err(denied)?
-                    .iter()
-                    .any(|marker| {
-                        marker.physical_binding().matches_space_key(&physical)
-                            || marker.physical_binding().matches_project_key(&physical)
-                    })
-                {
-                    return Err(denied(unverified()));
-                }
                 self.check_before().map_err(denied)?;
                 if child.metadata()?.dev() != metadata.dev()
                     || child.metadata()?.ino() != metadata.ino()
@@ -766,14 +664,6 @@ impl ProtectedTopology<'_> {
             {
                 return Err(unverified());
             }
-            let physical = LocalOwner::physical_directory_key(dir)?;
-            let markers = self.reobserve_markers()?;
-            if markers.iter().any(|marker| {
-                marker.physical_binding().matches_space_key(&physical)
-                    || marker.physical_binding().matches_project_key(&physical)
-            }) {
-                return Err(unverified());
-            }
             Ok(())
         };
         check().map_err(denied)?;
@@ -797,10 +687,8 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
-    /// Config settings preserve topology unless their explicit Space
-    /// references are changing. Existing ready IDs can move only with the
-    /// same physical store; do not adopt a replacement behind that ID.
-    pub async fn check_space_config(
+    /// Retain the physical destination across the configuration write.
+    pub fn check_space_config(
         &mut self,
         config: &svode_core::space_config::SpaceConfig,
     ) -> Result<(), crate::error::AppError> {
@@ -827,39 +715,22 @@ impl ProtectedTopology<'_> {
             let desired = self.root.join(&space.path);
             let ready = space_reference_status(&self.root, &space.path, space.repo.as_deref())
                 == SpaceReadiness::Ready;
-            if existing.is_some_and(|item| {
-                item.readiness == SpaceReadiness::Ready && item.path != space.path
-            }) {
+            if let Some(prior) = existing
+                .filter(|item| item.readiness == SpaceReadiness::Ready && item.path != space.path)
+            {
                 if !ready {
                     return Err(denied(unverified()));
                 }
-                // The old physical store remains intact. Prove its exact
-                // current cache/row evidence before the registration write.
-                let prior = existing.unwrap();
-                let key = IndexKey::Space {
-                    project: self.root.clone(),
-                    space_id: prior.id.clone(),
-                };
                 let old_dir = self.root.join(&prior.path);
-                let store = self
-                    .runtime
-                    .routines()
-                    .hold_verified_discovery_store(&key, &old_dir)
-                    .await?;
-                if store.has_recovery_blockers().await? {
-                    return Err(denied(unverified()));
-                }
-                store.recheck_incarnation()?;
-                drop(store);
                 if LocalOwner::physical_directory_key(&old_dir)?
                     != LocalOwner::physical_directory_key(&desired)?
                 {
-                    let verified = self.verify_existing_space(&desired).await?;
+                    let verified = self.verify_existing_space(&desired)?;
                     self.bind_verified_space(&space.id, verified);
                 }
             } else if ready && !existing.is_some_and(|item| item.readiness == SpaceReadiness::Ready)
             {
-                let verified = self.verify_existing_space(&desired).await?;
+                let verified = self.verify_existing_space(&desired)?;
                 self.bind_verified_space(&space.id, verified);
             }
         }
@@ -871,67 +742,54 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
-    pub async fn verify_existing_space(
+    pub fn verify_existing_space(
         &self,
         path: &Path,
-    ) -> Result<(PathBuf, DatabaseIncarnation), crate::error::AppError> {
+    ) -> Result<(PathBuf, Arc<same_file::Handle>), crate::error::AppError> {
         self.require_existing_space(path)?;
         let dir = path.canonicalize()?;
         let identity = same_file::Handle::from_path(&dir)?;
-        let key = IndexKey::Root(dir.clone());
-        let check = || -> Result<(), RoutineDiscoveryError> {
-            self.check_before()?;
-            let registration = self.registration.as_ref().ok_or_else(unverified)?;
-            self.gate
-                .recovery_claim(registration)
-                .ok_or_else(unverified)?
-                .validate(&self.root)?;
-            if dir.canonicalize()? != dir || same_file::Handle::from_path(&dir)? != identity {
-                return Err(unverified());
+        self.check_before().map_err(denied)?;
+        let registration = self
+            .registration
+            .as_ref()
+            .ok_or_else(|| denied(unverified()))?;
+        self.gate
+            .recovery_claim(registration)
+            .ok_or_else(|| denied(unverified()))?
+            .validate(&self.root)?;
+        // A previously ready key already owns its physical pool.
+        // This detached check is only for a distinct destination.
+        let inventory = self.gate.inventory.lock().unwrap();
+        let address = self
+            .gate
+            .host
+            .local_project_address(registration.id.clone());
+        let clean = inventory
+            .clean
+            .get(&address)
+            .ok_or_else(|| denied(unverified()))?;
+        for source in &clean.target.stores {
+            if same_file::Handle::from_path(&source.dir)? == identity {
+                return Err(denied(unverified()));
             }
-            // A previously ready key already owns its physical pool.
-            // This detached check is only for a distinct destination.
-            let inventory = self.gate.inventory.lock().unwrap();
-            let address = self
-                .gate
-                .host
-                .local_project_address(registration.id.clone());
-            if inventory.clean.get(&address).is_none_or(|clean| {
-                clean.target.stores.iter().any(|source| {
-                    same_file::Handle::from_path(&source.dir).ok().as_ref() == Some(&identity)
-                })
-            }) {
-                return Err(unverified());
-            }
-            drop(inventory);
-            let physical = LocalOwner::physical_directory_key(&dir)?;
-            if self.reobserve_markers()?.iter().any(|marker| {
-                marker.physical_binding().matches_space_key(&physical)
-                    || marker.physical_binding().matches_project_key(&physical)
-            }) {
-                return Err(unverified());
-            }
-            Ok(())
-        };
-        let source = TopologySourceGuard {
-            key: &key,
-            dir: &dir,
-            check: &check,
-        };
-        let incarnation = self
-            .runtime
-            .routines()
-            .observe_verified_detached_topology_existing(&source)
-            .await?;
-        Ok((dir, incarnation))
+        }
+        if self
+            .verified_spaces
+            .values()
+            .any(|(_, existing)| **existing == identity)
+        {
+            return Err(denied(unverified()));
+        }
+        Ok((dir, Arc::new(identity)))
     }
 
-    pub fn bind_verified_space(&mut self, id: &str, verified: (PathBuf, DatabaseIncarnation)) {
+    pub fn bind_verified_space(&mut self, id: &str, verified: (PathBuf, Arc<same_file::Handle>)) {
         self.expect_space(id);
         self.verified_spaces.insert(id.to_owned(), verified);
     }
 
-    pub async fn expect_scaffold(&mut self, path: &Path) -> Result<(), crate::error::AppError> {
+    pub fn expect_scaffold(&mut self, path: &Path) -> Result<(), crate::error::AppError> {
         let path = path.canonicalize()?;
         if path == self.root {
             self.space_changes = Some(HashSet::new());
@@ -944,7 +802,7 @@ impl ProtectedTopology<'_> {
             .ok_or_else(|| denied(unverified()))?;
         self.require_existing_space(&path)?;
         if space.readiness != SpaceReadiness::Ready {
-            let verified = self.verify_existing_space(&path).await?;
+            let verified = self.verify_existing_space(&path)?;
             self.bind_verified_space(&space.id, verified);
         } else {
             self.expect_space(&space.id);
@@ -952,22 +810,9 @@ impl ProtectedTopology<'_> {
         Ok(())
     }
 
-    /// Connecting an existing child never mints fresh proof from the
-    /// current directory contents. Both local authority and native DB
-    /// evidence must already exist before changing the registration.
     pub fn require_existing_space(&self, path: &Path) -> Result<(), crate::error::AppError> {
-        let path = path.canonicalize()?;
-        if !path.starts_with(&self.root) || path == self.root {
-            return Err(denied(unverified()));
-        }
-        let physical = LocalOwner::physical_directory_key(&path)?;
-        let markers = self.reobserve_markers().map_err(denied)?;
-        if markers.iter().any(|marker| {
-            marker.physical_binding().matches_space_key(&physical)
-                || marker.physical_binding().matches_project_key(&physical)
-        }) || !svode_core::routines::authority::storage_was_created(&path)?
-            || svode_core::routines::authority::recovery_required(&path)?
-            || !svode_core::routines::storage::database_path(&path).is_file()
+        if !path.symlink_metadata()?.is_dir()
+            || path.canonicalize()?.parent() != Some(self.root.as_path())
         {
             return Err(denied(unverified()));
         }
@@ -1016,20 +861,6 @@ impl ProtectedTopology<'_> {
             .or(self.registration.as_ref())
             .map(|entry| self.gate.host.local_project_address(entry.id.clone()))
             .ok_or_else(unverified)?;
-        let (before, markers) = self
-            .gate
-            .owner
-            .read_prior_recovery_inventory(&self.gate.host)?;
-        let before = Arc::new(before);
-        self.anchor.same_incarnation(&before)?;
-        if markers.iter().any(|marker| {
-            current
-                .as_ref()
-                .or(self.registration.as_ref())
-                .is_some_and(|entry| StartupGate::matches_prior(marker, entry))
-        }) {
-            return Err(unverified());
-        }
         let old = {
             let mut inventory = self.gate.inventory.lock().unwrap();
             if inventory.registrations.as_ref() != Some(&self.registrations)
@@ -1037,13 +868,6 @@ impl ProtectedTopology<'_> {
                 || inventory.clean.iter().any(|(id, clean)| {
                     id != &address && !self.gate.is_current(id, &registrations, clean)
                 })
-            {
-                return Err(unverified());
-            }
-            if !markers
-                .iter()
-                .filter(|marker| self.gate.is_prior(marker, &registrations, &inventory))
-                .eq(inventory.prior.iter())
             {
                 return Err(unverified());
             }
@@ -1103,12 +927,14 @@ impl ProtectedTopology<'_> {
                     return Err(unverified());
                 }
             }
-            for source in &target.stores {
-                let physical = LocalOwner::physical_directory_key(&source.dir)?;
-                if markers.iter().any(|marker| {
-                    marker.physical_binding().matches_space_key(&physical)
-                        || marker.physical_binding().matches_project_key(&physical)
-                }) {
+            self.check_control()?;
+            for (id, (dir, identity)) in &self.verified_spaces {
+                let canonical = dir.canonicalize()?;
+                if !target.stores.iter().any(|source| {
+                    matches!(&source.key, IndexKey::Space { space_id, .. } if space_id == id)
+                        && source.dir == canonical
+                }) || same_file::Handle::from_path(dir)? != **identity
+                {
                     return Err(unverified());
                 }
             }
@@ -1118,31 +944,19 @@ impl ProtectedTopology<'_> {
                         .target
                         .stores
                         .iter()
-                        .zip(&clean.databases)
-                        .find(|(prior, _)| prior.key == source.key)
+                        .find(|prior| prior.key == source.key)
                 });
                 let id = match &source.key {
                     IndexKey::Root(_) => "root",
                     IndexKey::Space { space_id, .. } => space_id,
                 };
-                let verified = self.verified_spaces.get(id);
-                if let Some((dir, incarnation)) = verified
-                    && (dir != &source.dir || !incarnation.matches_existing_recovery_store(dir))
+                if let Some(prior) = old_source
+                    && prior.binding != source.binding
                 {
-                    return Err(unverified());
-                }
-                if let Some((prior, database)) = old_source {
-                    if prior.binding != source.binding {
-                        // The exact authorized replacement must have a
-                        // positively verified existing DB. Retire only the
-                        // old key's pool (not its physical data or history).
-                        if verified.is_none() {
-                            return Err(unverified());
-                        }
-                        self.runtime.routines().close_key(&source.key).await;
-                    } else if !database.matches_existing_recovery_store(&source.dir) {
+                    if !self.verified_spaces.contains_key(id) {
                         return Err(unverified());
                     }
+                    self.runtime.routines().close_key(&source.key).await;
                 }
                 let created =
                     self.created
@@ -1174,11 +988,7 @@ impl ProtectedTopology<'_> {
                     let check = || -> Result<(), RoutineDiscoveryError> {
                         hold.recheck()?;
                         self.check_control()?;
-                        if same_file::Handle::from_path(&source.dir)? != *identity
-                            || self.reobserve_markers()?.iter().any(|marker| {
-                                StartupGate::matches_prior(marker, &hold.target.registration)
-                            })
-                        {
+                        if same_file::Handle::from_path(&source.dir)? != *identity {
                             return Err(unverified());
                         }
                         Ok(())
@@ -1194,68 +1004,25 @@ impl ProtectedTopology<'_> {
                         .await?;
                 }
             }
-            // The existing startup cut owns all exact verified-store
-            // holds at once. It withholds complete admission until the
-            // final full registration publication just as at startup.
-            if !self
-                .gate
-                .observe_exact_source(
-                    &address,
-                    self.runtime.routines(),
-                    &registrations,
-                    &lease,
-                    &target,
-                    claim,
-                    Some((&self.anchor, &|| {})),
-                    true,
-                    None,
-                )
-                .await?
-            {
-                return Err(unverified());
-            }
+            self.gate
+                .publish_project(&address, &registrations, &lease, &target, claim)?;
         } else if self.registration.is_none() || old.is_none() {
             return Err(unverified());
         }
+        self.check_control()?;
         self.gate.verify_complete_sources(&registrations)?;
-        let final_cut = Arc::new(
-            self.gate
-                .owner
-                .begin_routine_discovery_cut(&self.gate.host)?,
-        );
-        self.anchor.same_incarnation(&final_cut)?;
-        // Native namespace transaction proves original anchor continuity
-        // before publication. Current unrelated marked Work may legitimately
-        // advance its own evidence; only the prior inventory must stay exact.
-        self.gate
-            .owner
-            .finish_routine_discovery_cut(&self.gate.host, &final_cut, |after| {
-                self.check_control()?;
-                self.gate.verify_complete_sources(&registrations)?;
-                let mut inventory = self.gate.inventory.lock().unwrap();
-                if inventory.registrations.as_ref() != Some(&self.registrations)
-                    || current.is_some() != inventory.clean.contains_key(&address)
-                    || after.iter().any(|marker| {
-                        current
-                            .as_ref()
-                            .or(self.registration.as_ref())
-                            .is_some_and(|entry| StartupGate::matches_prior(marker, entry))
-                    })
-                    || !after
-                        .iter()
-                        .filter(|marker| self.gate.is_prior(marker, &registrations, &inventory))
-                        .eq(inventory.prior.iter())
-                {
-                    return Err(unverified());
-                }
-                inventory.registrations = Some(registrations);
-                inventory.anchor = Some(final_cut.clone());
-                inventory.preparation = None;
-                if current.is_none() {
-                    self.runtime.claims.lock().unwrap().remove(&self.root);
-                }
-                Ok(())
-            })
+        let mut inventory = self.gate.inventory.lock().unwrap();
+        if inventory.registrations.as_ref() != Some(&self.registrations)
+            || current.is_some() != inventory.clean.contains_key(&address)
+        {
+            return Err(unverified());
+        }
+        inventory.registrations = Some(registrations);
+        inventory.preparation = None;
+        if current.is_none() {
+            self.runtime.claims.lock().unwrap().remove(&self.root);
+        }
+        Ok(())
     }
 }
 

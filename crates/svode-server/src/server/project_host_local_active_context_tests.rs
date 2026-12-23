@@ -284,7 +284,7 @@ async fn actual_native_local_active_projection_survives_unchanged_unavailable_re
         assert!(!absent.exists());
     }
 
-    // Same bytes under a replacement anchor are a different incarnation.
+    // Replacing an old Routine anchor cannot invalidate a live project lease.
     let anchor = f.config.join("routine-discovery-integrity-v1");
     let old = anchor.with_extension("old");
     fs::rename(&anchor, &old).unwrap();
@@ -293,8 +293,8 @@ async fn actual_native_local_active_projection_survives_unchanged_unavailable_re
         .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
         .await
         .unwrap();
-    no_context(&f).await;
-    assert!(projects.recheck_local_mcp_claim(&accepted).is_err());
+    assert_context(&f, &f.project, None).await;
+    projects.recheck_local_mcp_claim(&accepted).unwrap();
     close(client, server).await;
 }
 

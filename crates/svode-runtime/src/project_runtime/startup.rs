@@ -492,6 +492,43 @@ impl StartupGate {
         Ok(Box::new(hold))
     }
 
+    /// Publish only a retained project generation. Routine history is
+    /// never a credential for ordinary project use.
+    fn publish_project(
+        &self,
+        address: &ProjectAddress,
+        registrations: &RegistrationCut,
+        lease: &ProjectLease,
+        target: &Target,
+        claim: crate::local::ProjectLeaseWitness,
+    ) -> Result<(), RoutineDiscoveryError> {
+        if self.observe_registrations()? != *registrations
+            || self.target(address, registrations, lease)? != *target
+            || !self
+                .recovery_claim(&target.registration)
+                .is_some_and(|current| current.matches_generation(&claim))
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let mut inventory = self.inventory.lock().unwrap();
+        if inventory
+            .clean
+            .get(address)
+            .is_some_and(|old| old.target == *target && lease.matches_generation(&old.claim))
+        {
+            return Ok(());
+        }
+        inventory.clean.insert(
+            address.clone(),
+            Arc::new(CleanProject {
+                target: target.clone(),
+                claim,
+                databases: Vec::new(),
+            }),
+        );
+        Ok(())
+    }
+
     fn is_current(
         &self,
         address: &ProjectAddress,
@@ -569,7 +606,8 @@ impl StartupGate {
         held: Option<&HeldRoutineDiscovery<'_>>,
     ) -> bool {
         let Some(anchor) = &inventory.anchor else {
-            return false;
+            // The project catalogue has no historical recovery namespace.
+            return inventory.publication == Publication::CompleteDriver && held.is_none();
         };
         let unchanged_prior = |markers: &[RoutineDiscoveryMarker]| {
             markers
@@ -598,15 +636,13 @@ impl StartupGate {
         address: &ProjectAddress,
         held: Option<&HeldRoutineDiscovery<'_>>,
     ) -> bool {
-        let Some(registrations) = &inventory.registrations else {
+        let Ok(current) = self.observe_registrations() else {
             return false;
         };
         inventory.publication != Publication::Closed
-            && self
-                .observe_registrations()
-                .is_ok_and(|current| &current == registrations)
-            && self.current_continuity_at(inventory, registrations, held)
-            && self.allows_in_cut(inventory, registrations, address)
+            && current.readable(inventory)
+            && self.current_continuity_at(inventory, &current, held)
+            && self.allows_in_cut(inventory, &current, address)
     }
 
     fn allows_in_cut(
@@ -618,7 +654,13 @@ impl StartupGate {
         let Some(clean) = inventory.clean.get(address) else {
             return false;
         };
-        registrations.separated(self, &clean.target.registration, inventory)
+        registrations.available.contains(&clean.target.registration)
+            && inventory.registrations.as_ref().is_some_and(|published| {
+                published.available.contains(&clean.target.registration)
+                    && published.trees.get(&address.project_id)
+                        == registrations.trees.get(&address.project_id)
+            })
+            && registrations.separated(self, &clean.target.registration, inventory)
             && !inventory
                 .prior
                 .iter()
@@ -689,10 +731,6 @@ impl StartupGate {
                 // and retained generation are mandatory at selection.
                 return self.full_observation_locked(&inventory)
                     || (operation == crate::project_open::LOCAL_SELECT_OPERATION
-                        && inventory
-                            .registrations
-                            .as_ref()
-                            .is_some_and(RegistrationCut::partial)
                         && inventory
                             .clean
                             .keys()

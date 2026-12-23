@@ -110,9 +110,7 @@ impl ProjectPlacement {
         Ok((placement, lifecycle))
     }
 
-    /// Explicit prepared startup only. Reuse this installation's elected
-    /// project owner and existing Git/access state; ordinary serve remains
-    /// unchanged, and an unavailable Git cannot prove a remote claim lost.
+    /// Initial registration and explicit recheck share the same live project owner.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn recover_prepared_startup(
         &self,
@@ -120,12 +118,7 @@ impl ProjectPlacement {
         svode_runtime::project_runtime::StartupRecoveryReport,
         svode_runtime::local::RoutineDiscoveryError,
     > {
-        self.projects()
-            .recover_complete_startup(
-                &self.0.repositories.access,
-                self.0.repositories.cli.cli().ok(),
-            )
-            .await
+        self.projects().refresh_project_catalogue().await
     }
 
     /// Prepared, neutral current source selection for this exact protected

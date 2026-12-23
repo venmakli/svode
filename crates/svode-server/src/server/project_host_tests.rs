@@ -523,15 +523,11 @@ async fn complete_startup_actual_prepared_server_retains_claims_but_never_bootst
     let foreign = LocalOwner::embedded(&other_host).unwrap();
     let foreign_claim = foreign.claim_project(&f.replacement).unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
-    assert_eq!(report.state, StartupRecoveryState::Unknown);
-    assert_eq!(report.prior, None);
+    assert_eq!(report.state, StartupRecoveryState::Blocked);
+    assert_eq!(report.prior, Some(vec![]));
     assert_eq!(report.projects.len(), 2);
-    assert!(
-        report
-            .projects
-            .iter()
-            .all(|project| project.state == StartupRecoveryState::Unknown)
-    );
+    assert!(f.placement.projects().startup_allows_path(&f.project));
+    assert!(!f.placement.projects().startup_allows_path(&f.replacement));
     assert!(f.placement.projects().owns_project(&f.project));
     assert!(!f.placement.projects().owns_project(&f.replacement));
     assert_eq!(
@@ -549,10 +545,10 @@ async fn complete_startup_actual_prepared_server_retains_claims_but_never_bootst
     assert!(!anchor.exists());
     drop((foreign_claim, foreign));
 
-    // A subsequent exact claim retention still cannot convert a missing
-    // startup anchor or missing registry into an empty installation.
+    // The returned claim can be verified without an anchor. The registry
+    // itself remains mandatory and cannot be synthesized on retry.
     let report = f.placement.recover_prepared_startup().await.unwrap();
-    assert_eq!(report.state, StartupRecoveryState::Unknown);
+    assert_eq!(report.state, StartupRecoveryState::Clean);
     assert!(f.placement.projects().owns_project(&f.replacement));
     fs::remove_file(registry::file(&f.config)).unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
@@ -1866,30 +1862,22 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
         registry_before
     );
     fs::rename(&parked, &f.replacement).unwrap();
-    // The returned path invalidates the old cut. A list read, an open
-    // window, search and a saved address cannot refresh or bypass it.
-    let denied = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+    // A returned disk needs an explicit verification. Independent projects
+    // keep their exact claims and the list cannot update topology itself.
+    let partial = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
         .await
         .unwrap();
-    assert!(
-        denied
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["projectRestriction"] == "unverified")
-    );
-    assert!(
-        client
-            .call(address.clone(), "navigation_pin", params)
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .call(address.clone(), "list_spaces", Map::new())
-            .await
-            .is_err()
-    );
+    assert_eq!(partial[0]["status"], "ready");
+    assert_eq!(partial[0]["projectRestriction"], "topologyLocked");
+    assert_eq!(partial[1]["projectRestriction"], "unverified");
+    client
+        .call(address.clone(), "navigation_pin", params)
+        .await
+        .unwrap();
+    client
+        .call(address.clone(), "list_spaces", Map::new())
+        .await
+        .unwrap();
     assert!(open(&disk, &f.replacement).await.is_err());
     f.placement.tick_current_automation(&f.access).await;
     assert!(!f.placement.serves(&f.replacement));
@@ -1920,39 +1908,36 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     assert_eq!(fs::read(database_path(&f.replacement)).unwrap(), store);
     assert!(!f.placement.serves(&f.replacement));
     assert!(!f.replacement.join(".svode/index.db").exists());
-    // A missing anchor after opening revokes existing-path access too.
-    // Rechecking cannot synthesize a replacement or erase the list.
+    // Losing the former Routine witness has no effect on a live catalogue.
     let anchor = f.config.join("routine-discovery-integrity-v1");
     fs::rename(&anchor, anchor.with_extension("offline")).unwrap();
-    assert!(!f.placement.serves(&f.project));
-    host(LOCAL_RECHECK_OPERATION, json!({})).await.unwrap();
-    let blocked = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+    assert!(f.placement.serves(&f.project));
+    for retry in [false, true] {
+        if retry {
+            host(LOCAL_RECHECK_OPERATION, json!({})).await.unwrap();
+        }
+        let rows = host(LIST_LOCAL_PROJECTS_OPERATION, json!({}))
+            .await
+            .unwrap();
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["status"] == "ready")
+        );
+        assert_eq!(
+            client
+                .call(address.clone(), "navigation_read", Map::new())
+                .await
+                .unwrap(),
+            before
+        );
+    }
+    assert_eq!(open(&clean, &f.alias).await.unwrap()["outcome"], "opened");
+    host("local_set_last_view", json!({"view":{"kind":"home"}}))
         .await
         .unwrap();
-    assert!(
-        blocked
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["projectRestriction"] == "unverified")
-    );
     assert!(!anchor.exists());
-    assert!(open(&clean, &f.alias).await.is_err());
-    assert!(
-        client
-            .call(address, "navigation_read", Map::new())
-            .await
-            .is_err()
-    );
-    assert!(!f.lifecycle.stop_if_idle());
-    assert!(
-        !f.lifecycle
-            .stop_for_update(Some(&f.lifecycle.status().confirmation))
-    );
-    assert_eq!(
-        fs::read(registry::file(&f.config)).unwrap(),
-        registry_before
-    );
     // A registry that cannot be trusted gives neither details nor
     // addresses. In particular it cannot look like an empty copy list.
     registry::mutate(&f.config, |registry| {
@@ -1971,6 +1956,93 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
             .await
             .is_err()
     );
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folder_replacement() {
+    use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
+    let f = RecoveryClaimFixture::new_with_anchor(true).await;
+    let third = f.project.with_file_name("third");
+    scaffold::scaffold(&third, "Third", "", "", scaffold::Storage::Own).unwrap();
+    registry::add(&f.config, "second", f.replacement.to_str().unwrap()).unwrap();
+    registry::add(&f.config, "third", third.to_str().unwrap()).unwrap();
+    let history = database_path(&f.project);
+    fs::write(&history, b"damaged history").unwrap();
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::write(&anchor, b"damaged anchor").unwrap();
+    let report = f.placement.recover_prepared_startup().await.unwrap();
+    assert_eq!(
+        report.state,
+        svode_runtime::project_runtime::StartupRecoveryState::Clean
+    );
+    let (client, server) = protected_topology_client(&f).await;
+    let list = async || {
+        client
+            .call(
+                RequestAddress::Host,
+                LIST_LOCAL_PROJECTS_OPERATION,
+                Map::new(),
+            )
+            .await
+            .unwrap()
+    };
+    let open = async |id: &str, path: &Path| {
+        client.call_keyed(
+        RequestAddress::Host, LOCAL_SELECT_OPERATION,
+        object(json!({"address":f.host.local_project_address(id.into()), "expectedPath":path, "recordOpen":false})),
+        client.operation_key(),
+    ).await
+    };
+    let rows = list().await;
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "ready")
+    );
+    assert_eq!(
+        open("unopened", &f.alias).await.unwrap()["outcome"],
+        "opened"
+    );
+    let parked = f.project.with_file_name("parked");
+    fs::rename(&third, &parked).unwrap();
+    scaffold::scaffold(&third, "Substitute", "", "", scaffold::Storage::Own).unwrap();
+    for retry in [false, true] {
+        if retry {
+            client
+                .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+                .await
+                .unwrap();
+        }
+        let rows = list().await;
+        assert_eq!(rows[0]["status"], "ready");
+        assert_eq!(rows[1]["status"], "ready");
+        assert_eq!(rows[2]["projectRestriction"], "unverified");
+        assert!(open("third", &third).await.is_err());
+        assert_eq!(
+            open("second", &f.replacement).await.unwrap()["outcome"],
+            "opened"
+        );
+    }
+    fs::rename(&third, f.project.with_file_name("substitute")).unwrap();
+    fs::rename(&parked, &third).unwrap();
+    client
+        .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
+        .await
+        .unwrap();
+    assert!(
+        list()
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "ready")
+    );
+    assert_eq!(fs::read(history).unwrap(), b"damaged history");
+    assert_eq!(fs::read(anchor).unwrap(), b"damaged anchor");
     client.close().await.unwrap();
     server.await.unwrap();
 }
@@ -2186,24 +2258,17 @@ async fn actual_protected_host_operations_require_live_registry_and_complete_sta
     ));
     assert!(f.lifecycle.status().work.is_empty());
 
-    // Losing the anchor closes even this same live channel to new writes.
+    // Host mutations depend on the verified owner and registry alone.
     fs::rename(
         f.config.join("routine-discovery-integrity-v1"),
         f.config.join("lost"),
     )
     .unwrap();
-    fenced(
-        host(
-            "set_git_identity",
-            json!({
-                "name":"Refused", "email":"refused@example.invalid",
-                "expectedFingerprint":saved["canonical"]["fingerprint"]
-            }),
-        )
-        .await,
-    );
+    host("local_set_last_view", json!({"view":{"kind":"home"}}))
+        .await
+        .unwrap();
+    host("mcp_get_status", json!({})).await.unwrap();
     assert_eq!(fs::read(git_config).unwrap(), saved_bytes);
-    assert!(!f.lifecycle.stop_if_idle());
     client.close().await.unwrap();
     server.await.unwrap();
 }
@@ -2542,7 +2607,8 @@ async fn actual_protected_topology_native_project_space_create_close_remove() {
 }
 
 #[tokio::test]
-async fn actual_protected_topology_native_unknown_existing_and_external_retarget_refuse() {
+async fn actual_protected_topology_native_existing_without_history_opens_and_external_retarget_refuses()
+ {
     use svode_core::index::IndexKey;
     use svode_core::routines::store_state::RoutineStoreState;
     let f = RecoveryClaimFixture::new_with_anchor(true).await;
@@ -2557,22 +2623,17 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
         svode_runtime::project_runtime::StartupRecoveryState::Clean
     );
     let (client, server) = protected_topology_client(&f).await;
-    let before = fs::read(registry::file(&f.config)).unwrap();
-    // An existing source without verified local storage is never fresh,
-    // even when its surrounding namespace/registry is otherwise clean.
-    assert!(
-        client
-            .call_keyed(
-                RequestAddress::Host,
-                OPEN_OPERATION,
-                object(json!({"path":f.replacement})),
-                client.operation_key()
-            )
-            .await
-            .is_err()
-    );
     assert!(!database_path(&f.replacement).exists());
-    assert_eq!(fs::read(registry::file(&f.config)).unwrap(), before);
+    client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_OPERATION,
+            object(json!({"path":f.replacement})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(f.placement.serves(&f.replacement));
     // A Host-addressed repair still needs the exact registered claim.
     let project = f.host.local_project_address("unopened".into());
     assert!(matches!(
@@ -2600,7 +2661,7 @@ async fn actual_protected_topology_native_unknown_existing_and_external_retarget
         .await
         .unwrap();
     assert!(f.placement.serves(&f.project));
-    assert_eq!(registry::read_existing(&f.config).unwrap().spaces.len(), 1);
+    assert_eq!(registry::read_existing(&f.config).unwrap().spaces.len(), 2);
     let old_database = fs::metadata(database_path(&f.project)).unwrap();
     let replacement = f.project.join("external-child");
     scaffold::scaffold(
@@ -3199,24 +3260,20 @@ async fn actual_protected_topology_native_existing_folder_refusals_and_rollback(
     let code = f.project.with_file_name("code");
     fs::create_dir(&code).unwrap();
     let config = fs::read(f.replacement.join(".svode/config.json")).unwrap();
-    for (path, expected) in [
-        (&f.replacement, "project_routine_history_missing"),
-        (&code, "project_folder_uninitialized"),
-    ] {
-        let result = client
-            .call_keyed(
-                RequestAddress::Host,
-                OPEN_FOLDER_OPERATION,
-                object(json!({"path":path})),
-                client.operation_key(),
-            )
-            .await;
-        assert!(
-            matches!(result, Err(ChannelError::Operation(RuntimeError::Operation { ref code, ref evidence })) if code == expected && evidence["kind"] == expected),
-            "{result:?}"
-        );
-        assert!(!database_path(path).exists());
-    }
+    let expected = "project_folder_uninitialized";
+    let result = client
+        .call_keyed(
+            RequestAddress::Host,
+            OPEN_FOLDER_OPERATION,
+            object(json!({"path":code})),
+            client.operation_key(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ChannelError::Operation(RuntimeError::Operation { ref code, ref evidence })) if code == expected && evidence["kind"] == expected),
+        "{result:?}"
+    );
+    assert!(!database_path(&code).exists());
     assert!(fs::read_dir(&code).unwrap().next().is_none());
     for folder in [
         "empty-control",
@@ -4579,7 +4636,7 @@ async fn protected_config_repair_fixture(sibling_conflict: bool) {
 }
 
 #[tokio::test]
-async fn protected_config_repair_rejects_marker_lookalikes_and_missing_history() {
+async fn protected_config_repair_rejects_lookalikes_and_ignores_missing_routine_history() {
     use svode_core::routines::store_state::RoutineStoreState;
     use svode_runtime::git::config_repair::CONFIG_PATH;
     use svode_runtime::project_open::{LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE};
@@ -4669,28 +4726,26 @@ async fn protected_config_repair_rejects_marker_lookalikes_and_missing_history()
     assert_ne!(conflict, original);
     assert!(!stages.is_empty());
     fs::remove_file(database_path(root)).unwrap();
-    assert!(
-        client
-            .call(
-                RequestAddress::Host,
-                LOCAL_CONFIG_REPAIR_READ,
-                params(json!({"kind":"status"}))
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .call(
-                RequestAddress::Host,
-                LOCAL_CONFIG_REPAIR_RESOLVE,
-                params(json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}}))
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(fs::read(root.join(CONFIG_PATH)).unwrap(), conflict);
-    assert_eq!(git(&["ls-files", "-u"]), stages);
+    let status = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_READ,
+            params(json!({"kind":"status"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["hasConflicts"], true);
+    let result = client
+        .call(
+            RequestAddress::Host,
+            LOCAL_CONFIG_REPAIR_RESOLVE,
+            params(json!({"kind":"resolve","resolution":{"type":"side","side":"ours"}})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["repairStatus"]["hasConflicts"], false);
+    assert_eq!(svode_core::space_config::read(root).unwrap().name, "Mine");
+    assert!(git(&["ls-files", "-u"]).is_empty());
     assert!(!database_path(root).exists());
     client.close().await.unwrap();
     server.await.unwrap();

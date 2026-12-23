@@ -418,7 +418,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         let existing = if let Some(change) = &topology
             && !already_registered
         {
-            Some(change.verify_existing_space(&space_dir).await?)
+            Some(change.verify_existing_space(&space_dir)?)
         } else {
             None
         };
@@ -506,7 +506,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             .await?;
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(change) = topology.as_mut() {
-            change.expect_scaffold(path).await?;
+            change.expect_scaffold(path)?;
         }
 
         let svode_existed_before = path.join(".svode").join("config.json").exists();
@@ -569,9 +569,9 @@ impl<T: SpaceHost> SpaceOperations for T {
                 .await?;
             if let Some(change) = topology.as_mut() {
                 if root.canonicalize()? == path.canonicalize()? {
-                    change.check_space_config(&config_data).await?;
+                    change.check_space_config(&config_data)?;
                 } else {
-                    change.expect_scaffold(path).await?;
+                    change.expect_scaffold(path)?;
                 }
             }
             topology

@@ -89,7 +89,7 @@ struct RegisteredTree {
 }
 
 struct ClaimSnapshot {
-    anchor: Arc<RoutineDiscoveryCut>,
+    anchor: Option<Arc<RoutineDiscoveryCut>>,
     registered: Vec<RegisteredTree>,
     candidate: SourceTree,
     owner: Option<usize>,
@@ -107,8 +107,11 @@ impl ClaimSnapshot {
     }
 
     fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.anchor, &other.anchor)
-            && self.registered == other.registered
+        (match (&self.anchor, &other.anchor) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }) && self.registered == other.registered
             && self.candidate == other.candidate
             && self.owner == other.owner
     }
@@ -122,7 +125,11 @@ impl ClaimSnapshot {
                 .is_some_and(|(previous, current)| previous.ptr_eq(current))
                 && self.registered_owner() == current.registered_owner()
                 && self.candidate == current.candidate
-                && self.anchor.same_incarnation(&current.anchor).is_ok())
+                && match (&self.anchor, &current.anchor) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same_incarnation(b).is_ok(),
+                    _ => false,
+                })
     }
 }
 
@@ -419,15 +426,14 @@ impl StartupGate {
             }
         }
 
-        // Use the published complete inventory and its exact live anchor.
-        // Existing clean registrations must also still be current; absence
-        // of an inventory or its continuity is never a fresh local source.
+        // A short request may use a retained independent project during
+        // a partial observation, but cannot claim a new root in that state.
         let inventory = self.inventory.lock().unwrap();
-        let anchor = inventory.anchor.as_ref().ok_or_else(unverified)?;
         if inventory.publication != Publication::CompleteDriver
-            || inventory.registrations.as_ref() != Some(&registrations)
+            || !registrations.readable(&inventory)
             || self.observe_registrations()? != registrations
-            || (registrations.partial()
+            || ((registrations.partial()
+                || inventory.registrations.as_ref() != Some(&registrations))
                 && owner.is_none_or(|index| {
                     let entry = &registered[index].registration;
                     !self.allows_locked(
@@ -435,10 +441,11 @@ impl StartupGate {
                         &self.host.local_project_address(entry.id.clone()),
                     )
                 }))
-            || !inventory.clean.iter().all(|(address, clean)| {
-                registrations.detached(&clean.target.registration)
-                    || self.is_current(address, &registrations, clean)
-            })
+            || (inventory.registrations.as_ref() == Some(&registrations)
+                && !inventory.clean.iter().all(|(address, clean)| {
+                    registrations.detached(&clean.target.registration)
+                        || self.is_current(address, &registrations, clean)
+                }))
             || !self.current_continuity(&inventory, &registrations)
             || inventory.prior.iter().any(|marker| {
                 candidate.matches_marker(marker)
@@ -460,7 +467,7 @@ impl StartupGate {
             })
             .map(Arc::downgrade);
         Ok(ClaimSnapshot {
-            anchor: anchor.clone(),
+            anchor: inventory.anchor.clone(),
             registered,
             candidate,
             owner,

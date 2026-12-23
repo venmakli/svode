@@ -111,8 +111,7 @@ async fn topology_and_current_project_readers_do_not_fence_each_other() {
         .unwrap()
         .unwrap();
 
-    // Both checks read the same live anchor. No project, marker, or
-    // registration changes while the independent project remains usable.
+    // The independent project remains usable throughout the topology change.
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -125,10 +124,10 @@ async fn topology_and_current_project_readers_do_not_fence_each_other() {
         assert!(current && admitted, "topology={current} reader={admitted}");
     });
 
-    // A real transaction outside these observations must still fence both.
+    // Even exclusive access to obsolete discovery data cannot fence either.
     let held = startup.owner.discovery_transaction(&startup.host).unwrap();
-    assert!(!change.space_creation_current(None));
-    assert!(!startup.runtime.startup_allows_path(&project));
+    assert!(change.space_creation_current(None));
+    assert!(startup.runtime.startup_allows_path(&project));
     drop(held);
     assert!(change.space_creation_current(None));
     drop(change);
@@ -138,7 +137,7 @@ async fn topology_and_current_project_readers_do_not_fence_each_other() {
 }
 
 #[tokio::test]
-async fn idle_topology_never_recovers_old_work_or_reuses_a_replaced_store() {
+async fn idle_topology_ignores_old_work_and_database_replacement() {
     let fixture = Fixture::new().await;
     let project = fixture.project.clone();
     let intent = RoutineDiscoveryIntent::generate();
@@ -149,7 +148,16 @@ async fn idle_topology_never_recovers_old_work_or_reuses_a_replaced_store() {
         .await
         .unwrap();
     let startup = GlobalFixture::restart(fixture).await;
-    assert!(startup.runtime.prove_clean_startup().await.is_err());
+    startup.runtime.prove_clean_startup().await.unwrap();
+    startup
+        .runtime
+        .begin_protected_topology(&project)
+        .await
+        .unwrap()
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
     assert_eq!(fs::read(marker).unwrap(), bytes);
     let pool = startup.inspect(&project).await;
     assert_eq!(read_run_by_id(&pool, "pending").await.unwrap(), run);
@@ -169,7 +177,7 @@ async fn idle_topology_never_recovers_old_work_or_reuses_a_replaced_store() {
             .runtime
             .begin_protected_topology(&project)
             .await
-            .is_err()
+            .is_ok()
     );
     startup.assert_no_ordinary_open().await;
 }

@@ -155,6 +155,18 @@ impl RegistrationCut {
             .collect()
     }
 
+    /// A physical change at another saved path cannot admit the changed
+    /// project or a registry write. An unchanged, disjoint project may
+    /// still use its retained lease without refreshing the publication.
+    pub(super) fn readable(&self, inventory: &Inventory) -> bool {
+        inventory.registrations.as_ref().is_some_and(|previous| {
+            self == previous
+                || (inventory.anchor.is_none()
+                    && self.addresses() == previous.addresses()
+                    && self.trees.len() == self.available.len())
+        })
+    }
+
     pub(super) fn same_topology(&self, previous: &Self, inventory: &Inventory) -> bool {
         self.addresses() == previous.addresses()
             && self.available.iter().all(|entry| {
@@ -436,7 +448,7 @@ impl StartupGate {
         let verified = Some(&observed).filter(|cut| {
             inventory.publication != Publication::Closed
                 && cut.verified()
-                && inventory.registrations.as_ref() == Some(*cut)
+                && cut.readable(&inventory)
                 && self.current_continuity(&inventory, cut)
         });
         if registry.spaces.is_empty() && verified.is_none() {
@@ -452,7 +464,10 @@ impl StartupGate {
             {
                 if self.allows_in_cut(&inventory, cut, &address) {
                     let mut info = listed_project_info(entry);
-                    if cut.partial() || cut.available.len() != inventory.clean.len() {
+                    if cut.partial()
+                        || cut.available.len() != inventory.clean.len()
+                        || inventory.registrations.as_ref() != Some(cut)
+                    {
                         info.project_restriction = Some(ProjectRestriction::TopologyLocked);
                     }
                     rows.push(info);
@@ -522,7 +537,7 @@ impl ProjectRuntime {
             let Some(registrations) = inventory
                 .registrations
                 .as_ref()
-                .filter(|cut| cut.partial() || cut.available.len() != inventory.clean.len())
+                .filter(|_| !gate.topology_current_locked(&inventory))
             else {
                 return false;
             };
