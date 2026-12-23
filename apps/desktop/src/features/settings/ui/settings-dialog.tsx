@@ -34,7 +34,7 @@ export function SettingsDialog({
   onProjectReady: (key: string) => Promise<boolean>;
 }) {
   const { activeRootPath, spaces } = useSpace();
-  const { destination, navigate, close, registerLeaveGuard } =
+  const { destination, navigate, close, registerLeaveGuard, pendingServer } =
     useSettingsNavigation(request, onClose);
   const [returnFocus] = useState(() =>
     document.activeElement instanceof HTMLElement
@@ -101,6 +101,11 @@ export function SettingsDialog({
         <DialogDescription className="sr-only">
           {m.settings_title()}
         </DialogDescription>
+        {pendingServer && (
+          <p role="status" className="px-4 pt-3 pr-12 text-sm">
+            {m.settings_machines_finish_editing()}
+          </p>
+        )}
         <SidebarProvider
           className="min-h-0 min-w-0 max-w-full flex-1 flex-col items-stretch overflow-hidden md:flex-row"
           style={{ minHeight: 0 }}
@@ -124,6 +129,11 @@ export function SettingsDialog({
                 section={appSection}
                 projectPath={activeRootPath ?? undefined}
                 machineId={destination.machineId}
+                machineRequest={
+                  destination === request || destination.machineId
+                    ? destination
+                    : undefined
+                }
                 focusProfile={destination.focusProfile}
                 onProjectReady={onProjectReady}
               />

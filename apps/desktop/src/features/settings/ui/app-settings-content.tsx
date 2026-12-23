@@ -26,6 +26,7 @@ export function AppSettingsContent({
   section,
   projectPath,
   machineId,
+  machineRequest,
   focusProfile,
   shortcutGroups,
   registerLeaveGuard,
@@ -35,6 +36,7 @@ export function AppSettingsContent({
   onProjectReady: (key: string) => Promise<boolean>;
   projectPath?: string;
   machineId?: string;
+  machineRequest?: object;
   focusProfile?: boolean;
   shortcutGroups: readonly ShortcutGroup[];
   registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
@@ -59,6 +61,7 @@ export function AppSettingsContent({
       {section === "machines" && (
         <MachinesSection
           focusMachineId={machineId}
+          focusRequest={machineRequest}
           focusProfile={focusProfile}
           onProjectReady={onProjectReady}
           registerLeaveGuard={registerLeaveGuard}

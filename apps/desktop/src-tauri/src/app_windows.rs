@@ -21,6 +21,7 @@ const MENU_NEW_WINDOW: &str = "app:new-window";
 const MENU_OPEN_FOLDER: &str = "app:open-folder";
 const MENU_OPEN_RECENT_PREFIX: &str = "app:open-recent:";
 const EVENT_OPEN_FOLDER: &str = "app-menu:open-folder";
+const EVENT_SERVER_SETTINGS: &str = "app-windows:server-settings";
 const EVENT_PROJECT_WINDOWS_CHANGED: &str = "app-windows:projects-changed";
 const EVENT_PROJECT_REQUEST: &str = "app-windows:project-request";
 const EVENT_CLOSE_GUARD: &str = "app-windows:close-guard";
@@ -63,6 +64,7 @@ pub enum WindowBinding {
 #[derive(Default)]
 pub struct AppWindowState {
     inner: Mutex<AppWindowStateInner>,
+    activation: tokio::sync::Mutex<()>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     project_window_open: tokio::sync::Mutex<()>,
 }
@@ -75,6 +77,8 @@ struct AppWindowStateInner {
     project_windows: HashMap<String, String>,
     window_projects: HashMap<String, String>,
     window_intents: HashMap<String, WindowOpenIntent>,
+    server_settings: HashSet<String>,
+    main_built: bool,
     last_focused_window: Option<String>,
     remembered_view: Option<LastView>,
     next_home_window: u64,
@@ -133,6 +137,17 @@ impl AppWindowState {
             .window_intents
             .insert(label.to_string(), WindowOpenIntent::Home);
         inner.window_projects.remove(label);
+    }
+
+    fn prepare_indicator_launch(&self, label: &str, action: IndicatorAction) {
+        self.register_home_window(label);
+        if action == IndicatorAction::ServerSettings {
+            self.lock().server_settings.insert(label.into());
+        }
+    }
+
+    fn take_server_settings(&self, label: &str) -> bool {
+        self.lock().server_settings.remove(label)
     }
 
     /// Reserves the project for a project window that is still loading; the
@@ -360,6 +375,7 @@ impl AppWindowState {
         inner.close_guard_windows.remove(label);
         inner.close_guard_attempts.remove(label);
         let had_projects = inner.project_windows.values().any(|owner| owner == label);
+        inner.server_settings.remove(label);
         let released = inner.release_window(label);
         inner.window_intents.remove(label);
         if inner.last_focused_window.as_deref() == Some(label) {
@@ -1049,10 +1065,65 @@ fn release_remote_project(app: &AppHandle, project_id: &str) {
     }
 }
 
-pub fn handle_single_instance(app: &AppHandle, _args: Vec<String>, _cwd: String) {
-    if let Err(error) = focus_last_window_or_open_home(app) {
-        tracing::warn!("failed to handle single-instance activation: {error}");
+#[derive(Debug, PartialEq, Eq)]
+enum IndicatorAction {
+    Open,
+    ServerSettings,
+}
+
+fn indicator_action(
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Option<IndicatorAction> {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return None;
     }
+    let mut args = args.into_iter().skip(1);
+    let flag = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    match flag.as_ref().to_str()? {
+        "--open-svode" => Some(IndicatorAction::Open),
+        "--server-settings" => Some(IndicatorAction::ServerSettings),
+        _ => None,
+    }
+}
+
+// A renderer may still be behind the startup gates. It subscribes first,
+// then takes any pending request. Repeated notifications coalesce per window.
+#[tauri::command]
+pub fn take_server_settings_request(
+    state: tauri::State<'_, AppWindowState>,
+    window: Window,
+) -> bool {
+    state.take_server_settings(window.label())
+}
+
+pub fn handle_single_instance(app: &AppHandle, args: Vec<String>, _cwd: String) {
+    let action = indicator_action(args);
+    // The single-instance plugin starts before setup builds the first window.
+    // Don't create a second window or expose the hidden startup WebView.
+    let state = app.state::<AppWindowState>();
+    let mut inner = state.lock();
+    if !inner.main_built {
+        if action == Some(IndicatorAction::ServerSettings)
+            && let Some(config) = app.config().app.windows.first()
+        {
+            inner.server_settings.insert(config.label.clone());
+        }
+        return;
+    }
+    drop(inner);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Two activations may arrive while no window exists. Serialize
+        // selection with creation, independently of slow project opens.
+        let state = app.state::<AppWindowState>();
+        let _activation = state.activation.lock().await;
+        if let Err(error) = activate_window(&app, action) {
+            tracing::warn!("failed to handle single-instance activation: {error}");
+        }
+    });
 }
 
 fn open_home_window(app: &AppHandle) -> Result<WebviewWindow, AppError> {
@@ -1115,11 +1186,16 @@ pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
         });
     }
     if let Some(config) = app.config().app.windows.first() {
+        if let Some(action) = indicator_action(std::env::args_os()) {
+            app.state::<AppWindowState>()
+                .prepare_indicator_launch(&config.label, action);
+        }
         let builder = WebviewWindowBuilder::from_config(app, config)?;
         #[cfg(target_os = "linux")]
         let builder = linux_webview::configure(app, builder)?;
         builder.on_new_window(new_window_handler(app)).build()?;
     }
+    app.state::<AppWindowState>().lock().main_built = true;
     Ok(())
 }
 
@@ -1190,18 +1266,49 @@ fn focus_window(window: &WebviewWindow) -> Result<(), AppError> {
         .map_err(|error| AppError::General(error.to_string()))
 }
 
-fn focus_last_window_or_open_home(app: &AppHandle) -> Result<(), AppError> {
-    if let Some(label) = app.state::<AppWindowState>().last_focused_window() {
-        if let Some(window) = app.get_webview_window(&label) {
-            return focus_window(&window);
+fn activate_window(app: &AppHandle, action: Option<IndicatorAction>) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    if action.is_some() {
+        app.show()
+            .map_err(|error| AppError::General(error.to_string()))?;
+    }
+    let state = app.state::<AppWindowState>();
+    let window = match state
+        .last_focused_window()
+        .and_then(|label| app.get_webview_window(&label))
+        .or_else(|| app.webview_windows().into_values().next())
+    {
+        Some(window) => {
+            if window.is_minimized().unwrap_or(false) {
+                window
+                    .unminimize()
+                    .map_err(|error| AppError::General(error.to_string()))?;
+            }
+            if window.label() != "main" || window.is_visible().unwrap_or(true) {
+                focus_window(&window)?;
+            }
+            window
         }
+        None => open_home_window(app)?,
+    };
+    if action == Some(IndicatorAction::ServerSettings) {
+        request_server_settings(&state, &window)?;
     }
+    Ok(())
+}
 
-    if let Some(window) = app.webview_windows().into_values().next() {
-        return focus_window(&window);
-    }
-
-    open_home_window(app).map(|_| ())
+fn request_server_settings<R: Runtime>(
+    state: &AppWindowState,
+    window: &WebviewWindow<R>,
+) -> Result<(), AppError> {
+    state.lock().server_settings.insert(window.label().into());
+    window
+        .emit_to(
+            EventTarget::window(window.label()),
+            EVENT_SERVER_SETTINGS,
+            (),
+        )
+        .map_err(|error| AppError::General(error.to_string()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1292,6 +1399,63 @@ fn project_window_label(project_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
+    fn indicator_launch_requests_home_without_changing_normal_restore() {
+        let state = AppWindowState::new();
+        assert_eq!(indicator_action(["svode"]), None);
+        assert_eq!(
+            indicator_action(["svode", "--server-settings", "remote"]),
+            None
+        );
+        assert!(state.intent_for_window("main").is_none());
+        state
+            .prepare_indicator_launch("main", indicator_action(["svode", "--open-svode"]).unwrap());
+        assert!(is_home(&state, "main"));
+        assert!(!state.take_server_settings("main"));
+        state.prepare_indicator_launch(
+            "main",
+            indicator_action(["svode", "--server-settings"]).unwrap(),
+        );
+        assert!(is_home(&state, "main"));
+        assert!(state.take_server_settings("main"));
+        assert!(!state.take_server_settings("main"));
+    }
+
+    #[test]
+    fn server_settings_reaches_one_window_without_rebinding_or_replaying_after_close() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let state = AppWindowState::new();
+        let first = WebviewWindowBuilder::new(&app, "first", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let second = WebviewWindowBuilder::new(&app, "second", WebviewUrl::default())
+            .build()
+            .unwrap();
+        state.bind_project("second", "project", WindowView::Project);
+        first
+            .as_ref()
+            .window()
+            .listen(EVENT_SERVER_SETTINGS, |_| panic!("wrong window"));
+        request_server_settings(&state, &second).unwrap();
+        assert!(!state.take_server_settings("first"));
+        assert!(state.take_server_settings("second"));
+        let (sent, received) = std::sync::mpsc::channel();
+        second
+            .as_ref()
+            .window()
+            .listen(EVENT_SERVER_SETTINGS, move |_| sent.send(()).unwrap());
+        request_server_settings(&state, &second).unwrap();
+        assert!(received.try_recv().is_ok());
+        assert_eq!(
+            state.binding_for("second", "project"),
+            WindowBinding::Unchanged
+        );
+        state.remove_window("second");
+        assert!(!state.take_server_settings("second"));
+    }
 
     #[test]
     fn open_folder_request_reaches_only_its_window() {

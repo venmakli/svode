@@ -12,6 +12,7 @@ import {
   guaranteeCondition,
   lastLogoutLabel,
   machineModeSummary,
+  serverIndicatorHint,
 } from "./machine-facts";
 
 const empty: MachineReportDto = {
@@ -37,6 +38,53 @@ test("a stopped on-demand runtime does not imply a logout guarantee", () => {
   expect(String(bootStartLabel(empty))).toBe("Does not start");
   expect(String(lastLogoutLabel(empty.guarantees))).toBe("Unknown");
   expect(desiredMode(empty)).toBe("permanent");
+});
+
+test("the server check belongs only to installed local Desktops and follows the effective mode", () => {
+  const local: MachineReportDto = {
+    ...empty,
+    localClient: true,
+    installation: {
+      state: "installed",
+      active: { kind: "desktop", version: "0.0.11", sshBridge: true },
+      pending: null,
+    },
+  };
+  expect(serverIndicatorHint(local, "Linux x86_64")).toBeUndefined();
+  expect(
+    serverIndicatorHint({ ...local, localClient: false }, "Win32"),
+  ).toBeUndefined();
+  expect(
+    serverIndicatorHint({ ...empty, localClient: true }, "MacIntel"),
+  ).toBeUndefined();
+  try {
+    for (const locale of ["ru", "en"] as const) {
+      setLocale(locale, { reload: false });
+      const windows = serverIndicatorHint(local, "Win32");
+      expect(windows).toContain(locale === "ru" ? "Пуск" : "Start menu");
+      expect(windows).toContain(
+        locale === "ru" ? "подключений" : "connections",
+      );
+      const mac = serverIndicatorHint(
+        { ...local, serviceEnabled: true },
+        "MacIntel",
+      );
+      expect(mac).toContain("Finder");
+      expect(mac).toContain(locale === "ru" ? "служба" : "service");
+      expect(mac).toContain(
+        locale === "ru" ? "Проверить сервер Svode" : "Check Svode Server",
+      );
+      const unknown = serverIndicatorHint(
+        { ...local, serviceEnabled: null },
+        "MacIntel",
+      );
+      expect(unknown).toContain(
+        locale === "ru" ? "может продолжить" : "may keep running",
+      );
+    }
+  } finally {
+    setLocale("en", { reload: false });
+  }
 });
 
 test("configured service does not promise startup or survival when the OS has not reported them", () => {

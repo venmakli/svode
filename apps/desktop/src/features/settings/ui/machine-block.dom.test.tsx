@@ -20,6 +20,10 @@ if (process.env.SVODE_LOCAL_MACHINE_BLOCK_DOM !== "1") {
   for (const locale of ["en", "ru"] as const)
     test(`own-machine row separates explicit Connect from reading status in ${locale}`, async () => {
       const dom = await createTestDom();
+      Object.defineProperty(navigator, "platform", {
+        configurable: true,
+        value: locale === "ru" ? "Win32" : "MacIntel",
+      });
       const { MachineBlock } = await import("./machine-block");
       const { mockNativeIpc, clearNativeMocks } =
         await import("@/platform/native/testing");
@@ -113,20 +117,35 @@ if (process.env.SVODE_LOCAL_MACHINE_BLOCK_DOM !== "1") {
         await act(async () => button?.click());
       };
       try {
-        await dom.render(
-          <MachineBlock
-            machine={null}
-            catalogRevision={0}
-            onConnect={noop}
-            onEditAddress={noop}
-            onManage={noop}
-            onInspectUpdate={noop}
-            onRefreshCatalog={noop}
-          />,
-        );
+        const reveal = () =>
+          dom.render(
+            <MachineBlock
+              focused={{}}
+              machine={null}
+              catalogRevision={0}
+              onConnect={noop}
+              onEditAddress={noop}
+              onManage={noop}
+              onInspectUpdate={noop}
+              onRefreshCatalog={noop}
+            />,
+          );
+        await reveal();
+        const trigger = dom.document.querySelector<HTMLButtonElement>(
+          "section > h3 button",
+        )!;
+        expect(dom.document.activeElement).toBe(trigger);
+        await act(async () => trigger.click());
+        expect(trigger.getAttribute("aria-expanded")).toBe("false");
+        await reveal();
+        expect(trigger.getAttribute("aria-expanded")).toBe("true");
+        expect(dom.document.activeElement).toBe(trigger);
+        expect(reads).toBe(1);
         expect(dom.document.body.textContent).toContain(
           m.runtime_connection_runtime_stopped(),
         );
+        const checkLocation = locale === "ru" ? "Пуск" : "Finder";
+        expect(dom.document.body.textContent).not.toContain(checkLocation);
         await click(m.settings_machines_check_status());
         expect(connects).toBe(0);
         expect(reads).toBe(2);
@@ -155,6 +174,7 @@ if (process.env.SVODE_LOCAL_MACHINE_BLOCK_DOM !== "1") {
         expect(tokens).toEqual([]);
         update = "waiting";
         await click(m.settings_machines_check_status());
+        expect(dom.document.body.textContent).toContain(checkLocation);
         await click(m.settings_machines_update_now());
         expect(dom.document.body.textContent).toContain("old-task");
         await click(m.settings_cancel());

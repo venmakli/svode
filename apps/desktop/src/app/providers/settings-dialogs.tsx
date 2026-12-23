@@ -4,6 +4,7 @@ import { registerRepositorySettingsOpener } from "@/features/git/app-shell";
 import { useRootProjectNavigation } from "@/features/home";
 import { passNavigationGuards } from "@/app/shell/navigation-guards";
 import { SettingsDialog } from "@/features/settings";
+import { watchServerSettingsRequests } from "@/platform/native/window";
 import { registerVoiceSettingsOpener } from "@/features/voice-input";
 
 import { settingsShortcutGroups } from "./settings-shortcuts";
@@ -31,6 +32,10 @@ export function SettingsDialogs() {
   );
   useEffect(
     () => registerVoiceSettingsOpener(() => openAppSettings("sessions")),
+    [openAppSettings],
+  );
+  useEffect(
+    () => watchServerSettingsRequests(() => openAppSettings("machines")),
     [openAppSettings],
   );
   return settingsDestination ? (

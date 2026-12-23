@@ -478,6 +478,8 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
         document.querySelector('[data-app-section="appearance"]') !== null,
       ).toBe(true);
       expect(pageTitle()).toBe("Appearance");
+      await draw({ scope: "app", section: "machines" });
+      expect(pageTitle()).toBe("Machines");
 
       // Storage: the project block is open; a repository block summarizes
       // its strategy in the heading and loads its details only once opened.
@@ -721,6 +723,13 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
         nameInput.dispatchEvent(propertyChange);
       });
       await click("Save");
+      await draw({ scope: "app", section: "machines" });
+      expect(document.body.textContent).toContain("To open Machines");
+      expect(document.querySelector('form input[id$="-name"]')).toBe(nameInput);
+      expect(nameInput.value).toBe("PENDING");
+      await escape();
+      expect(closed).toBe(false);
+      expect(pageTitle()).toBe("Variables");
       await click("Profile");
       expect(document.querySelector("[data-app-section]")).toBeNull();
       expect(
@@ -734,6 +743,10 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
       expect(document.querySelector('form[aria-label="Add variable"]')).toBe(
         null,
       );
+      await escape();
+      expect(closed).toBe(false);
+      expect(pageTitle()).toBe("Machines");
+      expect(document.body.textContent).not.toContain("To open Machines");
       await click("Profile");
       expect(
         document.querySelector('[data-app-section="git-identity"]') !== null,

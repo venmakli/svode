@@ -20,7 +20,10 @@ import { useMachineProfile } from "../hooks/use-machine-profile";
 import { useMachineStatus } from "../hooks/use-machine-status";
 import { useSavedMachineActions } from "../hooks/use-machine-actions";
 import type { SettingsLeaveGuard } from "../model/settings-destination";
-import { machineModeSummary } from "../model/machine-facts";
+import {
+  machineModeSummary,
+  serverIndicatorHint,
+} from "../model/machine-facts";
 import type {
   LifecycleStatusDto,
   MachineIntent,
@@ -49,7 +52,7 @@ export function MachineBlock({
   onRefreshCatalog,
 }: {
   machine: SshSavedMachine | null;
-  focused?: boolean;
+  focused?: object;
   focusProfile?: boolean;
   registerProfileGuard?: (guard: SettingsLeaveGuard) => () => void;
   catalogRevision: number;
@@ -60,6 +63,11 @@ export function MachineBlock({
   onRefreshCatalog: () => void;
 }) {
   const [open, setOpen] = useState(!machine || !!focused);
+  const [lastFocus, setLastFocus] = useState(focused);
+  if (lastFocus !== focused) {
+    setLastFocus(focused);
+    if (focused) setOpen(true);
+  }
   const heading = useRef<HTMLElement | null>(null);
   const status = useMachineStatus(machine?.machine.id, catalogRevision);
   const { report, pending, error, refresh, connect, connecting, connectError } =
@@ -149,7 +157,14 @@ export function MachineBlock({
               />
             </SettingsRow>
           )}
-        <SettingsRow label={m.settings_machines_status()}>
+        <SettingsRow
+          label={m.settings_machines_status()}
+          description={
+            !machine && report
+              ? serverIndicatorHint(report, navigator.platform)
+              : undefined
+          }
+        >
           {machine ? (
             <Button
               variant="outline"

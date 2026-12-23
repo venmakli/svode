@@ -82,6 +82,24 @@ if (!isolatedSettingsDialogsDomProcess) {
       { pretendToBeVisual: true, url: "http://localhost/" },
     );
     const restoreGlobals = installDomGlobals(dom);
+    const {
+      mockNativeWindow,
+      mockNativeIpc,
+      clearNativeMocks,
+      emitNativeTestEvent,
+    } = await import("@/platform/native/testing");
+    mockNativeWindow();
+    let serverRequest = false;
+    mockNativeIpc(
+      (command) => {
+        if (command !== "take_server_settings_request")
+          throw new Error(command);
+        const pending = serverRequest;
+        serverRequest = false;
+        return pending;
+      },
+      { shouldMockEvents: true },
+    );
     const [{ SettingsDialogs }, { useShellStore }] = await Promise.all([
       import("./settings-dialogs"),
       import("@/app/shell/model"),
@@ -152,8 +170,40 @@ if (!isolatedSettingsDialogsDomProcess) {
       });
       expect(useShellStore.getState().mainSurface).toBe("content");
       expect(useShellStore.getState().mainSessionDraft).toBeNull();
+      await act(async () => {
+        const shell = useShellStore.getState();
+        shell.closeSettings();
+        shell.openSessionDraftMainSurface({
+          draftId: "keep-draft",
+          spacePath: "/project",
+        });
+        serverRequest = true;
+        await emitNativeTestEvent("app-windows:server-settings");
+        await nextTurn();
+      });
+      expect(useShellStore.getState().settingsDestination).toEqual({
+        scope: "app",
+        section: "machines",
+      });
+      expect(useShellStore.getState().mainSessionDraft?.draftId).toBe(
+        "keep-draft",
+      );
+      await act(async () => {
+        useShellStore.getState().closeSettings();
+        await emitNativeTestEvent("app-windows:server-settings");
+        await nextTurn();
+      });
+      expect(useShellStore.getState().settingsDestination).toBeNull();
+      await act(async () => root.render(null));
+      serverRequest = true;
+      await act(async () => root.render(<SettingsDialogs />));
+      expect(useShellStore.getState().settingsDestination).toEqual({
+        scope: "app",
+        section: "machines",
+      });
     } finally {
       await act(async () => root.unmount());
+      clearNativeMocks();
       useShellStore.getState().closeSettings();
       restoreGlobals();
       dom.window.close();

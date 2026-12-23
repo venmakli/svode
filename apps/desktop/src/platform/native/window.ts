@@ -30,6 +30,34 @@ export function listenCurrentAppWindowEvent<T>(
   );
 }
 
+/** Subscribe before taking a launch request so an activation during startup
+ * cannot fall between the initial read and the current window's listener. */
+export function watchServerSettingsRequests(open: () => void) {
+  let disposed = false;
+  const receive = async () => {
+    if (disposed) return;
+    try {
+      if (await invokeCommand<boolean>("take_server_settings_request")) open();
+    } catch (error) {
+      console.warn("Could not read the server settings request", error);
+    }
+  };
+  const listener = listenCurrentAppWindowEvent(
+    "app-windows:server-settings",
+    receive,
+  );
+  void listener.then(receive, (error) => {
+    console.warn("Could not subscribe to server settings requests", error);
+  });
+  return () => {
+    disposed = true;
+    void listener.then(
+      (stop) => stop(),
+      () => {},
+    );
+  };
+}
+
 /** The native host enables this callback only in the prepared client placement. */
 export async function registerWindowCloseGuard(
   guard: (attempt: number) => Promise<void>,

@@ -27,6 +27,29 @@ export function machineModeSummary(report: MachineReportDto | null) {
   return mode ? machineModeLabel(mode) : m.settings_machines_unknown();
 }
 
+export function serverIndicatorHint(
+  report: MachineReportDto,
+  platform: string,
+) {
+  if (
+    !report.localClient ||
+    report.installation?.state !== "installed" ||
+    report.installation.active.kind !== "desktop"
+  )
+    return;
+  const mode = effectiveMode(report);
+  const afterQuit =
+    mode === "permanent"
+      ? m.settings_machines_quit_service()
+      : mode === "on_demand"
+        ? m.settings_machines_quit_on_demand()
+        : m.settings_machines_quit_unknown();
+  if (/^mac/i.test(platform))
+    return m.settings_machines_indicator_mac({ afterQuit });
+  if (/^win/i.test(platform))
+    return m.settings_machines_indicator_windows({ afterQuit });
+}
+
 export function lastLogoutLabel(guarantees: RuntimeGuaranteesDto | null) {
   switch (guarantees?.lastLogout) {
     case "yes":

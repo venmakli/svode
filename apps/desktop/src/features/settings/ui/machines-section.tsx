@@ -13,12 +13,14 @@ import { useSavedMachines } from "../hooks/use-saved-machines";
 
 export function MachinesSection({
   focusMachineId,
+  focusRequest,
   focusProfile,
   registerLeaveGuard,
   onProjectReady,
 }: {
   onProjectReady: (key: string) => Promise<boolean>;
   focusMachineId?: string;
+  focusRequest?: object;
   focusProfile?: boolean;
   registerLeaveGuard?: (guard: SettingsLeaveGuard) => () => void;
 }) {
@@ -84,12 +86,19 @@ export function MachinesSection({
   };
   return (
     <>
-      <MachineBlock machine={null} catalogRevision={revision} {...handlers} />
+      <MachineBlock
+        machine={null}
+        focused={!focusMachineId ? focusRequest : undefined}
+        catalogRevision={revision}
+        {...handlers}
+      />
       {machines.map((saved) => (
         <MachineBlock
-          key={`${saved.machine.id}:${focusMachineId === saved.machine.id}`}
+          key={saved.machine.id}
           machine={saved}
-          focused={focusMachineId === saved.machine.id}
+          focused={
+            focusMachineId === saved.machine.id ? focusRequest : undefined
+          }
           focusProfile={focusProfile && focusMachineId === saved.machine.id}
           registerProfileGuard={registerProfileGuard}
           catalogRevision={revision}

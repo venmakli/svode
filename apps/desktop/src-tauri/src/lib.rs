@@ -195,6 +195,7 @@ pub fn run() {
             app_windows::new_project_window,
             app_windows::open_project_window,
             app_windows::get_window_open_intent,
+            app_windows::take_server_settings_request,
             app_windows::register_window_close_guard,
             native_quit::register_window_quit_guard,
             native_quit::unregister_window_quit_guard,
