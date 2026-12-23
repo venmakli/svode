@@ -27,6 +27,8 @@ export {
   disconnectMachine,
   forgetMachine,
   stopLocalMachine,
+  localMachineUpdate,
+  type LocalUpdateResult,
   connectLocalMachine,
   type MachineReportDto,
   type MachineIntent,

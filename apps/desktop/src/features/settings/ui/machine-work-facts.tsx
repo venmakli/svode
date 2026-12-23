@@ -87,9 +87,12 @@ export function MachineWorkFacts({ report }: { report: MachineReportDto }) {
       {pending && (
         <Alert>
           <AlertDescription>
-            {pending.restarting
-              ? m.settings_machines_pending_update()
-              : m.settings_machines_update_waits()}{" "}
+            {report.localClient && pending.error && installed
+              ? m.local_runtime_rollback({ version: installed.active.version })
+              : pending.restarting ||
+                  (report.localClient && pending.confirmationQueued)
+                ? m.settings_machines_pending_update()
+                : m.settings_machines_update_waits()}{" "}
             · {pending.candidate.version}
             {pending.error && (
               <span className="block wrap-break-word">{pending.error}</span>

@@ -30,6 +30,23 @@ use crate::runtime::remote::{
 };
 
 const REPORT_MARKER: &[u8] = b"SVODE-MACHINE-SERVICE-1\n";
+mod local_update;
+
+#[tauri::command]
+pub(crate) async fn local_machine_update(
+    app: AppHandle,
+    confirmation: Option<String>,
+) -> Result<local_update::UpdateResult, SshError> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if matches!(
+        app.state::<RemoteRoutes>().local_start_intent(),
+        Ok(crate::runtime::remote::local::LocalHostIntent::ExplicitInstalledStart)
+    ) {
+        return local_update::selected(confirmation).await;
+    }
+    Err(runtime_stopped())
+}
+
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -652,6 +669,12 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
             ) {
                 report.compatibility = Some(false);
             }
+            if let svode_runtime::RuntimeError::Operation { code, evidence } = &error {
+                report.installation = Some(HostInstallation::Unknown {
+                    code: code.clone(),
+                    reason: evidence["message"].as_str().unwrap_or_default().into(),
+                });
+            }
             report.diagnostic = Some(local_join_failure(error).message);
         }
     }
@@ -662,6 +685,13 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
 fn local_join_failure(error: svode_runtime::RuntimeError) -> SshError {
     use svode_runtime::RuntimeError;
     match error {
+        RuntimeError::Operation { code, evidence } => SshError::new(
+            "SSH_RUNTIME_UNAVAILABLE",
+            format!(
+                "{code}: {}",
+                evidence["message"].as_str().unwrap_or_default()
+            ),
+        ),
         RuntimeError::AddressDenied => SshError::new(
             "SSH_MACHINE_CHANGED",
             "The local runtime identity could not be verified.",

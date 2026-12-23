@@ -145,6 +145,11 @@ impl RemoteRoutes {
     ) {
         // A provider repair can take time. Release renderer bootstrap as
         // soon as Home admission has finished.
+        // Publish the original admission error before releasing GitGate. A
+        // passive join cannot diagnose a failed first opening or migration.
+        if self.retained_local_home().await.is_none() {
+            *self.local_start_failure.lock().unwrap() = result.as_ref().err().cloned();
+        }
         complete.send_replace(true);
         let host = match result {
             Ok(host) => host,
@@ -240,6 +245,7 @@ impl RemoteRoutes {
             }
             match joined {
                 Ok(host) => {
+                    *routes.local_start_failure.lock().unwrap() = None;
                     home.host = host.clone();
                     // The new accepted stream has its own server high water.
                     home.active_revision = Arc::default();
@@ -277,7 +283,9 @@ impl RemoteRoutes {
             return Ok(prior.host.clone());
         }
         drop(home.take());
-        let host = self.admit_local_home(intent).await?;
+        let result = self.admit_local_home(intent).await;
+        *self.local_start_failure.lock().unwrap() = result.as_ref().err().cloned();
+        let host = result?;
         if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeUnavailable);
         }

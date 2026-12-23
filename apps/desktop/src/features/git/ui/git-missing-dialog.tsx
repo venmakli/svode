@@ -49,14 +49,12 @@ interface GitMissingDialogProps {
   open: boolean;
   /** The last check; Git found but older than the minimum asks for an update. */
   availability: GitAvailability | null;
-  connectionError?: string | null;
   onRecheck: () => Promise<void>;
 }
 
 export function GitMissingDialog({
   open,
   availability,
-  connectionError,
   onRecheck,
 }: GitMissingDialogProps) {
   const [checking, setChecking] = useState(false);
@@ -85,40 +83,33 @@ export function GitMissingDialog({
       >
         <DialogHeader>
           <DialogTitle>
-            {connectionError
-              ? m.settings_providers_runtime_unavailable_title()
-              : outdated
-                ? m.git_outdated_title()
-                : m.git_missing_title()}
+            {outdated ? m.git_outdated_title() : m.git_missing_title()}
           </DialogTitle>
           <DialogDescription>
-            {connectionError ??
-              (outdated
-                ? m.git_outdated_description({
-                    version: availability.gitVersion ?? "",
-                    minimum: availability.gitMinimumVersion,
-                  })
-                : m.git_missing_description())}
+            {outdated
+              ? m.git_outdated_description({
+                  version: availability.gitVersion ?? "",
+                  minimum: availability.gitMinimumVersion,
+                })
+              : m.git_missing_description()}
           </DialogDescription>
         </DialogHeader>
-        {!connectionError && (
-          <Tabs defaultValue={platform} className="mt-2">
-            <TabsList>
-              {platforms.map((p) => (
-                <TabsTrigger key={p.id} value={p.id}>
-                  {p.label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
+        <Tabs defaultValue={platform} className="mt-2">
+          <TabsList>
             {platforms.map((p) => (
-              <TabsContent key={p.id} value={p.id}>
-                <pre className="text-xs font-mono bg-muted/50 rounded p-3 whitespace-pre-wrap">
-                  {p.text}
-                </pre>
-              </TabsContent>
+              <TabsTrigger key={p.id} value={p.id}>
+                {p.label}
+              </TabsTrigger>
             ))}
-          </Tabs>
-        )}
+          </TabsList>
+          {platforms.map((p) => (
+            <TabsContent key={p.id} value={p.id}>
+              <pre className="text-xs font-mono bg-muted/50 rounded p-3 whitespace-pre-wrap">
+                {p.text}
+              </pre>
+            </TabsContent>
+          ))}
+        </Tabs>
         <DialogFooter>
           <Button onClick={recheck} disabled={checking}>
             <RefreshCw

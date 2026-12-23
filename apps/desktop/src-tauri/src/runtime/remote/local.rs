@@ -194,6 +194,7 @@ impl RemoteRoutes {
             local_control: Arc::new(control),
             local_home: tokio::sync::Mutex::new(None),
             local_home_startup: Mutex::new(None),
+            local_start_failure: Mutex::new(None),
             sign_in_views: Mutex::new(HashMap::new()),
             local_degraded: Mutex::new(HashMap::new()),
             local_executable,
@@ -242,17 +243,15 @@ impl RemoteRoutes {
             svode_install::Layout::at(home.join(".svode")).inspect_installation()
         })
         .await
-        .ok()
-        .and_then(Result::ok);
-        if installation.is_some()
-            && let Some(channel) = channel
-        {
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
+        .map_err(|error| control_error(error.into()))?;
+        if let Some(channel) = channel {
             self.local_control
                 .verify(channel)
                 .await
                 .map_err(control_error)?;
         }
-        Ok(installation)
+        Ok(Some(installation))
     }
 
     /// A short observation join is not a retained Desktop connection. Report
@@ -793,6 +792,33 @@ pub(super) fn control_error(error: ControlError) -> RuntimeError {
         ControlError::Transport(svode_runtime::local::LocalError::WrongPeer) => {
             RuntimeError::AddressDenied
         }
+        ControlError::OwnerUnavailable
+        | ControlError::Stopping
+        | ControlError::Timeout(_)
+        | ControlError::LegacyMigrationRequired
+        | ControlError::FirstOpenIncomplete
+        | ControlError::UpdateWaitingForWork
+        | ControlError::UpdateRestarting
+        | ControlError::DowngradeRefused
+        | ControlError::SourceUnverified
+        | ControlError::StartupPreparationFailed(_)
+        | ControlError::Bootstrap(_)
+        | ControlError::InvalidBootstrap => RuntimeError::Operation {
+            code: match &error {
+                ControlError::OwnerUnavailable => "LOCAL_OWNER_UNAVAILABLE",
+                ControlError::Stopping => "LOCAL_STOPPING",
+                ControlError::Timeout(_) => "LOCAL_CONNECTION_TIMEOUT",
+                ControlError::LegacyMigrationRequired => "LEGACY_MIGRATION_REQUIRED",
+                ControlError::FirstOpenIncomplete => "FIRST_OPEN_INCOMPLETE",
+                ControlError::UpdateWaitingForWork => "UPDATE_WAITING_INCOMPATIBLE",
+                ControlError::UpdateRestarting => "UPDATING_RESTARTING",
+                ControlError::DowngradeRefused => "INSTALL_DOWNGRADE",
+                ControlError::SourceUnverified => "INSTALL_SOURCE_UNVERIFIED",
+                _ => "RECOVERY_FAILED",
+            }
+            .into(),
+            evidence: json!({ "message": error.to_string() }),
+        },
         ControlError::InstalledSource(error) => RuntimeError::Operation {
             code: "INSTALL_SOURCE_UNVERIFIED".into(),
             evidence: json!({ "message": error.to_string() }),
@@ -804,6 +830,53 @@ pub(super) fn control_error(error: ControlError) -> RuntimeError {
         error => {
             tracing::debug!(%error, "local runtime unavailable");
             RuntimeError::RuntimeUnavailable
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_startup_reason_survives_renderer_bootstrap() {
+        let routes = RemoteRoutes::client_only(PathBuf::from("/unused-test-routes"));
+        let launch = routes.begin_local_home_startup().unwrap();
+        routes
+            .finish_local_home_startup(
+                launch,
+                Err(control_error(ControlError::StartupPreparationFailed(
+                    "unsettled run".into(),
+                ))),
+            )
+            .await;
+        routes.await_local_home_startup().await;
+        let failure = routes.local_start_failure.lock().unwrap().clone().unwrap();
+        assert!(matches!(failure, RuntimeError::Operation { code, evidence }
+            if code == "RECOVERY_FAILED" && evidence["message"].as_str().unwrap().contains("unsettled run")));
+    }
+
+    #[test]
+    fn local_startup_control_errors_keep_distinct_causes() {
+        for (error, expected) in [
+            (ControlError::OwnerUnavailable, "LOCAL_OWNER_UNAVAILABLE"),
+            (ControlError::Stopping, "LOCAL_STOPPING"),
+            (
+                ControlError::LegacyMigrationRequired,
+                "LEGACY_MIGRATION_REQUIRED",
+            ),
+            (ControlError::FirstOpenIncomplete, "FIRST_OPEN_INCOMPLETE"),
+            (
+                ControlError::UpdateWaitingForWork,
+                "UPDATE_WAITING_INCOMPATIBLE",
+            ),
+            (ControlError::UpdateRestarting, "UPDATING_RESTARTING"),
+            (ControlError::DowngradeRefused, "INSTALL_DOWNGRADE"),
+            (ControlError::SourceUnverified, "INSTALL_SOURCE_UNVERIFIED"),
+        ] {
+            assert!(
+                matches!(control_error(error), RuntimeError::Operation { code, .. } if code == expected)
+            );
         }
     }
 }

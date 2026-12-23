@@ -167,6 +167,7 @@ pub fn run() {
             ssh::machines::ssh_machine_disconnect,
             ssh::machines::ssh_machine_forget,
             ssh::machines::local_machine_stop,
+            ssh::machines::local_machine_update,
             ssh::inspection::ssh_inspect_action,
             ssh::inspection::ssh_inspect_answer,
             ssh::inspection::ssh_inspect_cancel,

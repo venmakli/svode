@@ -1,5 +1,6 @@
 import * as m from "@/paraglide/messages.js";
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
+import { localHomeError } from "./local-home-error";
 import { configRepairRequest } from "./config-repair";
 
 import {
@@ -12,7 +13,7 @@ export class RuntimeCapabilityUnavailableError extends Error {}
 export class RemoteRuntimeActionError extends Error {}
 export class RuntimeOutcomeUnknownError extends Error {}
 export class RuntimeCopySupersededError extends Error {}
-export class LocalHomeConnectionError extends Error {}
+export { LocalHomeConnectionError } from "./local-home-error";
 
 export function remoteActionFailureMessage(
   error: unknown,
@@ -388,28 +389,9 @@ async function invokeRuntimeRequest<T>(
     if (error && typeof error === "object" && "class" in error) {
       switch (error.class) {
         case "operation":
-          if (
-            "code" in error &&
-            error.code === "LOCAL_HOME_CONNECTION_UNAVAILABLE"
-          ) {
-            const failure = (
-              error as {
-                evidence?: {
-                  failure?: { class?: string; update_host?: boolean };
-                };
-              }
-            ).evidence?.failure;
-            const message =
-              failure?.class === "incompatible_runtime"
-                ? failure.update_host
-                  ? m.runtime_connection_update_host()
-                  : m.runtime_connection_update_client()
-                : failure?.class === "capability_unavailable"
-                  ? m.runtime_error_capability_unavailable()
-                  : failure?.class === "address_denied"
-                    ? m.runtime_connection_reject_reason()
-                    : m.runtime_error_connection_unavailable();
-            throw new LocalHomeConnectionError(message, { cause: error });
+          {
+            const home = localHomeError(error);
+            if (home) throw home;
           }
           if (
             "code" in error &&

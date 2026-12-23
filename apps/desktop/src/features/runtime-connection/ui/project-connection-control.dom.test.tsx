@@ -79,6 +79,17 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
             return null;
           case "retry_project_connection":
             retried = request.projectPath;
+            if (retried === "/local/project")
+              throw {
+                class: "operation",
+                code: "LOCAL_HOME_CONNECTION_UNAVAILABLE",
+                evidence: {
+                  failure: {
+                    class: "operation",
+                    code: "FIRST_OPEN_INCOMPLETE",
+                  },
+                },
+              };
             return null;
           default:
             throw new Error(`Unexpected request ${request.type}`);
@@ -257,6 +268,9 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
       expect(reconnect()).toBeUndefined(); // no SSH login for this computer
       await act(async () => localRetry?.click());
       expect(retried).toBe("/local/project");
+      expect(
+        dom.document.querySelector('[role="alert"]')?.textContent,
+      ).toContain("installation checked");
       await localStatus("restarted");
       expect(trigger()).toBeNull();
       await dom.render(

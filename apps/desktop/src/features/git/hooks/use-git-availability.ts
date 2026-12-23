@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { LocalHomeConnectionError } from "@/platform/runtime/local-home-error";
 import type { GitAvailability } from "../model";
 import {
   getGitAvailability,
@@ -21,7 +22,8 @@ import * as m from "@/paraglide/messages.js";
 export function useGitAvailability(): {
   available: boolean | null;
   availability: GitAvailability | null;
-  connectionError: string | null;
+  connectionError: LocalHomeConnectionError | null;
+  checking: boolean;
   recheck: () => Promise<void>;
   retryConnection: () => Promise<void>;
 } {
@@ -29,9 +31,15 @@ export function useGitAvailability(): {
     null,
   );
   const [available, setAvailable] = useState<boolean | null>(null);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [connectionError, setConnectionError] =
+    useState<LocalHomeConnectionError | null>(null);
+  const [checking, setChecking] = useState(false);
+  const inFlight = useRef(false);
 
   const check = useCallback(async (retry: boolean) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setChecking(true);
     try {
       if (retry) await retryGitHostConnection();
       const status = await getGitAvailability();
@@ -39,23 +47,35 @@ export function useGitAvailability(): {
       setAvailable(status.git && status.gitVersionSupported);
       setConnectionError(null);
     } catch (err) {
-      console.error("git_check_availability failed:", err);
       setAvailability(null);
       setAvailable(false);
       setConnectionError(
-        err instanceof Error && err.message
-          ? err.message
-          : m.runtime_error_connection_unavailable(),
+        err instanceof LocalHomeConnectionError
+          ? err
+          : new LocalHomeConnectionError(
+              err instanceof Error && err.message
+                ? err.message
+                : m.runtime_error_connection_unavailable(),
+            ),
       );
+    } finally {
+      inFlight.current = false;
+      setChecking(false);
     }
   }, []);
   const recheck = useCallback(() => check(false), [check]);
   const retryConnection = useCallback(() => check(true), [check]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- async setState after await
     void recheck();
   }, [recheck]);
 
-  return { available, availability, connectionError, recheck, retryConnection };
+  return {
+    available,
+    availability,
+    connectionError,
+    checking,
+    recheck,
+    retryConnection,
+  };
 }

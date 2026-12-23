@@ -85,6 +85,17 @@ export function connectLocalMachine(): Promise<void> {
   return retryLocalHomeRuntime();
 }
 
+export type LocalUpdateResult =
+  | { outcome: "waiting"; work: SshActiveWorkDto[]; updateConfirmation: string }
+  | { outcome: "blocked"; work: SshActiveWorkDto[] }
+  | { outcome: "updating" | "check_status" };
+
+export function localMachineUpdate(confirmation?: string) {
+  return invokeCommand<LocalUpdateResult>("local_machine_update", {
+    confirmation,
+  });
+}
+
 export function stopLocalMachine(instanceId: string, confirmation: string) {
   return invokeCommand<StopOutcomeDto>("local_machine_stop", {
     instanceId,

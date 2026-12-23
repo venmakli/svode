@@ -27,6 +27,7 @@ export function ProjectConnectionControl({
 }) {
   const {
     status,
+    retryError,
     retrying,
     retry,
     disconnect,
@@ -112,6 +113,14 @@ export function ProjectConnectionControl({
             >
               {m.runtime_connection_reconnect_action()}
             </Button>
+          )}
+          {retryError && (
+            <p
+              role="alert"
+              className="text-sm text-destructive wrap-break-word"
+            >
+              {retryError}
+            </p>
           )}
           {canRetry && (
             <Button

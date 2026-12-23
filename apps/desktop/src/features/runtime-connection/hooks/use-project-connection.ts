@@ -9,6 +9,7 @@ import {
   getActiveCopySession,
   subscribeActiveCopySession,
 } from "@/platform/runtime/copy-address";
+import { localHomeError } from "@/platform/runtime/local-home-error";
 import { listenProjectConnection } from "@/platform/runtime/signals";
 
 export function useProjectConnection(projectPath: string | null) {
@@ -17,6 +18,10 @@ export function useProjectConnection(projectPath: string | null) {
     getActiveCopySession,
     () => undefined,
   );
+  const [retryError, setRetryError] = useState<{
+    path: string;
+    message: string;
+  } | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [recovery, setRecovery] = useState<{
     savedCopy: string;
@@ -36,6 +41,8 @@ export function useProjectConnection(projectPath: string | null) {
     const current = () => !disposed && getActiveCopySession() === copySession;
     let release: (() => void) | undefined;
     const publish = (status: ProjectConnectionStatus | null) => {
+      if (status?.phase === "connected" || status?.phase === "restarted")
+        setRetryError(null);
       setSnapshot((previous) => {
         const same =
           previous?.path === projectPath &&
@@ -78,10 +85,14 @@ export function useProjectConnection(projectPath: string | null) {
   async function retry() {
     if (!projectPath) return;
     setRetrying(true);
+    setRetryError(null);
     try {
       await retryProjectConnection(projectPath);
-    } catch {
-      // The window relay owns connection status, including rejected retries.
+    } catch (error) {
+      // A failure before Home admission cannot be reported by the project relay.
+      const home = localHomeError(error);
+      if (home && getActiveCopySession() === copySession)
+        setRetryError({ path: projectPath, message: home.message });
     } finally {
       setRetrying(false);
     }
@@ -119,6 +130,7 @@ export function useProjectConnection(projectPath: string | null) {
     status: current?.status ?? null,
     pending: Boolean(projectPath && !current),
     epoch: current?.epoch ?? 0,
+    retryError: retryError?.path === projectPath ? retryError?.message : null,
     retrying,
     retry,
     disconnect,

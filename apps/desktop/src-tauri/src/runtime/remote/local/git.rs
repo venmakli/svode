@@ -89,6 +89,9 @@ impl RemoteRoutes {
         if let Some(host) = self.retained_local_home().await {
             return host.call(operation, params.clone()).await;
         }
+        if let Some(error) = self.local_start_failure.lock().unwrap().clone() {
+            return Err(error);
+        }
         // Reads may join an already verified owner. A global config write
         // needs the retained Home channel. No call starts a new installation.
         if kind != Kind::Read {

@@ -14,6 +14,7 @@ import { getBuildCommit } from "@/platform/build-info";
 import { useWindowCloseGuard } from "./window-close-guard";
 import { useWindowQuitGuard } from "./window-quit-guard";
 import { StartupTarget } from "../startup";
+import { LocalRuntimeStartup } from "@/features/runtime-connection";
 import { IdentityGate } from "./identity-gate";
 
 /**
@@ -42,7 +43,17 @@ function LocalizedAppProviders() {
     <DogfoodUpdatesProvider version={version} buildCommit={buildCommit}>
       <RootProjectMenuBridge />
       <RootSpacesFollower />
-      <GitGate blocked={<StartupTarget action />}>
+      <GitGate
+        blocked={<StartupTarget action />}
+        renderConnectionFailure={(error, checking, retry) => (
+          <LocalRuntimeStartup
+            key={error.state}
+            failure={error}
+            checking={checking}
+            retry={retry}
+          />
+        )}
+      >
         {(recheckGit) => <IdentityGate onGitUnavailable={recheckGit} />}
       </GitGate>
       <Toaster />

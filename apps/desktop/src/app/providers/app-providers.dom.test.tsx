@@ -48,6 +48,8 @@ if (!scenario) {
   }));
   bunMock.module("@/features/settings", () => ({
     AppPreferencesProvider: passThrough,
+    LocalMachineUpdate: () => null,
+    AddMachineDialog: () => null,
     useAppLocale: () => undefined,
     useAppVersion: () => "0.0.0",
   }));
@@ -232,22 +234,29 @@ if (!scenario) {
       if (scenario === "runtime-unavailable") {
         await dom.render(app);
         await settle();
-        expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
-          true,
-        );
-        expect(shows(m.git_missing_title())).toBe(false);
-        expect(dialog()?.querySelector("pre")).toBeNull();
+        expect(
+          text().includes(m.settings_providers_runtime_unavailable_title()),
+        ).toBe(true);
+        expect(dialog()).toBeNull();
+        expect(dom.document.activeElement?.tagName).toBe("H1");
+        const retry = async () => {
+          const button =
+            dom.document.querySelector<HTMLButtonElement>("main button")!;
+          expect(button.textContent).toBe(m.app_retry());
+          await act(async () => button.click());
+          await settle();
+        };
         expect(identityReads).toBe(0);
         expect(localRetries).toBe(0);
         expect(gitChecks).toBe(1);
-        await recheck();
+        await retry();
         expect(logo()).toBeNull();
         expect(localRetries).toBe(1);
         expect(gitChecks).toBe(1);
-        expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
-          true,
-        );
-        await recheck();
+        expect(
+          text().includes(m.settings_providers_runtime_unavailable_title()),
+        ).toBe(true);
+        await retry();
         expect(logo()).toBeNull();
         expect(localRetries).toBe(2);
         expect(gitChecks).toBe(2);

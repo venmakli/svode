@@ -75,6 +75,8 @@ pub(crate) struct RemoteRoutesState {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_home_startup: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    local_start_failure: Mutex<Option<RuntimeError>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     sign_in_views: Mutex<HashMap<uuid::Uuid, local::sign_in::SignInView>>,
     // A degraded selection is a window's exact source evidence, never an
     // operational project route. Only an explicit registered recheck can

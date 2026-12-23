@@ -384,7 +384,7 @@ pub(in crate::runtime) async fn retry_project(
     route: &std::sync::Arc<crate::runtime::remote::RemoteProject>,
 ) -> Result<(), RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
-    ensure_home(app).await?;
+    ensure_home(app).await.map_err(home_failure)?;
     if !routes.current(label, route) {
         return Err(RuntimeError::AddressDenied);
     }

@@ -33,6 +33,7 @@ import {
   SettingsRowSkeleton,
 } from "./settings-layout";
 import { MachineWorkFacts } from "./machine-work-facts";
+import { LocalMachineUpdate } from "./local-machine-update-dialog";
 import { LocalMachineStopDialog } from "./local-machine-stop-dialog";
 
 export function MachineBlock({
@@ -89,6 +90,12 @@ export function MachineBlock({
         ? m.settings_machines_available()
         : connectionLabel(report.phase)
       : m.settings_machines_unknown();
+  const localUpdate =
+    !machine &&
+    report?.localClient &&
+    report.installation?.state === "installed"
+      ? report.installation.pending
+      : null;
   const desktop =
     report?.installation?.state === "installed" &&
     report.installation.active.kind === "desktop";
@@ -131,6 +138,17 @@ export function MachineBlock({
             </Button>
           </SettingsRow>
         )}
+        {localUpdate &&
+          !localUpdate.error &&
+          !localUpdate.restarting &&
+          !localUpdate.confirmationQueued && (
+            <SettingsRow label={m.settings_machines_update_action()}>
+              <LocalMachineUpdate
+                key={localUpdate.id}
+                onUpdated={() => void connect()}
+              />
+            </SettingsRow>
+          )}
         <SettingsRow label={m.settings_machines_status()}>
           {machine ? (
             <Button

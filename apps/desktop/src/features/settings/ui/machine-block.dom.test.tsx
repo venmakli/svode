@@ -17,112 +17,170 @@ if (process.env.SVODE_LOCAL_MACHINE_BLOCK_DOM !== "1") {
     if (child.status !== 0) throw new Error(child.stdout + child.stderr);
   }, 30_000);
 } else {
-  test("own-machine row separates explicit Connect from reading status", async () => {
-    const dom = await createTestDom();
-    const { MachineBlock } = await import("./machine-block");
-    const { mockNativeIpc, clearNativeMocks } =
-      await import("@/platform/native/testing");
-    const m = await import("@/paraglide/messages.js");
-    let running = false;
-    let reads = 0;
-    let connects = 0;
-    let deliver: ((signal: unknown) => void) | undefined;
-    let hostInterest = false;
-    mockNativeIpc(
-      (command, args) => {
-        if (command === "ssh_machine_status") {
-          reads++;
-          return {
-            localClient: true,
-            phase: running ? "connected" : "runtimeStopped",
-            connected: running,
-            compatibility: running ? true : null,
-            lifecycle: null,
-            guarantees: null,
-            version: running ? "0.0.11" : null,
-            cleanupPending: false,
-          };
-        }
-        if (command === "runtime_request") {
-          const { request, channel } = args as {
-            request: {
-              type: string;
-              scope?: { kind: string };
-              enabled?: boolean;
+  for (const locale of ["en", "ru"] as const)
+    test(`own-machine row separates explicit Connect from reading status in ${locale}`, async () => {
+      const dom = await createTestDom();
+      const { MachineBlock } = await import("./machine-block");
+      const { mockNativeIpc, clearNativeMocks } =
+        await import("@/platform/native/testing");
+      const m = await import("@/paraglide/messages.js");
+      const { setLocale } = await import("@/paraglide/runtime");
+      setLocale(locale, { reload: false });
+      let running = false;
+      let update: "waiting" | "rolled-back" | null = null;
+      const tokens: (string | undefined)[] = [];
+      let reads = 0;
+      let connects = 0;
+      let deliver: ((signal: unknown) => void) | undefined;
+      let hostInterest = false;
+      mockNativeIpc(
+        (command, args) => {
+          if (command === "local_machine_update") {
+            const token = (args as { confirmation?: string }).confirmation;
+            tokens.push(token);
+            if (token === "new") {
+              update = "rolled-back";
+              return { outcome: "updating" };
+            }
+            return {
+              outcome: "waiting",
+              updateConfirmation: token ? "new" : "old",
+              work: [
+                {
+                  id: 1,
+                  kind: "operation",
+                  operation: token ? "new-task" : "old-task",
+                  address: { scope: "host" },
+                },
+              ],
             };
-            channel?: { onmessage: (signal: unknown) => void };
-          };
-          if (request.type === "connect_signals") {
-            deliver = channel?.onmessage;
-            return 1;
           }
-          if (request.type === "set_signal_interest") {
-            expect(request.scope?.kind).toBe("host");
-            hostInterest = request.enabled === true;
+          if (command === "ssh_machine_status") {
+            reads++;
+            return {
+              localClient: true,
+              installation: update && {
+                state: "installed",
+                active: { version: "0.0.11", kind: "desktop" },
+                pending: {
+                  id: "next",
+                  candidate: { version: "0.0.12" },
+                  error: update === "rolled-back" ? "candidate failed" : null,
+                },
+              },
+              phase: running ? "connected" : "runtimeStopped",
+              connected: running,
+              compatibility: running ? true : null,
+              lifecycle: null,
+              guarantees: null,
+              version: running ? "0.0.11" : null,
+              cleanupPending: false,
+            };
+          }
+          if (command === "runtime_request") {
+            const { request, channel } = args as {
+              request: {
+                type: string;
+                scope?: { kind: string };
+                enabled?: boolean;
+              };
+              channel?: { onmessage: (signal: unknown) => void };
+            };
+            if (request.type === "connect_signals") {
+              deliver = channel?.onmessage;
+              return 1;
+            }
+            if (request.type === "set_signal_interest") {
+              expect(request.scope?.kind).toBe("host");
+              hostInterest = request.enabled === true;
+              return null;
+            }
+            expect(request.type).toBe("retry_local_home");
+            connects++;
+            running = true;
             return null;
           }
-          expect(request.type).toBe("retry_local_home");
-          connects++;
-          running = true;
-          return null;
-        }
-        throw new Error(`Unexpected command ${command}`);
-      },
-      { rawRuntimeRequests: true },
-    );
-    const noop = () => {};
-    const click = async (name: string) => {
-      const button = [...dom.document.querySelectorAll("button")].find(
-        (candidate) => candidate.textContent?.trim() === name,
+          throw new Error(`Unexpected command ${command}`);
+        },
+        { rawRuntimeRequests: true },
       );
-      expect(button).toBeDefined();
-      await act(async () => button?.click());
-    };
-    try {
-      await dom.render(
-        <MachineBlock
-          machine={null}
-          catalogRevision={0}
-          onConnect={noop}
-          onEditAddress={noop}
-          onManage={noop}
-          onInspectUpdate={noop}
-          onRefreshCatalog={noop}
-        />,
-      );
-      expect(dom.document.body.textContent).toContain(
-        m.runtime_connection_runtime_stopped(),
-      );
-      await click(m.settings_machines_check_status());
-      expect(connects).toBe(0);
-      expect(reads).toBe(2);
-      await click(m.settings_machines_connect());
-      expect(connects).toBe(1);
-      expect(dom.document.body.textContent).toContain(
-        m.runtime_connection_connected(),
-      );
-      expect(
-        [...dom.document.querySelectorAll("button")].some(
-          (button) =>
-            button.textContent?.trim() === m.settings_machines_connect(),
-        ),
-      ).toBe(false);
-      // An external Stop while Home is the only window invalidates the
-      // catalogue relay, so the row becomes stopped without reconnecting.
-      running = false;
-      expect(hostInterest).toBe(true);
-      await act(async () => {
-        deliver?.({ name: "projects:changed", payload: null });
-      });
-      expect(dom.document.body.textContent).toContain(
-        m.runtime_connection_runtime_stopped(),
-      );
-      expect(connects).toBe(1);
-    } finally {
-      clearNativeMocks();
-      await dom.dispose();
-    }
-  });
+      const noop = () => {};
+      const click = async (name: string) => {
+        const button = [...dom.document.querySelectorAll("button")].find(
+          (candidate) => candidate.textContent?.trim() === name,
+        );
+        expect(button).toBeDefined();
+        await act(async () => button?.click());
+      };
+      try {
+        await dom.render(
+          <MachineBlock
+            machine={null}
+            catalogRevision={0}
+            onConnect={noop}
+            onEditAddress={noop}
+            onManage={noop}
+            onInspectUpdate={noop}
+            onRefreshCatalog={noop}
+          />,
+        );
+        expect(dom.document.body.textContent).toContain(
+          m.runtime_connection_runtime_stopped(),
+        );
+        await click(m.settings_machines_check_status());
+        expect(connects).toBe(0);
+        expect(reads).toBe(2);
+        await click(m.settings_machines_connect());
+        expect(connects).toBe(1);
+        expect(dom.document.body.textContent).toContain(
+          m.runtime_connection_connected(),
+        );
+        expect(
+          [...dom.document.querySelectorAll("button")].some(
+            (button) =>
+              button.textContent?.trim() === m.settings_machines_connect(),
+          ),
+        ).toBe(false);
+        // An external Stop while Home is the only window invalidates the
+        // catalogue relay, so the row becomes stopped without reconnecting.
+        running = false;
+        expect(hostInterest).toBe(true);
+        await act(async () => {
+          deliver?.({ name: "projects:changed", payload: null });
+        });
+        expect(dom.document.body.textContent).toContain(
+          m.runtime_connection_runtime_stopped(),
+        );
+        expect(connects).toBe(1);
+        expect(tokens).toEqual([]);
+        update = "waiting";
+        await click(m.settings_machines_check_status());
+        await click(m.settings_machines_update_now());
+        expect(dom.document.body.textContent).toContain("old-task");
+        await click(m.settings_cancel());
+        expect(tokens).toEqual([undefined]);
+        await click(m.settings_machines_update_now());
+        await click(m.settings_machines_interrupt_action());
+        expect(dom.document.body.textContent).toContain(
+          m.settings_machines_inventory_changed(),
+        );
+        expect(dom.document.body.textContent).toContain("new-task");
+        expect(tokens).toEqual([undefined, "old"]);
+        await click(m.settings_machines_interrupt_action());
+        expect(tokens).toEqual([undefined, "old", "new"]);
+        expect(dom.document.body.textContent).toContain(
+          m.local_runtime_rollback({ version: "0.0.11" }),
+        );
+        expect(dom.document.body.textContent).toContain("candidate failed");
+        expect(dom.document.body.textContent).not.toContain(
+          m.settings_machines_update_now(),
+        );
+      } finally {
+        clearNativeMocks();
+        await dom.dispose();
+        setLocale("en", { reload: false });
+      }
+    });
   test("local Stop sends the exact displayed instance and requires explicit reconfirmation", async () => {
     const dom = await createTestDom();
     const { LocalMachineStopDialog } =
