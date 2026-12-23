@@ -3893,3 +3893,96 @@ async fn run_state_reserves_until_commit_but_only_live_execution_is_active() {
         );
     }
 }
+
+#[tokio::test]
+async fn reconcile_attempt_returns_original_key_before_and_after_prompt_or_restart() {
+    use crate::routines::{automatic_admission::reconcile_attempt, lifecycle::Interruption};
+    for submitted in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let db = pool(&path).await;
+        let admission = metadata();
+        let key = Uuid::new_v4();
+        let definition = definition();
+        let request = || run("run", &definition, &admission, Some(key));
+        let RoutineRunAdmitResult::Admitted(original) = admit_run(&db, request()).await.unwrap()
+        else {
+            panic!()
+        };
+        if submitted {
+            assert_eq!(
+                change_admitted_run(
+                    &db,
+                    "run",
+                    admission.runtime,
+                    time(LATER),
+                    RoutineRunChange::FirstPrompt
+                )
+                .await
+                .unwrap(),
+                RoutineRunChangeResult::Applied
+            );
+            assert!(
+                reconcile_attempt(&db, &original, Interruption::OwnerLost, time(ENDED), || Ok(
+                    ()
+                ))
+                .await
+                .is_err()
+            );
+        }
+        let pending = record(&db, "run").await;
+        assert_eq!(
+            read_run_by_key(&db, &owner(), "routine", key)
+                .await
+                .unwrap()
+                .unwrap(),
+            pending
+        );
+        db.close().await;
+        let db = pool(&path).await;
+        let settled =
+            reconcile_attempt(&db, &pending, Interruption::OwnerLost, time(ENDED), || {
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(settled.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+        assert_eq!(
+            settled.terminal_status,
+            Some(RoutineRunTerminalStatus::Interrupted)
+        );
+        assert_eq!(settled.first_prompt_at.is_some(), submitted);
+        assert_eq!(
+            reconcile_attempt(
+                &db,
+                &pending,
+                Interruption::RuntimeStopped,
+                time(ENDED),
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+            settled
+        );
+        assert_eq!(
+            read_run_by_key(&db, &owner(), "routine", key)
+                .await
+                .unwrap()
+                .unwrap(),
+            settled
+        );
+        assert!(matches!(
+            admit_run(&db, request()).await.unwrap(),
+            RoutineRunAdmitResult::Existing(_)
+        ));
+        assert!(matches!(
+            admit_run(
+                &db,
+                run("next", &definition, &admission, Some(Uuid::new_v4()))
+            )
+            .await
+            .unwrap(),
+            RoutineRunAdmitResult::Admitted(_)
+        ));
+    }
+}

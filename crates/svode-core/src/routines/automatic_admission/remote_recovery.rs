@@ -264,9 +264,7 @@ pub(super) async fn exact_recovered_win(
         && record.terminal_exit_code.is_none()
         && record.execution_scope.is_none()
         && record.scope_cessation_at.is_none()
-        && expected
-            .matches_identity(connection, &journal, record)
-            .await?
+        && expected.matches_claim(connection, &journal, record).await?
         && remote_marked::resolved_coordination_state(connection, request, true, "failed").await?
         && recovery
             .event_matches(connection, "failed", Some(&record.routine_run_id))
@@ -285,6 +283,10 @@ enum RecoveredOutcome {
 pub struct PriorRemoteRecovery {
     database: DatabaseIncarnation,
     intent_id: Uuid,
+    claim: RecoveredClaim,
+}
+
+pub(in crate::routines) struct RecoveredClaim {
     request: AutomaticAdmission,
     candidate: RoutineClaimAttempt,
     outcome: RecoveredOutcome,
@@ -301,9 +303,11 @@ impl PriorRemoteRecovery {
     ) -> bool {
         self.database == database
             && self.intent_id == intent_id
-            && matches_prior(&self.request, intent_id, expected, observation)
+            && matches_prior(&self.claim.request, intent_id, expected, observation)
     }
+}
 
+impl RecoveredClaim {
     async fn readback(&self, pool: &SqlitePool) -> Result<bool, RoutineStoreError> {
         let mut transaction = pool.begin().await?;
         let expected = ExpectedRemoteResolution {
@@ -353,11 +357,47 @@ pub(in crate::routines) async fn recover_prior_remote(
     ) -> Result<(), RoutineStoreError>
     + Sync,
 ) -> Result<Option<PriorRemoteRecovery>, RoutineStoreError> {
+    let claim = reconcile_remote(
+        pool,
+        &expected.owner.owner_path,
+        expected.routine_id,
+        space,
+        repository,
+        |request| {
+            validate_marked_automatic_request(request)?;
+            Ok(matches_prior(request, intent_id, expected, observation))
+        },
+        recheck,
+        |request| {
+            if let Some(witness) = request.admission.boot_witness.as_ref() {
+                recheck_prior_boot(witness)?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(claim.map(|claim| PriorRemoteRecovery {
+        database,
+        intent_id,
+        claim,
+    }))
+}
+
+/// Both the previous startup path and the addressed store use the same
+/// exact intent, retained Git history, and transactional readback.
+pub(in crate::routines) async fn reconcile_remote(
+    pool: &SqlitePool,
+    owner_path: &str,
+    routine_id: &str,
+    space: &Path,
+    repository: &PreparedRoutineRepository<'_>,
+    authorize: impl FnOnce(&AutomaticAdmission) -> Result<bool, RoutineStoreError>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError> + Sync,
+    recheck_owner: impl Fn(&AutomaticAdmission) -> Result<(), RoutineStoreError> + Sync,
+) -> Result<Option<RecoveredClaim>, RoutineStoreError> {
     recheck()?;
     let mut read = pool.begin().await?;
-    let Some(row) =
-        pending_for_scope(&mut read, &expected.owner.owner_path, expected.routine_id).await?
-    else {
+    let Some(row) = pending_for_scope(&mut read, owner_path, routine_id).await? else {
         return Ok(None);
     };
     let request = row
@@ -368,13 +408,10 @@ pub(in crate::routines) async fn recover_prior_remote(
         .attempt
         .as_ref()
         .ok_or_else(|| invalid("missing prior remote candidate"))?;
-    validate_marked_automatic_request(request)?;
-    if !matches_prior(request, intent_id, expected, observation)
-        || !coordination_is_current(&mut read, request).await?
-    {
+    if !authorize(request)? || !coordination_is_current(&mut read, request).await? {
         return Ok(None);
     }
-    let property_event = if expected.action == RoutineActionType::UpdateProperties {
+    let property_event = if request.admission.executor == RoutineExecutionAgent::Runtime {
         let Some(event) =
             PriorPropertyEvent::read(&mut read, request, space, "pending", None).await?
         else {
@@ -393,9 +430,7 @@ pub(in crate::routines) async fn recover_prior_remote(
     }
     read.commit().await?;
     let verify = || async {
-        if let Some(witness) = request.admission.boot_witness.as_ref() {
-            recheck_prior_boot(witness)?;
-        }
+        recheck_owner(request)?;
         recheck()?;
         if !repository
             .verify_current(Some(candidate))
@@ -405,9 +440,7 @@ pub(in crate::routines) async fn recover_prior_remote(
             return Err(invalid("prior remote repository changed"));
         }
         recheck()?;
-        if let Some(witness) = request.admission.boot_witness.as_ref() {
-            recheck_prior_boot(witness)?;
-        }
+        recheck_owner(request)?;
         Ok(())
     };
     verify().await?;
@@ -451,9 +484,7 @@ pub(in crate::routines) async fn recover_prior_remote(
             _ => return Err(invalid("unverified prior remote resolution")),
         }
     };
-    let recovered = PriorRemoteRecovery {
-        database,
-        intent_id,
+    let recovered = RecoveredClaim {
         request: request.clone(),
         candidate: candidate.clone(),
         outcome,

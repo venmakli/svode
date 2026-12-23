@@ -2584,6 +2584,102 @@ pub async fn recover_automatic_before_action(
     Ok(AutomaticRecoveryResult::FailedBeforeAction)
 }
 
+/// Reconcile the exact snapshot read under exclusive project ownership.
+/// A changed row requires new evidence. A committed result always wins.
+pub(super) async fn reconcile_attempt(
+    pool: &SqlitePool,
+    expected: &RoutineRunRecord,
+    interruption: super::lifecycle::Interruption,
+    observed_at: DateTime<Utc>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunRecord, RoutineStoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
+    let id = &expected.routine_run_id;
+    let record = operational::run_by_id(&mut tx, id)
+        .await?
+        .ok_or_else(|| invalid("accepted Routine attempt missing"))?;
+    let admission = record
+        .admission
+        .as_ref()
+        .ok_or_else(|| invalid("missing admission"))?;
+    if record.admission != expected.admission
+        || record.routine_id != expected.routine_id
+        || record.operation_key != expected.operation_key
+        || record.launch_id != expected.launch_id
+    {
+        return Err(invalid("Routine attempt identity changed"));
+    }
+    if record.terminal_status.is_some() {
+        return Ok(record);
+    }
+    if record != *expected {
+        return Err(invalid("Routine execution changed during recovery"));
+    }
+
+    let permitted = recovery_action_permitted(&mut tx, &record).await?;
+    if !permitted {
+        let journal = journal_by_run(&mut tx, id)
+            .await?
+            .ok_or_else(|| invalid("missing automatic permission journal"))?;
+        journal.verify_run(&record)?;
+        if journal.phase != "admitted"
+            || record.first_prompt_at.is_some()
+            || matches!(admission.trigger, RoutineExecutionTrigger::Manual)
+        {
+            return Err(invalid("inconsistent automatic permission"));
+        }
+        settle_before_action(&mut tx, &record, observed_at).await?;
+    } else {
+        let result = operational::apply_run_change(
+            &mut tx,
+            &record,
+            observed_at,
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Interrupted,
+                reason: Some(interruption.reason()),
+                detail: None,
+                refusal: None,
+            },
+            false,
+        )
+        .await?;
+        if result != RoutineRunChangeResult::Applied {
+            return Err(invalid("Routine interruption refused"));
+        }
+    }
+    let settled = operational::run_by_id(&mut tx, id)
+        .await?
+        .ok_or_else(|| invalid("Routine settlement missing"))?;
+    let (status, reason) = if permitted {
+        (RoutineRunTerminalStatus::Interrupted, interruption.reason())
+    } else {
+        (
+            RoutineRunTerminalStatus::Failed,
+            RoutineRunReasonCode::DispatchFailed,
+        )
+    };
+    let mut confirmed = record;
+    confirmed.session_status = None;
+    confirmed.terminal_status = Some(status);
+    confirmed.reason_code = Some(reason);
+    confirmed.terminal_reason = (!permitted).then(|| BEFORE_ACTION_FAILURE_DETAIL.to_owned());
+    confirmed.updated_at = operational::timestamp(observed_at);
+    confirmed.terminal_observed_at = Some(confirmed.updated_at.clone());
+    if settled != confirmed {
+        return Err(invalid("Routine settlement changed during recovery"));
+    }
+    if let Some(row) = journal_by_run(&mut tx, id).await?
+        && row.event_queue_key.is_some()
+        && admitted_event_state(&mut tx, &row, id).await?.as_deref() != Some("failed")
+    {
+        return Err(invalid("Routine event settlement missing"));
+    }
+    recheck()?;
+    tx.commit().await?;
+    Ok(settled)
+}
+
 const BEFORE_ACTION_FAILURE_DETAIL: &str =
     "execution owner ended before admitting the automatic action";
 

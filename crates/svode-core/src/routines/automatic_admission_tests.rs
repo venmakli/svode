@@ -3736,3 +3736,149 @@ async fn exact_selected_property_retains_local_repository_witness_and_terminal_e
         }
     }
 }
+
+#[tokio::test]
+async fn reconcile_attempt_preserves_permit_boundary_and_never_replays_property() {
+    use crate::routines::lifecycle::Interruption;
+    for permitted in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let db = pool(&path).await;
+        seed_event(&db).await;
+        let owner = runtime();
+        let req = event_request("repo", "property", owner);
+        let AutomaticAdmitResult::Admitted(record) =
+            admit_local_automatic(&db, &req, date(LATER).unwrap())
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        if permitted {
+            assert!(
+                permit_automatic_action(&db, "property", owner)
+                    .await
+                    .unwrap()
+            );
+        }
+        db.close().await;
+        let db = pool(&path).await;
+        let recover = || {
+            reconcile_attempt(
+                &db,
+                &record,
+                Interruption::OwnerLost,
+                date(NEXT).unwrap(),
+                || Ok(()),
+            )
+        };
+        let invocation = std::cell::Cell::new(0);
+        assert!(
+            reconcile_attempt(
+                &db,
+                &record,
+                Interruption::OwnerLost,
+                date(NEXT).unwrap(),
+                || {
+                    invocation.set(invocation.get() + 1);
+                    if invocation.get() > 1 {
+                        return Err(invalid("lost scope"));
+                    }
+                    Ok(())
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(invocation.get(), 2);
+        assert_eq!(event_state(&db).await.0, "active");
+        let settled = recover().await.unwrap();
+        assert_eq!(
+            settled.reason_code,
+            Some(if permitted {
+                RoutineRunReasonCode::OwnerLost
+            } else {
+                RoutineRunReasonCode::DispatchFailed
+            })
+        );
+        assert_eq!(
+            settled.terminal_status,
+            Some(if permitted {
+                RoutineRunTerminalStatus::Interrupted
+            } else {
+                RoutineRunTerminalStatus::Failed
+            })
+        );
+        assert_eq!(
+            event_state(&db).await,
+            ("failed".into(), Some("property".into()))
+        );
+        assert_eq!(recover().await.unwrap(), settled);
+        assert!(
+            !permit_automatic_action(&db, "property", owner)
+                .await
+                .unwrap()
+        );
+        assert_eq!(run_count(&db).await, 1);
+        assert_eq!(local_claim_count(&db).await, 1);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[tokio::test]
+async fn reconcile_remote_preserves_ambiguity_and_only_observes_original_claim() {
+    use crate::git::access::PreparedRoutineRepository;
+    let remote = Remote::new(false).await;
+    let repo = PreparedRoutineRepository::observe(
+        &remote.first_state,
+        &remote.cli,
+        &remote.first,
+        &remote.first_store,
+        &remote.first_access,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let path = remote.db_path("recover.db");
+    let db = pool(&path).await;
+    seed_schedule(&db).await;
+    let request = schedule_request(repo.repository_id(), "prior", runtime());
+    let attempt = remote.prepare(&db, &request, true).await;
+    let permit = permit_remote_cas(&db, &attempt, request.admission.runtime)
+        .await
+        .unwrap()
+        .unwrap();
+    let observe = |ended: bool| {
+        remote_recovery::reconcile_remote(
+            &db,
+            request.owner_path(),
+            request.routine_id(),
+            &remote.first,
+            &repo,
+            move |_| Ok(ended),
+            || Ok(()),
+            |_| Ok(()),
+        )
+    };
+    assert!(observe(true).await.unwrap().is_none());
+    assert_eq!(pending_remote_claims(&db).await.unwrap().len(), 1);
+    assert_eq!(run_count(&db).await, 0);
+    // Only the original sender can publish the delayed CAS.
+    assert!(proof(remote.claim(permit, true).await).won());
+    assert!(observe(false).await.unwrap().is_none());
+    assert!(observe(true).await.unwrap().is_some());
+    assert!(observe(true).await.unwrap().is_none());
+    let row = operational::read_run_by_id(&db, "prior")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.reason_code, Some(RoutineRunReasonCode::DispatchFailed));
+    assert!(
+        !permit_automatic_action(&db, "prior", request.admission.runtime)
+            .await
+            .unwrap()
+    );
+    assert!(pending_remote_claims(&db).await.unwrap().is_empty());
+    assert_eq!(run_count(&db).await, 1);
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+}

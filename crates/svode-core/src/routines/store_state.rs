@@ -221,6 +221,62 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(run)
     }
 
+    /// Reconcile an existing pending claim only. A false result leaves
+    /// admission blocked until the caller can establish a conclusive result.
+    pub async fn reconcile_pending_claim(
+        &self,
+        owner: &super::model::RoutineOwnerDescriptor,
+        routine_id: &str,
+        repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        ended: impl Fn(&super::model::RoutineRunAdmission) -> Result<bool, RoutineStoreError> + Sync,
+    ) -> Result<bool, RoutineStoreError> {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        let recovered = super::automatic_admission::remote_recovery::reconcile_remote(
+            &self.entry.pool,
+            &owner.owner_path,
+            routine_id,
+            self.space_dir,
+            repository,
+            |request| {
+                let admission = request.run()?.admission;
+                Ok(&admission.owner == owner && ended(admission)?)
+            },
+            || self.recheck_incarnation(),
+            |request| {
+                if !ended(request.run()?.admission)? {
+                    return Err(unavailable_file());
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(recovered.is_some())
+    }
+
+    /// Reconcile one previously read run while retaining this ordinary store.
+    pub async fn reconcile_attempt(
+        &self,
+        expected: &super::model::RoutineRunRecord,
+        interruption: super::lifecycle::Interruption,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        recheck_owner: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::model::RoutineRunRecord, RoutineStoreError> {
+        self.require_ordinary()?;
+        let _scope = self.store.hold_scope(&self.key, self.space_dir).await?;
+        super::automatic_admission::reconcile_attempt(
+            &self.entry.pool,
+            expected,
+            interruption,
+            observed_at,
+            || {
+                self.recheck_incarnation()?;
+                recheck_owner()
+            },
+        )
+        .await
+    }
+
     /// Read only an exact original scoped manual admission from this same
     /// verified store. Startup and ordinary holds both allow history; they
     /// retain their distinct scope checks. No row proves live execution,

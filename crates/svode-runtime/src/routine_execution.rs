@@ -4,6 +4,8 @@ pub mod dispatch_preflight;
 #[cfg(test)]
 mod original_turn;
 pub mod property_action;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod recovery;
 
 use crate::{Address, RuntimeError, error::AppError, registry::operations};
 use svode_core::routines::model::{

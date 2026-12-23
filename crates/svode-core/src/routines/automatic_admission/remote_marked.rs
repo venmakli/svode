@@ -396,7 +396,20 @@ impl ExpectedRemoteAutomatic<'_> {
         row: &JournalRow,
         record: &RoutineRunRecord,
     ) -> Result<bool, RoutineStoreError> {
-        validate_prepared_remote(self.request, self.proof.candidate())?;
+        validate_marked_automatic_request(self.request)?;
+        self.matches_claim(connection, row, record).await
+    }
+
+    /// The immutable claim is shared with recovery of unmarked requests.
+    /// This readback cannot grant live action permission.
+    pub(super) async fn matches_claim(
+        &self,
+        connection: &mut SqliteConnection,
+        row: &JournalRow,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        self.request.validate()?;
+        self.request.verify_attempt(self.proof.candidate())?;
         if !self.proof.won()
             || row.attempt.as_ref() != Some(self.proof.candidate())
             || !exact_expected_record(self.request, self.record, row, record)?

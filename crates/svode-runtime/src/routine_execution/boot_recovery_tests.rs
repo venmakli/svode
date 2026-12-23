@@ -2823,3 +2823,79 @@ async fn scoped_receipt_retains_actual_result_for_explicit_settlement_retry_with
         x.close_connection().await;
     }
 }
+
+#[tokio::test]
+async fn reconcile_run_checks_actual_executor_and_ordinary_successor_without_boot_change() {
+    use crate::routine_execution::recovery::reconcile_run;
+    use svode_core::routines::lifecycle::{ExecutionEvidence, RunState};
+    let (f, host, owner, lease) = Fixture::new(false).await;
+    let scope = f.scope(&host, "accepted");
+    record_run(&f, &host, &owner, &lease, &scope, boot(&host), true).await;
+    let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
+    let runtime = open_prepared_runtime(&source, &lease).await;
+    let pool = runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &source.space_path)
+        .await
+        .unwrap();
+    let check = |evidence| {
+        reconcile_run(
+            &host,
+            &owner,
+            &lease,
+            runtime.routines(),
+            &source,
+            "accepted",
+            recovered_at(),
+            move |_| evidence,
+        )
+    };
+    assert_eq!(
+        check(ExecutionEvidence::Work).await.unwrap().1,
+        RunState::Starting
+    );
+    assert!(check(ExecutionEvidence::Unverified).await.is_err());
+    assert_eq!(
+        check(ExecutionEvidence::Finalizing).await.unwrap().1,
+        RunState::Finalizing
+    );
+    assert!(
+        read_run_by_id(&pool, "accepted")
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal_status
+            .is_none()
+    );
+    runtime.close_all(&NoEffects).await;
+    drop((pool, runtime, lease, owner, host));
+    let (host, owner, lease) = f.replacement(&f.project).await;
+    let runtime = open_prepared_runtime(&source, &lease).await;
+    let _pool = runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &source.space_path)
+        .await
+        .unwrap();
+    let recover = || {
+        reconcile_run(
+            &host,
+            &owner,
+            &lease,
+            runtime.routines(),
+            &source,
+            "accepted",
+            recovered_at(),
+            |_| panic!("old session is not the executor"),
+        )
+    };
+    let (settled, state) = recover().await.unwrap();
+    assert_eq!(settled.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+    assert_eq!(
+        state,
+        RunState::Finished {
+            outcome: RoutineRunTerminalStatus::Interrupted,
+            confirm_manual: true
+        }
+    );
+    assert_eq!(recover().await.unwrap().0, settled);
+}
