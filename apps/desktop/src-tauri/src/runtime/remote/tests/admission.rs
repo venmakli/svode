@@ -452,7 +452,7 @@ async fn prepared_installed_route_refuses_fixture_config_without_fallback() {
     ));
     assert!(matches!(
         routes.local_host(intent).await,
-        Err(RuntimeError::RuntimeUnavailable)
+        Err(RuntimeError::Operation { code, .. }) if code == "RECOVERY_FAILED"
     ));
     assert!(!config.exists());
     let pinned = directory.path().join("pinned-fixture");
