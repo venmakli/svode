@@ -3,7 +3,7 @@
 //! lease. A user-opened check can reveal that child or give a one-shot result.
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
@@ -11,7 +11,19 @@ use std::time::Duration;
 use svode_core::process::native_sources::observe_current_native_source;
 use svode_install::{InstalledPeerImage, Layout};
 use svode_runtime::lifecycle::Supervisor;
-use svode_runtime::local::observation::{ServerObserver, ServerState, menu::Phase};
+#[cfg(windows)]
+#[path = "indicator/check_only.rs"]
+mod check_only;
+#[cfg(target_os = "macos")]
+mod controller;
+#[cfg(target_os = "macos")]
+mod ui;
+#[cfg(windows)]
+pub(super) use check_only::run;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as native;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -29,6 +41,7 @@ const BACKOFF: [Duration; 3] = [
 
 type Requests = mpsc::Receiver<oneshot::Sender<()>>;
 
+#[cfg(target_os = "macos")]
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     update::refuse_preparation_restart()?;
     let args = args.collect::<Vec<_>>();
@@ -38,36 +51,34 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         _ => return Err("Invalid indicator arguments".into()),
     };
     let config = installed_config()?;
-    let ingress = guard_installation_command();
-    tokio::runtime::Builder::new_current_thread()
+    let (expected, requests) = if resident {
+        guard_installation_command()?;
+        // Hyphenated UUID from the elected host, never argv.
+        let mut expected = [0; 36];
+        io::stdin().read_exact(&mut expected)?;
+        let requests = lifetime_pipe()?;
+        if selected_image(&Layout::user()?)?.is_none() {
+            return Err("The selected generation has no indicator".into());
+        }
+        (Some(String::from_utf8(expected.to_vec())?), requests)
+    } else {
+        (None, mpsc::channel(1).1)
+    };
+
+    let (actions, inbox) = mpsc::unbounded_channel();
+    let (updates, events) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(async {
-            let mut observer = ServerObserver::new(config.clone(), super::BUILD);
-            match resident {
-                false if ingress.is_err() => {
-                    present(&config, &ServerState::Unknown, Presentation::Check).await
-                }
-                false => check(&config, &mut observer).await,
-                true => {
-                    ingress?;
-                    // Hyphenated UUID from the elected host, never argv.
-                    let mut expected = [0; 36];
-                    io::stdin().read_exact(&mut expected)?;
-                    let requests = lifetime_pipe()?;
-                    if selected_image(&Layout::user()?)?.is_none() {
-                        return Err("The selected generation has no indicator".into());
-                    }
-                    observe(
-                        &config,
-                        &mut observer,
-                        std::str::from_utf8(&expected)?,
-                        requests,
-                    )
-                    .await
-                }
-            }
+        .build()?;
+    std::thread::Builder::new()
+        .name("indicator-observer".into())
+        .spawn(move || {
+            // Exiting the loop disconnects the UI even if no state was available.
+            let _ = runtime.block_on(controller::serve(
+                &config, expected, requests, inbox, updates,
+            ));
         })?;
+    native::run(resident, actions, events)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -83,46 +94,6 @@ fn selected_image(layout: &Layout) -> Result<Option<PathBuf>> {
         return Err("Indicator image is not the selected server".into());
     }
     Ok(Some(binary.to_owned()))
-}
-
-async fn check(config: &Path, observer: &mut ServerObserver) -> Result<()> {
-    let state = observer.refresh().await;
-    if matches!(state, ServerState::Running { .. }) && observer.show_indicator().await {
-        return Ok(());
-    }
-    present(config, &state, Presentation::Check).await
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Presentation {
-    Check,
-    Reveal,
-    Refresh,
-}
-
-/// The same rendering boundary serves the resident icon and explicit checks.
-/// No paths, inventory or previous snapshots cross the control pipe.
-async fn present(config: &Path, state: &ServerState, mode: Presentation) -> Result<()> {
-    // Look up next-login configuration on explicit open, never on a timer.
-    if mode != Presentation::Refresh {
-        let summary = super::menu::summary(config, state).await;
-        if mode == Presentation::Check {
-            println!(
-                "{}",
-                match summary.phase {
-                    Phase::Checking => "checking",
-                    Phase::Running => "running",
-                    Phase::Stopped => "stopped",
-                    Phase::Unsupported => "unsupported",
-                    Phase::Unknown => "unknown",
-                    Phase::Switching => "switching",
-                    Phase::WaitingForWork => "waiting_for_work",
-                    Phase::Stopping => "stopping",
-                }
-            );
-        }
-    }
-    Ok(())
 }
 
 fn lifetime_pipe() -> io::Result<mpsc::Receiver<()>> {
@@ -142,49 +113,11 @@ fn lifetime_pipe() -> io::Result<mpsc::Receiver<()>> {
                     return;
                 }
             }
+            drop(sender);
+            std::thread::sleep(Duration::from_millis(500));
             std::process::exit(0);
         })?;
     Ok(receiver)
-}
-
-async fn observe(
-    config: &Path,
-    observer: &mut ServerObserver,
-    expected: &str,
-    mut requests: mpsc::Receiver<()>,
-) -> Result<()> {
-    let mut reveal = false;
-    loop {
-        let state = observer.refresh().await;
-        match &state {
-            ServerState::Running { snapshot, .. }
-                if snapshot.instance_id.to_string() != expected =>
-            {
-                return Ok(());
-            }
-            ServerState::Stopped | ServerState::Unsupported => return Ok(()),
-            _ => {}
-        }
-        let mode = if reveal {
-            Presentation::Reveal
-        } else {
-            Presentation::Refresh
-        };
-        present(config, &state, mode).await?;
-        if reveal {
-            io::stdout().write_all(&[SHOW])?;
-            io::stdout().flush()?;
-        }
-        reveal = tokio::select! {
-            _ = sleep(Duration::from_millis(500)) => false,
-            received = requests.recv() => {
-                if received.is_none() {
-                    return Ok(());
-                }
-                true
-            }
-        };
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -336,10 +269,18 @@ async fn monitor<F: Future<Output = io::Result<Option<Child>>>>(
             Ok(Some(mut child)) => {
                 let started = tokio::time::Instant::now();
                 let result = resident(&mut child, &mut requests).await;
-                let _ = child.kill().await;
+                // Closing stdin lets the host remove its icon before forced
+                // retirement. Stay within the existing 250 ms budget.
                 if result.is_ok() {
+                    if timeout(Duration::from_millis(180), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                    }
                     return;
                 }
+                let _ = child.kill().await;
                 if started.elapsed() >= Duration::from_secs(60) {
                     failures = 0;
                 }

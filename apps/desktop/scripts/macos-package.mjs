@@ -23,6 +23,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildServerCheck } from "./macos-indicator.mjs";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const entitlements = resolve(__dirname, "../src-tauri/Entitlements.plist");
 
@@ -94,6 +96,14 @@ for (const name of readdirSync(macosDir)) {
   if (name === mainExecutable) continue;
   signPinned(join(macosDir, name), `${identifier}.${name}`);
 }
+const checkId = `${identifier}.check-server`;
+const check = buildServerCheck(
+  app,
+  checkId,
+  version,
+  join(macosDir, mainExecutable),
+);
+signPinned(check, checkId);
 signPinned(app, identifier, ["--entitlements", entitlements]);
 
 run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);

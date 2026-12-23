@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildServerCheck } from "../apps/desktop/scripts/macos-indicator.mjs";
 import { productVersion } from "./plugin-payload.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -33,6 +34,37 @@ function executable(path, text) {
   writeFileSync(path, `#!/bin/sh\n${text}\n`);
   chmodSync(path, 0o755);
 }
+
+const macScripts = process.platform === "darwin" ? test : test.skip;
+
+macScripts("Finder check starts only the bundled passive command", () => {
+  const fixture = mkdtempSync(join(tmpdir(), "svode-finder-check-"));
+  try {
+    const app = join(fixture, "Svode.app");
+    const bin = join(app, "Contents/MacOS");
+    mkdirSync(bin, { recursive: true });
+    executable(join(bin, "svode-server"), 'printf "%s\\n" "$@"');
+    const helper = buildServerCheck(
+      app,
+      "app.svode.desktop.check-server",
+      productVersion(),
+      process.execPath,
+    );
+    const run = spawnSync(
+      join(helper, "Contents/MacOS/svode-check"),
+      ["ignored-argument"],
+      { encoding: "utf8" },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "--check-server\n");
+    const info = readFileSync(join(helper, "Contents/Info.plist"), "utf8");
+    assert.match(info, /<key>LSUIElement<\/key>\s*<true\/>/);
+    const ru = join(helper, "Contents/Resources/ru.lproj/InfoPlist.strings");
+    assert.match(readFileSync(ru, "utf8"), /Проверить сервер Svode/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test("all Desktop configurations bundle the same canonical runtime sidecars", () => {
   const config = (name) =>

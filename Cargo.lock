@@ -5380,6 +5380,7 @@ dependencies = [
 name = "svode-server"
 version = "0.0.11"
 dependencies = [
+ "cc",
  "futures-util",
  "libc",
  "plist",
