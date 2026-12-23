@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Notify;
+
 use crate::error::AppError;
 use crate::signals::{Signal, SignalScope, SignalTarget};
 use crate::watcher::{WatchHost, WatchLease};
@@ -20,7 +22,7 @@ impl SignalSubscriptions {
     /// transport resources associated with the replaced generation.
     pub fn connect(
         &self,
-        executor: &tokio::runtime::Handle,
+        _executor: &tokio::runtime::Handle,
         client: &str,
         send: impl Fn(&Signal) + Send + Sync + 'static,
     ) -> (u64, Option<u64>) {
@@ -31,10 +33,7 @@ impl SignalSubscriptions {
             .lock()
             .expect("runtime subscription mutex poisoned")
             .insert(client.to_owned(), subscriber);
-        (
-            id,
-            previous.map(|subscriber| subscriber.disconnect(executor)),
-        )
+        (id, previous.map(|subscriber| subscriber.disconnect()))
     }
 
     #[cfg(test)]
@@ -61,13 +60,13 @@ impl SignalSubscriptions {
             .map(action)
     }
 
-    pub fn disconnect(&self, executor: &tokio::runtime::Handle, client: &str) -> Option<u64> {
+    pub fn disconnect(&self, _executor: &tokio::runtime::Handle, client: &str) -> Option<u64> {
         let subscriber = self
             .clients
             .lock()
             .expect("runtime subscription mutex poisoned")
             .remove(client);
-        subscriber.map(|subscriber| subscriber.disconnect(executor))
+        subscriber.map(|subscriber| subscriber.disconnect())
     }
 
     pub fn publish(&self, signal: &Signal) {
@@ -85,13 +84,29 @@ impl SignalSubscriptions {
     }
 }
 
+enum FileInterest {
+    Passive,
+    Starting(WatchRequest),
+    Active(WatchLease),
+}
+
+struct WatchRequest {
+    cancelled: Arc<Notify>,
+    restore: bool,
+}
+
+impl Drop for WatchRequest {
+    fn drop(&mut self) {
+        self.cancelled.notify_one();
+    }
+}
+
 pub struct SignalSubscriber {
     id: u64,
     send: Box<dyn Fn(&Signal) + Send + Sync>,
     /// A passive interest receives existing signals without a watch lease.
-    spaces: Mutex<HashMap<String, Option<WatchLease>>>,
+    spaces: Mutex<HashMap<String, FileInterest>>,
     scopes: Mutex<Option<HashSet<SignalScope>>>,
-    updates: Mutex<()>,
 }
 
 impl SignalSubscriber {
@@ -101,7 +116,6 @@ impl SignalSubscriber {
             send: Box::new(send),
             spaces: Mutex::default(),
             scopes: Mutex::new(Some(HashSet::new())),
-            updates: Mutex::default(),
         }
     }
 
@@ -117,7 +131,10 @@ impl SignalSubscriber {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.scopes.lock().unwrap().is_some()
+        self.scopes
+            .lock()
+            .expect("runtime signal interest mutex poisoned")
+            .is_some()
     }
 
     /// Call on the blocking executor since the OS watcher starts synchronously.
@@ -128,63 +145,92 @@ impl SignalSubscriber {
         space: String,
         watch_files: bool,
     ) -> Result<(), AppError> {
-        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
-        self.scopes
+        let connected = self
+            .scopes
             .lock()
-            .expect("runtime signal interest mutex poisoned")
-            .as_ref()
-            .ok_or_else(channel_closed)?;
+            .expect("runtime signal interest mutex poisoned");
+        connected.as_ref().ok_or_else(channel_closed)?;
         let mut spaces = self.spaces.lock().expect("runtime interest mutex poisoned");
+        drop(connected);
         if !watch_files {
-            let previous = spaces.insert(space, None);
+            let previous = spaces.insert(space, FileInterest::Passive);
             drop(spaces);
             drop(previous);
             return Ok(());
         }
-        if spaces
-            .get(&space)
-            .and_then(Option::as_ref)
-            .is_some_and(WatchLease::is_active)
-        {
+        if matches!(spaces.get(&space), Some(FileInterest::Active(lease)) if lease.is_active()) {
             return Ok(());
         }
 
-        // Install interest before starting the watcher, restoring any
-        // previous passive interest on startup failure.
-        let previous = spaces.insert(space.clone(), None);
+        // Receive signals during setup and carry a passive fallback across retries.
+        let cancelled = Arc::new(Notify::new());
+        let restore = matches!(
+            spaces.get(&space),
+            Some(
+                FileInterest::Passive | FileInterest::Starting(WatchRequest { restore: true, .. })
+            )
+        );
+        let previous = spaces.insert(
+            space.clone(),
+            FileInterest::Starting(WatchRequest {
+                cancelled: cancelled.clone(),
+                restore,
+            }),
+        );
         drop(spaces);
-        let watched = {
-            let runtime = host.project_runtime();
-            let path = Path::new(&space);
-            let (project, _lifecycle) = executor.block_on(runtime.observation_gate(path));
-            if project.is_some_and(|project| {
-                !executor.block_on(runtime.serves_observed_space(&project, path))
-            }) {
-                Err(AppError::SpaceNotFound(space.clone()))
-            } else {
-                runtime
-                    .watchers()
-                    .clone()
-                    .watch(space.clone(), host, executor)
+        drop(previous);
+
+        let runtime = host.project_runtime();
+        let path = Path::new(&space);
+        let admission = async {
+            let (project, lifecycle) = runtime.observation_gate(path).await;
+            if let Some(project) = project
+                && !runtime.serves_observed_space(&project, path).await
+            {
+                return Err(AppError::SpaceNotFound(space.clone()));
             }
+            Ok(lifecycle)
         };
+        let admitted = executor.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled.notified() => None,
+                result = admission => Some(result),
+            }
+        });
+        let Some(admitted) = admitted else {
+            return Ok(());
+        };
+        let watchers = runtime.watchers().clone();
+        let watched = admitted.and_then(|_lifecycle| watchers.watch(space.clone(), host, executor));
+        self.finish_watch(space, cancelled, watched)
+    }
+
+    fn finish_watch(
+        &self,
+        space: String,
+        cancelled: Arc<Notify>,
+        watched: Result<WatchLease, AppError>,
+    ) -> Result<(), AppError> {
+        let mut spaces = self.spaces.lock().expect("runtime interest mutex poisoned");
+        // OS setup can finish after a replacement. Drop its result outside the
+        // mutex, leaving the current interest and its lease untouched.
+        if !matches!(spaces.get(&space), Some(FileInterest::Starting(request)) if Arc::ptr_eq(&request.cancelled, &cancelled))
+        {
+            drop(spaces);
+            return Ok(());
+        }
         match watched {
             Ok(lease) => {
-                self.spaces
-                    .lock()
-                    .expect("runtime interest mutex poisoned")
-                    .insert(space, Some(lease));
+                spaces.insert(space, FileInterest::Active(lease));
                 Ok(())
             }
             Err(error) => {
-                let mut spaces = self.spaces.lock().expect("runtime interest mutex poisoned");
-                match previous {
-                    Some(previous) => {
-                        spaces.insert(space, previous);
-                    }
-                    None => {
-                        spaces.remove(&space);
-                    }
+                if matches!(
+                    spaces.remove(&space),
+                    Some(FileInterest::Starting(WatchRequest { restore: true, .. }))
+                ) {
+                    spaces.insert(space, FileInterest::Passive);
                 }
                 Err(error)
             }
@@ -193,7 +239,6 @@ impl SignalSubscriber {
 
     /// Releasing the final lease may synchronously close the OS watcher.
     pub fn unwatch(&self, space: &str) {
-        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
         let previous = self
             .spaces
             .lock()
@@ -204,10 +249,20 @@ impl SignalSubscriber {
 
     /// Receive signals from an existing watcher without owning the watcher.
     pub(crate) fn set_passive_file_interest(&self, space: &str, enabled: bool) {
+        let connected = self
+            .scopes
+            .lock()
+            .expect("runtime signal interest mutex poisoned");
+        if connected.is_none() {
+            return;
+        }
         let mut spaces = self.spaces.lock().expect("runtime interest mutex poisoned");
+        if matches!(spaces.get(space), Some(FileInterest::Active(_))) {
+            return;
+        }
         if enabled {
-            spaces.entry(space.to_owned()).or_insert(None);
-        } else if matches!(spaces.get(space), Some(None)) {
+            spaces.insert(space.to_owned(), FileInterest::Passive);
+        } else {
             spaces.remove(space);
         }
     }
@@ -244,7 +299,10 @@ impl SignalSubscriber {
                 .lock()
                 .expect("runtime interest mutex poisoned")
                 .get(space)
-                .is_some_and(|lease| lease.as_ref().is_none_or(WatchLease::is_active)),
+                .is_some_and(|interest| match interest {
+                    FileInterest::Active(lease) => lease.is_active(),
+                    FileInterest::Passive | FileInterest::Starting(_) => true,
+                }),
             SignalTarget::ProjectSpace { project, space } => {
                 scopes.iter().any(|scope| match scope {
                     SignalScope::Host | SignalScope::ExecutionHost => false,
@@ -258,19 +316,15 @@ impl SignalSubscriber {
         }
     }
 
-    fn disconnect(self: Arc<Self>, executor: &tokio::runtime::Handle) -> u64 {
+    fn disconnect(&self) -> u64 {
         self.scopes
             .lock()
             .expect("runtime signal interest mutex poisoned")
             .take();
-        let id = self.id;
-        executor.spawn_blocking(move || {
-            let _update = self.updates.lock().expect("runtime watch mutex poisoned");
-            let previous =
-                std::mem::take(&mut *self.spaces.lock().expect("runtime interest mutex poisoned"));
-            drop(previous);
-        });
-        id
+        let previous =
+            std::mem::take(&mut *self.spaces.lock().expect("runtime interest mutex poisoned"));
+        drop(previous);
+        self.id
     }
 }
 

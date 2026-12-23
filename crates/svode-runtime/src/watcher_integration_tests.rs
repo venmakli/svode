@@ -17,6 +17,7 @@ struct TestPlacement {
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     signals: SignalSubscriptions,
+    install: Mutex<Option<Box<dyn FnOnce() -> Result<(), AppError> + Send>>>,
 }
 
 impl ProjectHost for TestHost {
@@ -46,6 +47,10 @@ impl WatchHost for TestHost {
     }
 
     fn watch_git_cli(&self) -> Result<GitCli, AppError> {
+        let install = self.0.install.lock().unwrap().take();
+        if let Some(install) = install {
+            install()?;
+        }
         detected_cli().ok_or_else(|| GitError::GitNotFound.into())
     }
 
@@ -555,4 +560,99 @@ async fn a_removed_child_keeps_its_watch_while_another_project_serves_it() {
     assert_eq!(host.watch_count(&parent_space), 1);
     host.disconnect("both");
     host.0.projects.close_all(&host).await;
+}
+
+#[tokio::test]
+async fn blocked_project_does_not_hold_other_watches_or_survive_cancellation() {
+    let (_first, first) = init_project();
+    let (_second, second) = init_project();
+    let host = TestHost::default();
+    let a = user_facing_path(&first);
+    let b = user_facing_path(&second);
+    let _held = host.0.projects.observation_gate(&first).await;
+    for action in ["unwatch", "passive", "replace", "disconnect"] {
+        let (client, mut rx) = host.connect("client");
+        host.watch(client.clone(), &b, true).await.unwrap();
+        let pending = {
+            let (host, client, a) = (host.clone(), client.clone(), a.clone());
+            tokio::spawn(async move { host.watch(client, &a, true).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                host.publish_signal(&Signal::relocation(a.clone(), None));
+                if rx.try_recv().is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending interest receives events");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (owner, other) = (client.clone(), b.clone());
+            tokio::task::spawn_blocking(move || owner.unwatch(&other))
+                .await
+                .unwrap();
+            assert_eq!(host.watch_count(&b), 0);
+            host.watch(client.clone(), &b, true).await.unwrap();
+            assert_eq!(host.watch_count(&b), 1);
+            match action {
+                "unwatch" => client.unwatch(&a),
+                "passive" => host.watch(client.clone(), &a, false).await.unwrap(),
+                "replace" => {
+                    let (new, mut events) = host.connect("client");
+                    host.watch(new, &b, true).await.unwrap();
+                    host.publish_signal(&Signal::relocation(b.clone(), None));
+                    events.try_recv().unwrap();
+                }
+                _ => host.disconnect("client"),
+            }
+            pending.await.unwrap().unwrap();
+            assert_eq!(host.watch_count(&a), 0);
+            assert_eq!(host.watch_count(&b), usize::from(action != "disconnect"));
+            host.publish_signal(&Signal::relocation(a.clone(), None));
+            assert_eq!(rx.try_recv().is_ok(), action == "passive");
+            host.disconnect("client");
+            wait_for_holds(&host, &b, 0).await;
+        })
+        .await
+        .expect("cleanup before project unlock");
+    }
+}
+
+#[tokio::test]
+async fn superseded_install_cannot_overwrite_a_passive_interest() {
+    let (_temporary, root) = init_project();
+    let space = user_facing_path(&root);
+    for fail in [false, true] {
+        let host = TestHost::default();
+        let (client, mut events) = host.connect("client");
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *host.0.install.lock().unwrap() = Some(Box::new(move || {
+            arrived.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            if fail {
+                return Err(GitError::GitNotFound.into());
+            }
+            Ok(())
+        }));
+        let install = {
+            let (host, client, space) = (host.clone(), client.clone(), space.clone());
+            tokio::spawn(async move { host.watch(client, &space, true).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        client.set_passive_file_interest(&space, true);
+        resume.send(()).unwrap();
+        install.await.unwrap().unwrap();
+        assert_eq!(host.watch_count(&space), 0);
+        host.publish_signal(&Signal::relocation(space.clone(), None));
+        events.try_recv().unwrap();
+        client.set_passive_file_interest(&space, false);
+        host.publish_signal(&Signal::relocation(space.clone(), None));
+        assert!(events.try_recv().is_err());
+    }
 }

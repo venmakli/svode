@@ -1846,6 +1846,16 @@ async fn exercise_process() {
     // An external process replaces the source after both subscriptions'
     // initial reads. Both clients must see the same invalidation.
     let _ = file_signal(&first, &space, "Diary.md", Some(nonce)).await;
+    // Keep only the first client's watch lease. The second still receives
+    // invalidations through a passive Pages subscription.
+    call(&second, space.clone(), "unwatch_space", json!({})).await;
+    call(
+        &second,
+        space.clone(),
+        "watch_space",
+        json!({"watchFiles":false}),
+    )
+    .await;
     Command::new("/bin/sh")
         .args([
             "-c",
