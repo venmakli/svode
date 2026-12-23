@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream as ClientStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient as ClientStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -27,6 +28,7 @@ pub mod menu;
 
 const SUMMARY: u8 = 1;
 const INVENTORY: u8 = 2;
+const SHOW_INDICATOR: u8 = 3;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_READERS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -64,6 +66,7 @@ pub struct Observation {
 pub struct ObservationServer {
     endpoint: ObservationListener,
     readers: JoinSet<Option<(ObservationStream, bool)>>,
+    indicator: Option<mpsc::Sender<oneshot::Sender<()>>>,
 }
 
 impl ObservationServer {
@@ -71,7 +74,16 @@ impl ObservationServer {
         Ok(Self {
             endpoint: ObservationListener::bind(server).await?,
             readers: JoinSet::new(),
+            indicator: None,
         })
+    }
+
+    /// Only the elected host starts an indicator. A user-opened check can
+    /// ask it to reveal the summary without reserving an ordinary client.
+    pub fn indicator_requests(&mut self) -> mpsc::Receiver<oneshot::Sender<()>> {
+        let (sender, receiver) = mpsc::channel(1);
+        self.indicator = Some(sender);
+        receiver
     }
 
     /// Drive after the service's admission and retirement branches. Only a
@@ -81,12 +93,12 @@ impl ObservationServer {
             result = self.readers.join_next(), if !self.readers.is_empty() => {
                 if let Some(Ok(Some((stream, inventory)))) = result {
                     let reply = lifecycle.passive_snapshot(clients, inventory);
-                    self.readers.spawn(exchange(stream, Some(reply)));
+                    self.readers.spawn(exchange(stream, Some(reply), self.indicator.clone()));
                 }
             }
             result = self.endpoint.accept(), if self.readers.len() < MAX_READERS => {
                 match result {
-                    Ok(stream) => { self.readers.spawn(exchange(stream, None)); }
+                    Ok(stream) => { self.readers.spawn(exchange(stream, None, None)); }
                     Err(LocalError::WrongPeer) => {}
                     Err(error) => return Err(error),
                 }
@@ -99,6 +111,7 @@ impl ObservationServer {
 async fn exchange(
     mut stream: ObservationStream,
     reply: Option<Observation>,
+    indicator: Option<mpsc::Sender<oneshot::Sender<()>>>,
 ) -> Option<(ObservationStream, bool)> {
     if let Some(reply) = reply {
         let bytes = serde_json::to_vec(&reply).ok()?;
@@ -119,6 +132,17 @@ async fn exchange(
         .ok()?;
     match request {
         SUMMARY | INVENTORY => Some((stream, request == INVENTORY)),
+        SHOW_INDICATOR => {
+            let (ack, receipt) = oneshot::channel();
+            indicator?.try_send(ack).ok()?;
+            timeout(REQUEST_TIMEOUT, async {
+                receipt.await.ok()?;
+                stream.write_u8(SHOW_INDICATOR).await.ok()
+            })
+            .await
+            .ok()?;
+            None
+        }
         _ => None,
     }
 }
@@ -162,6 +186,20 @@ impl ServerObserver {
     /// Always request a new snapshot when reopening a menu or waking up.
     pub async fn refresh(&mut self) -> ServerState {
         self.sample(false).await
+    }
+
+    /// A one-shot check consumes its already authenticated subscription.
+    /// Missing acknowledgement leaves the caller's own summary visible.
+    pub async fn show_indicator(&mut self) -> bool {
+        let Some(mut stream) = self.stream.take() else {
+            return false;
+        };
+        timeout(REQUEST_TIMEOUT, async {
+            stream.io.write_u8(SHOW_INDICATOR).await.is_ok()
+                && matches!(stream.io.read_u8().await, Ok(SHOW_INDICATOR))
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// The full work and its exact confirmation are returned atomically.

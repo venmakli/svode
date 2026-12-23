@@ -41,6 +41,7 @@ async fn observation_child() {
     if config.join("menu").exists() {
         return menu_child(config, host, *listener, observation).await;
     }
+    let mut reveals = observation.indicator_requests();
     let runtime = lifecycle(host.identity().instance_id);
     let work = runtime
         .admit(Work::AgentTurn {
@@ -54,6 +55,10 @@ async fn observation_child() {
     loop {
         tokio::select! {
             result = observation.step(&runtime, 0) => result.unwrap(),
+            Some(request) = reveals.recv() => {
+                fs::write(config.join("revealed"), "").unwrap();
+                let _ = request.send(());
+            }
             _ = tokio::time::sleep(Duration::from_millis(10)), if hold.is_some() => {
                 if config.join("finish").exists() {
                     hold.take();
@@ -130,6 +135,10 @@ async fn passive_observation_reconnects_only_to_a_verified_current_generation() 
             ..Default::default()
         })
     );
+    assert!(!config.join("revealed").exists());
+    assert!(observer.show_indicator().await);
+    assert!(config.join("revealed").exists());
+    assert!(!observer.show_indicator().await);
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()

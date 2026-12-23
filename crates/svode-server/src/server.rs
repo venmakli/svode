@@ -2,6 +2,8 @@ mod access;
 #[cfg(unix)]
 mod bridge;
 mod connection;
+#[cfg(any(target_os = "macos", windows))]
+mod indicator;
 #[cfg(unix)]
 mod launch;
 #[cfg(any(target_os = "macos", windows))]
@@ -87,6 +89,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|value| value.to_str());
     match command {
+        #[cfg(target_os = "macos")]
+        Some("--check-server" | "--server-indicator") => return indicator::run(args),
         Some("--help" | "-h") => println!(
             "Usage:
   svode-server start [--project <folder> ...]
@@ -312,7 +316,7 @@ async fn run_installation(
 
 // Explicit isolated fixtures and guarded installed Desktop preparations share
 // the single common protected placement without promoting FixtureInstall into production.
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn installed_config() -> Result<PathBuf> {
     let home = svode_install::effective_home()?;
     let layout = Layout::user()?;
@@ -330,6 +334,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|command| command.to_str());
     match command {
+        Some("--check-server" | "--server-indicator") => return indicator::run(args),
         Some("--help" | "-h") => println!(
             "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --installed-on-demand\n  svode-server status\n  svode-server update [--confirm <token>]\n  svode-server prepare-protected-startup [--confirm-offline-retirement]\n  svode-server prepare-protected-generation --confirm-offline-retirement\n  svode-server --version"
         ),
@@ -952,6 +957,19 @@ async fn serve(
     } else {
         None
     };
+    #[cfg(any(target_os = "macos", windows))]
+    let mut indicator = JoinSet::new();
+    #[cfg(any(target_os = "macos", windows))]
+    if installed.is_some()
+        && let Some(server) = &mut observers
+        && installed_config().as_deref().ok() == Some(runtime.config_dir())
+    {
+        indicator.spawn(indicator::supervise(
+            runtime.identity().instance_id.to_string(),
+            spec.guarantees.supervisor,
+            server.indicator_requests(),
+        ));
+    }
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let mut result: Result<()> = loop {
@@ -1128,7 +1146,13 @@ async fn serve(
         }
     };
     #[cfg(any(target_os = "macos", windows))]
-    drop(observers);
+    {
+        drop(observers);
+        // Closing the request channel lets the host reap the indicator
+        // before publication. A stuck indicator must not delay retirement.
+        let _ = tokio::time::timeout(Duration::from_millis(250), indicator.join_next()).await;
+        indicator.shutdown().await;
+    }
     drop(agent_listener);
     // Close scheduler intake before draining clients. On Windows the scheduler
     // can keep making progress independently of this loop.

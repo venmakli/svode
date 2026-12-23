@@ -24,7 +24,6 @@ async fn login(_: &Path) -> BootStart {
     BootStart::NotStarted
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Native indicator wiring follows in DF-397B.
 pub(super) async fn summary(config: &Path, state: &ServerState) -> MenuSummary {
     MenuSummary::from_state(state, login(config).await)
 }

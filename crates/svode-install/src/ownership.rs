@@ -115,6 +115,17 @@ impl InstalledPeerImage {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+
+    /// The native indicator ships in the immutable Desktop server image.
+    /// Neither a linked app nor an account's standalone runtime opts in.
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn indicator_executable(&self) -> Option<&Path> {
+        (self.runtime.local_observation
+            && self.runtime.record.kind == RuntimeKind::Desktop
+            && self.image.is_some())
+        .then(|| self.executable())
+    }
+
     pub fn recheck(self, layout: &Layout) -> Result<(), InstallError> {
         self.recheck_for_observation(layout).map(|_| ())
     }
