@@ -65,6 +65,7 @@ pub(crate) enum Normalized {
     Message {
         role: MessageRole,
         message_id: Option<String>,
+        timestamp_ms: Option<u64>,
         text: String,
         /// A user message chunk with a link or an image, as its segments in
         /// order; empty for plain text. `text` is how the summary reads it.
@@ -110,22 +111,43 @@ pub(crate) fn session_update(
         .map(|tag| bounded(tag, LABEL_LIMIT))
         .unwrap_or_else(|| "unknown".to_string());
     let normalized = match serde_json::from_value::<wire::SessionNotification>(params) {
-        Ok(notification) => normalize(notification.update, agent),
+        Ok(notification) => normalize(notification, agent),
         Err(_) => Normalized::Generic(label),
     };
     Some((session_id, normalized))
 }
 
-fn normalize(update: wire::SessionUpdate, agent: Option<AgentAdapterKind>) -> Normalized {
-    match update {
+fn normalize(
+    notification: wire::SessionNotification,
+    agent: Option<AgentAdapterKind>,
+) -> Normalized {
+    let timestamp = |chunk: &wire::ContentChunk| {
+        // ACP v1 has no common message clock. Accept only the observed adapter extension.
+        const LAST_MILLISECOND_OF_9999: u64 = 253_402_300_799_999;
+        let value = match agent? {
+            AgentAdapterKind::GrokBuild => notification.meta.as_ref()?.get("agentTimestampMs")?,
+            AgentAdapterKind::QwenCode => chunk.meta.as_ref()?.get("timestamp")?,
+            _ => return None,
+        };
+        value
+            .as_u64()
+            .filter(|ms| (1..=LAST_MILLISECOND_OF_9999).contains(ms))
+    };
+    match notification.update {
         wire::SessionUpdate::UserMessageChunk(chunk)
             if agent == Some(AgentAdapterKind::KimiCode) && kimi_reminder(&chunk.content) =>
         {
             Normalized::None
         }
-        wire::SessionUpdate::UserMessageChunk(chunk) => message(MessageRole::User, chunk),
-        wire::SessionUpdate::AgentMessageChunk(chunk) => message(MessageRole::Agent, chunk),
-        wire::SessionUpdate::AgentThoughtChunk(chunk) => message(MessageRole::Reasoning, chunk),
+        wire::SessionUpdate::UserMessageChunk(chunk) => {
+            message(MessageRole::User, timestamp(&chunk), chunk)
+        }
+        wire::SessionUpdate::AgentMessageChunk(chunk) => {
+            message(MessageRole::Agent, timestamp(&chunk), chunk)
+        }
+        wire::SessionUpdate::AgentThoughtChunk(chunk) => {
+            message(MessageRole::Reasoning, None, chunk)
+        }
         wire::SessionUpdate::ToolCall(call) => {
             let output = media::tool_output(agent, &call.content, call.raw_output.as_ref());
             Normalized::Tool(ToolUpdate {
@@ -400,7 +422,7 @@ fn setting_option(value: String, name: String, description: Option<String>) -> S
     }
 }
 
-fn message(role: MessageRole, chunk: wire::ContentChunk) -> Normalized {
+fn message(role: MessageRole, timestamp_ms: Option<u64>, chunk: wire::ContentChunk) -> Normalized {
     let (text, segments, media) = match role {
         MessageRole::User => {
             let (text, segments) = user_content(&chunk.content);
@@ -415,6 +437,7 @@ fn message(role: MessageRole, chunk: wire::ContentChunk) -> Normalized {
     Normalized::Message {
         role,
         message_id: chunk.message_id,
+        timestamp_ms,
         text,
         segments,
         media,
@@ -1049,6 +1072,7 @@ mod tests {
             Normalized::Message {
                 role: MessageRole::Agent,
                 message_id: Some("m1".into()),
+                timestamp_ms: None,
                 text: "Hello".into(),
                 segments: Vec::new(),
                 media: Vec::new()

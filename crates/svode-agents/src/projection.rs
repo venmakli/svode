@@ -269,7 +269,7 @@ impl Projection {
             text,
             self.retention.item_detail,
         );
-        self.put_user_message(format!("user:{turn_id}"), user, block);
+        self.put_user_message(format!("user:{turn_id}"), user, block, None);
         Some(())
     }
 
@@ -325,6 +325,7 @@ impl Projection {
             }
         };
         self.upsert(ActivityItem {
+            message_timestamp_ms: None,
             id: format!("outcome:{turn_id}"),
             turn_id: Some(turn_id.to_string()),
             kind,
@@ -394,6 +395,7 @@ impl Projection {
             _ => None,
         };
         let record = ActivityItem {
+            message_timestamp_ms: None,
             id: pending.id.clone(),
             turn_id: self.current_turn(),
             kind: ItemKind::Interaction {
@@ -531,10 +533,11 @@ impl Projection {
             Normalized::Message {
                 role,
                 message_id,
+                timestamp_ms,
                 text,
                 segments,
                 media,
-            } => self.append_message(role, message_id, &text, segments, media),
+            } => self.append_message(role, message_id, timestamp_ms, &text, segments, media),
             Normalized::Tool(update) => self.upsert_tool(update),
             Normalized::Plan(entries) => self.put_plan(entries),
             Normalized::ModeChange(mode) => {
@@ -570,6 +573,7 @@ impl Projection {
                 self.upsert(ActivityItem {
                     id,
                     turn_id: self.current_turn(),
+                    message_timestamp_ms: None,
                     kind: ItemKind::Generic { label },
                     status: None,
                     summary: String::new(),
@@ -748,6 +752,7 @@ impl Projection {
         &mut self,
         role: MessageRole,
         message_id: Option<String>,
+        timestamp_ms: Option<u64>,
         text: &str,
         segments: Vec<MessageSegment>,
         media: Vec<MediaPart>,
@@ -792,7 +797,7 @@ impl Projection {
                 let mut user = self.user_texts.remove(&id).unwrap_or_default();
                 user.extend_segments(&known, text, segments);
                 let block = user.extend(known, text, self.retention.item_detail);
-                self.put_user_message(id, user, block);
+                self.put_user_message(id, user, block, timestamp_ms);
                 return;
             }
             MessageRole::Agent => ItemKind::AgentMessage {
@@ -806,7 +811,7 @@ impl Projection {
             MessageRole::User | MessageRole::Reasoning => self.retention.item_detail,
         };
         let block = extend_text(known, text, limit);
-        self.put_text_block(id, kind, block);
+        self.put_text_block(id, kind, block, timestamp_ms);
     }
 
     /// The media of agent message `id` with the next chunk's, placed after
@@ -947,6 +952,7 @@ impl Projection {
         self.upsert(ActivityItem {
             id,
             turn_id,
+            message_timestamp_ms: None,
             kind: ItemKind::Plan { entries },
             status: None,
             summary: String::new(),
@@ -998,6 +1004,7 @@ impl Projection {
             self.store_detail(&update.id, blocks);
         }
         self.upsert(ActivityItem {
+            message_timestamp_ms: None,
             id: update.id,
             turn_id: match known {
                 Some(item) => item.turn_id,
@@ -1015,13 +1022,19 @@ impl Projection {
 
     fn put_text_item(&mut self, id: String, kind: ItemKind, text: String) {
         let block = excerpt(text, self.retention.item_detail);
-        self.put_text_block(id, kind, block);
+        self.put_text_block(id, kind, block, None);
     }
 
     /// Puts a text item whose detail `block` — text or its excerpt — is
     /// already bounded.
-    fn put_text_block(&mut self, id: String, kind: ItemKind, block: DetailBlock) {
-        let item = self.text_item(id, kind, &block);
+    fn put_text_block(
+        &mut self,
+        id: String,
+        kind: ItemKind,
+        block: DetailBlock,
+        timestamp_ms: Option<u64>,
+    ) {
+        let item = self.text_item(id, kind, &block, timestamp_ms);
         let size = block_size(&block);
         self.set_detail(&item.id, Detail::Blocks(vec![block], size));
         self.upsert(item);
@@ -1031,13 +1044,19 @@ impl Projection {
     /// `block` as the agent sent them, which later chunks extend. The item
     /// shows them without the block a Routine launch appends to its
     /// instruction, and a message with nothing else is not shown (DF-224).
-    fn put_user_message(&mut self, id: String, user: UserText, block: DetailBlock) {
+    fn put_user_message(
+        &mut self,
+        id: String,
+        user: UserText,
+        block: DetailBlock,
+        timestamp_ms: Option<u64>,
+    ) {
         self.show_held_user(Some(&id));
         let (text, removed) = user.shown(&block);
         let kind = ItemKind::UserMessage {
             segments: user.shown_segments(removed),
         };
-        let item = self.text_item(id, kind, &text);
+        let item = self.text_item(id, kind, &text, timestamp_ms);
         let shown = self.snapshot.items.iter().any(|known| known.id == item.id);
         let empty = removed > 0
             && item.summary.is_empty()
@@ -1072,7 +1091,13 @@ impl Projection {
     }
 
     /// The item of text `block` with its summary.
-    fn text_item(&self, id: String, kind: ItemKind, block: &DetailBlock) -> ActivityItem {
+    fn text_item(
+        &self,
+        id: String,
+        kind: ItemKind,
+        block: &DetailBlock,
+        timestamp_ms: Option<u64>,
+    ) -> ActivityItem {
         let (head, excerpted) = match block {
             DetailBlock::Text { text } => (text.as_str(), false),
             DetailBlock::Excerpt { head, .. } => (head.as_str(), true),
@@ -1080,17 +1105,25 @@ impl Projection {
         };
         let has_detail = excerpted || head.len() > SUMMARY_LIMIT;
         let summary = normalize::bounded(head, SUMMARY_LIMIT);
-        let turn_id = self
+        let known = self
             .snapshot
             .items
             .iter()
-            .find(|item| item.id == id)
-            .map(|item| item.turn_id.clone())
-            .unwrap_or_else(|| self.current_turn());
+            .chain(&self.held_user)
+            .find(|item| item.id == id);
+        let turn_id = self.current_turn();
+        let message_timestamp_ms = known
+            .filter(|item| {
+                item.turn_id == turn_id
+                    && std::mem::discriminant(&item.kind) == std::mem::discriminant(&kind)
+            })
+            .and_then(|item| item.message_timestamp_ms)
+            .or(timestamp_ms);
         ActivityItem {
             id,
-            turn_id,
+            turn_id: known.map(|item| item.turn_id.clone()).unwrap_or(turn_id),
             kind,
+            message_timestamp_ms,
             status: None,
             summary,
             has_detail,

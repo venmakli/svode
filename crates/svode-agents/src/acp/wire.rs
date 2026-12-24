@@ -165,6 +165,8 @@ pub(crate) struct PromptResponse {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionNotification {
     pub update: SessionUpdate,
+    #[serde(rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -226,6 +228,8 @@ pub(crate) struct UsageCost {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContentChunk {
+    #[serde(rename = "_meta")]
+    pub meta: Option<Value>,
     pub content: Value,
     #[serde(default)]
     pub message_id: Option<String>,

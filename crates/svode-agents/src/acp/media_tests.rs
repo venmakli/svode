@@ -1090,3 +1090,52 @@ fn windows_drive_paths_and_uris_are_local_paths() {
     );
     assert_eq!(local_path(r"C:a.png"), None);
 }
+
+#[test]
+fn message_timestamp_e06_live_and_replayed_messages_use_only_agent_time() {
+    for (name, agent, live_reply, saved_user, saved_reply) in [
+        (
+            "grok-build",
+            AgentAdapterKind::GrokBuild,
+            Some(1791434558891),
+            1791434550401,
+            1791434559427,
+        ),
+        (
+            "qwen-code-mcp",
+            AgentAdapterKind::QwenCode,
+            None,
+            1791434345207,
+            1791434345405,
+        ),
+        (
+            "qwen-code-read-text-edit",
+            AgentAdapterKind::QwenCode,
+            None,
+            1791434329284,
+            1791434329855,
+        ),
+    ] {
+        let fixture = Fixture::load(name);
+        let run = fixture.run(agent, Retention::default());
+        let first = |projection: &Projection, user: bool| {
+            snapshot(projection)
+                .items
+                .into_iter()
+                .find(|item| match item.kind {
+                    ItemKind::UserMessage { .. } => user,
+                    ItemKind::AgentMessage { .. } => !user,
+                    _ => false,
+                })
+                .unwrap()
+                .message_timestamp_ms
+        };
+        assert_eq!(first(&run.live, true), None, "{name} local prompt");
+        assert_eq!(first(&run.live, false), live_reply, "{name}");
+        let later = fixture.run(agent, Retention::default());
+        for replay in [&run.replay, &later.replay] {
+            assert_eq!(first(replay, true), Some(saved_user), "{name}");
+            assert_eq!(first(replay, false), Some(saved_reply), "{name}");
+        }
+    }
+}

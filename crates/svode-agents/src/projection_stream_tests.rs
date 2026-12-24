@@ -74,3 +74,121 @@ fn every_chunk_of_a_long_message_or_reasoning_sends_an_item_delta_and_the_detail
         );
     }
 }
+
+#[test]
+fn message_timestamp_survives_deltas_and_resubscription_without_stamping_older_data() {
+    let mut projection = live_projection();
+    projection.snapshot.session.agent = "grok-build".into();
+    let mut subscription = projection.subscribe();
+    let mut received = subscription.snapshot;
+    for (timestamp, expected) in [(0, None), (43, Some(43)), (42, Some(43)), (99, Some(43))] {
+        let (_, chunk) = normalize::session_update(json!({
+            "sessionId":"s1",
+            "_meta":{"agentTimestampMs":timestamp},
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}}
+        }), Some(AgentAdapterKind::GrokBuild)).unwrap();
+        projection.apply(chunk);
+        let wire = serde_json::to_value(subscription.deltas.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            wire["value"].get("messageTimestampMs"),
+            expected.map(|n| json!(n)).as_ref()
+        );
+        assert!(wire["value"].get("_meta").is_none());
+        assert!(received.apply(&serde_json::from_value(wire).unwrap()));
+        let snapshot = projection.subscribe().snapshot;
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            wire["items"][0].get("messageTimestampMs"),
+            expected.map(|n| json!(n)).as_ref()
+        );
+        assert_eq!(
+            received,
+            serde_json::from_value::<SessionSnapshot>(wire).unwrap()
+        );
+        assert_eq!(received.items.len(), 1);
+        assert_eq!(received.items[0].message_timestamp_ms, expected);
+    }
+}
+
+#[test]
+fn message_timestamp_ignores_invalid_metadata_other_adapters_and_non_messages() {
+    let mut projection = live_projection();
+    let mut send = |agent, kind, outer, inner| {
+        let (_, normalized) = normalize::session_update(
+            json!({
+                "sessionId":"s1", "_meta":outer,
+                "update":{"sessionUpdate":kind,"_meta":inner, "toolCallId":"tool",
+                    "content":{"type":"text","text":"kept"}}
+            }),
+            agent,
+        )
+        .unwrap();
+        projection.apply(normalized);
+        projection.snapshot.items.last().unwrap().clone()
+    };
+    let grok = Some(AgentAdapterKind::GrokBuild);
+    let qwen = Some(AgentAdapterKind::QwenCode);
+    let message = "agent_message_chunk";
+    let outer = json!({"agentTimestampMs":1});
+    let inner = json!({"timestamp":253402300799999_u64});
+    for agent in [
+        None,
+        Some(AgentAdapterKind::Codex),
+        Some(AgentAdapterKind::ClaudeCode),
+    ] {
+        assert_eq!(
+            send(agent, message, outer.clone(), inner.clone()).message_timestamp_ms,
+            None
+        );
+    }
+    for value in [
+        json!(null),
+        json!("1"),
+        json!(-1),
+        json!(0),
+        json!(true),
+        json!(1.5),
+        json!(253402300800000_u64),
+        json!(u64::MAX),
+    ] {
+        for item in [
+            send(
+                grok,
+                message,
+                json!({"agentTimestampMs":value}),
+                inner.clone(),
+            ),
+            send(qwen, message, outer.clone(), json!({"timestamp":value})),
+        ] {
+            assert!(matches!(item.kind, ItemKind::AgentMessage { .. }));
+            assert!(item.summary.ends_with("kept"));
+            assert_eq!(item.message_timestamp_ms, None);
+        }
+    }
+    assert_eq!(
+        send(grok, message, json!([]), inner.clone()).message_timestamp_ms,
+        None
+    );
+    assert_eq!(
+        send(qwen, message, outer.clone(), json!("bad")).message_timestamp_ms,
+        None
+    );
+    assert_eq!(
+        send(grok, message, outer.clone(), inner.clone()).message_timestamp_ms,
+        Some(1)
+    );
+    assert_eq!(
+        send(qwen, "user_message_chunk", outer.clone(), inner.clone()).message_timestamp_ms,
+        Some(253402300799999)
+    );
+    let thought = send(grok, "agent_thought_chunk", outer.clone(), inner.clone());
+    assert!(matches!(thought.kind, ItemKind::Reasoning));
+    assert_eq!(thought.message_timestamp_ms, None);
+    let (_, tool) = normalize::session_update(json!({
+        "sessionId":"s1","_meta":outer,"update":{"sessionUpdate":"tool_call","toolCallId":"tool","_meta":inner}
+    }),grok).unwrap();
+    projection.apply(tool);
+    let tool = projection.snapshot.items.last().unwrap();
+    assert!(matches!(tool.kind, ItemKind::ToolCall { .. }));
+    assert_eq!(tool.message_timestamp_ms, None);
+}

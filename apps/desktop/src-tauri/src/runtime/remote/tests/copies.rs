@@ -2002,6 +2002,40 @@ async fn structure_and_index_issued_keys_translate_without_using_client_disk() {
 }
 
 #[tokio::test]
+async fn message_timestamp_survives_remote_activity_scoping() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = ServedCopy::new(dir.path(), "tree", "body");
+    host.agent_caps.store(true, Ordering::Relaxed);
+    let routes = test_routes();
+    let key = routes.prepare_copy(host.address.clone(), host.connector());
+    let remote = choose(&routes, &key).await;
+    let client = remote.connect().await.unwrap();
+    let state = remote.state.lock().await;
+    let mut snapshot = json!({
+        "session":{"agent":"qwen-code","namespace":"acp","sessionId":"host-session"},
+        "items":[{"kind":"user_message","segments":[],"messageTimestampMs":1791434345207_u64},
+                 {"kind":"agent_message","media":[]}]
+    });
+    let mut delta = json!({
+        "change":"item",
+        "value":{"kind":"agent_message","media":[],"messageTimestampMs":1791434345405_u64}
+    });
+    remote
+        .scope_agent_activity(&client, &state, true, &mut snapshot)
+        .unwrap();
+    remote
+        .scope_agent_activity(&client, &state, false, &mut delta)
+        .unwrap();
+    assert_ne!(snapshot["session"]["sessionId"], "host-session");
+    assert_eq!(
+        snapshot["items"][0]["messageTimestampMs"],
+        1791434345207_u64
+    );
+    assert!(snapshot["items"][1].get("messageTimestampMs").is_none());
+    assert_eq!(delta["value"]["messageTimestampMs"], 1791434345405_u64);
+}
+
+#[tokio::test]
 async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy() {
     let dir = tempfile::tempdir().unwrap();
     let left = ServedCopy::new(&dir.path().join("host-one"), "left", "left");

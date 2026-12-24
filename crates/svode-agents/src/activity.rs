@@ -271,6 +271,9 @@ pub struct ActivityItem {
     pub turn_id: Option<String>,
     #[serde(flatten)]
     pub kind: ItemKind,
+    /// First agent-reported Unix timestamp of a user or agent message, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_timestamp_ms: Option<u64>,
     pub status: Option<ItemStatus>,
     /// Bounded compact text; the full content is the detail.
     pub summary: String,

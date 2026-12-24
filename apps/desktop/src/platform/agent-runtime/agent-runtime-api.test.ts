@@ -124,7 +124,7 @@ test("a nested remote session key carries the copy lifetime and a retired stream
   Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
   setActiveCopySession(71);
   const session: AgentSessionKeyDto = {
-    agent: "codex", namespace: "native",
+    agent: "grok-build", namespace: "acp",
     sessionId: 'svode-remote:["machine","project","runtime-session:owner","same"]',
   };
   const received: AgentActivityMessageDto[] = [];
@@ -140,14 +140,34 @@ test("a nested remote session key carries the copy lifetime and a retired stream
     const { runCallback } = (window as unknown as {
       __TAURI_INTERNALS__: { runCallback(id: number, data: unknown): void };
     }).__TAURI_INTERNALS__;
-    deliver = (message) => runCallback(channel.id, { index: 0, message });
+    let index = 0;
+    deliver = (message) => runCallback(channel.id, { index: index++, message });
     return 1;
   }, { rawRuntimeRequests: true });
   try {
     await subscribeAgentSession(session, (message) => received.push(message));
+    const delta: AgentActivityMessageDto = {
+      type: "delta",
+      value: {
+        seq: 9,
+        change: "item",
+        value: {
+          id: "reply",
+          turnId: "turn",
+          kind: "agent_message",
+          status: null,
+          media: [],
+          hasDetail: false,
+          summary: "Reply",
+          messageTimestampMs: 1791434558891,
+        },
+      },
+    };
+    deliver(delta);
+    expect(received).toEqual([delta]);
     setActiveCopySession(72);
     deliver({ type: "unavailable" });
-    expect(received).toEqual([]);
+    expect(received).toEqual([delta]);
   } finally {
     setActiveCopySession(undefined);
     clearNativeMocks();

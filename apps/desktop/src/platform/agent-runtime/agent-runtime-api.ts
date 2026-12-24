@@ -136,11 +136,12 @@ export type AgentActivityItemDto =
   /**
    * The summary is the text; `segments` is the whole message in order once
    * it links a file or an image, empty for a text-only message.
+   * For either role, messageTimestampMs is the agent-reported Unix time, when known.
    */
   (
-    | { kind: "user_message"; segments: AgentMessageSegmentDto[] }
+    | { kind: "user_message"; segments: AgentMessageSegmentDto[]; messageTimestampMs?: number }
     /** `media` stand at their places in the text, in order. */
-    | { kind: "agent_message"; media: AgentMediaSegmentDto[] }
+    | { kind: "agent_message"; media: AgentMediaSegmentDto[]; messageTimestampMs?: number }
     | { kind: "reasoning" }
     /** `media` holds what the call produced or showed, in order. */
     | {
