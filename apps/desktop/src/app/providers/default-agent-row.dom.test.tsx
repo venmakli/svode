@@ -64,6 +64,7 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
   const calls: { command: string; payload: Record<string, unknown> }[] = [];
   const channels = new Map<string, { id: number; index: number }>();
   let stored: unknown = null;
+  let locale: "en" | "ru" = "en";
   let declarationsAnswer: () => unknown = () => [];
 
   const { mockNativeIpc, mockNativeWindow } =
@@ -89,7 +90,7 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
           fingerprint: "v1",
         };
       case "get_app_preferences":
-        return { language: "en", theme: "light", themeNeedsRecovery: false };
+        return { language: locale, theme: "light", themeNeedsRecovery: false };
       case "agent_setup_list":
         return agents.slice(0, 2).map(({ agent }) => agentSetup(agent));
       case "agent_custom_list":
@@ -182,6 +183,27 @@ if (process.env.SVODE_DEFAULT_AGENT_ROW_DOM !== "1") {
       }
     });
   }
+
+  rowTest("Russian: both CLI version facts leave the default choice available", async () => {
+    locale = "ru";
+    await setLocale(locale, { reload: false });
+    try {
+      await mount();
+      for (const agent of ["codex", "claude-code"]) {
+        const row = document.querySelector(`[data-agent="${agent}"]`);
+        expect(row?.querySelector("[data-agent-state]")?.textContent).toBe("Готов");
+      }
+      await click(trigger());
+      expect(agentTabs().length).toBe(3);
+      await click(agentTabs()[1]);
+      expect(lastCall("agent_default_set")).toEqual({
+        defaultAgent: { agent: "claude-code", settings: [] },
+      });
+    } finally {
+      locale = "en";
+      await setLocale(locale, { reload: false });
+    }
+  });
 
   rowTest(
     "a chosen agent and value are stored at once while the popover stays open, and the agent's draft session runs in the project root until it closes",
@@ -705,13 +727,12 @@ function agentSetup(agent: string) {
       adapter: agent,
       status: "ready",
       executablePath: `/Users/test/.bun/bin/${agent}`,
-      version: "1.0.0",
+      version: agent === "codex" ? "dev build" : "99.0.0",
       authenticated: true,
       code: null,
       message: null,
     },
-    cliRange: { minimum: "1.0.0", testedUpTo: "1.0.0" },
-    cliVersion: { state: "supported" },
+    cliVersion: { state: agent === "codex" ? "unknown" : "supported" },
     adapter: {
       package: `@agentclientprotocol/${agent}-acp`,
       pinnedVersion: "1.0.0",

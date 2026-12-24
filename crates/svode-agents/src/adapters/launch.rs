@@ -7,7 +7,7 @@ use svode_core::agent_adapters::{AgentAdapterKind, resolve_space_executable, sys
 use super::launcher::{CODEX_EXECUTABLE_ENV, codex_launcher};
 use super::{
     AdapterError, AdapterInstallState, AdapterPin, AdapterStore, CliVersionStatus,
-    InstalledAdapter, cli_version_range, detect_node, evaluate_cli_version,
+    InstalledAdapter, detect_node, evaluate_cli_version,
 };
 use crate::registry::{AcpEntrypoint, AdapterRuntimeRegistry, AdapterTarget, RuntimeCommandRunner};
 use crate::runtime::{AcpLaunch, LaunchEnvironment};
@@ -39,7 +39,11 @@ pub enum LaunchUnavailable {
     #[error("the installed adapter {installed_version} needs an update")]
     AdapterNeedsUpdate { installed_version: String },
     #[error("CLI {version} is older than the supported {minimum}")]
-    CliUnsupported { version: String, minimum: String },
+    CliUnsupported {
+        agent: AgentAdapterKind,
+        version: String,
+        minimum: String,
+    },
 }
 
 /// How a new session offers an agent for chat (Stage 10 `04`, `03` A1/A8).
@@ -153,11 +157,11 @@ impl AdapterStore {
             .cli_version(agent, &executable, target, runner)
             .await
             .ok();
-        if let Some(range) = cli_version_range(agent)
-            && let CliVersionStatus::Unsupported { minimum } =
-                evaluate_cli_version(version.as_deref(), range)
+        if let CliVersionStatus::Unsupported { minimum } =
+            evaluate_cli_version(agent, version.as_deref())
         {
             return Err(LaunchUnavailable::CliUnsupported {
+                agent,
                 version: version.unwrap_or_default().trim().to_string(),
                 minimum,
             });
@@ -282,7 +286,11 @@ mod tests {
 
     fn install(root: &Path, version: &str) {
         let pin = adapter_pin(AgentAdapterKind::Codex).unwrap();
-        let dir = root.join("codex").join(version);
+        install_pin(root, pin, version);
+    }
+
+    fn install_pin(root: &Path, pin: &AdapterPin, version: &str) {
+        let dir = root.join(pin.agent.as_str()).join(version);
         let entry = dir.join("node_modules").join(pin.package).join(pin.entry);
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
         fs::write(&entry, "").unwrap();
@@ -363,7 +371,6 @@ mod tests {
                 .and_then(|environment| environment.get("XAI_API_KEY")),
             Some(std::ffi::OsStr::new("from-profile"))
         );
-        // A newer CLI than the tested one starts with a warning elsewhere.
         let newer = Versions {
             node: "v22.0.0",
             cli: "codex-cli 0.170.0",
@@ -430,6 +437,11 @@ mod tests {
             .launch_plan(AgentAdapterKind::Codex, None, &context, &runner)
             .await
             .unwrap();
+        let setup = store
+            .agent_setup(AgentAdapterKind::Codex, None, &context.target, &runner)
+            .await;
+        assert_eq!(setup.cli.executable_path.as_deref(), codex.to_str());
+        assert_eq!(setup.cli_version, CliVersionStatus::Supported);
         let launcher = root.join("codex").join(pin.version).join("svode-codex");
         // The Space-local override reaches the launcher, and the version
         // check reads that executable, not the launcher.
@@ -526,6 +538,7 @@ mod tests {
         assert_eq!(
             plan(None, &old_cli).await,
             LaunchUnavailable::CliUnsupported {
+                agent: AgentAdapterKind::Codex,
                 version: "codex-cli 0.150.0".into(),
                 minimum: "0.159.1".into()
             }
@@ -564,21 +577,82 @@ mod tests {
             launch.env.keys().collect::<Vec<_>>(),
             ["CODEX_PATH", "SVODE_MCP_ROUTINE_CALLER_TOKEN"]
         );
-        assert_eq!(
-            store
-                .launch_plan(
-                    AgentAdapterKind::Opencode,
-                    None,
-                    &context(bin.path()),
-                    &opencode("1.18.31"),
-                )
-                .await
-                .unwrap_err(),
-            LaunchUnavailable::CliUnsupported {
-                version: "1.18.31".into(),
-                minimum: "2.0.22".into()
+    }
+
+    #[tokio::test]
+    async fn setup_and_launch_apply_the_same_cli_requirements() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        executable(bin.path(), "node");
+        let store = AdapterStore::new(root.path().to_path_buf());
+        let context = context(bin.path());
+        for agent in AgentAdapterKind::ALL {
+            let current = match agent {
+                AgentAdapterKind::Codex => "0.159.1",
+                AgentAdapterKind::ClaudeCode => "2.1.287",
+                AgentAdapterKind::Opencode => "2.0.22",
+                AgentAdapterKind::Cursor => "2026.10.01-e373342",
+                AgentAdapterKind::Pi => "1.0.0",
+                AgentAdapterKind::Hermes => "2026.9.24",
+                AgentAdapterKind::GrokBuild => "1.0.46",
+                AgentAdapterKind::QwenCode => "0.24.7",
+                AgentAdapterKind::KimiCode => "2.0.0",
+            };
+            executable(bin.path(), agent.executable());
+            if let Some(pin) = adapter_pin(agent) {
+                install_pin(root.path(), pin, pin.version);
             }
-        );
+            for cli in [
+                "0.159.0",
+                "kimi, version 1.52.0",
+                current,
+                "9999.1.1",
+                "dev build",
+                "",
+            ] {
+                let runner = Versions {
+                    node: "v22.0.0",
+                    cli,
+                };
+                let setup = store
+                    .agent_setup(agent, None, &context.target, &runner)
+                    .await;
+                let plan = store.launch_plan(agent, None, &context, &runner).await;
+                let wire = serde_json::to_value(&setup).unwrap();
+                assert!(wire.get("cliRange").is_none());
+                assert_eq!(
+                    setup.cli.version.as_deref(),
+                    (!cli.is_empty()).then_some(cli)
+                );
+                let excluded = match (agent, cli) {
+                    (AgentAdapterKind::Codex, "0.159.0") => Some("0.159.1"),
+                    (AgentAdapterKind::KimiCode, "kimi, version 1.52.0") => Some("2.0.0"),
+                    _ => None,
+                };
+                if let Some(minimum) = excluded {
+                    assert_eq!(
+                        wire["cliVersion"],
+                        serde_json::json!({"state":"unsupported","minimum":minimum})
+                    );
+                    assert_eq!(
+                        plan.unwrap_err(),
+                        LaunchUnavailable::CliUnsupported {
+                            agent,
+                            version: cli.into(),
+                            minimum: minimum.into(),
+                        }
+                    );
+                } else {
+                    let state = if matches!(cli, "" | "dev build") {
+                        "unknown"
+                    } else {
+                        "supported"
+                    };
+                    assert_eq!(wire["cliVersion"]["state"], state, "{agent:?} {cli}");
+                    assert!(plan.is_ok(), "{agent:?} {cli}: {:?}", plan.err());
+                }
+            }
+        }
     }
 }
 

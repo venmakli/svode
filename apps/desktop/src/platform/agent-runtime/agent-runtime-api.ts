@@ -474,7 +474,7 @@ export type AgentLaunchUnavailableDto =
   | { code: "node_unknown"; message: string }
   | { code: "adapter_not_installed" }
   | { code: "adapter_needs_update"; installedVersion: string }
-  | { code: "cli_unsupported"; version: string; minimum: string };
+  | { code: "cli_unsupported"; agent?: string; version: string; minimum: string };
 
 export type AgentCheckDto =
   | { state: "ready"; agent: AgentInfoDto }

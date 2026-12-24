@@ -19,7 +19,10 @@ export function unavailableText(reason: AgentLaunchUnavailableDto): string {
     case "node_unknown":
       return m.settings_agents_state_node_unknown();
     case "cli_unsupported":
-      return m.settings_agents_state_cli_unsupported({
+      if (reason.agent === "kimi-code")
+        return m.settings_agents_state_kimi_legacy({ minimum: reason.minimum });
+      return m.sessions_chat_cli_unsupported({
+        version: reason.version,
         minimum: reason.minimum,
       });
     case "adapter_not_installed":

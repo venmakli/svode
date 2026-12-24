@@ -25,7 +25,6 @@ function setup(overrides: Partial<AgentSetupDto> = {}): AgentSetupDto {
       code: null,
       message: null,
     },
-    cliRange: { minimum: "0.159.1", testedUpTo: "0.159.3" },
     cliVersion: { state: "supported" },
     adapter: {
       package: "@agentclientprotocol/codex-acp",
@@ -99,14 +98,12 @@ test("a limited agent shows its main restriction after required actions", () => 
       restrictions: ["no_terminal_continuation"],
     },
     adapter: null,
-    cliVersion: { state: "untested", testedUpTo: "2026.10.1" },
   });
   const view = agentRowView(cursor, null);
   expect(view.state).toEqual({
     kind: "limited",
     restrictions: ["no_terminal_continuation"],
   });
-  expect(view.warning).toEqual({ kind: "untested", testedUpTo: "2026.10.1" });
   expect(view.action).toBeNull();
   // The restriction stays when the agent is off, like a custom agent's.
   expect(agentRowView({ ...cursor, enabled: false }, null).state.kind).toBe(
@@ -190,32 +187,15 @@ test("the latest activity of the row shows before its facts", () => {
   ).toBe("deferred");
 });
 
-test("a CLI newer than tested or unrecognized warns in the same line", () => {
-  const untested = setup({
-    cliVersion: { state: "untested", testedUpTo: "0.159.3" },
-  });
-  expect(agentRowView(untested, null).warning).toEqual({
-    kind: "untested",
-    testedUpTo: "0.159.3",
-  });
-  expect(
-    agentRowView(setup({ cliVersion: { state: "unknown" } }), null).warning,
-  ).toEqual({ kind: "unknown" });
-  // Without a verified range there is nothing to warn about.
-  expect(
-    agentRowView(
-      setup({
-        verdict: { state: "deferred" },
-        cliRange: null,
-        cliVersion: { state: "unknown" },
-      }),
-      null,
-    ).warning,
-  ).toBeNull();
-  // A required action is the line; the warning waits.
-  expect(
-    agentRowView({ ...untested, cli: signedOut }, null).warning,
-  ).toBeNull();
+test("the reported CLI version alone never demotes an otherwise ready agent", () => {
+  for (const version of ["codex-cli 9.9.9", "dev build", null]) {
+    const row = setup({
+      cli: { ...setup().cli, version },
+      cliVersion: { state: version === "codex-cli 9.9.9" ? "supported" : "unknown" },
+    });
+    expect(agentRowView(row, null)).toEqual({ state: { kind: "ready" }, action: null });
+    expect(agentRowView({ ...row, cli: signedOut }, null).action).toBe("sign_in");
+  }
 });
 
 test("found, enabling and the version fact come from the setup facts", () => {

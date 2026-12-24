@@ -25,15 +25,9 @@ export interface AgentCliDiagnosticDto {
   message: string | null;
 }
 
-export interface AgentCliVersionRangeDto {
-  minimum: string;
-  testedUpTo: string;
-}
-
 export type AgentCliVersionStatusDto =
   | { state: "supported" }
   | { state: "unsupported"; minimum: string }
-  | { state: "untested"; testedUpTo: string }
   | { state: "unknown" };
 
 export type AgentAdapterInstallStateDto =
@@ -78,8 +72,6 @@ export interface AgentSetupDto {
   /** The agent has its own sign-in command a terminal can run. */
   canSignIn: boolean;
   cli: AgentCliDiagnosticDto;
-  /** `null` until the agent's version range is verified. */
-  cliRange: AgentCliVersionRangeDto | null;
   cliVersion: AgentCliVersionStatusDto;
   /** `null` when the agent's ACP entrypoint is its own command. */
   adapter: AgentAdapterSetupDto | null;
@@ -100,25 +92,39 @@ export type AgentAdapterErrorDto = {
   | { code: "io"; message: string }
 );
 
-export function listAgentSetups(): Promise<AgentSetupDto[]> {
-  return invokeRuntime<AgentSetupDto[]>("agent_setup_list");
+// Retire this read compatibility when hosts sending the old setup shape
+// leave the supported client/server window.
+type SetupWire = Omit<AgentSetupDto, "cliVersion"> & {
+  cliVersion: AgentCliVersionStatusDto | { state: "untested" };
+  cliRange?: unknown;
+};
+
+function readSetup({ cliRange: _range, cliVersion, ...setup }: SetupWire): AgentSetupDto {
+  return {
+    ...setup,
+    cliVersion: cliVersion.state === "untested" ? { state: "supported" } : cliVersion,
+  };
+}
+
+export async function listAgentSetups(): Promise<AgentSetupDto[]> {
+  return (await invokeRuntime<SetupWire[]>("agent_setup_list")).map(readSetup);
 }
 
 /** Installs the adapter first when the agent needs one and has none. */
 export function enableAgent(agent: string): Promise<AgentSetupDto> {
-  return invokeRuntime<AgentSetupDto>("agent_setup_enable", { agent });
+  return invokeRuntime<SetupWire>("agent_setup_enable", { agent }).then(readSetup);
 }
 
 export function disableAgent(agent: string): Promise<AgentSetupDto> {
-  return invokeRuntime<AgentSetupDto>("agent_setup_disable", { agent });
+  return invokeRuntime<SetupWire>("agent_setup_disable", { agent }).then(readSetup);
 }
 
 export function updateAgentAdapter(agent: string): Promise<AgentSetupDto> {
-  return invokeRuntime<AgentSetupDto>("agent_setup_update_adapter", { agent });
+  return invokeRuntime<SetupWire>("agent_setup_update_adapter", { agent }).then(readSetup);
 }
 
 export function removeAgentAdapter(agent: string): Promise<AgentSetupDto> {
-  return invokeRuntime<AgentSetupDto>("agent_setup_remove_adapter", { agent });
+  return invokeRuntime<SetupWire>("agent_setup_remove_adapter", { agent }).then(readSetup);
 }
 
 /** Opens a terminal that runs the agent's own sign-in command. */

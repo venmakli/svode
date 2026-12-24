@@ -19,7 +19,6 @@ import {
   agentDeferred,
   cliVersionLabel,
   enableBlocked,
-  type AgentCliWarning,
   type AgentOperation,
   type AgentOperationError,
   type AgentRestriction,
@@ -144,6 +143,8 @@ export function stateText(state: AgentRowState) {
       }
       break;
     case "cli_unsupported":
+      if (state.agent === "kimi-code")
+        return m.settings_agents_state_kimi_legacy({ minimum: state.minimum });
       return m.settings_agents_state_cli_unsupported({
         minimum: state.minimum,
       });
@@ -182,12 +183,6 @@ export function stateText(state: AgentRowState) {
     case "ready":
       return m.settings_agents_state_ready();
   }
-}
-
-function warningText(warning: AgentCliWarning) {
-  return warning.kind === "untested"
-    ? m.settings_agents_cli_untested({ version: warning.testedUpTo })
-    : m.settings_agents_cli_unknown();
 }
 
 function actionText(action: AgentRowAction) {
@@ -295,7 +290,7 @@ export function AgentRowFrame({
   onToggle: (enabled: boolean) => void;
   onAction: (action: AgentRowAction) => void;
 }) {
-  const { state, warning, action } = view;
+  const { state, action } = view;
   const pending = state.kind === "pending";
 
   return (
@@ -317,7 +312,6 @@ export function AgentRowFrame({
           className={ATTENTION.has(state.kind) ? "text-destructive" : undefined}
         >
           {stateText(state)}
-          {warning ? ` · ${warningText(warning)}` : null}
           {state.kind === "limited" && state.restrictions.length > 1 ? (
             <>
               {" · "}

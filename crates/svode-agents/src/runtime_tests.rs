@@ -3106,6 +3106,18 @@ async fn a_connection_of_an_agent_with_one_session_per_connection_serves_one_ses
     assert!(runtime.subscribe(&key).is_ok());
 }
 
+#[test]
+fn an_unknown_cli_version_does_not_relax_acp_protocol_negotiation() {
+    let result = crate::acp::agent_info(json!({
+        "protocolVersion": 2,
+        "agentInfo": { "name": "scripted", "version": "dev" }
+    }));
+    assert_eq!(
+        result.unwrap_err(),
+        "agent speaks ACP version 2, Svode speaks 1"
+    );
+}
+
 #[tokio::test]
 async fn an_agent_that_declares_no_list_is_no_catalogue_and_its_declaration_is_kept() {
     let runtime = AgentRuntime::default();

@@ -54,7 +54,7 @@ export type AgentRowState =
   | { kind: "failed"; operation: AgentOperation; error: AgentOperationError }
   | { kind: "sign_in" }
   | { kind: "node"; node: NodeProblem; required: number }
-  | { kind: "cli_unsupported"; minimum: string }
+  | { kind: "cli_unsupported"; agent: string; minimum: string }
   | { kind: "adapter_missing" }
   | { kind: "adapter_outdated"; version: string }
   | { kind: "failed_to_start"; message: string }
@@ -73,16 +73,10 @@ export type AgentRowState =
   | { kind: "disabled" }
   | { kind: "ready" };
 
-export type AgentCliWarning =
-  | { kind: "untested"; testedUpTo: string }
-  | { kind: "unknown" };
-
 export type AgentRowAction = "sign_in" | "update" | "retry" | "check";
 
 export interface AgentRowView {
   state: AgentRowState;
-  /** A CLI newer than tested or an unreadable version; shown in the same line. */
-  warning: AgentCliWarning | null;
   action: AgentRowAction | null;
 }
 
@@ -115,14 +109,6 @@ export function cliVersionLabel(setup: AgentSetupDto) {
   return /\d+\.\d+\.\d+[\w.-]*/.exec(raw)?.[0] ?? raw;
 }
 
-function cliWarning(setup: AgentSetupDto): AgentCliWarning | null {
-  if (!setup.cliRange) return null;
-  if (setup.cliVersion.state === "untested")
-    return { kind: "untested", testedUpTo: setup.cliVersion.testedUpTo };
-  if (setup.cliVersion.state === "unknown") return { kind: "unknown" };
-  return null;
-}
-
 // Facts that need the user before the agent can run, most urgent first.
 function requiredAction(setup: AgentSetupDto): AgentRowState | null {
   if (setup.cli.status === "unauthenticated") return { kind: "sign_in" };
@@ -134,7 +120,11 @@ function requiredAction(setup: AgentSetupDto): AgentRowState | null {
       required: adapter.requiredNodeMajor,
     };
   if (setup.cliVersion.state === "unsupported")
-    return { kind: "cli_unsupported", minimum: setup.cliVersion.minimum };
+    return {
+      kind: "cli_unsupported",
+      agent: setup.agent,
+      minimum: setup.cliVersion.minimum,
+    };
   if (adapter?.install.state === "not_installed")
     return { kind: "adapter_missing" };
   if (adapter?.install.state === "needs_update")
@@ -202,14 +192,6 @@ function stateFor(
   );
 }
 
-const WARNED_STATES = new Set<AgentRowState["kind"]>([
-  "ready",
-  "disabled",
-  "checked",
-  "limited",
-]);
-
-/** One state, one contextual action and an optional CLI version warning. */
 export function agentRowView(
   setup: AgentSetupDto,
   activity: AgentRowActivity | null,
@@ -217,7 +199,6 @@ export function agentRowView(
   const state = stateFor(setup, activity);
   return {
     state,
-    warning: WARNED_STATES.has(state.kind) ? cliWarning(setup) : null,
     action: actionFor(setup.canSignIn, state),
   };
 }

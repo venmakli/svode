@@ -124,7 +124,6 @@ test("a custom row shows activity, then a missing command, then its restriction,
     version: "unknown",
     declared: capabilities,
   });
-  expect(checked.warning).toBeNull();
   expect(checked.action).toBeNull();
 
   const failed = customAgentRowView(setup(), {

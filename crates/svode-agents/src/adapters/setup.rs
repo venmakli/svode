@@ -2,16 +2,15 @@ use serde::Serialize;
 use svode_core::agent_adapters::AgentAdapterKind;
 
 use super::{
-    AdapterError, AdapterInstallState, AdapterStore, CliVersionRange, CliVersionStatus,
-    InstalledAdapter, NodeStatus, PackageSource, adapter_pin, cli_version_range, detect_node,
-    evaluate_cli_version,
+    AdapterError, AdapterInstallState, AdapterStore, CliVersionStatus, InstalledAdapter,
+    NodeStatus, PackageSource, adapter_pin, detect_node, evaluate_cli_version,
 };
 use crate::registry::{
     AdapterDiagnostic, AdapterRuntimeRegistry, AdapterTarget, AgentVerdict, RuntimeCommandRunner,
 };
 
 /// What a host shows about an agent without starting it: executable, CLI
-/// version against its verified range, sign-in, adapter and its runtime,
+/// launch requirements, sign-in, adapter and its runtime,
 /// and whether the agent is enabled. Each fact is a separate outcome; one
 /// agent's facts never change another's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -28,9 +27,6 @@ pub struct AgentSetup {
     /// Executable, version and sign-in from the bounded `--version` and
     /// sign-in status commands.
     pub cli: AdapterDiagnostic,
-    /// `None` until the agent's range is verified; its version then stays
-    /// unknown.
-    pub cli_range: Option<CliVersionRange>,
     pub cli_version: CliVersionStatus,
     /// `None` when the agent's ACP entrypoint is its own command.
     pub adapter: Option<AdapterSetup>,
@@ -64,11 +60,7 @@ impl AdapterStore {
         runner: &dyn RuntimeCommandRunner,
     ) -> AgentSetup {
         let cli = AdapterRuntimeRegistry.diagnose(agent, target, runner).await;
-        let cli_range = cli_version_range(agent);
-        let cli_version = match cli_range {
-            Some(range) => evaluate_cli_version(cli.version.as_deref(), range),
-            None => CliVersionStatus::Unknown,
-        };
+        let cli_version = evaluate_cli_version(agent, cli.version.as_deref());
         let adapter = match adapter_pin(agent) {
             Some(pin) => Some(AdapterSetup {
                 package: pin.package.to_string(),
@@ -95,7 +87,6 @@ impl AdapterStore {
                 adapter.as_ref().map(|adapter| &adapter.install),
             ),
             cli,
-            cli_range,
             cli_version,
             adapter,
         }

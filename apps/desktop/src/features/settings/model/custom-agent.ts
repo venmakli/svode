@@ -83,7 +83,7 @@ export function customAgentRowView(
   activity: AgentRowActivity | null,
 ): AgentRowView {
   const state = customAgentState(setup, activity);
-  return { state, warning: null, action: actionFor(false, state) };
+  return { state, action: actionFor(false, state) };
 }
 
 function customAgentState(

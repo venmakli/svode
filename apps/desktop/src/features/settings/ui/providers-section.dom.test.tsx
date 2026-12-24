@@ -994,6 +994,53 @@ if (!isolatedProcess) {
     await setLocale(originalLocale, { reload: false });
   });
 
+  test("unreadable and newer CLI versions stay ready, archived Kimi needs Kimi Code", async () => {
+    const originalLocale = getLocale();
+    try {
+      for (const locale of ["en", "ru"] as const) {
+        await setLocale(locale, { reload: false });
+        const status = providersStatus([
+          client("claude-code", "Claude Code", true),
+          client("codex", "Codex", true),
+        ]);
+        const harness = await renderSection(
+          () => status,
+          () => {},
+          [
+            agentSetup("codex", {
+              cli: { ...agentSetup("codex").cli, status: "unknown", version: "dev build" },
+              cliVersion: { state: "unknown" },
+            }),
+            agentSetup("claude-code", {
+              cli: { ...agentSetup("claude-code").cli, version: "99.0.0" },
+            }),
+            agentSetup("kimi-code", {
+              cli: { ...agentSetup("kimi-code").cli, version: "1.52.0" },
+              adapter: null,
+              cliVersion: { state: "unsupported", minimum: "2.0.0" },
+            }),
+          ],
+        );
+        try {
+          const ready = locale === "en" ? "Ready" : "Готов";
+          for (const [agent, version] of [["codex", "dev build"], ["claude-code", "99.0.0"]]) {
+            const row = agentRow(harness.dom, agent);
+            expect(stateOf(row)).toBe(ready);
+            expect(title(row)).toContain(version);
+            expect(switchOf(row).disabled).toBe(false);
+          }
+          const kimi = agentRow(harness.dom, "kimi-code");
+          expect(title(kimi)).toContain("1.52.0");
+          expect(stateOf(kimi)).toContain("Kimi Code 2.0.0");
+        } finally {
+          await harness.cleanup();
+        }
+      }
+    } finally {
+      await setLocale(originalLocale, { reload: false });
+    }
+  });
+
   test("each found agent shows one state, a deferred agent cannot be turned on and missing agents are folded", async () => {
     const originalLocale = getLocale();
     await setLocale("en", { reload: false });
@@ -1010,7 +1057,6 @@ if (!isolatedProcess) {
             ...agentSetup("codex").cli,
             version: "codex-cli 0.160.0",
           },
-          cliVersion: { state: "untested", testedUpTo: "0.159.3" },
         }),
         agentSetup("claude-code", {
           enabled: false,
@@ -1028,9 +1074,7 @@ if (!isolatedProcess) {
     try {
       const codex = agentRow(harness.dom, "codex");
       expect(title(codex)).toBe("Codex0.160.0");
-      expect(stateOf(codex)).toBe(
-        "Ready · CLI is newer than the tested 0.159.3",
-      );
+      expect(stateOf(codex)).toBe("Ready");
       expect(switchOf(codex).getAttribute("aria-checked")).toBe("true");
       expect(switchOf(codex).getAttribute("aria-label")).toBe(
         "Use Codex in Svode",
@@ -1086,7 +1130,6 @@ if (!isolatedProcess) {
       verdict: { state: "supported" },
       canSignIn: true,
       cli: { ...deferredSetup(agent, true).cli, version },
-      cliRange: { minimum: version, testedUpTo: version },
       cliVersion: { state: "supported" },
     });
     const harness = await renderSection(
@@ -2090,10 +2133,6 @@ function agentSetup(
       code: null,
       message: null,
     },
-    cliRange:
-      agent === "codex"
-        ? { minimum: "0.159.1", testedUpTo: "0.159.3" }
-        : { minimum: "2.1.286", testedUpTo: "2.1.287" },
     cliVersion: { state: "supported" },
     adapter: {
       package: adapterPackage,
@@ -2172,7 +2211,6 @@ function deferredSetup(agent: string, found: boolean): AgentSetupDto {
       code: found ? "auth_status_unavailable" : "adapter_missing",
       message: null,
     },
-    cliRange: null,
     cliVersion: { state: "unknown" },
     adapter: null,
   };
