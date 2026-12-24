@@ -46,6 +46,7 @@ import type {
 } from "../api/chat";
 import { useItemDetail } from "../hooks/use-item-detail";
 import { useLiveEdgeMarker } from "../hooks/use-live-edge-marker";
+import { useMessageCalendar } from "../hooks/use-message-calendar";
 import { RevealedImagesProvider } from "../hooks/use-revealed-images";
 import { ChatMessage } from "./chat-message";
 import { ChatMediaView } from "./chat-media";
@@ -53,13 +54,13 @@ import {
   changedFilesKey,
   isExpanded,
   isSummaryExpanded,
-  shownEntries,
   summaryKey,
   type ManualExpansion,
 } from "../model/expansion";
 import { turnChanges } from "../model/changed-files";
 import { useSessionWorkPublisher } from "../hooks/use-session-work";
 import { chatMediaOf, turnCreatedMediaCount } from "../model/media";
+import type { MessageDate, VisibleEntry } from "../model/message-dates";
 import {
   answerInterrupted,
   projectTimeline,
@@ -120,6 +121,7 @@ function TimelineView({
   const turns = projectTimeline(snapshot, status);
   useSessionWorkPublisher(workOwner, turns);
   const marker = useLiveEdgeMarker(snapshot);
+  const visibleTurns = useMessageCalendar();
 
   return (
     <MessageScrollerProvider autoScroll defaultScrollPosition="end">
@@ -132,11 +134,12 @@ function TimelineView({
         >
           <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 py-4">
             {header}
-            {turns.map((turn) => (
+            {visibleTurns(turns, manual).map(({ turn, entries }) => (
               <TurnView
                 key={turn.id}
                 session={session}
                 turn={turn}
+                entries={entries}
                 manual={manual}
                 onToggle={toggle}
               />
@@ -167,15 +170,16 @@ function TimelineView({
 function TurnView({
   session,
   turn,
+  entries,
   manual,
   onToggle,
 }: {
   session: AgentSessionKeyDto;
   turn: TimelineTurn;
+  entries: VisibleEntry[];
   manual: ManualExpansion;
   onToggle: (id: string, open: boolean) => void;
 }) {
-  const entries = shownEntries(manual, turn);
   const summary = turn.summary;
   const summaryRow =
     summary && summary.count > 0 ? (
@@ -211,14 +215,20 @@ function TurnView({
   ) : null;
   const rows: ReactNode[] = [];
   if (summary && summary.afterId === null) rows.push(summaryRow);
-  for (const entry of entries) {
+  for (const { entry, date } of entries) {
     rows.push(
       <MessageScrollerItem
         key={entry.id}
         messageId={entry.kind === "user" ? entry.id : undefined}
         scrollAnchor={entry.kind === "user"}
       >
+        {date?.separator && (
+          <Marker variant="separator" className="mb-4 text-xs">
+            <MarkerContent>{date.separator}</MarkerContent>
+          </Marker>
+        )}
         <EntryView
+          date={date}
           session={session}
           turn={turn}
           entry={entry}
@@ -270,12 +280,14 @@ function EntryView({
   session,
   turn,
   entry,
+  date,
   open,
   onOpenChange,
 }: {
   session: AgentSessionKeyDto;
   turn: TimelineTurn;
   entry: TimelineEntry;
+  date: MessageDate | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -284,6 +296,7 @@ function EntryView({
     case "message":
       return (
         <ChatMessage
+          date={date}
           session={session}
           item={entry.item}
           interrupted={entry.kind === "message" && answerInterrupted(turn, entry.id)}

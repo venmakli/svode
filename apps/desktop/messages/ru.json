@@ -2912,6 +2912,8 @@
   "sessions_chat_live_working": "Работает",
   "sessions_chat_live_writing": "Пишет ответ",
   "sessions_chat_copy_message": "Копировать сообщение",
+  "sessions_chat_today": "Сегодня",
+  "sessions_chat_yesterday": "Вчера",
   "sessions_chat_copied": "Скопировано",
   "sessions_chat_copy_failed": "Не удалось скопировать",
   "sessions_chat_message_incomplete": "Ответ показан не полностью. {reason}",

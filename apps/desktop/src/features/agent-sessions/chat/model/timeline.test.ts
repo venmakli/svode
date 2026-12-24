@@ -7,6 +7,8 @@ import type {
 import { activitySnapshot } from "../../model/testing/activity";
 import { applyAgentActivityMessage } from "../../model/activity";
 import { isExpanded, shownEntries, summaryKey } from "./expansion";
+import { messageCalendar } from "./message-dates";
+import * as m from "@/paraglide/messages.js";
 import { projectTimeline } from "./timeline";
 
 type Kind = AgentActivityItemDto extends infer T
@@ -62,6 +64,44 @@ function tool(id: string, turnId: string, status = "completed") {
     `run ${id}`,
   );
 }
+
+test("only visible dated messages advance the viewer's calendar across turns", () => {
+  const today = new Date(2026, 2, 9, 0, 5);
+  const yesterday = new Date(2026, 2, 8, 0, 1);
+  const calendar = messageCalendar(today, "en");
+  const timeline = projectTimeline({
+    turn: running,
+    items: [
+      item("u1", "t1", { kind: "user_message" }),
+      item("a1", "t1", { kind: "agent_message", messageTimestampMs: +yesterday }),
+      item("u2", "t2", { kind: "user_message" }),
+      tool("tool", "t2"),
+      item("a2", "t2", { kind: "agent_message", messageTimestampMs: +new Date(2026, 2, 8, 23, 59) }),
+      item("a3", "t2", { kind: "agent_message", messageTimestampMs: +today }),
+    ],
+  });
+  const dates = calendar(timeline, {}).flatMap(({ entries }) => entries.map(({ date }) => date));
+  expect(dates.map((date) => date?.separator)).toEqual([
+    undefined, m.sessions_chat_yesterday(), undefined, undefined, null, m.sessions_chat_today(),
+  ]);
+  expect(dates[1]?.iso).toBe(yesterday.toISOString());
+  expect(dates[5]?.label).toContain(new Intl.DateTimeFormat("en", { timeStyle: "short" }).format(today));
+});
+
+test("relative dates cross January 1 while older dates include the year only when needed", () => {
+  const calendar = messageCalendar(new Date(2026, 0, 1, 23, 59), "en");
+  const [turn] = calendar(projectTimeline({
+    turn: running,
+    items: [new Date(2025, 11, 30), new Date(2025, 11, 31), new Date(2026, 0, 1)].map((date, index) =>
+      item(String(index), "t2", { kind: "agent_message", messageTimestampMs: +date })),
+  }), {});
+  const [older, yesterday, today] = turn.entries;
+  expect(older.date?.separator).toContain("2025");
+  expect(yesterday.date?.separator).toBe(m.sessions_chat_yesterday());
+  expect(yesterday.date?.full).toContain("2025");
+  expect(today.date?.separator).toBe(m.sessions_chat_today());
+  expect(today.date?.full).toContain("2026");
+});
 
 test("a turn keeps its order, groups consecutive tool calls and shows one plan", () => {
   const timeline = projectTimeline({

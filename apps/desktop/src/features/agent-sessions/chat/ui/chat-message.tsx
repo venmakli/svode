@@ -15,6 +15,7 @@ import {
   useSessionFileOrigin,
 } from "../hooks/use-session-file";
 import { hasUserMessageText, messageParts } from "../model/attachments";
+import type { MessageDate } from "../model/message-dates";
 import { AgentMessageContent } from "./agent-text";
 import { AttachmentBadge, ImageMark } from "./attachment-badge";
 import { detailNotice, detailText } from "./item-detail";
@@ -22,6 +23,7 @@ import { detailNotice, detailText } from "./item-detail";
 export function ChatMessage({
   session,
   item,
+  date,
   interrupted,
   streaming,
 }: {
@@ -32,6 +34,7 @@ export function ChatMessage({
   >;
   interrupted: boolean;
   streaming: boolean;
+  date: MessageDate | null;
 }) {
   const { detail, current } = useVersionedItemDetail(
     session,
@@ -86,8 +89,9 @@ export function ChatMessage({
             {m.sessions_chat_message_incomplete({ reason: notice })}
           </p>
         )}
-        {canCopy && (
+        {(canCopy || date) && (
           <MessageFooter
+            className="flex-wrap gap-x-1"
             key={JSON.stringify([
               session.projectPath,
               session.lease,
@@ -97,15 +101,22 @@ export function ChatMessage({
               item.id,
             ])}
           >
-            <CodeBlockCopyButton
-              key={text}
-              data-slot="message-copy-button"
-              type="button"
-              value={text}
-              copyLabel={m.sessions_chat_copy_message()}
-              copiedLabel={m.sessions_chat_copied()}
-              failedLabel={m.sessions_chat_copy_failed()}
-            />
+            {date && (
+              <time dateTime={date.iso} title={date.full} aria-label={date.full}>
+                {date.label}
+              </time>
+            )}
+            {canCopy && (
+              <CodeBlockCopyButton
+                key={text}
+                data-slot="message-copy-button"
+                type="button"
+                value={text}
+                copyLabel={m.sessions_chat_copy_message()}
+                copiedLabel={m.sessions_chat_copied()}
+                failedLabel={m.sessions_chat_copy_failed()}
+              />
+            )}
           </MessageFooter>
         )}
       </MessageContent>

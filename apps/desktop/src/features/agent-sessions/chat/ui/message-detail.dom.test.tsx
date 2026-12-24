@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act } from "react";
@@ -174,6 +174,69 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
   function shownText(container: Element): string {
     return container.querySelector("[data-markdown-reader]")?.textContent ?? "";
   }
+
+  test("a collapsed history shows only visible day boundaries and restores them on expansion", async () => {
+    try {
+      setLocale("ru", { reload: false });
+      setSystemTime(new Date(2026, 0, 1, 12));
+      const history = snapshot(message(false), false);
+      const [user, agent, end] = history.items;
+      if (user.kind !== "user_message" || agent.kind !== "agent_message") throw new Error();
+      const historyWithDates = {
+        ...history,
+        items: [
+          { ...user, messageTimestampMs: +new Date(2025, 11, 30, 21, 54) },
+          { ...agent, id: "middle", summary: "middle", messageTimestampMs: +new Date(2025, 11, 31, 23, 59) },
+          { ...agent, messageTimestampMs: +new Date(2026, 0, 1, 10, 9) },
+          end,
+        ],
+      };
+      const view = await mount(historyWithDates);
+      const times = () => Array.from(view.container.querySelectorAll("time"));
+      const days = () => Array.from(view.container.querySelectorAll('[data-slot="marker"][data-variant="separator"]'), (marker) => marker.textContent);
+      expect(days()).toEqual([expect.stringContaining("2025"), "Сегодня"]);
+      const last = times()[1];
+      expect(last.textContent).toBe("Сегодня, 10:09");
+      expect(last.title).toContain("2026");
+      expect(last.getAttribute("aria-label")).toBe(last.title);
+      expect(last.closest('[data-slot="message-footer"]')?.querySelector('[data-slot="message-copy-button"]')).toBeTruthy();
+      const toggle = view.container.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      await act(async () => toggle.click());
+      expect(days()).toEqual([expect.stringContaining("2025"), "Вчера", "Сегодня"]);
+      expect(times()[2]).toBe(last);
+      await act(async () => toggle.click());
+      expect(days()).toHaveLength(2);
+      setSystemTime(new Date(2026, 0, 2, 1));
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      expect(last.textContent).toBe("Вчера, 10:09");
+      await view.update(history);
+      expect(days()).toEqual([]);
+      expect(times()).toEqual([]);
+      expect(view.container.querySelectorAll('[data-slot="message-copy-button"]')).toHaveLength(2);
+      await view.update(historyWithDates);
+      expect(days()).toEqual([expect.stringContaining("2025"), "Вчера"]);
+    } finally {
+      await unmountAll();
+      setSystemTime();
+      setLocale("en", { reload: false });
+    }
+  });
+
+  test("a dated streaming message has a footer even without a copy action", async () => {
+    try {
+      const live = snapshot(message(false));
+      const agent = live.items[1];
+      if (agent.kind !== "agent_message") throw new Error();
+      const view = await mount(live);
+      expect(view.container.querySelectorAll('[data-slot="message-footer"]')).toHaveLength(1);
+      await view.update({ ...live, items: [live.items[0], { ...agent, messageTimestampMs: Date.now() }] });
+      const time = view.container.querySelector("time")!;
+      expect(time.textContent).toStartWith("Today, ");
+      expect(time.closest('[data-slot="message-footer"]')?.querySelector("button")).toBeNull();
+    } finally {
+      await unmountAll();
+    }
+  });
 
   function paragraphs(container: Element): HTMLParagraphElement[] {
     return Array.from(

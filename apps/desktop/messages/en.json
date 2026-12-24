@@ -2906,6 +2906,8 @@
   "sessions_chat_live_working": "Working",
   "sessions_chat_live_writing": "Writing the answer",
   "sessions_chat_copy_message": "Copy message",
+  "sessions_chat_today": "Today",
+  "sessions_chat_yesterday": "Yesterday",
   "sessions_chat_copied": "Copied",
   "sessions_chat_copy_failed": "Could not copy",
   "sessions_chat_message_incomplete": "The answer is shown in part. {reason}",
