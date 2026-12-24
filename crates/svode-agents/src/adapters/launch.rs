@@ -414,6 +414,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_checks_and_passes_the_same_space_cli_to_the_adapter() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let space = home.path().join("Мой Space");
+        let agent = AgentAdapterKind::ClaudeCode;
+        let pin = adapter_pin(agent).unwrap();
+        let root = home.path().join("adapters");
+        install_pin(&root, pin, pin.version);
+        let store = AdapterStore::new(root);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(space.join(".svode")).unwrap();
+        executable(&bin, "node");
+        executable(&bin, "claude");
+        executable(&space, "my claude");
+        fs::write(
+            space.join(".svode/local.json"),
+            r#"{"agent":{"cliPaths":{"claude-code":"my claude"}}}"#,
+        )
+        .unwrap();
+        let mut context = context(&bin);
+        context.target.cwd = space.clone();
+        let key = "CLAUDE_CODE_EXECUTABLE";
+        context.env.insert(key.into(), "/provenance/claude".into());
+        let chosen = space.join("my claude");
+        for cli in ["2.1.326", "2.1.327", "2.1.355", "dev build"] {
+            let runner = Recording(
+                Default::default(),
+                Versions {
+                    node: "v22.0.0",
+                    cli,
+                },
+            );
+            let setup = store
+                .agent_setup(agent, None, &context.target, &runner)
+                .await;
+            assert_eq!(setup.cli.executable_path.as_deref(), chosen.to_str());
+            let plan = store.launch_plan(agent, None, &context, &runner).await;
+            if cli == "2.1.326" {
+                assert!(
+                    matches!(setup.cli_version, CliVersionStatus::Unsupported {ref minimum} if minimum == "2.1.327")
+                );
+                assert!(
+                    matches!(plan, Err(LaunchUnavailable::CliUnsupported { version, minimum, .. }) if version == cli && minimum == "2.1.327")
+                );
+            } else {
+                let launch = plan.unwrap();
+                assert_eq!(launch.env.get(key).map(String::as_str), chosen.to_str());
+                assert_eq!(launch.program, bin.join("node"));
+            }
+            let probes = runner.0.lock().unwrap();
+            assert!(probes.contains(&chosen));
+            assert!(!probes.contains(&bin.join("claude")));
+        }
+    }
+
+    #[tokio::test]
     async fn codex_runs_the_executable_of_its_provenance_through_the_launcher() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("Svode данные").join("agent-adapters");
@@ -607,7 +663,7 @@ mod tests {
         for agent in AgentAdapterKind::ALL {
             let current = match agent {
                 AgentAdapterKind::Codex => "0.166.0",
-                AgentAdapterKind::ClaudeCode => "2.1.287",
+                AgentAdapterKind::ClaudeCode => "2.1.327",
                 AgentAdapterKind::Opencode => "2.0.22",
                 AgentAdapterKind::Cursor => "2026.10.01-e373342",
                 AgentAdapterKind::Pi => "1.0.0",
@@ -622,6 +678,7 @@ mod tests {
             }
             for cli in [
                 "0.165.9",
+                "2.1.326",
                 "kimi, version 1.52.0",
                 current,
                 "9999.1.1",
@@ -644,6 +701,10 @@ mod tests {
                 );
                 let excluded = match (agent, cli) {
                     (AgentAdapterKind::Codex, "0.165.9") => Some("0.166.0"),
+                    (
+                        AgentAdapterKind::ClaudeCode,
+                        "0.165.9" | "kimi, version 1.52.0" | "2.1.326",
+                    ) => Some("2.1.327"),
                     (AgentAdapterKind::KimiCode, "kimi, version 1.52.0") => Some("2.0.0"),
                     _ => None,
                 };

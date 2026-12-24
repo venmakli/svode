@@ -41,7 +41,7 @@ pub struct AdapterPin {
 const CLAUDE_AGENT_ACP: AdapterPin = AdapterPin {
     agent: AgentAdapterKind::ClaudeCode,
     package: "@agentclientprotocol/claude-agent-acp",
-    version: "0.85.0",
+    version: "0.119.2",
     entry: "dist/index.js",
     node_major: 22,
     manifest: include_str!("pins/claude-agent-acp.json"),
@@ -93,6 +93,8 @@ fn evaluate_cli_version(agent: AgentAdapterKind, version: Option<&str>) -> CliVe
         return CliVersionStatus::Unknown;
     };
     let minimum = match agent {
+        // claude-agent-acp delivers settings over stdin from this CLI version.
+        AgentAdapterKind::ClaudeCode => "2.1.327",
         // Required by the pinned codex-acp.
         AgentAdapterKind::Codex => "0.166.0",
         // The archived Kimi CLI 1.x installs the same command as Kimi Code.

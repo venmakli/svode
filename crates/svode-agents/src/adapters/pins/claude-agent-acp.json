@@ -2,101 +2,107 @@
  "packages": [
   {
    "path": "node_modules/@agentclientprotocol/claude-agent-acp",
-   "version": "0.85.0",
-   "resolved": "https://registry.npmjs.org/@agentclientprotocol/claude-agent-acp/-/claude-agent-acp-0.85.0.tgz",
-   "integrity": "sha512-kTN7UiyosRtnwh7RisqNx1+/JkaMRZnO9HYLdYGoxJx3mUY73VB1iw7v7t61ewyZgYZd2GPf0Fuk1TrtfIaKeg=="
+   "version": "0.119.2",
+   "resolved": "https://registry.npmjs.org/@agentclientprotocol/claude-agent-acp/-/claude-agent-acp-0.119.2.tgz",
+   "integrity": "sha512-q8WvXvC+k6AbGw42kZhDe05TSTZ6PlADdm2OAblvc8RBarMNDTuv3ck0i1QEEAqTHgMkKqExh2tk/KzudGTz9g=="
   },
   {
    "path": "node_modules/@agentclientprotocol/sdk",
-   "version": "1.5.1",
-   "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-1.5.1.tgz",
-   "integrity": "sha512-nSUIrC1fOR9+ppKfx9KdwjBBND2sAPzFHo4yVQrGbXZHnayUYpwL8CDVR5LSxbapY/oKMOzNP0wvwfyx3PS2KA=="
+   "version": "2.15.0",
+   "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-2.15.0.tgz",
+   "integrity": "sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg=="
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.286.tgz",
-   "integrity": "sha512-InL/UNmRGSwBM/81PME0J0TZDsDBBlweWqRZgq2XSViSIg2hBi8nIL8j9Hm6MHRH85wgDJQE5n6Vo/r9hIO0NQ=="
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.355.tgz",
+   "integrity": "sha512-17eq37sz6AMnrKjmIcFA840LZX6lUFTYk2NGNtoKPH9zwTeKXs7GkROWNV7lpC8ipIfGERQ/ZhNA8YwKsyfyxQ=="
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.286.tgz",
-   "integrity": "sha512-gkxWcJ+Z23UxwghI1V3dL09PkELIZmB2vPelR8XsdfhS+yP1KvoW7FThvRLojcxXb3fj0ddYawjQSQYIkXFbxw==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.355.tgz",
+   "integrity": "sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-darwin-x64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.286.tgz",
-   "integrity": "sha512-eMdni7sy1ud2IISI4QSsfVBCxotzSe62zCGdXISejL9MxDIwcRgEGZpO5OV+j7t8mNGMTe6Opl1t/3Z/1RUJaQ==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.355.tgz",
+   "integrity": "sha512-rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.286.tgz",
-   "integrity": "sha512-3h+WWGek9beZ6i1qbIjjwYEFbs46D6qumjSBc6cLsEvnufcoi7mc0iBwbFSh9yRb3upxoi4ZTJdl53T3gLTdUQ==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.355.tgz",
+   "integrity": "sha512-jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64-musl",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/-/claude-agent-sdk-linux-arm64-musl-0.3.286.tgz",
-   "integrity": "sha512-fG8Cqx53jkFyEL86ETA0tdLH3p06yFQKHcoxnMpiU+VmJ5g6uGFhsUZbJ6gFvuT3EgyMcNI2kZwhCCDF/DTnpQ==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/-/claude-agent-sdk-linux-arm64-musl-0.3.355.tgz",
+   "integrity": "sha512-eyYDmNf7OwC69d5aTMfvfPcO1dMSsvUflNZxHKmbK6oTLFCPc4j6UUxmt9hCVHbiu6Qnie76FVr+I3G5FuQs/A==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.286.tgz",
-   "integrity": "sha512-kNczbWhWJ1G8sPRZd4Nsx/Ozr/kx16lT2NGp/EEmTV4Hn732xfLkUOlg+tFcS78i6lOPBknjDB/cz/J5Ha4wDQ==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.355.tgz",
+   "integrity": "sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64-musl/-/claude-agent-sdk-linux-x64-musl-0.3.286.tgz",
-   "integrity": "sha512-WeO/wG2uPh95BhOQi1IsIECdW5gJgC1Q9xtGw4RjV04it1fBMAbUe7aVwP4DQgH8PHnmduA7dRnLtbnZnrGsjg==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64-musl/-/claude-agent-sdk-linux-x64-musl-0.3.355.tgz",
+   "integrity": "sha512-Gt0U5RE+ZZ2We3Iu8h2vUmU/vblFTwXMvJ5RqZ2zNS41HIb5ShAWli/85V0CIPV3nIz0QUQ+afbJNIPL2dCGnA==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-win32-arm64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-arm64/-/claude-agent-sdk-win32-arm64-0.3.286.tgz",
-   "integrity": "sha512-N4p7Gw5Qg3q9+Y5sEht1cIHHZkmBAUfWXJnqfmDD7N8twqF3XNVK3w65hDLqli4i0ttuZu79bGmRGkgNGm9Imw==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-arm64/-/claude-agent-sdk-win32-arm64-0.3.355.tgz",
+   "integrity": "sha512-EkXDRKLvsR9q+FtChqSSADFUsx9yjlWstl0Yq8e+7ZnzxemZ/GS+jjx1MG5rTHeyYAY4j/F61GTzoNYi4jNoiQ==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/claude-agent-sdk-win32-x64",
-   "version": "0.3.286",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/-/claude-agent-sdk-win32-x64-0.3.286.tgz",
-   "integrity": "sha512-pg35GRPBKyviod0i8Z3EVMzDnTiiiucuWUbyH1bVIFFN0UWCQQ+PRUJ15qrPKjL6+vlFxOX2ei9FfsWYjGYZwA==",
+   "version": "0.3.355",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/-/claude-agent-sdk-win32-x64-0.3.355.tgz",
+   "integrity": "sha512-RIW7S1ifY32aJZrgc3uDxj4PCCidfs7naI7x+EEMN/4FDnySTpqhi7UirKVYIc3ePND7o1oouZ1WwAAsynkR7w==",
    "optional": true
   },
   {
    "path": "node_modules/@anthropic-ai/sdk",
-   "version": "0.131.0",
-   "resolved": "https://registry.npmjs.org/@anthropic-ai/sdk/-/sdk-0.131.0.tgz",
-   "integrity": "sha512-9+PepoU7qVMmM70jSahdnfcMHAvAnzhMOLv2W9WjRLO+OG/MAiBETkwKZqv7KIJ1Cj5h8eZ019bHzZaq+Mbepw=="
+   "version": "1.25.0",
+   "resolved": "https://registry.npmjs.org/@anthropic-ai/sdk/-/sdk-1.25.0.tgz",
+   "integrity": "sha512-+PBRxK7amKUKyBpP32pyTOZlStogmvBf36RBeBK5osjWmpCupq9Z6FrdN+UiIR6+KdwbCR6196UWH9YOJAiuQQ=="
   },
   {
    "path": "node_modules/@babel/runtime",
-   "version": "7.29.7",
-   "resolved": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.7.tgz",
-   "integrity": "sha512-Nq8OhGWiZIZGV6hLHoyAKLLcJihP/xFeBMGJoUrxTX2psI8dCifzLhZISFb+VWS3wFMRDmCGw5R+dOySCqPLhw=="
+   "version": "7.29.20",
+   "resolved": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.20.tgz",
+   "integrity": "sha512-Q7uQeXR2XfuvErVZpkPQR71QDIuQ7jNCDgERD8JWLWyREcNj3MGHnt8DMstJPlCnwx5SwNcDsg7ZB/5GqcW+LQ=="
   },
   {
    "path": "node_modules/@hono/node-server",
-   "version": "2.1.3",
-   "resolved": "https://registry.npmjs.org/@hono/node-server/-/node-server-2.1.3.tgz",
-   "integrity": "sha512-TA//nWMqPhbfdfneACk6t5a9eqbS9lABEPyKn0/xZTah3H3U2XaVg85rJFl0/Fyit0I552YDHgXGVSf3GwqbUw=="
+   "version": "2.1.13",
+   "resolved": "https://registry.npmjs.org/@hono/node-server/-/node-server-2.1.13.tgz",
+   "integrity": "sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw=="
   },
   {
    "path": "node_modules/@modelcontextprotocol/sdk",
-   "version": "1.31.0",
-   "resolved": "https://registry.npmjs.org/@modelcontextprotocol/sdk/-/sdk-1.31.0.tgz",
-   "integrity": "sha512-UvTMgnNlnIBO/22ob2RcVGDlcvOslQs8T59+FTGdA0L27a39fdGF/EDETNtDVK4DZGpwomlsYpRdA8UXcVL/pw=="
+   "version": "1.32.3",
+   "resolved": "https://registry.npmjs.org/@modelcontextprotocol/sdk/-/sdk-1.32.3.tgz",
+   "integrity": "sha512-S6tReHTa9RR8WYYnofFPnLG4nqKWAQV6Oso4565HRMaPf0UwwMnfjM1SM+7wwVWhnleXTxuf0C1C6CAqUjE90w=="
+  },
+  {
+   "path": "node_modules/@opentelemetry/api",
+   "version": "1.10.0",
+   "resolved": "https://registry.npmjs.org/@opentelemetry/api/-/api-1.10.0.tgz",
+   "integrity": "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ=="
   },
   {
    "path": "node_modules/@stablelib/base64",
@@ -124,15 +130,9 @@
   },
   {
    "path": "node_modules/body-parser",
-   "version": "2.3.0",
-   "resolved": "https://registry.npmjs.org/body-parser/-/body-parser-2.3.0.tgz",
-   "integrity": "sha512-2cGmJupaNgg+QUwVLAucDuWuoMZ6EX9iHDRswZ5lsNYEmwPaRknMPCLZz07yTzVq/83p4o/wzbDZbBrTvGGTIw=="
-  },
-  {
-   "path": "node_modules/body-parser/node_modules/content-type",
-   "version": "2.1.0",
-   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
-   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
+   "version": "2.4.0",
+   "resolved": "https://registry.npmjs.org/body-parser/-/body-parser-2.4.0.tgz",
+   "integrity": "sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ=="
   },
   {
    "path": "node_modules/bytes",
@@ -154,9 +154,9 @@
   },
   {
    "path": "node_modules/content-disposition",
-   "version": "1.1.0",
-   "resolved": "https://registry.npmjs.org/content-disposition/-/content-disposition-1.1.0.tgz",
-   "integrity": "sha512-5jRCH9Z/+DRP7rkvY83B+yGIGX96OYdJmzngqnw2SBSxqCFPd0w2km3s5iawpGX8krnwSGmF0FW5Nhr0Hfai3g=="
+   "version": "2.0.1",
+   "resolved": "https://registry.npmjs.org/content-disposition/-/content-disposition-2.0.1.tgz",
+   "integrity": "sha512-e+H0ZXHSWYrENhQzw1LPuP4oF5MzVKmDU6d3hxlvaPEYLLg62MxtQNPRx4SYSuYJSBUgnQIG4HIN2tEtNv7Dog=="
   },
   {
    "path": "node_modules/content-type",
@@ -184,9 +184,9 @@
   },
   {
    "path": "node_modules/cross-spawn",
-   "version": "7.0.6",
-   "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-   "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="
+   "version": "7.1.2",
+   "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+   "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="
   },
   {
    "path": "node_modules/debug",
@@ -220,9 +220,9 @@
   },
   {
    "path": "node_modules/encodeurl",
-   "version": "2.0.0",
-   "resolved": "https://registry.npmjs.org/encodeurl/-/encodeurl-2.0.0.tgz",
-   "integrity": "sha512-Q0n9HRi4m6JuGIV1eFlmvJB7ZEVxu93IrMyiMsGC0lrMJMWzRgx6WGquyfQgZVb31vhGgXnfmPNNXmxnOkRBrg=="
+   "version": "2.0.3",
+   "resolved": "https://registry.npmjs.org/encodeurl/-/encodeurl-2.0.3.tgz",
+   "integrity": "sha512-mIteYONiEfc4xWf2F1WXovh1c8npzS00vNeiUPdwFF+QlVJni+gNvpQltLMQhob8rew/bWWc/bGTuUr0EUGt0w=="
   },
   {
    "path": "node_modules/es-define-property",
@@ -268,15 +268,15 @@
   },
   {
    "path": "node_modules/express",
-   "version": "5.2.1",
-   "resolved": "https://registry.npmjs.org/express/-/express-5.2.1.tgz",
-   "integrity": "sha512-hIS4idWWai69NezIdRt2xFVofaF4j+6INOpJlVOLDO8zXGpUVEVzIYk12UUi2JzjEzWL3IOAxcTubgz9Po0yXw=="
+   "version": "5.3.0",
+   "resolved": "https://registry.npmjs.org/express/-/express-5.3.0.tgz",
+   "integrity": "sha512-qCqy1xSoaugxOD4IVHb1ZWdkvCF2W3aE2okKouWj8VwJ+ztskSiXoBnCSJqfKT+cVPJhuJqe9YLbY425+Zh00g=="
   },
   {
    "path": "node_modules/express-rate-limit",
-   "version": "8.7.0",
-   "resolved": "https://registry.npmjs.org/express-rate-limit/-/express-rate-limit-8.7.0.tgz",
-   "integrity": "sha512-hOwV7WOxXfjRpAM1DSJWZDXx3GhplwD8IfwuwvogD8i1Qnkgosw/H45s4ZnFAUHDAhPjlY9hLBvJhKmGMyY26g=="
+   "version": "8.7.6",
+   "resolved": "https://registry.npmjs.org/express-rate-limit/-/express-rate-limit-8.7.6.tgz",
+   "integrity": "sha512-dJhOEVq65pkGdDvM1sw/w8FbZTC+zvbfK53sW/7wXLnIaNw6p9lD9R5jz87T1XAyOKrxU8ICDlibW9VvlZ9p4Q=="
   },
   {
    "path": "node_modules/fast-deep-equal",
@@ -292,9 +292,9 @@
   },
   {
    "path": "node_modules/fast-uri",
-   "version": "3.1.8",
-   "resolved": "https://registry.npmjs.org/fast-uri/-/fast-uri-3.1.8.tgz",
-   "integrity": "sha512-GZMtZUTNRpOVIECoXwLNZS5xUGE+mVNbTB8h/7Rwh2TFWcBQiPzTgyZi05BF9UMZKkLJv8XBRJTlU7zg8+ZfMg=="
+   "version": "3.1.9",
+   "resolved": "https://registry.npmjs.org/fast-uri/-/fast-uri-3.1.9.tgz",
+   "integrity": "sha512-hS/0Wt3Ya043oKXs0sIxrMpKQITXhMLIrVAKKXi4gozGC9v7YRWVnXIZzjNPTO02M9BdxLCWqK1yRXgNziVyJQ=="
   },
   {
    "path": "node_modules/finalhandler",
@@ -352,9 +352,9 @@
   },
   {
    "path": "node_modules/hono",
-   "version": "4.13.12",
-   "resolved": "https://registry.npmjs.org/hono/-/hono-4.13.12.tgz",
-   "integrity": "sha512-6E2QDAc9Ick9Sq77ZrGS/dk2WUYni91aufTw6LJKpV7w8kW5/GxVUc650FOADOmlwg3K+f7Pun6XlV+pYmW6gw=="
+   "version": "4.13.28",
+   "resolved": "https://registry.npmjs.org/hono/-/hono-4.13.28.tgz",
+   "integrity": "sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw=="
   },
   {
    "path": "node_modules/http-errors",
@@ -376,9 +376,9 @@
   },
   {
    "path": "node_modules/ip-address",
-   "version": "10.7.3",
-   "resolved": "https://registry.npmjs.org/ip-address/-/ip-address-10.7.3.tgz",
-   "integrity": "sha512-A1kdq/tSb5QjvKvAMgIoEvDBIgL7qaqVP/jkvSwYYRZ9iEzvPpopxp2wQfu3SuZRHtpHNxMn8Fs0bS+gf5Xmwg=="
+   "version": "10.7.8",
+   "resolved": "https://registry.npmjs.org/ip-address/-/ip-address-10.7.8.tgz",
+   "integrity": "sha512-+8FnKCMojco38ZaIPeXH3tuGvPugGeu9qn3047/yst8m7wfd4B9H4rXTi9rD3hRTIQqYEj8EAea0MpBHR0m6Lg=="
   },
   {
    "path": "node_modules/ipaddr.js",
@@ -400,9 +400,9 @@
   },
   {
    "path": "node_modules/jose",
-   "version": "6.2.12",
-   "resolved": "https://registry.npmjs.org/jose/-/jose-6.2.12.tgz",
-   "integrity": "sha512-9NiFmJEex0sy2Dk58j2UGBSHgUs2ypF9eZSu4L6vjOX3Dp96Sw1F3uL+H+D1sx02jZZdzUT0HgvCy59CuvXcWw=="
+   "version": "6.3.1",
+   "resolved": "https://registry.npmjs.org/jose/-/jose-6.3.1.tgz",
+   "integrity": "sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg=="
   },
   {
    "path": "node_modules/json-schema-to-ts",
@@ -465,12 +465,6 @@
    "integrity": "sha512-NMPBRMJgiQHjbd8phG3Vebdx4kZ1H121rbl5IkMqeOsahptB9BKo/d7oJ3zTXqTgagn2bWlNSXkh0QUGM31RYg=="
   },
   {
-   "path": "node_modules/negotiator/node_modules/content-type",
-   "version": "2.1.0",
-   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
-   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
-  },
-  {
    "path": "node_modules/object-assign",
    "version": "4.1.1",
    "resolved": "https://registry.npmjs.org/object-assign/-/object-assign-4.1.1.tgz",
@@ -478,15 +472,15 @@
   },
   {
    "path": "node_modules/object-inspect",
-   "version": "1.13.4",
-   "resolved": "https://registry.npmjs.org/object-inspect/-/object-inspect-1.13.4.tgz",
-   "integrity": "sha512-W67iLl4J2EXEGTbfeHCffrjDfitvLANg0UlX3wFUUSTx92KXRFegMHUVgSqE+wvhAbi4WqjGg9czysTV2Epbew=="
+   "version": "1.14.0",
+   "resolved": "https://registry.npmjs.org/object-inspect/-/object-inspect-1.14.0.tgz",
+   "integrity": "sha512-IVgHNlp/jwQX271+Xzoq9LZNTWXxZK+cEOrGBOBxXNbn7fapnZ+Ts6TVMgNOuAezwG2wdtnMX97tTPK6VEnuOQ=="
   },
   {
    "path": "node_modules/on-finished",
-   "version": "2.4.1",
-   "resolved": "https://registry.npmjs.org/on-finished/-/on-finished-2.4.1.tgz",
-   "integrity": "sha512-oVlzkg3ENAhCk2zdv7IJwd/QUD4z2RxRwpkcGY8psCVcCYZNq4wYnVWALHM+brtuJjePWiYF/ClmuDr8Ch5+kg=="
+   "version": "2.4.2",
+   "resolved": "https://registry.npmjs.org/on-finished/-/on-finished-2.4.2.tgz",
+   "integrity": "sha512-ATWUv387i+nLD49EiDoOft5scf32Vsdz3ktrQJG9bi7jRFmaXTssvyvj1EmeKVVgvesbqUtvQQvaS2TpTukAZQ=="
   },
   {
    "path": "node_modules/once",
@@ -514,9 +508,9 @@
   },
   {
    "path": "node_modules/pkce-challenge",
-   "version": "5.0.1",
-   "resolved": "https://registry.npmjs.org/pkce-challenge/-/pkce-challenge-5.0.1.tgz",
-   "integrity": "sha512-wQ0b/W4Fr01qtpHlqSqspcj3EhBvimsdh0KlHhH8HRZnMsEa0ea2fTULOXOS9ccQr3om+GcGRk4e+isrZWV8qQ=="
+   "version": "5.0.2",
+   "resolved": "https://registry.npmjs.org/pkce-challenge/-/pkce-challenge-5.0.2.tgz",
+   "integrity": "sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA=="
   },
   {
    "path": "node_modules/proxy-addr",
@@ -526,9 +520,9 @@
   },
   {
    "path": "node_modules/qs",
-   "version": "6.16.0",
-   "resolved": "https://registry.npmjs.org/qs/-/qs-6.16.0.tgz",
-   "integrity": "sha512-h6fhOIaRrID2CbEY2fqs+7t+UXZo+MLAnU5gRIq85uFtdiUPCdsApMlHhXogKVM4HM2DVbIjGNTTYH2OcmP1vA=="
+   "version": "6.17.2",
+   "resolved": "https://registry.npmjs.org/qs/-/qs-6.17.2.tgz",
+   "integrity": "sha512-bvpC1/FAyCs9N4zOou5SfKHfyzEnDadNuspMmBKFU7enxU6Mx2DMtDhXavBs2G3SC1SpyDhJkOk5InIIMMEksw=="
   },
   {
    "path": "node_modules/range-parser",
@@ -550,9 +544,9 @@
   },
   {
    "path": "node_modules/router",
-   "version": "2.2.0",
-   "resolved": "https://registry.npmjs.org/router/-/router-2.2.0.tgz",
-   "integrity": "sha512-nLTrUKm2UyiL7rlhapu/Zl45FwNgkZGaCpZbIHajDYgwlJCOzLSk+cIPAnsEqV955GjILJnKbdQC1nVPz+gAYQ=="
+   "version": "2.3.0",
+   "resolved": "https://registry.npmjs.org/router/-/router-2.3.0.tgz",
+   "integrity": "sha512-bpowRfGjEPe8t9R6fJIzhwmyCGAXwKvxBUsgJm+bJukwdcWmUXbMo7p22w7aYmQBPQTUMNqMV39YX0kMou3z8w=="
   },
   {
    "path": "node_modules/safer-buffer",
@@ -616,9 +610,9 @@
   },
   {
    "path": "node_modules/standardwebhooks",
-   "version": "1.1.1",
-   "resolved": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.1.1.tgz",
-   "integrity": "sha512-bCbX9ZEyFkWPsRz7Bl3NuQUJohmwGSev/yhr7vhaGPlc4AfIrspIRa6cPTBuI1ItmrTDJ4d/S2hCsfe4+vQGnQ=="
+   "version": "1.3.0",
+   "resolved": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
+   "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg=="
   },
   {
    "path": "node_modules/statuses",
@@ -643,12 +637,6 @@
    "version": "2.1.0",
    "resolved": "https://registry.npmjs.org/type-is/-/type-is-2.1.0.tgz",
    "integrity": "sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA=="
-  },
-  {
-   "path": "node_modules/type-is/node_modules/content-type",
-   "version": "2.1.0",
-   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
-   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
   },
   {
    "path": "node_modules/unpipe",
@@ -676,15 +664,39 @@
   },
   {
    "path": "node_modules/zod",
-   "version": "4.6.5",
-   "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.5.tgz",
-   "integrity": "sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q=="
+   "version": "4.6.7",
+   "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+   "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="
   },
   {
    "path": "node_modules/zod-to-json-schema",
    "version": "3.25.2",
    "resolved": "https://registry.npmjs.org/zod-to-json-schema/-/zod-to-json-schema-3.25.2.tgz",
    "integrity": "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="
+  },
+  {
+   "path": "node_modules/body-parser/node_modules/content-type",
+   "version": "2.1.0",
+   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
+   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
+  },
+  {
+   "path": "node_modules/express/node_modules/content-type",
+   "version": "2.1.0",
+   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
+   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
+  },
+  {
+   "path": "node_modules/negotiator/node_modules/content-type",
+   "version": "2.1.0",
+   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
+   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
+  },
+  {
+   "path": "node_modules/type-is/node_modules/content-type",
+   "version": "2.1.0",
+   "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
+   "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="
   }
  ]
 }
