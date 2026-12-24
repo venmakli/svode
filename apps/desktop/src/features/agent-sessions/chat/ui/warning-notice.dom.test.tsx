@@ -31,7 +31,15 @@ if (process.env.SVODE_WARNING_NOTICE_DOM !== "1") {
   installDomGlobals(dom);
   const { createRoot } = await import("react-dom/client");
   const { mockNativeIpc } = await import("@/platform/native/testing");
-  mockNativeIpc((command) => {
+  const reads: string[] = [];
+  let resolveDetail: (value: unknown) => void;
+  mockNativeIpc((command, args) => {
+    if (command === "agent_runtime_detail") {
+      reads.push((args as { itemId: string }).itemId);
+      return new Promise((resolve) => {
+        resolveDetail = resolve;
+      });
+    }
     throw new Error(`unexpected command ${command}`);
   });
 
@@ -138,6 +146,153 @@ if (process.env.SVODE_WARNING_NOTICE_DOM !== "1") {
         ?.children ?? [],
     ).filter((row) => row.textContent?.trim());
   const texts = () => rows().map((row) => row.textContent?.trim() ?? "");
+
+  const steps = () =>
+    Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        'button[data-slot="trace-collapsible-trigger"]',
+      ),
+    );
+  const live = (items: AgentActivityItemDto[]) =>
+    render(snapshot([second[0], ...items], { turnId: "t2", phase: "running" }));
+
+  test("Trace follows the live edge while manual choices survive later updates", async () => {
+    const thought = item("r", "t2", { kind: "reasoning" }, "Exploring");
+    const error = item("e", "t2", { kind: "error" }, "Offline");
+    try {
+      await live([thought]);
+      const [reasoning] = steps();
+      expect(reasoning.textContent).toBe(m.sessions_chat_reasoning_live());
+      expect(reasoning.getAttribute("aria-expanded")).toBe("true");
+      expect(texts()).toContain(m.sessions_chat_reasoning_live() + "Exploring");
+      await live([thought, error]);
+      expect(reasoning.textContent).toBe(m.sessions_chat_reasoning());
+      expect(reasoning.getAttribute("aria-expanded")).toBe("false");
+      const failure = steps()[1];
+      expect(failure.querySelector(".text-destructive")).toBeTruthy();
+      expect(failure.getAttribute("aria-expanded")).toBe("true");
+      expect(texts()).toContain(m.sessions_chat_notice_error() + "Offline");
+      await act(async () => {
+        reasoning.click();
+        failure.click();
+      });
+      await live([thought, error, ...second.slice(1)]);
+      expect(
+        steps().map((button) => button.getAttribute("aria-expanded")),
+      ).toEqual(["true", "false", "false"]);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("single and nested calls load only the opened detail, independent of the group", async () => {
+    const tool = (id: string, summary: string, status: string) =>
+      item(
+        id,
+        "t2",
+        {
+          kind: "tool_call",
+          tool: "read",
+          media: [],
+          locations: [],
+          mcpCalls: [],
+          status,
+        },
+        summary,
+      );
+    const single = tool("a", "", "completed");
+    const calls = [
+      single,
+      item("p", "t2", {
+        kind: "interaction",
+        request: "permission",
+        state: "answered",
+        toolCallId: "a",
+        option: "Allow",
+        declined: false,
+      }),
+      tool("b", "Read file", "in_progress"),
+    ];
+    try {
+      await live([tool("a", "", "pending")]);
+      expect(
+        steps()[0].querySelector("[aria-label]")?.getAttribute("aria-label"),
+      ).toBe(m.sessions_chat_tool_pending());
+      expect(steps()).toHaveLength(1);
+      expect(steps()[0].textContent).toBe(m.sessions_chat_tool_untitled());
+      expect(steps()[0].getAttribute("aria-expanded")).toBe("false");
+      await live(calls);
+      const [group, firstCall, lastCall] = steps();
+      expect(group.textContent).toBe(
+        m.sessions_chat_tools({ count: 2 }) + "Read file",
+      );
+      expect(group.getAttribute("aria-expanded")).toBe("true");
+      expect(firstCall.textContent).toContain("Allow");
+      expect(
+        firstCall.querySelector("[aria-label]")?.getAttribute("aria-label"),
+      ).toBe(m.sessions_chat_tool_completed());
+      expect(
+        lastCall.querySelector("[aria-label]")?.getAttribute("aria-label"),
+      ).toBe(m.sessions_chat_tool_running());
+      await act(async () => {
+        await Bun.sleep(10);
+      });
+      expect(reads).toEqual([]);
+      await act(async () => lastCall.click());
+      expect(document.querySelector('[aria-busy="true"]')).toBeTruthy();
+      await act(async () => {
+        await Bun.sleep(10);
+      });
+      expect(reads).toEqual(["b"]);
+      await act(async () =>
+        resolveDetail({
+          outcome: "available",
+          blocks: [
+            { type: "excerpt", head: "start", tail: "end", omittedChars: 20 },
+          ],
+        }),
+      );
+      expect(document.body.textContent).toContain(
+        m.sessions_chat_detail_omitted({ count: "20" }),
+      );
+      expect(firstCall.getAttribute("aria-expanded")).toBe("false");
+      await live([...calls, second[1]]);
+      expect(group.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => group.click());
+      expect(steps()[2].getAttribute("aria-expanded")).toBe("false");
+      await act(async () => steps()[1].click());
+      await act(async () => {
+        await Bun.sleep(10);
+      });
+      expect(reads).toEqual(["b", "a"]);
+      await act(async () =>
+        resolveDetail({ outcome: "unavailable", reason: "released" }),
+      );
+      expect(document.body.textContent).toContain(
+        m.sessions_chat_detail_released(),
+      );
+      await live([tool("c", "Edit file", "failed")]);
+      expect(
+        steps()[0].querySelector("[aria-label]")?.getAttribute("aria-label"),
+      ).toBe(m.sessions_chat_tool_failed());
+      await act(async () => steps()[0].click());
+      await act(async () => {
+        await Bun.sleep(10);
+      });
+      expect(reads).toEqual(["b", "a", "c"]);
+      await act(async () =>
+        resolveDetail({
+          outcome: "available",
+          blocks: [
+            { type: "diff", path: "file.md", oldText: "old", newText: "new" },
+          ],
+        }),
+      );
+      expect(document.body.textContent).toContain("file.md");
+    } finally {
+      await unmount();
+    }
+  });
 
   test("a warning is a row titled Warning without the error colour that opens to its text", async () => {
     try {

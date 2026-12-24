@@ -21,10 +21,15 @@ import {
 } from "lucide-react";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from "@/components/ui/trace";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Message, MessageContent } from "@/components/ui/message";
 import {
@@ -307,7 +312,7 @@ function EntryView({
       );
     case "reasoning":
       return (
-        <Disclosure
+        <TraceStep
           open={open}
           onOpenChange={onOpenChange}
           icon={<Brain />}
@@ -320,7 +325,7 @@ function EntryView({
           <div className="text-sm whitespace-pre-wrap text-muted-foreground">
             <ItemText session={session} item={entry.item} />
           </div>
-        </Disclosure>
+        </TraceStep>
       );
     case "tools":
       return (
@@ -434,7 +439,7 @@ function UserMessageText({
   });
 }
 
-function Disclosure({
+function TraceStep({
   open,
   onOpenChange,
   icon,
@@ -453,16 +458,19 @@ function Disclosure({
   children: ReactNode;
 }) {
   return (
-    <Collapsible open={open} onOpenChange={onOpenChange}>
-      <CollapsibleTrigger className="group/disclosure flex w-full min-w-0 items-center gap-2 rounded-md py-1 text-left text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 [&_svg:not([class*='size-'])]:size-4">
-        <span className="shrink-0">{icon}</span>
-        <span className="min-w-0 truncate">{title}</span>
-        {meta}
-        <ChevronRight className="ms-auto size-3.5 shrink-0 transition-transform group-data-[state=open]/disclosure:rotate-90" />
-      </CollapsibleTrigger>
-      {preview && <div className="ps-6 pt-1 pb-1">{preview}</div>}
-      <CollapsibleContent className="ps-6 pt-1">{children}</CollapsibleContent>
-    </Collapsible>
+    <Trace>
+      <TraceCollapsible open={open} onOpenChange={onOpenChange}>
+        <TraceCollapsibleTrigger className="w-full py-1">
+          <TraceLine className="flex-1">
+            <TraceIcon>{icon}</TraceIcon>
+            <TraceTitle>{title}</TraceTitle>
+            {meta}
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        {preview && <div className="ps-6 py-1">{preview}</div>}
+        <TraceCollapsibleContent>{children}</TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
   );
 }
 
@@ -495,15 +503,15 @@ function ToolGroup({
   }
   const last = rows[rows.length - 1].item;
   return (
-    <Disclosure
+    <TraceStep
       open={open}
       onOpenChange={onOpenChange}
       icon={<Wrench />}
       title={m.sessions_chat_tools({ count: rows.length })}
       meta={
-        <span className="min-w-0 truncate text-xs text-muted-foreground/80">
+        <TraceDescription className="min-w-0 flex-1 truncate text-xs">
           {last.summary}
-        </span>
+        </TraceDescription>
       }
     >
       <div className="flex flex-col">
@@ -511,7 +519,7 @@ function ToolGroup({
           <ToolRowView key={row.item.id} session={session} row={row} />
         ))}
       </div>
-    </Disclosure>
+    </TraceStep>
   );
 }
 
@@ -525,7 +533,7 @@ function ToolRowView({
   const [open, setOpen] = useState(false);
   const { item, permission } = row;
   return (
-    <Disclosure
+    <TraceStep
       open={open}
       onOpenChange={setOpen}
       icon={TOOL_ICONS[item.tool] ?? TOOL_ICONS.other}
@@ -546,7 +554,7 @@ function ToolRowView({
       }
     >
       {open && <ItemDetail session={session} item={item} />}
-    </Disclosure>
+    </TraceStep>
   );
 }
 
@@ -601,7 +609,7 @@ function interactionOutcome(record: InteractionRecord): string {
 
 function PermissionOutcome({ record }: { record: InteractionRecord }) {
   return (
-    <span className="shrink-0 rounded-sm bg-muted px-1.5 text-xs text-muted-foreground">
+    <span className="max-w-1/2 shrink-0 rounded-sm bg-muted px-1.5 text-xs wrap-anywhere text-muted-foreground">
       {interactionOutcome(record)}
     </span>
   );
@@ -697,7 +705,7 @@ function Notice({
   if ((item.kind === "error" || item.kind === "warning") && item.summary) {
     const error = item.kind === "error";
     return (
-      <Disclosure
+      <TraceStep
         open={open}
         onOpenChange={onOpenChange}
         icon={
@@ -715,7 +723,7 @@ function Notice({
         <pre className="max-h-60 overflow-auto rounded-md bg-muted/60 px-3 py-2 font-mono text-xs whitespace-pre-wrap break-words">
           {item.summary}
         </pre>
-      </Disclosure>
+      </TraceStep>
     );
   }
   return (

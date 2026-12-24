@@ -350,6 +350,19 @@ test("repeats of a service record in a row collapse into the last with a count",
       entry.kind === "notice" ? `${entry.id}x${entry.count}` : entry.id,
     ),
   ).toEqual(["user:t2", "e3x3", "e4x1"]);
+  expect(isExpanded({}, turn, turn.entries[1])).toBe(false);
+  expect(isExpanded({}, turn, turn.entries[2])).toBe(true);
+  expect(isExpanded({ e4: false }, turn, turn.entries[2])).toBe(false);
+
+  const [later] = projectTimeline({
+    turn: running,
+    items: [
+      item("e4", "t2", { kind: "error" }, "Failed for good"),
+      item("e5", "t2", { kind: "error" }),
+    ],
+  });
+  expect(isExpanded({}, later, later.entries[0])).toBe(true);
+  expect(isExpanded({}, later, later.entries[1])).toBe(false);
 });
 
 test("a warning is a service record that collapses its repeats, folds and opens only by hand", () => {

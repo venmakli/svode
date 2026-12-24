@@ -481,6 +481,9 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
       const single = tileOf("gen1")!.querySelector(
         "button[aria-label='a.png']",
       )!;
+      expect(rowOf("gen1")!.getAttribute("aria-expanded")).toBe("false");
+      expect(single.closest('button[data-slot="trace-collapsible-trigger"]')).toBeNull();
+      expect(single.closest('[data-slot="trace-collapsible-content"]')).toBeNull();
       expect(
         (single.getAttribute("style") ?? "").includes(
           "aspect-ratio: 400 / 200",

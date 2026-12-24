@@ -10,21 +10,21 @@ export type ManualExpansion = Readonly<Record<string, boolean>>;
  * stays folded until the user opens it.
  */
 export function autoExpanded(turn: TimelineTurn, entry: TimelineEntry): boolean {
-  if (turn.live && turn.entries.at(-1)?.id === entry.id) {
-    return entry.kind === "reasoning" || entry.kind === "tools";
-  }
   if (entry.kind === "notice" && entry.item.kind === "error") {
     const lastError = lastWhere(
       turn.entries,
       (candidate) =>
-        candidate.kind === "notice" && candidate.item.kind === "error",
+        candidate.kind === "notice" &&
+        candidate.item.kind === "error" &&
+        (candidate.item.summary.length > 0 || candidate.item.hasDetail),
     );
-    return (
-      lastError?.id === entry.id &&
-      (entry.item.summary.length > 0 || entry.item.hasDetail)
-    );
+    return lastError?.id === entry.id;
   }
-  return false;
+  return (
+    turn.live &&
+    turn.entries.at(-1)?.id === entry.id &&
+    (entry.kind === "reasoning" || entry.kind === "tools")
+  );
 }
 
 /** The user's choice when they made one, else the automatic state. */
