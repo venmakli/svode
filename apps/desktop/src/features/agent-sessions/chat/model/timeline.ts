@@ -81,6 +81,14 @@ export interface TimelineTurn {
   summary: TurnSummary | null;
 }
 
+/** An abnormal stop invalidates only the last answer of the turn. */
+export function answerInterrupted(turn: TimelineTurn, id: string): boolean {
+  return (
+    turn.entries.some((entry) => entry.kind === "outcome") &&
+    lastWhere(turn.entries, (entry) => entry.kind === "message")?.id === id
+  );
+}
+
 const SESSION_GROUP = "session";
 
 /** The items of one turn, or of the session between turns. */

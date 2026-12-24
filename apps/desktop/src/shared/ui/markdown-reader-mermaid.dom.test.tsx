@@ -74,7 +74,7 @@ if (process.env.SVODE_MARKDOWN_READER_MERMAID_DOM !== "1") {
   const { MarkdownReader } = await import("./markdown-reader");
   const policy = {};
 
-  async function renderReader(content: string) {
+  async function renderReader(content: string, policy = {}) {
     const container = dom.window.document.createElement("div");
     dom.window.document.body.append(container);
     const root = createRoot(container);
@@ -264,6 +264,26 @@ if (process.env.SVODE_MARKDOWN_READER_MERMAID_DOM !== "1") {
           '[data-streamdown="code-block-copy-button"]',
         ).length,
       ).toBe(1);
+    } finally {
+      await reader.unmount();
+    }
+  });
+
+  test("interactive code leaves diagrams and their actions with Streamdown", async () => {
+    const reader = await renderReader(
+      "~~~mermaid\nflowchart TD\n  A --> B\n~~~\n\n~~~\n  code\n~~~",
+      { codeBlocks: { copy: true } },
+    );
+    try {
+      const actions = await waitFor(() =>
+        reader.container.querySelector('[data-streamdown="mermaid-block-actions"]'),
+      );
+      expect(actions.querySelectorAll("button").length).toBe(1);
+      expect(actions.querySelector("button")?.title).toBe("Copy code");
+      expect(reader.container.querySelectorAll('[data-slot="code-block"]').length).toBe(1);
+      expect(reader.container.querySelector('[data-slot="code-block-code"]')?.textContent).toBe("  code");
+      expect(reader.container.querySelectorAll('[data-slot="code-block-copy-button"]').length).toBe(1);
+      expect(reader.container.querySelector('[data-streamdown="code-block"]')).toBeNull();
     } finally {
       await reader.unmount();
     }

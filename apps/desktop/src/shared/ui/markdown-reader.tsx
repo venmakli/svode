@@ -23,6 +23,8 @@ import {
 import * as m from "@/paraglide/messages.js";
 import { cn } from "@/shared/lib/utils";
 
+import { CodeCopyContext, ReaderPre } from "./markdown-reader-code";
+
 type RehypePlugin = NonNullable<StreamdownProps["rehypePlugins"]>[number];
 
 const readerPlugins = { code, math, mermaid } as const;
@@ -65,6 +67,8 @@ export interface MarkdownReaderImage {
 }
 
 export interface MarkdownReaderPolicy {
+  /** Interactive blocks with a per-block wrap toggle and optional copying. */
+  codeBlocks?: { copy: boolean };
   /**
    * A link as the policy shows it; nothing leaves its text. `label` is that
    * text as plain text, without its markup.
@@ -167,12 +171,15 @@ export function MarkdownReader({
 }: MarkdownReaderProps) {
   const readerRef = useRef<HTMLDivElement>(null);
   const colorScheme = useDocumentColorScheme();
+  const { renderLink, renderImages, renderInlineCode } = policy;
+  const codeBlocks = Boolean(policy.codeBlocks);
   const components = useMemo<StreamdownProps["components"]>(
     () => ({
       ...(typeset && typesetComponents),
+      ...(codeBlocks && { pre: ReaderPre }),
       a: ({ node, children, href }) => {
         const shown = href
-          ? policy.renderLink?.(href, children, textOf(node as HastNode))
+          ? renderLink?.(href, children, textOf(node as HastNode))
           : null;
         return (
           shown ?? <span data-markdown-reader-blocked-link>{children}</span>
@@ -180,17 +187,17 @@ export function MarkdownReader({
       },
       img: ({ alt }) =>
         alt ? <span data-markdown-reader-blocked-image>{alt}</span> : null,
-      ...(policy.renderImages && {
+      ...(renderImages && {
         div: ({ node, children, ...props }) => {
           const images = imageRunOf(node as HastNode | undefined);
           return images ? (
-            policy.renderImages?.(images)
+            renderImages?.(images)
           ) : (
             <div {...props}>{children}</div>
           );
         },
       }),
-      ...(policy.renderInlineCode && {
+      ...(renderInlineCode && {
         inlineCode: ({ children }) => {
           const element = (
             <code
@@ -202,15 +209,15 @@ export function MarkdownReader({
           );
           const shown =
             typeof children === "string"
-              ? policy.renderInlineCode?.(children, element)
+              ? renderInlineCode?.(children, element)
               : null;
           return shown ?? element;
         },
       }),
     }),
-    [policy, typeset],
+    [codeBlocks, renderLink, renderImages, renderInlineCode, typeset],
   );
-  const rehypePlugins = policy.renderImages
+  const rehypePlugins = renderImages
     ? imageReaderRehypePlugins
     : readerRehypePlugins;
   const copyCode = m.markdown_reader_copy_code();
@@ -283,7 +290,9 @@ export function MarkdownReader({
         className={cn("w-full min-w-0 max-w-full text-sm", className)}
         data-markdown-reader
       >
-        {body}
+        <CodeCopyContext.Provider value={policy.codeBlocks?.copy ?? false}>
+          {body}
+        </CodeCopyContext.Provider>
       </div>
     </MarkdownReaderBoundary>
   );

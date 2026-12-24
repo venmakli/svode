@@ -41,6 +41,7 @@ export function AgentMessageContent({
   text,
   media,
   streaming,
+  copyCode,
 }: {
   session: AgentSessionKeyDto;
   itemId: string;
@@ -48,11 +49,12 @@ export function AgentMessageContent({
   media: readonly AgentMediaSegmentDto[];
   /** The agent is still writing it: its last line may grow. */
   streaming: boolean;
+  copyCode: boolean;
 }) {
   const origin = useSessionFileOrigin(session);
   const observation = origin ? { origin, itemId } : null;
   if (media.length === 0) {
-    return <SessionFileObservationContext.Provider value={observation}><AgentText text={text} streaming={streaming} typeset /></SessionFileObservationContext.Provider>;
+    return <SessionFileObservationContext.Provider value={observation}><AgentText text={text} streaming={streaming} typeset copyCode={copyCode} /></SessionFileObservationContext.Provider>;
   }
   const parts = agentMessageParts(itemId, text, media);
   return (
@@ -63,6 +65,7 @@ export function AgentMessageContent({
             key={index}
             text={part.text}
             typeset
+            copyCode={copyCode}
             streaming={streaming && index === parts.length - 1}
           />
         ) : (
@@ -86,11 +89,14 @@ export function AgentText({
   text,
   streaming = false,
   typeset = false,
+  copyCode,
 }: {
   text: string;
   /** The agent is still writing it: its last line may grow. */
   streaming?: boolean;
   typeset?: boolean;
+  /** Only answers opt into code actions. */
+  copyCode?: boolean;
 }) {
   const content = useMemo(
     () => withMediaImages(text, { complete: !streaming }),
@@ -101,8 +107,8 @@ export function AgentText({
   return (
     <MarkdownReader
       content={content}
-      policy={agentTextPolicy}
       typeset={typeset}
+      policy={copyCode === undefined ? agentTextPolicy : copyCode ? completeAnswerPolicy : pendingAnswerPolicy}
       stream={streaming ? "growing" : "complete"}
     />
   );
@@ -123,6 +129,9 @@ const agentTextPolicy: MarkdownReaderPolicy = {
   ),
   renderImages: (images) => <TextImages images={images} />,
 };
+
+const pendingAnswerPolicy = { ...agentTextPolicy, codeBlocks: { copy: false } };
+const completeAnswerPolicy = { ...agentTextPolicy, codeBlocks: { copy: true } };
 
 function AgentTextLink({
   href,

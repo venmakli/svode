@@ -21,13 +21,36 @@ export function useItemDetail(
   item: AgentActivityItemDto | null,
   enabled: boolean,
 ): AgentDetailOutcomeDto | null {
+  return useVersionedItemDetail(session, item, enabled).detail;
+}
+
+/** Display may retain a previous read during refresh. Actions need the current one. */
+export function useVersionedItemDetail(
+  session: AgentSessionKeyDto,
+  item: AgentActivityItemDto | null,
+  enabled: boolean,
+) {
   const [detail, setDetail] = useState<{
     key: string;
+    version: AgentActivityItemDto | null;
     outcome: AgentDetailOutcomeDto;
   } | null>(null);
+  const version = useRef(item);
+  useEffect(() => {
+    version.current = item;
+  }, [item]);
   const requestRead = useRef<(() => void) | null>(null);
   const id = item?.id ?? null;
-  const key = id ? JSON.stringify([session.projectPath, session.lease,session.agent,session.namespace,session.sessionId,id]) : null;
+  const key = id
+    ? JSON.stringify([
+        session.projectPath,
+        session.lease,
+        session.agent,
+        session.namespace,
+        session.sessionId,
+        id,
+      ])
+    : null;
   useEffect(() => {
     if (!enabled || !id || !key) return;
     let cancelled = false;
@@ -35,20 +58,25 @@ export function useItemDetail(
     let lastRead = -Infinity;
     let sent = 0;
     let shown = 0;
-    const show = (request: number, outcome: AgentDetailOutcomeDto) => {
+    const show = (
+      request: number,
+      version: AgentActivityItemDto | null,
+      outcome: AgentDetailOutcomeDto,
+    ) => {
       // A slower earlier read never replaces a later one.
       if (cancelled || request < shown) return;
       shown = request;
-      setDetail({ key, outcome });
+      setDetail({ key, version, outcome });
     };
     const read = () => {
       timer = null;
       lastRead = performance.now();
       const request = ++sent;
+      const requestedItem = version.current;
       readAgentActivityDetail(session, id).then(
-        (outcome) => show(request, outcome),
+        (outcome) => show(request, requestedItem, outcome),
         (error: unknown) =>
-          show(request, {
+          show(request, requestedItem, {
             outcome: "error",
             message: error instanceof Error ? error.message : String(error),
           }),
@@ -73,5 +101,8 @@ export function useItemDetail(
   useEffect(() => {
     requestRead.current?.();
   }, [item]);
-  return detail && detail.key === key ? detail.outcome : null;
+  return {
+    detail: detail?.key === key ? detail.outcome : null,
+    current: enabled && detail?.key === key && detail.version === item,
+  };
 }

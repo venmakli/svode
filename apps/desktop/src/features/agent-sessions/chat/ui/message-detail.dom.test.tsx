@@ -283,6 +283,144 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     }
   });
 
+  const copySelector = '[data-slot="code-block-copy-button"]';
+  const blockSelector = '[data-slot="code-block"]';
+  const codeAnswer =
+    "~~~js\n  const n = 1;\n\n  n++\n~~~\n\nAfter\n\n~~~custom-xyz\n  two\n~~~";
+
+  test("code actions follow the whole answer across media and preserve independent wrap and exact copy after highlighting", async () => {
+    const writes: string[] = [];
+    let denied = true;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(value: string) {
+          if (denied) throw new Error("denied");
+          writes.push(value);
+        },
+      },
+    });
+    try {
+      const item: AgentActivityItemDto = {
+        ...message(false),
+        kind: "agent_message",
+        summary: codeAnswer,
+        media: [
+          {
+            id: "p",
+            offset: codeAnswer.indexOf("After"),
+            kind: "file",
+            name: "file",
+            mimeType: null,
+            size: null,
+            hasData: false,
+            path: null,
+          },
+        ],
+      };
+      const view = await mount(snapshot(item));
+      const { container } = view;
+      const blocks = container.querySelectorAll(blockSelector);
+      expect(blocks.length).toBe(2);
+      expect(container.querySelector(copySelector)).toBeNull();
+      expect(
+        container.querySelector('[data-streamdown="code-block"]'),
+      ).toBeNull();
+      const toggles = container.querySelectorAll<HTMLButtonElement>(
+        "button[aria-pressed]",
+      );
+      expect(toggles.length).toBe(2);
+      expect(toggles[0].title).toBe(m.markdown_reader_wrap_lines());
+      await act(async () => toggles[0].click());
+      const grown = { ...item, summary: codeAnswer + "\n\nMore" };
+      await view.update(snapshot(grown));
+      expect(container.querySelector(copySelector)).toBeNull();
+      await view.update(snapshot(grown, false));
+      for (
+        let i = 0;
+        i < 50 && !blocks[0].querySelector("code span[style]");
+        i++
+      )
+        await wait(20);
+      expect(blocks[0].querySelector("code span[style]")).not.toBeNull();
+      expect(container.querySelector(blockSelector)).toBe(blocks[0]);
+      expect(
+        blocks[0].querySelectorAll('[data-slot="code-block-line"]').length,
+      ).toBe(3);
+      expect(blocks[0].querySelector("pre")?.hasAttribute("data-wrap")).toBe(
+        true,
+      );
+      expect(toggles[0].getAttribute("aria-pressed")).toBe("true");
+      expect(toggles[1].getAttribute("aria-pressed")).toBe("false");
+      expect(blocks[1].querySelector("code")?.textContent).toBe("  two");
+      const buttons =
+        container.querySelectorAll<HTMLButtonElement>(copySelector);
+      expect(buttons.length).toBe(2);
+      await act(async () => buttons[0].click());
+      expect(buttons[0].title).toBe(m.markdown_reader_copy_failed());
+      expect(writes).toEqual([]);
+      denied = false;
+      await act(async () => buttons[0].click());
+      expect(buttons[0].title).toBe(m.markdown_reader_copied());
+      expect(buttons[1].title).toBe(m.markdown_reader_copy_code());
+      await act(async () => toggles[0].click());
+      await act(async () => buttons[0].click());
+      await act(async () => buttons[1].click());
+      const source = "  const n = 1;\n\n  n++";
+      expect(writes).toEqual([source, source, "  two"]);
+    } finally {
+      await unmountAll();
+    }
+  });
+
+  test("only the current full detail unlocks copy, never a summary, excerpt, outdated read or interrupted answer", async () => {
+    const source = "~~~\nhello\n~~~";
+    const item = () => ({ ...message(), summary: source });
+    try {
+      let resolve!: (value: AgentDetailOutcomeDto) => void;
+      answer = () =>
+        new Promise((done) => {
+          resolve = done;
+        });
+      const view = await mount(snapshot(item()));
+      const copy = () => view.container.querySelector(copySelector);
+      expect(copy()).toBeNull();
+      const stale = resolve;
+      await view.update(snapshot(item(), false));
+      await act(async () => stale(text(source)));
+      expect(copy()).toBeNull();
+      await wait(300);
+      await act(async () => resolve(text(source)));
+      expect(copy()).not.toBeNull();
+      expect(
+        view.container.querySelector('[data-slot="code-block-title"]'),
+      ).toBeNull();
+      await view.update(snapshot(item(), false));
+      expect(copy()).toBeNull();
+      await wait(300);
+      await act(async () =>
+        resolve({
+          outcome: "available",
+          blocks: [
+            { type: "excerpt", head: source, omittedChars: 20, tail: "more" },
+          ],
+        }),
+      );
+      expect(view.container.querySelector(blockSelector)).not.toBeNull();
+      expect(copy()).toBeNull();
+      const short = { ...message(false), summary: source };
+      const stopped = snapshot(short, false);
+      const end = stopped.items.at(-1)!;
+      if (end.kind === "turn_outcome") end.reason = "max_tokens";
+      await view.update(stopped);
+      expect(copy()).toBeNull();
+      await view.update(snapshot(short, false));
+      expect(copy()).not.toBeNull();
+    } finally {
+      await unmountAll();
+    }
+  });
+
   async function wait(ms: number) {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, ms));

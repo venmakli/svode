@@ -47,7 +47,7 @@ import type {
   AgentSessionSnapshotDto,
   AgentSessionStatusDto,
 } from "../api/chat";
-import { useItemDetail } from "../hooks/use-item-detail";
+import { useItemDetail, useVersionedItemDetail } from "../hooks/use-item-detail";
 import { useLiveEdgeMarker } from "../hooks/use-live-edge-marker";
 import { RevealedImagesProvider } from "../hooks/use-revealed-images";
 import { requiresSessionSource, SessionFileObservationContext, sessionFileAttachment, useSessionFileOrigin } from "../hooks/use-session-file";
@@ -67,6 +67,7 @@ import { turnChanges } from "../model/changed-files";
 import { useSessionWorkPublisher } from "../hooks/use-session-work";
 import { chatMediaOf, turnCreatedMediaCount } from "../model/media";
 import {
+  answerInterrupted,
   projectTimeline,
   type InteractionRecord,
   type NoticeItem,
@@ -305,6 +306,7 @@ function EntryView({
               session={session}
               item={entry.item}
               markdown
+              interrupted={answerInterrupted(turn, entry.id)}
               streaming={turn.live && turn.entries.at(-1)?.id === entry.id}
             />
           </MessageContent>
@@ -359,15 +361,17 @@ function ItemText({
   session,
   item,
   markdown = false,
+  interrupted = false,
   streaming = false,
 }: {
   session: AgentSessionKeyDto;
   item: AgentActivityItemDto;
   markdown?: boolean;
+  interrupted?: boolean;
   /** The agent is still writing it. */
   streaming?: boolean;
 }) {
-  const detail = useItemDetail(session, item, item.hasDetail);
+  const { detail, current } = useVersionedItemDetail(session, item, item.hasDetail);
   const text = item.hasDetail
     ? (detailText(detail) ?? item.summary)
     : item.summary;
@@ -388,6 +392,10 @@ function ItemText({
         text={text}
         media={item.media}
         streaming={streaming}
+        copyCode={
+          !streaming && !interrupted && item.status !== "failed" && text.length > 0 &&
+          (!item.hasDetail || (current && detail?.outcome === "available" && detail.blocks[0]?.type === "text"))
+        }
       />
       {notice !== null && (
         <p
