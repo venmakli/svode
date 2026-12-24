@@ -35,7 +35,7 @@ if (process.env.SVODE_ATTACHMENT_SOURCE_DOM !== "1") {
     await import("@/platform/runtime/copy-address");
   const { mockNativeIpc, clearNativeMocks } =
     await import("@/platform/native/testing");
-  const { attachmentExists, localPathKind, readImagePreview } =
+  const { attachmentExists, forkAttachment, localPathKind, readImagePreview } =
     await import("./attachments");
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   let refused = false;
@@ -71,6 +71,19 @@ if (process.env.SVODE_ATTACHMENT_SOURCE_DOM !== "1") {
   globalThis.fetch = testFetch((request) => {
     fetched.push(String(request));
     return Promise.resolve(new Response(new Uint8Array([4, 5, 6])));
+  });
+
+  test("a fork admits only paths checked by the active project, without reading bytes", async () => {
+    const project = state.activeRootPath;
+    const path = project + "/notes/photo.png";
+    expect(await forkAttachment("/other", path, "photo")).toBeNull();
+    expect(await forkAttachment(project, "/external/photo.png", "photo")).toBeNull();
+    expect(await forkAttachment(project, project + "/../private", "private")).toBeNull();
+    expect(await forkAttachment(project, path, "photo")).toEqual({
+      path, name: "photo", source: "host", sourceProject: project,
+    });
+    expect(calls).toEqual([{ command: "project_path_kind", args: { projectPath: project, path } }]);
+    calls.length = 0;
   });
 
   test("prepared source probes/preview are Host-owned, explicit device bytes stay local, refusal cannot fall back", async () => {

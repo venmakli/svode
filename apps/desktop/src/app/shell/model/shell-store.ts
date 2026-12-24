@@ -48,6 +48,7 @@ interface ShellState {
   sessionPeekOpening: number;
   /** A new session draft in the session peek instead of a session. */
   sessionPeekDraft: NewSessionDraftTarget | null;
+  sessionPeekComposerFocus: ComposerFocusRequest | null;
   /** The peek was opened for work in the terminal, e.g. a new session. */
   sessionPeekFocusTerminal: boolean;
   knowledgeGraphOpenRequest: KnowledgeGraphOpenRequest | null;
@@ -73,7 +74,7 @@ interface ShellState {
   closeGraphSurface: () => void;
   openSessionPeek: (
     target: AgentSessionTarget,
-    options?: AgentSessionOpenOptions,
+    options?: AgentSessionOpenOptions & { composerFocus?: ComposerFocusRequest },
   ) => void;
   /** A new session draft in the session peek over the current context. */
   openSessionDraftPeek: (draft: NewSessionDraftTarget) => void;
@@ -140,6 +141,7 @@ export const useShellStore = create<ShellState>((set) => ({
   sessionPeekTarget: null,
   sessionPeekOpening: 0,
   sessionPeekDraft: null,
+  sessionPeekComposerFocus: null,
   sessionPeekFocusTerminal: false,
   knowledgeGraphOpenRequest: null,
   nextKnowledgeGraphOpenRequestKey: 1,
@@ -173,6 +175,7 @@ export const useShellStore = create<ShellState>((set) => ({
       mainSessionDraft: null,
       sessionPeekTarget: null,
       sessionPeekDraft: null,
+      sessionPeekComposerFocus: null,
     }),
   openSessionMainSurface: (target, options) =>
     set((state) => ({
@@ -185,6 +188,7 @@ export const useShellStore = create<ShellState>((set) => ({
       mainSessionComposerFocus: options?.composerFocus ?? null,
       sessionPeekTarget: null,
       sessionPeekDraft: null,
+      sessionPeekComposerFocus: null,
     })),
   openSessionDraftMainSurface: (draft) =>
     set({
@@ -196,6 +200,7 @@ export const useShellStore = create<ShellState>((set) => ({
       mainSessionComposerFocus: null,
       sessionPeekTarget: null,
       sessionPeekDraft: null,
+      sessionPeekComposerFocus: null,
     }),
   openGraphSurface: (graphState) =>
     set((state) => ({
@@ -211,6 +216,7 @@ export const useShellStore = create<ShellState>((set) => ({
       mainSessionComposerFocus: null,
       sessionPeekTarget: null,
       sessionPeekDraft: null,
+      sessionPeekComposerFocus: null,
     })),
   closeGraphSurface: () =>
     set((state) =>
@@ -228,16 +234,18 @@ export const useShellStore = create<ShellState>((set) => ({
       sessionPeekTarget: target,
       sessionPeekOpening: state.sessionPeekOpening + 1,
       sessionPeekDraft: null,
+      sessionPeekComposerFocus: options?.composerFocus ?? null,
       sessionPeekFocusTerminal: options?.focusTerminal ?? false,
     })),
   openSessionDraftPeek: (draft) =>
     set({
       sessionPeekTarget: null,
       sessionPeekDraft: draft,
+      sessionPeekComposerFocus: null,
       sessionPeekFocusTerminal: false,
     }),
   closeSessionPeek: () =>
-    set({ sessionPeekTarget: null, sessionPeekDraft: null }),
+    set({ sessionPeekTarget: null, sessionPeekDraft: null, sessionPeekComposerFocus: null }),
   followSessionTerminal: (follow) =>
     set((state) => {
       const main = state.mainSessionTarget && follow(state.mainSessionTarget);

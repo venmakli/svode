@@ -358,3 +358,49 @@ export function locateAttachment(
   }
   return found;
 }
+
+/**
+ * Walk the bounded segment prefix only to locate synthetic @labels in the
+ * complete, versioned text. The remainder may be much longer than the prefix.
+ * URI candidates still require a project-scoped check before entering a draft.
+ */
+export function forkCandidates(
+  segments: AgentMessageSegmentDto[],
+  text: string,
+): (string | { path: string; name: string })[] {
+  const candidates: (string | { path: string; name: string })[] = [];
+  function appendText(value: string) {
+    let start = 0;
+    for (const match of value.matchAll(REPLAYED_LINK)) {
+      candidates.push(value.slice(start, match.index));
+      const path = fileUriToPath(match[2]);
+      if (path) candidates.push({ path, name: decodedName(match[1]) });
+      start = match.index + match[0].length;
+    }
+    candidates.push(value.slice(start));
+  }
+
+  let start = 0;
+  let offset = 0;
+  let previousLink: string | null = null;
+  for (const segment of segments) {
+    if (segment.type === "text") {
+      if (!text.startsWith(segment.text, offset)) break;
+      offset += segment.text.length;
+      previousLink = null;
+      continue;
+    }
+    const path = segment.uri && fileUriToPath(segment.uri);
+    if (segment.type === "image" && (!path || path === previousLink)) continue;
+    appendText(text.slice(start, offset));
+    if (segment.type === "link") {
+      const label = `@${segment.name}`;
+      if (text.startsWith(label, offset)) offset += label.length;
+    }
+    start = offset;
+    if (path) candidates.push({ path, name: segment.name ?? fileName(path) });
+    previousLink = path;
+  }
+  appendText(text.slice(start));
+  return candidates;
+}

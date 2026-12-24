@@ -158,12 +158,17 @@ export function useComposerFocusReturn(
 export interface ComposerFocusRequest {
   /** What had focus at the opening: the row, or nothing after a click. */
   readonly opener: Element | null;
+  /** A sheet reclaims focus when replacing its focused child. */
+  readonly sheet?: Element | null;
 }
 
 /** A request of the opening happening now. */
 export function requestComposerFocus(): ComposerFocusRequest {
   const active = document.activeElement;
-  return { opener: active === document.body ? null : active };
+  return {
+    opener: active === document.body ? null : active,
+    sheet: active?.closest('[data-slot="sheet-content"]'),
+  };
 }
 
 /** Requests the chat already carried out or let lapse. */
@@ -190,7 +195,8 @@ export function useRequestedComposerFocus(
       request,
       focus:
         field &&
-        (!active || active === document.body || active === request.opener),
+        (!active || active === document.body || active === request.opener ||
+          (!request.opener?.isConnected && active === request.sheet)),
     });
   }
   // Once the field took it, a field shown again does not take it anew.

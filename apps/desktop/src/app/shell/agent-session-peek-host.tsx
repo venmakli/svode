@@ -195,6 +195,7 @@ function useShowSessionInMainArea() {
 /** The session peek of the shell; "Expand" opens it in the main area. */
 export function AgentSessionPeekHost() {
   const target = useShellStore((state) => state.sessionPeekTarget);
+  const composerFocus = useShellStore(state => state.sessionPeekComposerFocus);
   const opening = useShellStore((state) => state.sessionPeekOpening);
   const draft = useShellStore((state) => state.sessionPeekDraft);
   const openSessionPeek = useShellStore((state) => state.openSessionPeek);
@@ -210,6 +211,13 @@ export function AgentSessionPeekHost() {
     <AgentSessionPeek
       target={target}
       openingKey={opening}
+      composerFocus={composerFocus}
+      onForked={(sessionId) => {
+        const current = useShellStore.getState();
+        if (!target || current.sessionPeekTarget !== target ||
+            current.sessionPeekOpening !== opening || current.settingsDestination) return;
+        openSessionPeek({ sessionId, launchId: null }, { composerFocus: requestComposerFocus() });
+      }}
       draft={draft}
       onDraftStarted={(started) =>
         openSessionPeek({ sessionId: started.sessionId, launchId: null })

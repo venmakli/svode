@@ -108,6 +108,8 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
           skippedSessions: 0,
           sources: [],
         };
+      case "agent_runtime_fork_session":
+        return { outcome: "opened", sessionId: "codex:read", session: { agent: "codex", namespace: "native", sessionId: "read" } };
       case "agent_runtime_open_session": {
         openedIds.push(payload.sessionId);
         if (openingFailure) {
@@ -181,7 +183,9 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
   type ComposerFocusRequest = ReturnType<typeof requestComposerFocus>;
   type Host =
     | { kind: "main"; focus: boolean; composerFocus?: ComposerFocusRequest | null }
-    | { kind: "peek" };
+    | { kind: "peek"; composerFocus?: ComposerFocusRequest | null };
+
+  let onForked: ((id: string) => void) | undefined;
 
   const FOLLOWED: AgentSessionTarget = { sessionId: "codex:followed", launchId: null };
   const READ: AgentSessionTarget = { sessionId: "codex:read", launchId: null };
@@ -204,6 +208,7 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
           <AgentSessionMainSurface
             target={target}
             focus={host.focus}
+            onForked={onForked}
             composerFocus={host.composerFocus}
             onOpenRoutine={() => undefined}
             renderHeader={({ current }) => <div data-main-header>{current}</div>}
@@ -211,6 +216,8 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
         ) : (
           <AgentSessionPeek
             target={target}
+            onForked={onForked}
+            composerFocus={host.composerFocus}
             onOpenChange={() => undefined}
             onExpand={async () => true}
             onOpenRoutine={() => undefined}
@@ -244,6 +251,7 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
         root = null;
         document.body.innerHTML = "";
         window.sessionStorage.clear();
+        onForked = undefined;
       }
     });
   }
@@ -303,6 +311,34 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
     range.selectNodeContents(element);
     range.setEnd(selection.anchorNode!, selection.anchorOffset);
     return range.toString().length;
+  }
+
+  for (const host of [{ kind: "main", focus: false }, { kind: "peek" }] as const) {
+    focusTest(`forking from ${host.kind} focuses the new draft and keeps the original`, async () => {
+      const opened: string[] = [];
+      let composerFocus: ComposerFocusRequest | undefined;
+      onForked = (id) => {
+        opened.push(id);
+        composerFocus = requestComposerFocus();
+      };
+      writeComposerDraft(sessionDraftKey(FOLLOWED.sessionId), {
+        parts: [{ type: "text", text: "Original" }],
+      });
+      await show(FOLLOWED, host);
+      const button = document.querySelector<HTMLButtonElement>(`button[aria-label="${m.sessions_chat_fork()}"]`)!;
+      await act(async () => {
+        // A WebKit click need not put focus on the button. In peek, also
+        // exercise keyboard focus reclaimed by the sheet on replacement.
+        if (host.kind === "peek") button.focus();
+        button.click();
+      });
+      expect(opened).toEqual([READ.sessionId]);
+      await show(READ, { ...host, composerFocus });
+      expect(focusPlace()).toBe("composer");
+      expect(field()?.textContent).toContain("Fork **this**");
+      await show(FOLLOWED, host);
+      expect(field()?.textContent).toContain("Original");
+    });
   }
 
   for (const [name, target] of CHATS) {
@@ -506,7 +542,11 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
           confidence: "exact",
         },
       },
-      items: [],
+      forkEpoch: "generation",
+      items: followed && onForked ? [{
+        kind: "user_message", segments: [], id: "request", turnId: "t",
+        status: "completed", hasDetail: false, summary: "Fork **this**", forkAvailable: true,
+      }] : [],
       pending: null,
       history: { source: "replay", available: true, truncatedItems: null },
       writer: followed ? "acp" : "none",

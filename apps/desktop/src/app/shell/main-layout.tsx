@@ -17,6 +17,7 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
+import { requestComposerFocus } from "@/features/agent-sessions";
 import { StartupTarget } from "../startup";
 import { useKeyboardShortcuts } from "./hooks/use-keyboard-shortcuts";
 import { useVersionGroupClosing } from "./hooks/use-version-group-closing";
@@ -490,6 +491,16 @@ function ShellMainInset({
               focus={mainSessionFocus}
               focusTerminal={mainSessionFocusTerminal}
               composerFocus={mainSessionComposerFocus}
+              onForked={(sessionId) => {
+                const current = useShellStore.getState();
+                if (current.mainSurface !== "session" || current.mainSessionTarget !== mainSessionTarget ||
+                    current.mainSessionOpening !== mainSessionOpening || current.sessionPeekTarget ||
+                    current.sessionPeekDraft || current.settingsDestination) return;
+                current.openSessionMainSurface(
+                  { sessionId, launchId: null },
+                  { focus: false, composerFocus: requestComposerFocus() },
+                );
+              }}
               onOpenRoutine={openSessionRoutine}
               onOpenAgentSettings={() => openAppSettings("providers")}
             />

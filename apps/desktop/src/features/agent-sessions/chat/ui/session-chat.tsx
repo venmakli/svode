@@ -32,6 +32,7 @@ import { toolCallOf } from "../model/timeline";
 import { AgentModelButton } from "./agent-button";
 import { unavailableText } from "./agent-recovery";
 import { ChatDropSurface } from "./chat-drop-surface";
+import { SessionForkContext, useSessionFork } from "../hooks/use-session-fork";
 import { ChatTimeline } from "./chat-timeline";
 import { Composer } from "./composer";
 import { PendingCard } from "./pending-card";
@@ -113,6 +114,13 @@ export function SessionChat({
     available,
   );
   const settings = useSessionSettings(session);
+  const fork = useSessionFork(
+    session,
+    snapshot,
+    available && !composer.sending && !continuation?.attaching &&
+      !continuation?.refreshing,
+    epoch,
+  );
   // When the request card replaces the field, or the field comes back,
   // focus follows only if it was in what is being replaced. This is read
   // while the replaced part is still mounted.
@@ -224,19 +232,21 @@ export function SessionChat({
         composer.stop();
       }}
     >
-      <ChatTimeline
-        session={session}
-        workOwner={sessionId}
-        snapshot={snapshot}
-        status={status}
-        header={
-          <HistoryHeader
-            snapshot={snapshot}
-            onOpenInTerminal={onOpenInTerminal}
-            canOpenInTerminal={between}
-          />
-        }
-      />
+      <SessionForkContext.Provider value={fork}>
+        <ChatTimeline
+          session={session}
+          workOwner={sessionId}
+          snapshot={snapshot}
+          status={status}
+          header={
+            <HistoryHeader
+              snapshot={snapshot}
+              onOpenInTerminal={onOpenInTerminal}
+              canOpenInTerminal={between}
+            />
+          }
+        />
+      </SessionForkContext.Provider>
       {/* The timeline's column plus its padding and scrollbar room, so the
           composer lines up with the messages. */}
       <div

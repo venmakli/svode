@@ -1,3 +1,6 @@
+import { GitBranch, LoaderCircle } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { useMessageFork } from "../hooks/use-session-fork";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { CodeBlockCopyButton } from "@/components/ui/code-block";
 import {
@@ -54,6 +57,7 @@ export function ChatMessage({
         detail?.outcome === "available" &&
         detail.blocks[0]?.type === "text"));
   const user = item.kind === "user_message";
+  const fork = useMessageFork(item, text, complete);
   const canCopy =
     complete &&
     (user ? hasUserMessageText(item.segments, text) : text.trim().length > 0);
@@ -89,7 +93,7 @@ export function ChatMessage({
             {m.sessions_chat_message_incomplete({ reason: notice })}
           </p>
         )}
-        {(canCopy || date) && (
+        {(canCopy || date || fork) && (
           <MessageFooter
             className="flex-wrap gap-x-1"
             key={JSON.stringify([
@@ -117,6 +121,7 @@ export function ChatMessage({
                 failedLabel={m.sessions_chat_copy_failed()}
               />
             )}
+            {fork && <ForkAction action={fork} />}
           </MessageFooter>
         )}
       </MessageContent>
@@ -171,4 +176,50 @@ function UserMessageText({
         return <ImageMark key={index} name={part.name} />;
     }
   });
+}
+
+function ForkAction({ action }: { action: NonNullable<ReturnType<typeof useMessageFork>> }) {
+  const outcome = action.selected?.outcome;
+  const pending = outcome === "pending";
+  const label = pending ? m.sessions_chat_fork_pending() : m.sessions_chat_fork();
+  return (
+    <>
+      {(pending || (action.show && outcome !== "load_failed")) && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          title={label}
+          aria-label={label}
+          aria-busy={pending}
+          disabled={action.busy}
+          onClick={action.run}
+        >
+          {pending ? <LoaderCircle className="animate-spin" /> : <GitBranch />}
+        </Button>
+      )}
+      {outcome && !pending && (
+        <span role="status" className="min-w-0 basis-full text-xs whitespace-normal text-muted-foreground">
+          {outcome === "refused" && m.sessions_chat_fork_refused()}
+          {outcome === "history_mismatch" && m.sessions_chat_fork_mismatch()}
+          {outcome === "load_failed" && (
+            <>
+              {m.sessions_chat_fork_load_failed()}
+              <Button type="button" size="xs" variant="link" onClick={action.run}>
+                {m.sessions_chat_fork_retry()}
+              </Button>
+            </>
+          )}
+          {outcome === "unknown" && (
+            <>
+              {m.sessions_chat_fork_unknown()}
+              <Button type="button" size="xs" variant="link" onClick={action.refresh}>
+                {m.sessions_chat_fork_refresh()}
+              </Button>
+            </>
+          )}
+        </span>
+      )}
+    </>
+  );
 }

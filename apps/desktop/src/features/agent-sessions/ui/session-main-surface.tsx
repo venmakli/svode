@@ -39,6 +39,7 @@ export function AgentSessionMainSurface({
   openingKey,
   focus,
   focusTerminal = false,
+  onForked,
   composerFocus = null,
   onOpenRoutine,
   onOpenAgentSettings,
@@ -59,6 +60,7 @@ export function AgentSessionMainSurface({
    * A row of the sidebar opened it: focus goes to the chat's composer once
    * it takes input; a session shown otherwise leaves focus in the sidebar.
    */
+  onForked?: (id: string) => void;
   composerFocus?: ComposerFocusRequest | null;
   onOpenRoutine(routine: RoutineLaunchLink): void;
   onOpenAgentSettings?: () => void;
@@ -78,6 +80,7 @@ export function AgentSessionMainSurface({
         key={agentSessionContentKey(target, openingKey)}
         target={target}
         focusTerminal={focusTerminal}
+        onForked={onForked}
         composerFocus={composerFocus}
         onOpenRoutine={onOpenRoutine}
         onOpenAgentSettings={onOpenAgentSettings}

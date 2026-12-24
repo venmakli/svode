@@ -42,7 +42,9 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     Promise.reject(new Error("no detail set"));
   const reads: string[] = [];
   const { mockNativeIpc } = await import("@/platform/native/testing");
+  let forkIpc: (command: string, args: unknown) => unknown = () => { throw new Error("unexpected fork"); };
   mockNativeIpc((command, args) => {
+    if (command === "agent_runtime_fork_session" || command === "agent_runtime_open_session") return forkIpc(command, args);
     if (command === "agent_runtime_detail") {
       const itemId = (args as { itemId: string }).itemId;
       reads.push(itemId);
@@ -143,7 +145,32 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
   }
 
   const mounted: Root[] = [];
-  async function mount(first: AgentSessionSnapshotDto) {
+  const { ForkNavigationContext, SessionForkContext, useSessionFork } = await import("../hooks/use-session-fork");
+
+  function branchSnapshot(): AgentSessionSnapshotDto {
+    const idle = snapshot(message(false), false);
+    return {
+      ...idle,
+      session: { ...key, projectPath: "/p" },
+      forkEpoch: "epoch",
+      items: idle.items.map(item => ({ ...item, forkAvailable: true })),
+    };
+  }
+
+  function forkButtons(node: Element) {
+    return node.querySelectorAll<HTMLButtonElement>(`button[aria-label="${m.sessions_chat_fork()}"]`);
+  }
+
+  function Timeline({ value }: { value: AgentSessionSnapshotDto }) {
+    const fork = useSessionFork(value.session, value, true);
+    return (
+      <SessionForkContext.Provider value={fork}>
+        <ChatTimeline session={value.session} snapshot={value} />
+      </SessionForkContext.Provider>
+    );
+  }
+
+  async function mount(first: AgentSessionSnapshotDto, navigate?: (id: string) => void) {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -153,7 +180,9 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
         root.render(
           <ThemeProvider theme="light" setTheme={() => {}}>
             <TooltipProvider>
-              <ChatTimeline session={value.session} snapshot={value} />
+              <ForkNavigationContext.Provider value={navigate}>
+                <Timeline value={value} />
+              </ForkNavigationContext.Provider>
             </TooltipProvider>
           </ThemeProvider>,
         );
@@ -174,6 +203,92 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
   function shownText(container: Element): string {
     return container.querySelector("[data-markdown-reader]")?.textContent ?? "";
   }
+
+  test("fork is available on exact idle messages in both locales, independently of copy", async () => {
+    try {
+      const idle = branchSnapshot();
+      const view = await mount(idle, () => {});
+      expect(forkButtons(view.container)).toHaveLength(2);
+      for (const disabled of [
+        { writer: "pty" as const },
+        { turn: snapshot(message(false)).turn },
+        { pending: {} as NonNullable<AgentSessionSnapshotDto["pending"]> },
+        { forkEpoch: undefined },
+        { items: snapshot(message(false), false).items },
+      ]) {
+        await view.update({ ...idle, ...disabled });
+        expect(forkButtons(view.container)).toHaveLength(0);
+        expect(view.container.querySelector('[data-slot="message-copy-button"]')).toBeTruthy();
+      }
+      setLocale("ru", { reload: false });
+      await view.update({ ...idle, items: idle.items.slice() });
+      expect(forkButtons(view.container)[0].title).toBe("Продолжить в новом чате");
+    } finally {
+      setLocale("en", { reload: false });
+      await unmountAll();
+    }
+  });
+
+  test("one fork request fills an ordinary draft, retries only a known id and preserves a clear", async () => {
+    const { sessionDraftKey, readComposerDraft, writeComposerDraft } = await import("../model/composer");
+    const source = sessionDraftKey("s1");
+    const target = sessionDraftKey("catalog:new");
+    const draft = { parts: [{ type: "text" as const, text: "keep me" }] };
+    writeComposerDraft(source, draft);
+    const opened: string[] = [];
+    let finish!: (value: unknown) => void;
+    const calls: unknown[] = [];
+    forkIpc = (command, args) => {
+      calls.push([command, args]);
+      if (command === "agent_runtime_open_session") return { outcome: "opened", session: { ...key, sessionId: "new" } };
+      return new Promise(resolve => { finish = resolve; });
+    };
+    try {
+      const view = await mount(branchSnapshot(), id => opened.push(id));
+      const [user, agent] = forkButtons(view.container);
+      await act(async () => { user.click(); agent.click(); });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject(["agent_runtime_fork_session", { itemId: "user:t1", seq: 1, forkEpoch: "epoch" }]);
+      expect(view.container.querySelector('button[aria-busy="true"]')).toBeTruthy();
+      await act(async () => finish({ outcome: "load_failed", sessionId: "catalog:new" }));
+      expect(readComposerDraft(source)).toEqual(draft);
+      expect(readComposerDraft(target)).toEqual({ parts: [{ type: "text", text: "Explain" }] });
+      writeComposerDraft(target, null);
+      const retry = Array.from(view.container.querySelectorAll("button")).find(el => el.textContent === m.sessions_chat_fork_retry())!;
+      await act(async () => retry.click());
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject(["agent_runtime_open_session", { sessionId: "catalog:new", intent: "send" }]);
+      expect(opened).toEqual(["catalog:new"]);
+      expect(readComposerDraft(target)).toBeNull();
+    } finally {
+      writeComposerDraft(source, null);
+      writeComposerDraft(target, null);
+      await unmountAll();
+    }
+  });
+
+  test("refusal and unknown outcomes do not navigate, and a late success cannot reclaim focus", async () => {
+    const opened: string[] = [];
+    try {
+      const view = await mount(branchSnapshot(), id => opened.push(id));
+      for (const outcome of ["refused", "unknown", "history_mismatch"]) {
+        forkIpc = () => ({ outcome });
+        await act(async () => forkButtons(view.container)[1].click());
+        expect(view.container.querySelector('[role="status"]')).toBeTruthy();
+      }
+      let finish!: (value: unknown) => void;
+      forkIpc = () => new Promise(resolve => { finish = resolve; });
+      await act(async () => forkButtons(view.container)[1].click());
+      const next = branchSnapshot();
+      await view.update({ ...next, session: { ...next.session, sessionId: "another" } });
+      expect(forkButtons(view.container)).toHaveLength(2);
+      expect(view.container.querySelector('button[aria-busy="true"]')).toBeNull();
+      await act(async () => finish({ outcome: "opened", sessionId: "catalog:new", session: { ...key, sessionId: "new" } }));
+      expect(opened).toEqual([]);
+    } finally {
+      await unmountAll();
+    }
+  });
 
   test("a collapsed history shows only visible day boundaries and restores them on expansion", async () => {
     try {

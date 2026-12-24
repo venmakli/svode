@@ -19,6 +19,7 @@ import {
   agentSessionContentKey,
   isInsideAgentSessionContent,
 } from "../lib/session-content";
+import type { ComposerFocusRequest } from "../chat/hooks/use-composer-focus";
 import { ComposerActiveContext } from "../chat/hooks/use-composer-dictation";
 import { NewSessionDraft } from "../chat/ui/new-session-draft";
 import type { StartedSession } from "../chat/hooks/use-new-session-draft";
@@ -27,6 +28,8 @@ import { AgentSessionContent } from "./session-view";
 import * as m from "@/paraglide/messages.js";
 
 interface AgentSessionPeekProps {
+  composerFocus?: ComposerFocusRequest | null;
+  onForked?: (id: string) => void;
   target: AgentSessionTarget | null;
   /**
    * Tells one opening of a session from the next. While it stays, a new
@@ -52,6 +55,8 @@ interface AgentSessionPeekProps {
 
 /** Session in the Page Peek pattern: a wide temporary panel over the context. */
 export function AgentSessionPeek({
+  composerFocus,
+  onForked,
   target,
   openingKey,
   draft = null,
@@ -142,6 +147,8 @@ export function AgentSessionPeek({
           {shownTarget && (
             <ComposerActiveContext.Provider value={open}>
               <AgentSessionContent
+                onForked={onForked}
+                composerFocus={composerFocus}
                 key={agentSessionContentKey(shownTarget, openingKey)}
                 target={shownTarget}
                 focusTerminal={focusTerminal}

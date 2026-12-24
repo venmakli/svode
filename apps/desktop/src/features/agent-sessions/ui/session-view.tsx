@@ -66,6 +66,7 @@ import {
   SessionResumingState,
 } from "./session-states";
 import type { ComposerFocusRequest } from "../chat/hooks/use-composer-focus";
+import { ForkNavigationContext } from "../chat/hooks/use-session-fork";
 import { SessionFileProjectContext } from "../chat/hooks/use-session-file";
 import { SessionCwdContext } from "../chat/hooks/use-path-base";
 import { SessionChat } from "../chat/ui/session-chat";
@@ -105,6 +106,7 @@ type TerminalCloseConfirmation =
   | { kind: "open_in_chat"; reasons: TerminalToChatConfirmation };
 
 interface AgentSessionContentProps {
+  onForked?: (id: string) => void;
   target: AgentSessionTarget;
   /** Focus the terminal once it is shown, as after starting a new session. */
   focusTerminal?: boolean;
@@ -124,6 +126,7 @@ interface AgentSessionContentProps {
  * agent.
  */
 export function AgentSessionContent({
+  onForked,
   target,
   focusTerminal,
   composerFocus = null,
@@ -300,6 +303,7 @@ export function AgentSessionContent({
     ) : null;
 
   return (
+    <ForkNavigationContext.Provider value={onForked}>
     <SessionExecutionContext.Provider value={session?.linked}><SessionFileProjectContext.Provider value={session?.linked?.projectPath ?? session?.projectPath ?? null}><ExternalTerminalAppProvider>
       <div className="flex h-full min-h-0 flex-col">
         {renderChrome({
@@ -365,6 +369,7 @@ export function AgentSessionContent({
         }
       />
     </ExternalTerminalAppProvider></SessionFileProjectContext.Provider></SessionExecutionContext.Provider>
+    </ForkNavigationContext.Provider>
   );
 }
 

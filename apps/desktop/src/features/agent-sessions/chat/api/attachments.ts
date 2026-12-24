@@ -33,7 +33,7 @@ import {
   locateAttachment,
   type Attachment,
 } from "../model/attachments";
-import { isNetworkPath } from "@/shared/lib/local-paths";
+import { isNetworkPath, pathKey } from "@/shared/lib/local-paths";
 
 export {
   readClipboardFilePaths,
@@ -295,4 +295,22 @@ function joinPath(base: string, path: string): string {
 export function relativeTo(root: string, path: string): string {
   const prefix = `${root.replace(/[\\/]+$/, "")}/`;
   return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+/** History is not file authority. Only the active local project's own probe
+ * can admit a path again, including its containment and symlink checks. */
+export async function forkAttachment(projectPath: string, path: string, name: string) {
+  const root = pathKey(projectPath).replace(/\/$/, "");
+  if (
+    !pathKey(path).startsWith(root + "/") ||
+    path.split(/[\\/]/).includes("..") ||
+    getSpaceSnapshot().activeRootPath !== projectPath ||
+    isRemoteCopyKey(projectPath) ||
+    isRemoteCopyKey(path)
+  ) return null;
+  const kind = await readableKind(path, projectPath);
+  if (!kind || getSpaceSnapshot().activeRootPath !== projectPath) return null;
+  return kind === "directory"
+    ? folderAttachment(path, name, "host", projectPath)
+    : attachmentOf(path, name, "host", projectPath);
 }
