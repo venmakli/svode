@@ -4,6 +4,19 @@ import type {
   AgentSessionSnapshotDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
 
+/** Retained history may remain visible during recovery, but its grants are stale. */
+export function withoutForkPoints(snapshot: AgentSessionSnapshotDto) {
+  if (!snapshot.items.some((item) => "forkAvailable" in item && item.forkAvailable)) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    items: snapshot.items.map((item) =>
+      "forkAvailable" in item && item.forkAvailable ? { ...item, forkAvailable: false } : item,
+    ),
+  };
+}
+
 /** What one delivered message does to the local session activity. */
 export type AgentActivityStep =
   | { kind: "state"; state: AgentSessionSnapshotDto }

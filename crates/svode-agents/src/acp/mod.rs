@@ -42,7 +42,7 @@ pub(crate) const ELICITATION_CREATE: &str = "elicitation/create";
 /// its own tools. It asks the user form questions, never opens agent URLs.
 /// With `session_failure` it also declares the one JetBrains AIR capability
 /// it reads: a turn's terminal error typed in the prompt answer.
-pub(crate) fn initialize_request(session_failure: bool) -> Value {
+pub(crate) fn initialize_request(session_failure: bool, interactive: bool) -> Value {
     let mut request = json!({
         "protocolVersion": wire::PROTOCOL_VERSION,
         "clientCapabilities": {
@@ -52,6 +52,9 @@ pub(crate) fn initialize_request(session_failure: bool) -> Value {
         },
         "clientInfo": { "name": "svode", "title": "Svode", "version": env!("CARGO_PKG_VERSION") }
     });
+    if interactive {
+        request["clientCapabilities"]["session"]["cursors"] = json!({});
+    }
     if session_failure {
         request["clientCapabilities"]["_meta"] =
             json!({ "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure"] } } });
@@ -79,6 +82,10 @@ pub(crate) fn agent_info(response: Value) -> Result<AgentInfo, String> {
         version,
         capabilities: AgentCapabilities {
             load_session: capabilities.load_session,
+            fork_session: capabilities
+                .session_capabilities
+                .fork
+                .is_some_and(|fork| fork.is_object()),
             list_sessions: capabilities.session_capabilities.list.is_some(),
             resume_session: capabilities.session_capabilities.resume.is_some(),
             close_session: capabilities.session_capabilities.close.is_some(),

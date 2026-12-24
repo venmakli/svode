@@ -139,9 +139,9 @@ export type AgentActivityItemDto =
    * For either role, messageTimestampMs is the agent-reported Unix time, when known.
    */
   (
-    | { kind: "user_message"; segments: AgentMessageSegmentDto[]; messageTimestampMs?: number }
+    | { kind: "user_message"; segments: AgentMessageSegmentDto[]; messageTimestampMs?: number; forkAvailable?: boolean }
     /** `media` stand at their places in the text, in order. */
-    | { kind: "agent_message"; media: AgentMediaSegmentDto[]; messageTimestampMs?: number }
+    | { kind: "agent_message"; media: AgentMediaSegmentDto[]; messageTimestampMs?: number; forkAvailable?: boolean }
     | { kind: "reasoning" }
     /** `media` holds what the call produced or showed, in order. */
     | {

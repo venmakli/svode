@@ -36,6 +36,7 @@ pub(crate) struct PromptCapabilities {
 #[derive(Default, Deserialize)]
 pub(crate) struct SessionCapabilities {
     pub list: Option<Value>,
+    pub fork: Option<Value>,
     pub resume: Option<Value>,
     pub close: Option<Value>,
     pub delete: Option<Value>,
@@ -172,6 +173,7 @@ pub(crate) struct SessionNotification {
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub(crate) enum SessionUpdate {
+    CursorUpdate(Value),
     UserMessageChunk(ContentChunk),
     AgentMessageChunk(ContentChunk),
     AgentThoughtChunk(ContentChunk),

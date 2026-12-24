@@ -30,6 +30,8 @@ use crate::registry::{RoutineBlockEnd, strip_routine_block};
 
 use self::user_text::UserText;
 
+#[path = "projection_cursors.rs"]
+mod cursors;
 #[path = "projection_user_text.rs"]
 mod user_text;
 use crate::runtime::Retention;
@@ -108,6 +110,7 @@ pub(crate) struct Subscription {
 
 pub(crate) struct Projection {
     snapshot: SessionSnapshot,
+    cursors: Option<cursors::ForkCursors>,
     sender: broadcast::Sender<SessionDelta>,
     details: HashMap<String, Detail>,
     file_detail_revision: u64,
@@ -166,6 +169,7 @@ impl Projection {
     ) -> Self {
         let (sender, _) = broadcast::channel(DELTA_BUFFER);
         Self {
+            cursors: None,
             snapshot: SessionSnapshot {
                 seq: 0,
                 session,
@@ -325,6 +329,7 @@ impl Projection {
             }
         };
         self.upsert(ActivityItem {
+            fork_available: false,
             message_timestamp_ms: None,
             id: format!("outcome:{turn_id}"),
             turn_id: Some(turn_id.to_string()),
@@ -395,6 +400,7 @@ impl Projection {
             _ => None,
         };
         let record = ActivityItem {
+            fork_available: false,
             message_timestamp_ms: None,
             id: pending.id.clone(),
             turn_id: self.current_turn(),
@@ -530,6 +536,7 @@ impl Projection {
 
     pub(crate) fn apply(&mut self, normalized: Normalized) {
         match normalized {
+            Normalized::Cursor(update) => self.update_cursor(update),
             Normalized::Message {
                 role,
                 message_id,
@@ -573,6 +580,7 @@ impl Projection {
                 self.upsert(ActivityItem {
                     id,
                     turn_id: self.current_turn(),
+                    fork_available: false,
                     message_timestamp_ms: None,
                     kind: ItemKind::Generic { label },
                     status: None,
@@ -767,6 +775,7 @@ impl Projection {
                 self.next_replay_turn();
             }
         }
+        let native = message_id.is_some();
         let id = match message_id {
             Some(id) => id,
             None => match &self.open_message {
@@ -777,6 +786,9 @@ impl Projection {
                 }
             },
         };
+        if native && self.cursors.is_some() {
+            self.note_native_message(&id, role);
+        }
         self.open_message = Some((role, id.clone()));
         let known = match self.details.get(&id) {
             Some(Detail::Blocks(blocks, _)) => match blocks.first() {
@@ -952,6 +964,7 @@ impl Projection {
         self.upsert(ActivityItem {
             id,
             turn_id,
+            fork_available: false,
             message_timestamp_ms: None,
             kind: ItemKind::Plan { entries },
             status: None,
@@ -1004,6 +1017,7 @@ impl Projection {
             self.store_detail(&update.id, blocks);
         }
         self.upsert(ActivityItem {
+            fork_available: false,
             message_timestamp_ms: None,
             id: update.id,
             turn_id: match known {
@@ -1124,6 +1138,7 @@ impl Projection {
             turn_id: known.map(|item| item.turn_id.clone()).unwrap_or(turn_id),
             kind,
             message_timestamp_ms,
+            fork_available: false,
             status: None,
             summary,
             has_detail,
@@ -1157,7 +1172,8 @@ impl Projection {
         self.process_detail.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    fn upsert(&mut self, item: ActivityItem) {
+    fn upsert(&mut self, mut item: ActivityItem) {
+        item.fork_available = self.fork_cursor(&item).is_some();
         self.show_held_user(Some(&item.id));
         let old = self
             .snapshot
@@ -1205,6 +1221,9 @@ impl Projection {
             if item_ids.contains(&item.id) {
                 self.compact_bytes -= compact_size(item);
             }
+        }
+        if let Some(cursors) = &mut self.cursors {
+            cursors.evict(&item_ids);
         }
         for id in &item_ids {
             if let Some(detail) = self.details.remove(id) {

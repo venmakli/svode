@@ -2,6 +2,7 @@ import {
   openAgentSessionActivity,
   type AgentActivitySubscription,
 } from "../../api/activity";
+import { withoutForkPoints } from "../../model/activity";
 import type { AgentSessionKeyDto, AgentSessionSnapshotDto } from "./chat";
 
 interface SessionActivityState {
@@ -53,6 +54,10 @@ export function createSessionActivity(session: AgentSessionKeyDto): SessionActiv
       if (!subscription || current === EMPTY_ACTIVITY) return;
       subscription.close();
       if (!keepSnapshot) publish(EMPTY_ACTIVITY);
+      else if (current.snapshot) {
+        const retained = withoutForkPoints(current.snapshot);
+        if (retained !== current.snapshot) publish({ ...current, snapshot: retained });
+      }
       start();
     },
   };

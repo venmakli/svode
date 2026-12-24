@@ -333,6 +333,8 @@ pub struct LaunchRefused {
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
     pub load_session: bool,
+    #[serde(default)]
+    pub fork_session: bool,
     pub list_sessions: bool,
     pub resume_session: bool,
     pub close_session: bool,
@@ -641,7 +643,7 @@ struct Inner {
     catalog: CatalogNotices,
     /// The connection of each launch plan; acquiring and idle closing of
     /// one plan take its lock, other agents are never waited for.
-    slots: Mutex<HashMap<AcpLaunch, Slot>>,
+    slots: Mutex<HashMap<(AcpLaunch, ConnectionPurpose), Slot>>,
     /// What each agent declared in its last `initialize` of this process.
     declared: Mutex<HashMap<String, AgentInfo>>,
     /// The host that hears turn boundaries.
@@ -722,7 +724,16 @@ impl Drop for ExclusiveRetirement<'_> {
     }
 }
 
+/// A Routine must not reuse a process initialized with interactive capabilities.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConnectionPurpose {
+    Interactive,
+    Exclusive,
+    Routine,
+}
+
 struct Connection {
+    interactive: bool,
     runtime: Weak<Inner>,
     agent: String,
     acp_id_is_native: bool,
@@ -844,7 +855,8 @@ impl AgentRuntime {
     /// Starts the agent process and runs `initialize`. Only called on an
     /// explicit lifecycle boundary for an agent the user connected.
     pub async fn connect(&self, launch: AcpLaunch) -> Result<ConnectionId, AgentRuntimeError> {
-        self.connect_fresh(launch, false).await
+        self.connect_fresh(launch, ConnectionPurpose::Interactive)
+            .await
     }
 
     /// Prepare a fresh native connection for one selected session and
@@ -855,23 +867,28 @@ impl AgentRuntime {
         &self,
         launch: AcpLaunch,
     ) -> Result<ConnectionLease, AgentRuntimeError> {
-        self.initialized_lease(self.connect_fresh(launch, true).await)
-            .await
+        self.initialized_lease(
+            self.connect_fresh(launch, ConnectionPurpose::Exclusive)
+                .await,
+        )
+        .await
     }
 
     async fn connect_fresh(
         &self,
         launch: AcpLaunch,
-        exclusive: bool,
+        purpose: ConnectionPurpose,
     ) -> Result<ConnectionId, AgentRuntimeError> {
         let mut command = tokio::process::Command::new(&launch.program);
         command.args(&launch.args);
-        let managed_token = (exclusive || self.inner.managed_connections).then(new_managed_token);
+        let managed_token = (purpose == ConnectionPurpose::Exclusive
+            || self.inner.managed_connections)
+            .then(new_managed_token);
         Self::configure_launch(&mut command, &launch, managed_token.as_deref());
         let tree = ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
             message: error.to_string(),
         })?;
-        self.connect_tree(launch, tree, exclusive, managed_token)
+        self.connect_tree(launch, tree, purpose, managed_token)
             .await
     }
 
@@ -920,14 +937,14 @@ impl AgentRuntime {
         &self,
         launch: AcpLaunch,
         mut tree: ProcessTree,
-        exclusive: bool,
+        purpose: ConnectionPurpose,
         managed_token: Option<String>,
     ) -> Result<ConnectionId, AgentRuntimeError> {
         let child = tree.child();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let id = self.attach(&launch, stdout, stdin, Some(tree), exclusive, managed_token);
+        let id = self.attach(&launch, stdout, stdin, Some(tree), purpose, managed_token);
         let connection = self.connection(id)?;
         let mut stderr_task = tokio::spawn(collect_stderr(stderr, connection.stderr.clone()));
         if let Err(error) = self.initialize(&connection).await {
@@ -956,7 +973,7 @@ impl AgentRuntime {
         reader: R,
         writer: W,
         process: Option<ProcessTree>,
-        exclusive: bool,
+        purpose: ConnectionPurpose,
         managed_token: Option<String>,
     ) -> ConnectionId
     where
@@ -982,7 +999,9 @@ impl AgentRuntime {
                 || launch.keeps_loaded_sessions,
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
-            exclusive: exclusive.then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
+            interactive: purpose != ConnectionPurpose::Routine,
+            exclusive: (purpose == ConnectionPurpose::Exclusive)
+                .then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
             managed_token,
             exclusive_source: std::sync::OnceLock::new(),
             rpc,
@@ -1035,18 +1054,37 @@ impl AgentRuntime {
     /// origin. Only called on an explicit lifecycle boundary for an
     /// available agent. An agent that fails to start leaves no process.
     pub async fn acquire(&self, launch: AcpLaunch) -> Result<ConnectionLease, AgentRuntimeError> {
-        let slot = self.slot(&launch);
+        self.acquire_for(launch, ConnectionPurpose::Interactive)
+            .await
+    }
+
+    pub(crate) async fn acquire_routine(
+        &self,
+        launch: AcpLaunch,
+    ) -> Result<ConnectionLease, AgentRuntimeError> {
+        self.acquire_for(launch, ConnectionPurpose::Routine).await
+    }
+
+    async fn acquire_for(
+        &self,
+        launch: AcpLaunch,
+        purpose: ConnectionPurpose,
+    ) -> Result<ConnectionLease, AgentRuntimeError> {
+        let slot = self.slot(&launch, purpose);
         let mut current = slot.lock().await;
-        self.acquire_in(&slot, &mut current, launch).await
+        self.acquire_in(&slot, &mut current, launch, purpose).await
     }
 
     /// The user's explicit check of an agent: starts it unless its launch
     /// plan already has an open connection, runs `initialize` and closes
     /// the connection right away unless something else needs it.
     pub async fn check(&self, launch: AcpLaunch) -> AgentCheck {
-        let slot = self.slot(&launch);
+        let slot = self.slot(&launch, ConnectionPurpose::Interactive);
         let mut current = slot.lock().await;
-        let lease = match self.acquire_in(&slot, &mut current, launch).await {
+        let lease = match self
+            .acquire_in(&slot, &mut current, launch, ConnectionPurpose::Interactive)
+            .await
+        {
             Ok(lease) => lease,
             Err(AgentRuntimeError::AuthRequired { message }) => {
                 return AgentCheck::AuthRequired { message };
@@ -1071,12 +1109,12 @@ impl AgentRuntime {
         }
     }
 
-    fn slot(&self, launch: &AcpLaunch) -> Slot {
+    fn slot(&self, launch: &AcpLaunch, purpose: ConnectionPurpose) -> Slot {
         self.inner
             .slots
             .lock()
             .unwrap()
-            .entry(launch.clone())
+            .entry((launch.clone(), purpose))
             .or_default()
             .clone()
     }
@@ -1086,6 +1124,7 @@ impl AgentRuntime {
         slot: &Slot,
         current: &mut Option<ConnectionId>,
         launch: AcpLaunch,
+        purpose: ConnectionPurpose,
     ) -> Result<ConnectionLease, AgentRuntimeError> {
         if let Some(id) = *current
             && let Ok(connection) = self.connection(id)
@@ -1093,7 +1132,9 @@ impl AgentRuntime {
         {
             return Ok(ConnectionLease::new(id, connection));
         }
-        let lease = self.initialized_lease(self.connect(launch).await).await?;
+        let lease = self
+            .initialized_lease(self.connect_fresh(launch, purpose).await)
+            .await?;
         *lease.connection.slot.lock().unwrap() = Some(slot.clone());
         *current = Some(lease.id);
         Ok(lease)
@@ -2832,6 +2873,16 @@ impl AgentRuntime {
         } else {
             WriterState::None
         };
+        let fork = writer == WriterState::Acp
+            && connection.interactive
+            && connection
+                .info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|info| {
+                    info.capabilities.load_session && info.capabilities.fork_session
+                });
         let session = Arc::new(Session {
             acp_id: acp_id.to_string(),
             connection: connection.clone(),
@@ -2840,16 +2891,19 @@ impl AgentRuntime {
             first_prompt: Mutex::new(None),
             listed: AtomicBool::new(false),
             unprompted: AtomicBool::new(false),
-            projection: Mutex::new(Projection::new(
-                key,
-                cwd.to_path_buf(),
-                state,
-                history,
-                replay,
-                writer,
-                self.inner.config.retention,
-                self.inner.detail_bytes.clone(),
-            )),
+            projection: Mutex::new(
+                Projection::new(
+                    key,
+                    cwd.to_path_buf(),
+                    state,
+                    history,
+                    replay,
+                    writer,
+                    self.inner.config.retention,
+                    self.inner.detail_bytes.clone(),
+                )
+                .with_fork_cursors(fork),
+            ),
             interactions: Mutex::new(Interactions::default()),
             next_interaction: AtomicU64::new(0),
             writer: Mutex::new(claim),
@@ -3826,7 +3880,7 @@ impl AgentRuntime {
         let response = connection
             .call(
                 acp::INITIALIZE,
-                acp::initialize_request(session_failure),
+                acp::initialize_request(session_failure, connection.interactive),
                 self.timeout(),
             )
             .await?;

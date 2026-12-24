@@ -141,3 +141,39 @@ test("a foreign snapshot cannot replace this session and relay loss is not an ag
   deliveries[0]({ type: "snapshot", value: activitySnapshot({ seq: 9 }) });
   expect(states.map((state) => state.seq)).toEqual([2, 9]);
 });
+
+test("fork points follow item updates and disappear on gaps until a fresh snapshot", () => {
+  const { transport, deliveries } = fakeTransport();
+  const states: AgentSessionSnapshotDto[] = [];
+  openAgentSessionActivity(session, (state) => states.push(state), () => {}, transport);
+  const item = {
+    id: "agent",
+    turnId: "turn",
+    kind: "agent_message" as const,
+    media: [],
+    status: null,
+    hasDetail: false,
+    summary: "reply",
+  };
+  const enabled = { ...item, forkAvailable: true };
+  const available = () => {
+    const message = states.at(-1)?.items[0];
+    return message?.kind === "agent_message" && message.forkAvailable;
+  };
+  deliveries[0]({ type: "snapshot", value: activitySnapshot({ seq: 1, items: [item] }) });
+  expect(available()).toBeUndefined();
+  deliveries[0]({ type: "delta", value: { seq: 2, change: "item", value: enabled } });
+  expect(available()).toBe(true);
+  deliveries[0](connection(4));
+  expect(available()).toBe(false);
+  expect(states.at(-1)?.items[0].summary).toBe("reply");
+  deliveries[0]({ type: "delta", value: { seq: 3, change: "item", value: enabled } });
+  expect(available()).toBe(false);
+  deliveries[1]({ type: "snapshot", value: activitySnapshot({ seq: 5, items: [enabled] }) });
+  expect(available()).toBe(true);
+  deliveries[1]({ type: "delta", value: { seq: 6, change: "item", value: item } });
+  expect(available()).toBeUndefined();
+  deliveries[1]({ type: "delta", value: { seq: 7, change: "item", value: enabled } });
+  deliveries[1]({ type: "unavailable" });
+  expect(available()).toBe(false);
+});

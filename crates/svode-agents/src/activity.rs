@@ -274,6 +274,9 @@ pub struct ActivityItem {
     /// First agent-reported Unix timestamp of a user or agent message, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_timestamp_ms: Option<u64>,
+    /// A unique direct fork point exists. Turn and writer availability are separate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_available: bool,
     pub status: Option<ItemStatus>,
     /// Bounded compact text; the full content is the detail.
     pub summary: String,

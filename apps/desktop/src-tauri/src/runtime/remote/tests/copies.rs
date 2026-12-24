@@ -2013,12 +2013,12 @@ async fn message_timestamp_survives_remote_activity_scoping() {
     let state = remote.state.lock().await;
     let mut snapshot = json!({
         "session":{"agent":"qwen-code","namespace":"acp","sessionId":"host-session"},
-        "items":[{"kind":"user_message","segments":[],"messageTimestampMs":1791434345207_u64},
+        "items":[{"kind":"user_message","segments":[],"messageTimestampMs":1791434345207_u64,"forkAvailable":true},
                  {"kind":"agent_message","media":[]}]
     });
     let mut delta = json!({
         "change":"item",
-        "value":{"kind":"agent_message","media":[],"messageTimestampMs":1791434345405_u64}
+        "value":{"kind":"agent_message","media":[],"messageTimestampMs":1791434345405_u64,"forkAvailable":true}
     });
     remote
         .scope_agent_activity(&client, &state, true, &mut snapshot)
@@ -2033,6 +2033,9 @@ async fn message_timestamp_survives_remote_activity_scoping() {
     );
     assert!(snapshot["items"][1].get("messageTimestampMs").is_none());
     assert_eq!(delta["value"]["messageTimestampMs"], 1791434345405_u64);
+    assert_eq!(snapshot["items"][0]["forkAvailable"], true);
+    assert!(snapshot["items"][1].get("forkAvailable").is_none());
+    assert_eq!(delta["value"]["forkAvailable"], true);
 }
 
 #[tokio::test]

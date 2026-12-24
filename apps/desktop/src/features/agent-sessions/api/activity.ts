@@ -5,7 +5,7 @@ import {
   type AgentSessionKeyDto,
   type AgentSessionSnapshotDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
-import { applyAgentActivityMessage } from "../model/activity";
+import { applyAgentActivityMessage, withoutForkPoints } from "../model/activity";
 import * as m from "@/paraglide/messages.js";
 
 export {
@@ -65,9 +65,17 @@ export function openAgentSessionActivity(
   const start = () => {
     const own = ++generation;
     let current: AgentSessionSnapshotDto | null = null;
+    const invalidate = () => {
+      if (!current) return;
+      const retained = withoutForkPoints(current);
+      const changed = retained !== current;
+      current = null;
+      if (changed) onState(retained);
+    };
     const subscription = transport.subscribe(session, (message) => {
       if (closed || own !== generation) return;
       if (message.type === "unavailable") {
+        invalidate();
         onError(new Error(m.runtime_error_connection_unavailable()));
         return;
       }
@@ -83,13 +91,17 @@ export function openAgentSessionActivity(
         current = step.state;
         onState(step.state);
       } else if (step.kind === "resubscribe") {
+        invalidate();
         release(subscription);
         start();
       }
     });
     delivery = subscription;
     subscription.catch((error: unknown) => {
-      if (!closed && own === generation) onError(error);
+      if (!closed && own === generation) {
+        invalidate();
+        onError(error);
+      }
     });
   };
 

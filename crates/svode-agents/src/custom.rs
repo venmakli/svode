@@ -326,6 +326,7 @@ mod tests {
     fn an_agent_without_list_or_load_is_new_session_only() {
         let all = AgentCapabilities {
             load_session: true,
+            fork_session: false,
             list_sessions: true,
             resume_session: true,
             close_session: false,

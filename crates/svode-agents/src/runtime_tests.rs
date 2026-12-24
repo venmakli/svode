@@ -124,7 +124,14 @@ fn attached_with(runtime: &AgentRuntime, launch: &AcpLaunch) -> (ConnectionId, S
     let (client, agent) = tokio::io::duplex(4 * 1024 * 1024);
     let (client_read, client_write) = tokio::io::split(client);
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let id = runtime.attach(launch, client_read, client_write, None, false, None);
+    let id = runtime.attach(
+        launch,
+        client_read,
+        client_write,
+        None,
+        ConnectionPurpose::Interactive,
+        None,
+    );
     (
         id,
         ScriptedAgent {
@@ -6800,6 +6807,7 @@ async fn only_codex_is_asked_for_typed_turn_errors() {
         let expected = declared.then(
             || json!({ "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure"] } } }),
         );
+        assert_eq!(capabilities["session"]["cursors"], json!({}));
         assert_eq!(capabilities.get("_meta"), expected.as_ref(), "{agent}");
         assert_eq!(
             capabilities["elicitation"],
@@ -6825,10 +6833,9 @@ async fn a_codex_turn_the_provider_refuses_ends_error_with_its_one_error_item() 
         },
         play(&mut agent, &log[..5])
     );
-    assert_eq!(
-        received[0]["params"]["clientCapabilities"], log[0].1["params"]["clientCapabilities"],
-        "Svode declares what the recording declared"
-    );
+    let mut expected = log[0].1["params"]["clientCapabilities"].clone();
+    expected["session"]["cursors"] = json!({});
+    assert_eq!(received[0]["params"]["clientCapabilities"], expected);
 
     let mut subscription = runtime.subscribe(&key).unwrap();
     let turn = runtime.prompt(&key, &[PromptPart::text("say hi")]).unwrap();
@@ -9183,7 +9190,7 @@ async fn retired_exclusive_connection_revokes_managed_token_immediately() {
         client_read,
         client_write,
         None,
-        true,
+        ConnectionPurpose::Exclusive,
         Some(token.clone()),
     );
     let connection = runtime.connection(id).unwrap();
@@ -9329,4 +9336,210 @@ async fn launch_receipt_does_not_invent_a_prompt_if_cancelled_during_host_prepar
     assert_eq!(result.reason, StopReason::Cancelled);
     assert_eq!(result.dispatched_at, None);
     agent.silent().await;
+}
+
+fn fork_message(role: &str, id: &str) -> Value {
+    json!({"sessionUpdate": format!("{role}_message_chunk"), "messageId": id,
+           "content": {"type": "text", "text": "same"}})
+}
+
+fn fork_point(cursor: &str, role: &str, id: &str, position: &str) -> Value {
+    json!({"sessionUpdate": "cursor_update", "cursorId": cursor,
+           "anchor": {"type": format!("{role}_message"), "messageId": id, "position": position},
+           "capabilities": {"fork": {}}})
+}
+
+fn available_points(snapshot: &SessionSnapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter(|item| item.fork_available)
+        .map(|item| item.id.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn fork_cursor_live_grants_are_opaque_session_local_and_revocable() {
+    let runtime = AgentRuntime::default();
+    let (id, mut agent) = attached(&runtime);
+    let caps = json!({"loadSession":true,"sessionCapabilities":{"fork":{},"list":{}}});
+    let (first, ()) = tokio::join!(
+        runtime.new_session(id, Path::new("/project"), &[]),
+        agent.open_session_declaring(caps)
+    );
+    let first = first.unwrap();
+    let (second, ()) = tokio::join!(runtime.new_session(id, Path::new("/project"), &[]), async {
+        let new = agent.expect("session/new").await;
+        agent.reply(&new, json!({"sessionId":"s2"})).await;
+    });
+    let second = second.unwrap();
+    for key in [&first, &second] {
+        let session = key.session_id.as_str();
+        let mut delivery = runtime.subscribe(key).unwrap();
+        let turn = runtime.prompt(key, &[PromptPart::text("same")]).unwrap();
+        let prompt = agent.expect("session/prompt").await;
+        for update in [
+            fork_point("fake", "user", &format!("user:{turn}"), "before"),
+            fork_message("user", "u1"),
+            fork_point("opaque:1", "user", "u1", "before"),
+            fork_message("agent", "a1"),
+            fork_point("opaque:2", "agent", "a1", "after"),
+            fork_message("agent", "a1"),
+            json!({"sessionUpdate":"cursor_update","cursorId":"opaque:2","anchor":null}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool","title":"T"}),
+            fork_message("user", "u2"),
+            fork_message("agent", "a2"),
+            fork_point("bad-position", "agent", "a2", "before"),
+            fork_point("bad-role", "user", "a2", "before"),
+            fork_point("missing", "user", "omitted", "before"),
+            fork_point("unknown", "future", "a2", "after"),
+        ] {
+            agent.update(session, update).await;
+        }
+        agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+        let deltas = follow(&mut delivery, idle).await;
+        assert_eq!(available_points(&delivery.snapshot), ["u1", "a1"]);
+        assert_eq!(delivery.snapshot, runtime.subscribe(key).unwrap().snapshot);
+        assert!(
+            delivery
+                .snapshot
+                .items
+                .iter()
+                .any(|item| item.id == "a1" && item.summary == "samesame")
+        );
+        for value in [
+            serde_json::to_string(&delivery.snapshot).unwrap(),
+            serde_json::to_string(&deltas).unwrap(),
+        ] {
+            assert!(!value.contains("opaque:"));
+            assert!(value.contains("forkAvailable"));
+            assert!(!value.contains("cursor_update"));
+        }
+    }
+    let mut delivery = runtime.subscribe(&first).unwrap();
+    // Two grants on one side of the same item are ambiguous.
+    agent
+        .update("s1", fork_point("competing", "agent", "a1", "after"))
+        .await;
+    follow(&mut delivery, |s| available_points(s) == ["u1"]).await;
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"cursor_update","cursorId":"competing","capabilities":null}),
+        )
+        .await;
+    follow(&mut delivery, |s| available_points(s) == ["u1", "a1"]).await;
+    agent.update("s1", json!({"sessionUpdate":"cursor_update","cursorId":"opaque:1","capabilities":{"rewind":{}}})).await;
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"cursor_update","cursorId":"opaque:2","capabilities":null}),
+        )
+        .await;
+    follow(&mut delivery, |s| available_points(s).is_empty()).await;
+    assert_eq!(
+        available_points(&runtime.subscribe(&second).unwrap().snapshot),
+        ["u1", "a1"]
+    );
+    // No emitted user chunk or response on this cancelled turn. No point
+    // transfers from the previous turn to the synthetic prompt.
+    let mut delivery = runtime.subscribe(&second).unwrap();
+    runtime
+        .prompt(&second, &[PromptPart::text("same")])
+        .unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    agent
+        .reply(&prompt, json!({"stopReason":"cancelled"}))
+        .await;
+    follow(&mut delivery, |s| {
+        s.turn.last_outcome == Some(StopReason::Cancelled) && idle(s)
+    })
+    .await;
+    assert_eq!(available_points(&delivery.snapshot), ["u1", "a1"]);
+    agent.silent().await;
+}
+
+#[tokio::test]
+async fn fork_cursor_replay_rebuilds_direct_grants_only_when_both_capabilities_are_declared() {
+    for (caps, enabled) in [
+        (
+            json!({"loadSession":true,"sessionCapabilities":{"fork":{}}}),
+            true,
+        ),
+        (json!({"loadSession":true}), false),
+        (
+            json!({"loadSession":true,"sessionCapabilities":{"fork":false}}),
+            false,
+        ),
+    ] {
+        let runtime = AgentRuntime::default();
+        let (id, mut agent) = attached(&runtime);
+        let key = SessionKey::from_acp("scripted", "s1", false);
+        let (opened, ()) = tokio::join!(
+            runtime.open_session(
+                id,
+                &key,
+                Path::new("/project"),
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[]
+            ),
+            async {
+                agent.initialize(caps).await;
+                let load = agent.expect("session/load").await;
+                for update in [
+                    fork_message("user", "replay:u1"),
+                    fork_point("c1", "user", "replay:u1", "before"),
+                    fork_message("agent", "replay:a1"),
+                    fork_point("c2", "agent", "replay:a1", "after"),
+                    fork_message("user", "replay:u2"),
+                    fork_point("c3", "user", "replay:u2", "before"),
+                    fork_message("agent", "replay:a2"),
+                    fork_point("c4", "agent", "a2", "after"),
+                ] {
+                    agent.update("s1", update).await;
+                }
+                agent.reply(&load, json!({})).await;
+            }
+        );
+        opened.unwrap();
+        let delivery = runtime.subscribe(&key).unwrap();
+        assert_eq!(delivery.snapshot.items.len(), 4);
+        if enabled {
+            assert_eq!(
+                available_points(&delivery.snapshot),
+                ["replay:u1", "replay:a1", "replay:u2"]
+            );
+        } else {
+            assert!(available_points(&delivery.snapshot).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fork_cursor_requires_load_and_an_interactive_lease() {
+    let runtime = AgentRuntime::default();
+    assert!(!Arc::ptr_eq(
+        &runtime.slot(&launch(), ConnectionPurpose::Interactive),
+        &runtime.slot(&launch(), ConnectionPurpose::Routine)
+    ));
+    let (id, mut agent) = attached(&runtime);
+    let (key, ()) = tokio::join!(
+        runtime.new_session(id, Path::new("/project"), &[]),
+        agent.open_session_declaring(json!({"sessionCapabilities":{"fork":{}}}))
+    );
+    let key = key.unwrap();
+    let mut delivery = runtime.subscribe(&key).unwrap();
+    runtime.prompt(&key, &[PromptPart::text("same")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    agent.update("s1", fork_message("agent", "a1")).await;
+    agent
+        .update("s1", fork_point("same", "agent", "a1", "after"))
+        .await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut delivery, idle).await;
+    assert!(available_points(&delivery.snapshot).is_empty());
+    assert!(
+        acp::initialize_request(true, false)["clientCapabilities"]["session"]["cursors"].is_null()
+    );
 }

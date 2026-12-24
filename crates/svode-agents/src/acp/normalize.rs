@@ -61,7 +61,49 @@ pub(crate) struct ToolUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CursorAnchor {
+    Unchanged,
+    Message(MessageRole, String),
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CursorUpdate {
+    pub id: String,
+    pub anchor: CursorAnchor,
+    /// Absent capabilities preserve the last grant. Null clears it.
+    pub fork: Option<bool>,
+}
+
+fn cursor_update(update: Value) -> Normalized {
+    let Some(id) = update["cursorId"].as_str().filter(|id| !id.is_empty()) else {
+        return Normalized::None;
+    };
+    let anchor = &update["anchor"];
+    let role = match (anchor["type"].as_str(), anchor["position"].as_str()) {
+        (Some("user_message"), Some("before")) => Some(MessageRole::User),
+        (Some("agent_message"), Some("after")) => Some(MessageRole::Agent),
+        _ => None,
+    };
+    let anchor = if anchor.is_null() {
+        CursorAnchor::Unchanged
+    } else if let (Some(role), Some(message)) = (role, anchor["messageId"].as_str()) {
+        CursorAnchor::Message(role, message.to_owned())
+    } else {
+        CursorAnchor::Unsupported
+    };
+    Normalized::Cursor(CursorUpdate {
+        id: id.to_owned(),
+        anchor,
+        fork: update
+            .get("capabilities")
+            .map(|capabilities| capabilities["fork"].is_object()),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Normalized {
+    Cursor(CursorUpdate),
     Message {
         role: MessageRole,
         message_id: Option<String>,
@@ -134,6 +176,7 @@ fn normalize(
             .filter(|ms| (1..=LAST_MILLISECOND_OF_9999).contains(ms))
     };
     match notification.update {
+        wire::SessionUpdate::CursorUpdate(update) => cursor_update(update),
         wire::SessionUpdate::UserMessageChunk(chunk)
             if agent == Some(AgentAdapterKind::KimiCode) && kimi_reminder(&chunk.content) =>
         {

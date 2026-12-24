@@ -409,7 +409,7 @@ impl AgentSessionHost {
         cwd: &Path,
         values: &LaunchValues,
     ) -> Result<(SessionKey, ConnectionLease), LaunchRefused> {
-        self.launch_session_with(launch_id, cwd, values, self.runtime.acquire(launch))
+        self.launch_session_with(launch_id, cwd, values, self.runtime.acquire_routine(launch))
             .await
     }
 

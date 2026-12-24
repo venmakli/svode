@@ -160,6 +160,7 @@ test("a nested remote session key carries the copy lifetime and a retired stream
           hasDetail: false,
           summary: "Reply",
           messageTimestampMs: 1791434558891,
+          forkAvailable: true,
         },
       },
     };
