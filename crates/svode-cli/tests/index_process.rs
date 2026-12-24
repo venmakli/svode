@@ -6,21 +6,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_svode");
+mod common;
 
-fn svode(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap()
-}
+use common::process::svode;
 
 /// Runs a JSON command and returns (exit code, the single stdout object).
 fn json(cwd: &Path, args: &[&str]) -> (i32, Value) {
@@ -351,7 +344,9 @@ fn a_signal_during_an_index_build_closes_the_pools() {
             &format!("---\ntitle: Page {index}\n---\nBulk body {index} with [link](page-0.md)\n"),
         );
     }
-    let child = Command::new(BIN)
+    let child = Command::new(common::process::BIN)
+        .env("SVODE_PRODUCT_IDENTIFIER", common::process::TEST_IDENTIFIER)
+        .env_remove(common::process::ROUTINE_CALLER_TOKEN)
         .args(["search", "needle", "--json"])
         .current_dir(root)
         .stdout(Stdio::null())

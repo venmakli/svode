@@ -4,22 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_svode");
+mod common;
 
-fn svode(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap()
-}
+use common::process::svode;
 
 /// Runs a JSON command and returns (exit code, the single stdout object).
 fn json(cwd: &Path, args: &[&str]) -> (i32, Value) {
@@ -41,26 +33,7 @@ fn json(cwd: &Path, args: &[&str]) -> (i32, Value) {
 }
 
 fn with_stdin(cwd: &Path, args: &[&str], stdin: &str) -> (i32, Value) {
-    let mut child = Command::new(BIN)
-        .args(args)
-        .arg("--json")
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    (
-        output.status.code().unwrap(),
-        serde_json::from_slice(&output.stdout).unwrap(),
-    )
+    common::process::json(cwd, args, Some(stdin))
 }
 
 fn code(value: &Value) -> &str {

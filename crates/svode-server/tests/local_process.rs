@@ -45,34 +45,24 @@ fn runtime_binary() -> PathBuf {
 
 struct Installation {
     config: tempfile::TempDir,
+    _home: Option<tempfile::TempDir>,
     data: PathBuf,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl Installation {
     fn isolated() -> Self {
-        let config_base = device::config_dir().unwrap();
-        let config_base = config_base.parent().unwrap();
-        fs::create_dir_all(config_base).unwrap();
-        let config = tempfile::Builder::new()
-            .prefix("svode-test-")
-            .tempdir_in(config_base)
+        // A product identifier isolates config, but the installation lock and
+        // active bundle are scoped to HOME. Keep Unix socket paths short.
+        let home = tempfile::Builder::new()
+            .prefix("sv-")
+            .tempdir_in("/tmp")
             .unwrap();
-        let data = device::data_dir()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(config.path().file_name().unwrap());
-        fs::create_dir_all(&data).unwrap();
-        Self {
-            config,
-            data,
-            environment: Vec::new(),
-        }
+        let mut installation = Self::isolated_in(home.path());
+        installation._home = Some(home);
+        installation
     }
 
-    /// A fixture whose config parent is also private. Use when a test
-    /// observes files next to the installation, not only within it.
     fn isolated_in(home: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
@@ -94,6 +84,7 @@ impl Installation {
         };
         fs::create_dir_all(&data).unwrap();
         Self {
+            _home: None,
             config,
             data,
             environment: vec![
@@ -3046,6 +3037,7 @@ async fn exercise_definition_owners() {
     };
     fs::create_dir_all(&data).unwrap();
     let installation = Installation {
+        _home: None,
         config,
         data,
         environment: vec![
@@ -4065,6 +4057,7 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     };
     fs::create_dir_all(&data).unwrap();
     let installation = Installation {
+        _home: None,
         config,
         data,
         environment: vec![
@@ -8161,7 +8154,7 @@ exec '{}' "$@"
 "#,real.display(),origin.display(),real.display(),real.display(),child_origin.display(),real.display(),real.display(),child_origin.display(),real.display())).unwrap();
         let inherited=std::env::var_os("PATH").unwrap_or_default();
         let path=std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited))).unwrap();
-        let installation=Installation { config,data,environment:vec![("HOME".into(),home.as_os_str().into()),("XDG_CONFIG_HOME".into(),home.join("config").into_os_string()),("XDG_DATA_HOME".into(),home.join("data").into_os_string()),("GIT_CONFIG_GLOBAL".into(),home.join(".gitconfig").into_os_string()),("GIT_CONFIG_NOSYSTEM".into(),"1".into()),("PATH".into(),path)] };
+        let installation=Installation { _home:None,config,data,environment:vec![("HOME".into(),home.as_os_str().into()),("XDG_CONFIG_HOME".into(),home.join("config").into_os_string()),("XDG_DATA_HOME".into(),home.join("data").into_os_string()),("GIT_CONFIG_GLOBAL".into(),home.join(".gitconfig").into_os_string()),("GIT_CONFIG_NOSYSTEM".into(),"1".into()),("PATH".into(),path)] };
         let (mut process,local)=start_empty_demand(&installation).await;
         let device=|name:&str| DeviceIdentity{id:RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,name:name.into()};
         let a=device("First");let b=device("Second");

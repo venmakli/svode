@@ -84,6 +84,19 @@ impl Installation {
         // Keep subprocesses isolated from sidecar copies made by the Desktop build.
         let binary = binaries.join(SERVER_BINARY);
         fs::copy(fixture, &binary).unwrap();
+        // On macOS concurrent first launches of fresh debug copies can
+        // spend the entire connection budget in dyld before main runs.
+        // Check the copied executable during setup, before timing readiness.
+        #[cfg(target_os = "macos")]
+        {
+            let probe = std::process::Command::new(&binary)
+                .env("HOME", home.path())
+                .env(device::PRODUCT_IDENTIFIER_ENV, IDENTIFIER)
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(probe.status.success(), "{probe:?}");
+        }
         if kind == RuntimeKind::Desktop {
             symlink(SERVER_BINARY, binaries.join("svode")).unwrap();
         }
