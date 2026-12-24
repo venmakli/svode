@@ -22,6 +22,7 @@ use normalize::DeclaredSettings;
 
 pub(crate) const INITIALIZE: &str = "initialize";
 pub(crate) const SESSION_NEW: &str = "session/new";
+pub(crate) const SESSION_FORK: &str = "session/fork";
 pub(crate) const SESSION_LOAD: &str = "session/load";
 pub(crate) const SESSION_RESUME: &str = "session/resume";
 pub(crate) const SESSION_PROMPT: &str = "session/prompt";
@@ -110,6 +111,12 @@ pub(crate) fn new_session_request(cwd: &Path) -> Value {
 /// session in `cwd`; only load replays its history.
 pub(crate) fn open_session_request(session_id: &str, cwd: &Path) -> Value {
     json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
+}
+
+pub(crate) fn fork_request(id: &str, cwd: &Path, cursor: &str) -> Value {
+    let mut params = open_session_request(id, cwd);
+    params["cursorId"] = json!(cursor);
+    params
 }
 
 /// The new session's id and the settings it declares.

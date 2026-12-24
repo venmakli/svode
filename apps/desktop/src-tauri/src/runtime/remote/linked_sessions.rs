@@ -663,6 +663,7 @@ fn allowed(operation: &str) -> bool {
             | "agent_runtime_detail"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
+            | "agent_runtime_fork_session"
             | "agent_runtime_set_setting"
             | "agent_runtime_cancel"
             | "agent_runtime_answer"

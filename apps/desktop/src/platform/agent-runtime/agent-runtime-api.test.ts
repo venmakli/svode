@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 import {
+  forkAgentSession,
   subscribeAgentSession,
   unsubscribeAgentSession,
   type AgentActivityMessageDto,
@@ -177,6 +178,41 @@ test("a nested remote session key carries the copy lifetime and a retired stream
     expect(received).toEqual([delta, suggestion]);
   } finally {
     setActiveCopySession(undefined);
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", { configurable: true, value: previousWindow });
+    dom.window.close();
+  }
+});
+
+test("fork keeps linked ownership, submits a version instead of a cursor and never retries a lost reply", async () => {
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
+  const source: AgentSessionKeyDto = { agent: "fixture", namespace: "acp", sessionId: "source" };
+  const branch = { ...source, sessionId: "new" };
+  const session = { ...source, projectPath: "/project", lease: "copy" };
+  let calls = 0;
+  mockNativeIpc((command, args) => {
+    expect(command).toBe("runtime_request");
+    expect((args as { request: unknown }).request).toEqual({
+      type: "linked_session_call",
+      operation: "agent_runtime_fork_session",
+      lease: "copy",
+      params: { projectPath: "/project", session: source, itemId: "item", seq: 4, forkEpoch: "generation" },
+    });
+    if (++calls === 2) throw { class: "operation_outcome_unknown" };
+    return { outcome: "opened", sessionId: "catalog:new", session: branch };
+  }, { rawRuntimeRequests: true });
+  try {
+    const fork = () => forkAgentSession("/project", session, "item", 4, "generation");
+    expect(await fork()).toEqual({
+      outcome: "opened",
+      sessionId: "catalog:new",
+      session: { ...branch, projectPath: "/project", lease: "copy" },
+    });
+    expect(await fork()).toEqual({ outcome: "unknown" });
+    expect(calls).toBe(2);
+  } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", { configurable: true, value: previousWindow });
     dom.window.close();

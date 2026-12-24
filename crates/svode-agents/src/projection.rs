@@ -193,6 +193,7 @@ impl Projection {
                 commands: Vec::new(),
                 usage: None,
                 title: None,
+                fork_epoch: None,
                 prompt_suggestion: None,
             },
             sender,

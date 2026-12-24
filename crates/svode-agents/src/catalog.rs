@@ -15,7 +15,7 @@ use crate::runtime::ConnectionId;
 use crate::status::SessionStatus;
 
 /// A session id longer than this is not an id Svode keeps.
-const SESSION_ID_BYTES: usize = 512;
+pub(crate) const SESSION_ID_BYTES: usize = 512;
 const UPDATED_AT_BYTES: usize = 64;
 const CATALOG_NOTICES: usize = 64;
 

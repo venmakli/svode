@@ -449,6 +449,12 @@ const RUNTIME_STATUS_REASON: &str = "a Svode ACP connection drives the session";
 /// C3): one record per key, identity and resume target kept, exact runtime
 /// status, the time of its last turn and the key the chat follows.
 pub(super) fn overlay_runtime(session: &mut AgentSession, runtime: &RuntimeSession) {
+    // Pending forks have a catalogue identity but no live writer or stream yet.
+    if runtime.status.source == StatusSource::None {
+        session.capabilities.can_resume = false;
+        session.resume_command = None;
+        return;
+    }
     session.status = runtime.status;
     session.status_reason = Some(RUNTIME_STATUS_REASON.to_string());
     session.waiting_since = None;
@@ -477,7 +483,8 @@ pub(super) fn map_runtime_session(
     runtime: &RuntimeSession,
     scope: AgentSessionScope,
 ) -> AgentSession {
-    let native = runtime.key.namespace == IdentityNamespace::Native;
+    let attached = runtime.status.source == StatusSource::SvodeRuntime;
+    let native = attached && runtime.key.namespace == IdentityNamespace::Native;
     let source_session_id = runtime.key.session_id.clone();
     let (title, title_source) = match shown_title(runtime.title.as_deref()) {
         Some(title) => (title, AgentSessionTitleSource::CliTitle),
@@ -499,8 +506,8 @@ pub(super) fn map_runtime_session(
         title,
         title_source,
         status: runtime.status,
-        status_reason: Some(RUNTIME_STATUS_REASON.to_string()),
-        runtime: Some(AgentSessionRuntime {
+        status_reason: attached.then(|| RUNTIME_STATUS_REASON.to_string()),
+        runtime: attached.then(|| AgentSessionRuntime {
             acp_session: Some(runtime.key.clone()),
             ..AgentSessionRuntime::default()
         }),

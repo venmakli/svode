@@ -9722,3 +9722,334 @@ async fn routine_omits_prompt_suggestions_and_ignores_unsolicited_options_withou
         None
     );
 }
+
+async fn fork_source(runtime: &AgentRuntime) -> (ConnectionId, SessionKey, ScriptedAgent) {
+    let (id, mut agent) = attached(runtime);
+    let key = SessionKey::from_acp("scripted", "s1", false);
+    let (result, ()) = tokio::join!(
+        runtime.open_session(
+            id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[]
+        ),
+        async {
+            agent
+                .initialize(json!({"loadSession":true,"sessionCapabilities":{"fork":{}}}))
+                .await;
+            let load = agent.expect("session/load").await;
+            for update in [
+                fork_message("user", "u1"),
+                fork_point("zero", "user", "u1", "before"),
+                fork_message("agent", "a1"),
+                fork_point("one", "agent", "a1", "after"),
+                fork_message("user", "u2"),
+                fork_point("two", "user", "u2", "before"),
+                fork_message("agent", "a2"),
+            ] {
+                agent.update("s1", update).await;
+            }
+            agent.reply(&load, json!({})).await;
+        }
+    );
+    result.unwrap();
+    (id, key, agent)
+}
+
+#[tokio::test]
+async fn fork_checks_version_writer_and_exact_prefix_before_attaching() {
+    let runtime = AgentRuntime::default();
+    let (id, key, mut agent) = fork_source(&runtime).await;
+    let cwd = Path::new("/project");
+    for (item, cursor, empty) in [
+        ("u1", "zero", true),
+        ("a1", "one", false),
+        ("u2", "two", false),
+    ] {
+        let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+        let epoch = snapshot.fork_epoch.unwrap();
+        let seq = snapshot.seq;
+        assert_eq!(
+            runtime.fork_session(&key, cwd, item, seq, "old").await,
+            ForkResult::Refused
+        );
+        assert_eq!(
+            runtime.fork_session(&key, cwd, item, seq - 1, &epoch).await,
+            ForkResult::Refused
+        );
+        assert_eq!(
+            runtime
+                .fork_session(&key, Path::new("/other"), item, seq, &epoch)
+                .await,
+            ForkResult::Refused
+        );
+        let (fork, ()) = tokio::join!(runtime.fork_session(&key, cwd, item, seq, &epoch), async {
+            let request = agent.expect("session/fork").await;
+            assert_eq!(
+                request["params"],
+                json!({"sessionId":"s1","cwd":"/project","cursorId":cursor,"mcpServers":[]})
+            );
+            assert_eq!(
+                runtime.fork_session(&key, cwd, item, seq, &epoch).await,
+                ForkResult::Refused
+            );
+            agent.reply(&request, json!({"sessionId":cursor})).await;
+        });
+        let ForkResult::Created(branch) = fork else {
+            panic!("no branch")
+        };
+        assert_eq!(
+            runtime.fork_session(&key, cwd, item, seq, &epoch).await,
+            ForkResult::Refused
+        );
+        let (opened, ()) = tokio::join!(
+            runtime.open_session(
+                id,
+                &branch,
+                cwd,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[]
+            ),
+            async {
+                let load = agent.expect("session/load").await;
+                assert_eq!(load["params"]["sessionId"], cursor);
+                if !empty {
+                    agent.update(cursor, fork_message("user", "new:u")).await;
+                    agent.update(cursor, fork_message("agent", "new:a")).await;
+                    agent
+                        .update(cursor, fork_point("branch", "agent", "new:a", "after"))
+                        .await;
+                }
+                agent.reply(&load, json!({})).await;
+            }
+        );
+        opened.unwrap();
+        let branch = runtime.subscribe(&branch).unwrap().snapshot;
+        if empty {
+            assert!(branch.items.is_empty());
+        } else {
+            assert_eq!(available_points(&branch), ["new:a"]);
+        }
+        assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+        assert_eq!(
+            runtime.subscribe(&key).unwrap().snapshot.items,
+            snapshot.items
+        );
+    }
+    let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+    runtime.release_session(&key).await.unwrap();
+    assert_eq!(
+        runtime
+            .fork_session(&key, cwd, "a1", snapshot.seq, &snapshot.fork_epoch.unwrap())
+            .await,
+        ForkResult::Refused
+    );
+    agent.silent().await;
+}
+
+#[tokio::test]
+async fn fork_load_failure_retries_only_the_known_id_and_rejects_wrong_history() {
+    let runtime = AgentRuntime::default();
+    let (id, key, mut agent) = fork_source(&runtime).await;
+    let cwd = Path::new("/project");
+    let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+    let (fork, ()) = tokio::join!(
+        runtime.fork_session(
+            &key,
+            cwd,
+            "u2",
+            snapshot.seq,
+            snapshot.fork_epoch.as_deref().unwrap()
+        ),
+        async {
+            let request = agent.expect("session/fork").await;
+            agent.reply(&request, json!({"sessionId":"branch"})).await;
+        }
+    );
+    let ForkResult::Created(branch) = fork else {
+        panic!("no branch")
+    };
+    for attempt in 0..3 {
+        let (result, ()) = tokio::join!(
+            runtime.open_session(
+                id,
+                &branch,
+                cwd,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[]
+            ),
+            async {
+                let load = agent.expect("session/load").await;
+                assert_eq!(load["params"]["sessionId"], "branch");
+                if attempt == 0 {
+                    agent.send(json!({"jsonrpc":"2.0","id":load["id"],"error":{"code":-32001,"message":"try later"}})).await;
+                } else {
+                    agent.update("branch", fork_message("user", "copy")).await;
+                    let mut answer = fork_message("agent", "answer");
+                    if attempt == 1 {
+                        answer["content"]["text"] = json!("wrong");
+                    }
+                    agent.update("branch", answer).await;
+                    agent.reply(&load, json!({})).await;
+                }
+            }
+        );
+        assert!(runtime.sessions().iter().any(|entry| entry.key == branch));
+        if attempt == 2 {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+            if attempt == 1 {
+                assert!(matches!(
+                    result,
+                    Err(AgentRuntimeError::ForkHistoryMismatch)
+                ));
+            }
+            assert!(runtime.subscribe(&branch).is_err());
+            assert!(runtime.writers().writer(&branch).is_none());
+        }
+    }
+    agent.silent().await;
+}
+
+#[tokio::test]
+async fn fork_rejects_bad_ids_revokes_invalid_cursor_and_never_retries_loss() {
+    let runtime = AgentRuntime::default();
+    let (_, key, mut agent) = fork_source(&runtime).await;
+    let cwd = Path::new("/project");
+    for id in ["s1", "  ", ""] {
+        let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+        let (result, ()) = tokio::join!(
+            runtime.fork_session(
+                &key,
+                cwd,
+                "a1",
+                snapshot.seq,
+                snapshot.fork_epoch.as_deref().unwrap()
+            ),
+            async {
+                let request = agent.expect("session/fork").await;
+                if id.is_empty() {
+                    agent.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":"bad cursor"}})).await;
+                } else {
+                    agent.reply(&request, json!({"sessionId":id})).await;
+                }
+            }
+        );
+        assert_eq!(result, ForkResult::Refused);
+    }
+    let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+    assert_eq!(available_points(&snapshot), ["u1", "u2"]);
+    let (result, ()) = tokio::join!(
+        runtime.fork_session(
+            &key,
+            cwd,
+            "u1",
+            snapshot.seq,
+            snapshot.fork_epoch.as_deref().unwrap()
+        ),
+        async move {
+            agent.expect("session/fork").await;
+            drop(agent);
+        }
+    );
+    assert_eq!(result, ForkResult::Unknown);
+}
+
+#[tokio::test]
+async fn fork_does_not_dispatch_while_a_turn_or_terminal_handoff_owns_the_session() {
+    let runtime = AgentRuntime::default();
+    let (_, key, mut agent) = fork_source(&runtime).await;
+    let cwd = Path::new("/project");
+    let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+    let epoch = snapshot.fork_epoch.unwrap();
+    let session = runtime.session(&key).unwrap();
+    let handoff = session.fork_or_release.lock().await;
+    assert_eq!(
+        runtime
+            .fork_session(&key, cwd, "a1", snapshot.seq, &epoch)
+            .await,
+        ForkResult::Refused
+    );
+    drop(handoff);
+    runtime.prompt(&key, &[PromptPart::text("next")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    let active = runtime.subscribe(&key).unwrap().snapshot;
+    for seq in [snapshot.seq, active.seq] {
+        assert_eq!(
+            runtime.fork_session(&key, cwd, "a1", seq, &epoch).await,
+            ForkResult::Refused
+        );
+    }
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    agent.silent().await;
+}
+
+#[tokio::test]
+async fn fork_live_before_first_user_and_after_reply_excludes_optimistic_prompt() {
+    let runtime = AgentRuntime::default();
+    let (id, mut agent) = attached(&runtime);
+    let cwd = Path::new("/project");
+    let (source, ()) = tokio::join!(
+        runtime.new_session(id, cwd, &[]),
+        agent.open_session_declaring(json!({"loadSession":true,"sessionCapabilities":{"fork":{}}}))
+    );
+    let key = source.unwrap();
+    let mut delivery = runtime.subscribe(&key).unwrap();
+    runtime.prompt(&key, &[PromptPart::text("same")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    for update in [
+        fork_message("user", "u1"),
+        fork_point("zero", "user", "u1", "before"),
+        fork_message("agent", "a1"),
+        fork_point("one", "agent", "a1", "after"),
+    ] {
+        agent.update("s1", update).await;
+    }
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut delivery, idle).await;
+    for (item, branch) in [("u1", "zero"), ("a1", "one")] {
+        let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+        let (fork, ()) = tokio::join!(
+            runtime.fork_session(
+                &key,
+                cwd,
+                item,
+                snapshot.seq,
+                snapshot.fork_epoch.as_deref().unwrap()
+            ),
+            async {
+                let request = agent.expect("session/fork").await;
+                assert_eq!(request["params"]["cursorId"], branch);
+                agent.reply(&request, json!({"sessionId":branch})).await;
+            }
+        );
+        let ForkResult::Created(new_key) = fork else {
+            panic!("no branch")
+        };
+        let (opened, ()) = tokio::join!(
+            runtime.open_session(
+                id,
+                &new_key,
+                cwd,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+                &[]
+            ),
+            async {
+                let load = agent.expect("session/load").await;
+                if item == "a1" {
+                    agent.update(branch, fork_message("user", "other:u")).await;
+                    agent.update(branch, fork_message("agent", "other:a")).await;
+                }
+                agent.reply(&load, json!({})).await;
+            }
+        );
+        opened.unwrap();
+    }
+    agent.silent().await;
+}

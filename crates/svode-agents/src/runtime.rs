@@ -1,6 +1,8 @@
 //! Session runtime: agent connections and their sessions, turns, cancel and
 //! pending interactions, independent of any mounted UI surface or window.
 
+mod fork;
+pub use fork::ForkResult;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -635,6 +637,7 @@ struct Inner {
     connections: Mutex<HashMap<ConnectionId, Arc<Connection>>>,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
     writers: WriterRegistry,
+    pending_forks: Mutex<HashMap<SessionKey, fork::PendingFork>>,
     /// Detail bytes held by every session of the process.
     detail_bytes: Arc<AtomicUsize>,
     /// Orders sessions by when they were last opened.
@@ -776,6 +779,8 @@ struct Connection {
 }
 
 struct Session {
+    /// Serialize fork dispatch with an ordinary terminal handoff, including provider close.
+    fork_or_release: tokio::sync::Mutex<()>,
     acp_id: String,
     connection: Arc<Connection>,
     cwd: PathBuf,
@@ -2674,6 +2679,12 @@ impl AgentRuntime {
             .as_ref()
             .map(|info| info.capabilities)
             .unwrap_or_default();
+        let pending = self.inner.pending_forks.lock().unwrap().get(key).cloned();
+        if let Some(branch) = &pending {
+            if branch.cwd != directory.checked || !capabilities.load_session {
+                return Err(AgentRuntimeError::OpenUnsupported);
+            }
+        }
         let (method, history) = if capabilities.load_session {
             (
                 acp::SESSION_LOAD,
@@ -2733,6 +2744,14 @@ impl AgentRuntime {
                         projection.set_settings(declared);
                     }
                 }
+                if let Some(branch) = &pending {
+                    if session.projection.lock().unwrap().fork_history(None)
+                        != Some(branch.expected)
+                    {
+                        self.close_session(&session).await;
+                        return Err(AgentRuntimeError::ForkHistoryMismatch);
+                    }
+                }
                 self.inner.note_declared(&session);
                 for value in settings {
                     if let Err(error) = self.apply_setting(&session, value).await {
@@ -2741,6 +2760,10 @@ impl AgentRuntime {
                     }
                 }
                 self.inner.register(key.clone(), session.clone());
+                if pending.is_some() {
+                    self.inner.pending_forks.lock().unwrap().remove(key);
+                    self.inner.catalog.changed(&connection.agent);
+                }
                 Ok(session)
             }
             Err(error) => {
@@ -2793,7 +2816,10 @@ impl AgentRuntime {
             ExternalLiveness::Unknown => turn_open,
             ExternalLiveness::Free => false,
         };
-        if !connection.read_only_open || (external_turn && !connection.reads_during_external_turn) {
+        if self.inner.pending_forks.lock().unwrap().contains_key(key)
+            || !connection.read_only_open
+            || (external_turn && !connection.reads_during_external_turn)
+        {
             return Err(AgentRuntimeError::ReadOnlyUnsupported);
         }
         if connection.info.lock().unwrap().is_none() {
@@ -2884,6 +2910,7 @@ impl AgentRuntime {
                     info.capabilities.load_session && info.capabilities.fork_session
                 });
         let session = Arc::new(Session {
+            fork_or_release: tokio::sync::Mutex::new(()),
             acp_id: acp_id.to_string(),
             connection: connection.clone(),
             cwd: cwd.to_path_buf(),
@@ -2959,6 +2986,10 @@ impl AgentRuntime {
             // generation retirement boundary, never key-only cleanup.
             return Err(AgentRuntimeError::ConnectionTaken);
         }
+        let _release = session
+            .fork_or_release
+            .try_lock()
+            .map_err(|_| AgentRuntimeError::TurnActive)?;
         if session.projection.lock().unwrap().turn_active() {
             return Err(AgentRuntimeError::TurnActive);
         }
@@ -3717,6 +3748,21 @@ impl AgentRuntime {
                 }
             })
             .collect();
+        listed.extend(
+            self.inner
+                .pending_forks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(key, pending)| RuntimeSession {
+                    key: key.clone(),
+                    cwd: pending.cwd.clone(),
+                    title: None,
+                    status: crate::status::SessionStatus::unknown(),
+                    started_at: pending.created,
+                    last_turn_at: None,
+                }),
+        );
         listed.sort_by(|left, right| left.key.session_id.cmp(&right.key.session_id));
         listed
     }

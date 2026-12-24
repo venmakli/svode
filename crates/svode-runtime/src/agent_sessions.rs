@@ -115,6 +115,28 @@ pub enum StartedSession {
     },
 }
 
+/// A known branch remains addressable even when its replay failed.
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ForkedSession {
+    Opened {
+        session_id: String,
+        session: SessionKey,
+    },
+    LoadFailed {
+        session_id: String,
+    },
+    HistoryMismatch {
+        session_id: String,
+    },
+    Refused,
+    Unknown,
+}
+
 operations! {
     capability AgentSessions;
 
@@ -130,6 +152,9 @@ operations! {
           @channel ["projectPath" => project_path];
         Media => agent_runtime_media(session: SessionKey, item_id: String, segment_id: String, project_path: Option<String>)
           -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
+          @channel ["projectPath" => project_path];
+        ForkSession => agent_runtime_fork_session(project_path: String, session: SessionKey, item_id: String, seq: u64, fork_epoch: String)
+          -> ForkedSession, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
         Prompt => agent_runtime_prompt(session: SessionKey, prompt: Vec<PromptPart>, mark: Option<TurnMark>, project_path: Option<String>)
           -> String, RuntimeError; Project, Create; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);

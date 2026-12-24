@@ -84,6 +84,7 @@ impl ForkCursors {
 
 impl Projection {
     pub(crate) fn with_fork_cursors(mut self, enabled: bool) -> Self {
+        self.snapshot.fork_epoch = enabled.then(|| ulid::Ulid::new().to_string());
         self.cursors = enabled.then(ForkCursors::default);
         self
     }
@@ -155,5 +156,105 @@ impl Projection {
             .filter(|(_, point)| point.message == item.id && point.fork && !point.invalid);
         let (id, _) = granted.next()?;
         granted.next().is_none().then_some(id)
+    }
+}
+
+impl Projection {
+    pub(crate) fn fork_point(&self, id: &str, seq: u64, epoch: &str) -> Option<(String, [u8; 32])> {
+        use crate::{activity::WriterState, status::SessionState};
+        let snapshot = &self.snapshot;
+        if snapshot.seq != seq
+            || snapshot.fork_epoch.as_deref() != Some(epoch)
+            || snapshot.writer != WriterState::Acp
+            || snapshot.pending.is_some()
+            || !matches!(self.status().state, SessionState::Idle { .. })
+        {
+            return None;
+        }
+        let index = snapshot.items.iter().position(|item| item.id == id)?;
+        let item = &snapshot.items[index];
+        let cursor = self.fork_cursor(item)?;
+        let end = index + usize::from(matches!(item.kind, ItemKind::AgentMessage { .. }));
+        Some((cursor.to_owned(), self.fork_history(Some(end))?))
+    }
+
+    /// Compare the ordered conversation, independently of IDs, timestamps,
+    /// chunk boundaries, cursor grants and ephemeral activity. Keep no copy.
+    pub(crate) fn fork_history(&self, end: Option<usize>) -> Option<[u8; 32]> {
+        use crate::activity::{DetailBlock, DetailOutcome};
+        use sha2::{Digest, Sha256};
+        if self.snapshot.history.truncated_items.is_some() {
+            return None;
+        }
+        // A live send immediately projects a local user item. If ACP also
+        // supplied that turn's user message, compare the agent's history
+        // only. Replay never contains the optimistic item. This never
+        // creates or moves an anchor, including before the first user.
+        let native_turns: std::collections::HashSet<_> = self
+            .snapshot
+            .items
+            .iter()
+            .filter_map(|item| {
+                let turn = item.turn_id.as_deref()?;
+                (self.cursors.as_ref()?.native.get(&item.id) == Some(&Some(MessageRole::User)))
+                    .then_some(turn)
+            })
+            .collect();
+        let mut digest = Sha256::new();
+        for item in self.snapshot.items.iter().take(end.unwrap_or(usize::MAX)) {
+            let mut kind = item.kind.clone();
+            match &mut kind {
+                ItemKind::AgentMessage { media } => {
+                    for segment in media {
+                        segment.id.clear()
+                    }
+                }
+                ItemKind::UserMessage { .. } => {
+                    if let Some(turn) = item.turn_id.as_deref()
+                        && item.id.strip_prefix("user:") == Some(turn)
+                        && native_turns.contains(turn)
+                        && !self.cursors.as_ref()?.native.contains_key(&item.id)
+                    {
+                        continue;
+                    }
+                }
+                ItemKind::ToolCall { tool, .. } => {
+                    digest.update(serde_json::to_vec(tool).ok()?);
+                    continue;
+                }
+                _ => continue,
+            }
+            let text = if item.has_detail {
+                let DetailOutcome::Available { blocks } = self.detail(&item.id) else {
+                    return None;
+                };
+                let DetailBlock::Text { text } = blocks.into_iter().next()? else {
+                    return None;
+                };
+                text
+            } else {
+                item.summary.clone()
+            };
+            digest.update(serde_json::to_vec(&(kind, text)).ok()?);
+        }
+        Some(digest.finalize().into())
+    }
+
+    pub(crate) fn refresh_fork_item(&mut self, id: &str, invalid_cursor: Option<&str>) {
+        if let Some(point) =
+            invalid_cursor.and_then(|cursor| self.cursors.as_mut()?.points.get_mut(cursor))
+        {
+            point.fork = false;
+        }
+        if let Some(mut item) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        {
+            item.fork_available = self.fork_cursor(&item).is_some();
+            self.emit(Change::Item(item));
+        }
     }
 }

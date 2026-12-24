@@ -691,6 +691,14 @@ impl ServedCopy {
                     json!({"outcome": "started", "sessionId": "fixture:acp:same", "turnId": "same-turn",
                         "session": {"agent": "fixture", "namespace": "acp", "sessionId": "same"}})
                 }
+                "agent_runtime_fork_session" => {
+                    assert_eq!(params["session"]["sessionId"], "same");
+                    assert_eq!(params["itemId"], "same-item");
+                    assert_eq!(params["seq"], 7);
+                    assert_eq!(params["forkEpoch"], "generation");
+                    json!({"outcome":"opened", "sessionId":"fixture:acp:fork",
+                        "session":{"agent":"fixture","namespace":"acp","sessionId":"fork"}})
+                }
                 "agent_runtime_open_session" => {
                     assert!(matches!(
                         params["sessionId"].as_str(),
@@ -2125,6 +2133,12 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
                 && evidence["code"] == "qwen_legacy_drive_root"
     ));
     let session = &started["session"];
+    let fork = call(&left_route,"agent_runtime_fork_session",json!({
+        "projectPath":left_key, "session":session, "itemId":"same-item", "seq":7, "forkEpoch":"generation"
+    })).await;
+    assert_eq!(fork["outcome"], "opened");
+    assert_ne!(fork["sessionId"], "fixture:acp:fork");
+    assert_ne!(fork["session"]["sessionId"], "fork");
     call(
         &left_route,
         "agent_runtime_prompt",
@@ -2214,6 +2228,9 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
         other["sessions"][0]["runtime"]["acpSession"],
         session.clone()
     );
+    assert!(matches!(right_route.call("agent_runtime_fork_session",json!({
+        "projectPath":right_key, "session":session, "itemId":"same-item", "seq":7, "forkEpoch":"generation"
+    }),None).await,Err(RuntimeError::AddressDenied)));
     assert!(matches!(
         right_route
             .call("agent_runtime_cancel", json!({"session":session}), None)

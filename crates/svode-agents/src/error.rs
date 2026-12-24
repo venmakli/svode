@@ -36,6 +36,8 @@ pub enum AgentRuntimeError {
     /// replay history: open the session with a writer instead.
     #[error("the agent cannot read a session without becoming its writer")]
     ReadOnlyUnsupported,
+    #[error("the fork did not replay the selected history")]
+    ForkHistoryMismatch,
     /// The session is open read-only; a prompt needs it opened with a
     /// writer first.
     #[error("the session is open read-only")]

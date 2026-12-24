@@ -1020,6 +1020,86 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         Ok(state.runtime().media(&session, &item_id, &segment_id))
     }
 
+    async fn agent_runtime_fork_session(
+        &self,
+        project_path: String,
+        session: SessionKey,
+        item_id: String,
+        seq: u64,
+        fork_epoch: String,
+    ) -> Result<super::ForkedSession, RuntimeError> {
+        use super::ForkedSession;
+        use svode_agents::ForkResult;
+
+        self.authorize_session(&session, Some(&project_path))
+            .await?;
+        let agents = self.sessions();
+        let runtime = agents.runtime();
+        let cwd = runtime.session_workdir(&session).map_err(AppError::from)?;
+        session_dir(&cwd)?;
+        let source = AgentId::parse(&session.agent).map_err(|_| RuntimeError::AddressDenied)?;
+        let project = self
+            .session_project(&cwd, Some(Path::new(&project_path)))
+            .await?;
+        let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
+        self.authorize_session(&session, Some(&project_path))
+            .await?;
+        let key = match runtime
+            .fork_session(&session, &cwd, &item_id, seq, &fork_epoch)
+            .await
+        {
+            ForkResult::Created(key) => key,
+            ForkResult::Refused => return Ok(ForkedSession::Refused),
+            ForkResult::Unknown => return Ok(ForkedSession::Unknown),
+        };
+        let session_id = catalog_session_id(&source, &key);
+        if super::bind_session_origin(origin, &key).await.is_err() {
+            return Ok(ForkedSession::LoadFailed { session_id });
+        }
+        let Ok(Some((target, _))) = self
+            .session_catalog()
+            .read_chat_target(
+                project_path,
+                session_id.clone(),
+                OpenIntent::Send,
+                agents,
+                self.catalog_terminals(),
+                None,
+            )
+            .await
+        else {
+            return Ok(ForkedSession::LoadFailed { session_id });
+        };
+        // Catalogue aliases may point at a different conversation tip.
+        if target.key != key || target.cwd != cwd {
+            return Ok(ForkedSession::LoadFailed { session_id });
+        }
+        Ok(
+            match agents
+                .open_session(
+                    &session.agent,
+                    &key,
+                    target.directory(),
+                    target.liveness,
+                    target.turn_open,
+                    OpenIntent::Send,
+                    &[],
+                    None,
+                )
+                .await
+            {
+                Ok(SessionOpening::Opened { session, .. }) => ForkedSession::Opened {
+                    session_id,
+                    session,
+                },
+                Err(AgentRuntimeError::ForkHistoryMismatch) => {
+                    ForkedSession::HistoryMismatch { session_id }
+                }
+                _ => ForkedSession::LoadFailed { session_id },
+            },
+        )
+    }
+
     /// Returns the turn id once the runtime accepted the prompt. `mark` is the
     /// request of the composer draft the prompt was sent from, such as
     /// «Зафиксировать с агентом» (Stage 11 1.E); a plain prompt has none.

@@ -1,5 +1,5 @@
 import { isGitVersionAuthorConflict } from "@/platform/git/version-errors";
-import { invokeRuntime, openRuntimeStream, invokeLinkedSession, openLinkedSessionStream } from "@/platform/runtime/client";
+import { RuntimeCreationNeedsCheck, RuntimeOutcomeUnknownError, invokeRuntime, openRuntimeStream, invokeLinkedSession, openLinkedSessionStream } from "@/platform/runtime/client";
 
 /** Canonical session identity: the agent's namespace plus its session id. */
 export interface AgentSessionKeyDto {
@@ -298,6 +298,7 @@ export interface AgentSessionUsageDto {
 }
 
 export interface AgentSessionSnapshotDto {
+  forkEpoch?: string;
   seq: number;
   session: AgentSessionKeyDto;
   connection: AgentConnectionStateDto;
@@ -395,6 +396,7 @@ export type AgentRuntimeErrorCode =
   | "open_unsupported"
   | "qwen_legacy_drive_root"
   | "read_only_unsupported"
+  | "fork_history_mismatch"
   | "writer_required"
   | "list_unsupported"
   | "file_unavailable"
@@ -567,6 +569,38 @@ export function promptAgentSession(
     "agent_runtime_prompt",
     mark ? { session, prompt, mark } : { session, prompt },
   );
+}
+
+export type AgentForkOutcomeDto =
+  | { outcome: "opened"; sessionId: string; session: AgentSessionKeyDto }
+  | { outcome: "load_failed"; sessionId: string }
+  | { outcome: "history_mismatch"; sessionId: string }
+  | { outcome: "refused" }
+  | { outcome: "unknown" };
+
+/** A failed load is retried by opening its sessionId, never by repeating this mutation. */
+export async function forkAgentSession(
+  projectPath: string,
+  session: AgentSessionKeyDto,
+  itemId: string,
+  seq: number,
+  forkEpoch: string,
+): Promise<AgentForkOutcomeDto> {
+  try {
+    const result = await routedAgentCall<AgentForkOutcomeDto>("agent_runtime_fork_session", {
+      projectPath,
+      session,
+      itemId,
+      seq,
+      forkEpoch,
+    });
+    return result.outcome === "opened" ? sessionLease(result, session.lease, projectPath) : result;
+  } catch (error) {
+    if (error instanceof RuntimeCreationNeedsCheck || error instanceof RuntimeOutcomeUnknownError) {
+      return { outcome: "unknown" };
+    }
+    throw error;
+  }
 }
 
 export function cancelAgentTurn(session: AgentSessionKeyDto): Promise<void> {

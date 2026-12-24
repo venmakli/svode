@@ -3166,6 +3166,41 @@ mod tests {
     }
 
     #[test]
+    fn pending_fork_is_independently_addressable_without_a_live_stream_or_terminal_resume() {
+        let (_temp, home, project) = project_dirs();
+        let state = AgentSessionCatalog::with_home(home);
+        let mut branch = runtime_session("codex", "branch", true, &project);
+        branch.status = SessionStatus::unknown();
+        branch.title = None;
+        branch.last_turn_at = None;
+        let runtime = vec![
+            runtime_session("codex", "source", true, &project),
+            branch.clone(),
+        ];
+        let list = list_with_runtime(&state, &project, runtime.clone());
+        let row = by_id(&list, "codex:branch");
+        assert!(row.capabilities.can_open_in_chat);
+        assert!(!row.capabilities.can_resume);
+        assert!(
+            row.runtime
+                .as_ref()
+                .and_then(|runtime| runtime.acp_session.as_ref())
+                .is_none()
+        );
+        let target = crate::agent_sessions::chat::chat_target(
+            &state,
+            project.to_string_lossy().into_owned(),
+            &row.id,
+            Vec::new(),
+            runtime,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(target.key, branch.key);
+        assert_eq!(target.cwd, project.canonicalize().unwrap());
+    }
+
+    #[test]
     fn a_runtime_session_is_listed_in_its_space_before_its_agent_lists_it() {
         let temp = tempfile::tempdir().expect("temp dir");
         let home = temp.path().join("home");

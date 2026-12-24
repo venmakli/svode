@@ -122,6 +122,7 @@ impl RemoteProject {
             "agent_runtime_detail"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
+            | "agent_runtime_fork_session"
             | "agent_runtime_set_setting"
             | "agent_runtime_cancel"
             | "agent_runtime_answer"
@@ -321,7 +322,9 @@ impl RemoteProject {
         // projections. Record those even for an already-running listed session.
         if matches!(
             operation,
-            "agent_runtime_start_session" | "agent_runtime_open_session"
+            "agent_runtime_start_session"
+                | "agent_runtime_open_session"
+                | "agent_runtime_fork_session"
         ) && let Ok(session) = decode::<SessionKey>(value["session"].clone())
             && let Some(id) = opened_id.or_else(|| value["sessionId"].as_str())
         {
@@ -481,6 +484,7 @@ impl RemoteProject {
             }
             "agent_runtime_start_session"
             | "agent_runtime_open_session"
+            | "agent_runtime_fork_session"
             | "agent_runtime_hold_draft"
                 if self.is_external() =>
             {

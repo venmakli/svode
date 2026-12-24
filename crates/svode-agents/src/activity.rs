@@ -485,6 +485,9 @@ impl Eq for SessionUsage {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
+    /// Distinguishes replays of the same session even if their sequences match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_epoch: Option<String>,
     pub seq: u64,
     pub session: SessionKey,
     pub connection: ConnectionState,

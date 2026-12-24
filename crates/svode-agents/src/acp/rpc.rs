@@ -147,17 +147,38 @@ impl RpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> RpcReply {
+        let Some(request) = self.begin_request(method, params) else {
+            return RpcReply::unknown(RpcError::Closed);
+        };
+        self.finish_request(request, timeout).await
+    }
+
+    /// Enqueue while a caller holds the session and writer locks, then
+    /// release the locks before waiting for a peer.
+    pub(crate) fn begin_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Option<(u64, oneshot::Receiver<RpcReply>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         match self.waiters.lock().unwrap().as_mut() {
             Some(waiters) => waiters.insert(id, sender),
-            None => return RpcReply::unknown(RpcError::Closed),
+            None => return None,
         };
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.outgoing.send(line.to_string()).is_err() {
             self.forget(id);
-            return RpcReply::unknown(RpcError::Closed);
+            return None;
         }
+        Some((id, receiver))
+    }
+
+    pub(crate) async fn finish_request(
+        &self,
+        (id, receiver): (u64, oneshot::Receiver<RpcReply>),
+        timeout: Option<Duration>,
+    ) -> RpcReply {
         let response = match timeout {
             Some(timeout) => match tokio::time::timeout(timeout, receiver).await {
                 Ok(response) => response,

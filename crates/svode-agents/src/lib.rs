@@ -30,7 +30,7 @@ pub use error::{AgentRuntimeError, SettingRefusal};
 pub use runtime::{
     AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, CanonicalPromptAcceptance,
     ConnectionId, ConnectionLease, ConnectionStatus, ExclusiveContinuedSelection,
-    ExclusiveSourceStamp, ExistingSessionDirectory, IdleExclusiveWriter, LaunchEnvironment,
-    LaunchRefused, LaunchTerminal, LaunchValues, Retention, RuntimeConfig, SessionFileProof,
-    SessionSubscription, SessionTurnWitness, SessionWriterWitness, SettingValue,
+    ExclusiveSourceStamp, ExistingSessionDirectory, ForkResult, IdleExclusiveWriter,
+    LaunchEnvironment, LaunchRefused, LaunchTerminal, LaunchValues, Retention, RuntimeConfig,
+    SessionFileProof, SessionSubscription, SessionTurnWitness, SessionWriterWitness, SettingValue,
 };
