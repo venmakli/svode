@@ -523,6 +523,13 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
         (element) => element.textContent === "Before",
       )!;
       const audio = document.querySelector("audio")!;
+      const replies = Array.from(document.querySelectorAll(".typeset > p"));
+      expect(replies.map((part) => part.textContent)).toEqual([
+        "Before",
+        "After",
+        "Done",
+      ]);
+      expect(audio.closest(".typeset")).toBeNull();
       expect(audio.getAttribute("src")?.startsWith("blob:")).toBe(true);
       expect(
         Boolean(

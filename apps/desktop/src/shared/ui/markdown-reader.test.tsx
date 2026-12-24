@@ -349,6 +349,74 @@ test("Reader contains inline content and makes code and table overflow regions k
   }
 });
 
+test("Typeset opts into semantic prose with one aligned, focusable table scroller", async () => {
+  const dom = new JSDOM("<!doctype html><body><div id=app></div></body>", {
+    pretendToBeVisual: true,
+  });
+  const restoreGlobals = installDomGlobals(dom);
+  const app = dom.window.document.getElementById("app")!;
+  const root = createRoot(app);
+  const content = [
+    "# Title",
+    "> Quoted",
+    "- first\n- second",
+    "Energy $$E=mc^2$$ and `inline`",
+    "| Key | Value |\n| :---: | ---: |\n| foo | 42 |",
+    "[link](javascript:alert(1)) <script>bad()</script>",
+  ].join("\n\n");
+  try {
+    await act(async () => {
+      root.render(
+        <MarkdownReader
+          content={content}
+          policy={blockedPolicy}
+          stream="complete"
+        />,
+      );
+    });
+    expect(app.querySelector(".typeset")).toBeNull();
+    expect(
+      app.querySelector('[data-streamdown="table-wrapper"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        <MarkdownReader
+          typeset
+          content={content}
+          policy={blockedPolicy}
+          stream="complete"
+        />,
+      );
+    });
+    const prose = app.querySelector(".typeset")!;
+    expect(prose.querySelector("h1")?.className).toBe("");
+    expect(prose.querySelector("blockquote p")?.textContent).toBe("Quoted");
+    expect(prose.querySelectorAll("ul li")).toHaveLength(2);
+    expect(prose.querySelector(".katex")).not.toBeNull();
+    expect(prose.querySelector("script,a")).toBeNull();
+    expect(
+      prose.querySelector("[data-markdown-reader-blocked-link]"),
+    ).not.toBeNull();
+    expect(prose.querySelector('[data-streamdown="table-wrapper"]')).toBeNull();
+    expect(
+      prose.querySelectorAll("[data-markdown-reader-wide-block]"),
+    ).toHaveLength(1);
+    const scroller = prose.querySelector<HTMLElement>(".typeset-scroll")!;
+    expect(scroller.tabIndex).toBe(0);
+    expect(scroller.querySelector(":scope > table")).not.toBeNull();
+    for (const selector of ["th", "td"]) {
+      const cells = scroller.querySelectorAll<HTMLElement>(selector);
+      expect(cells[0].style.textAlign).toBe("center");
+      expect(cells[1].style.textAlign).toBe("right");
+    }
+  } finally {
+    await act(async () => root.unmount());
+    restoreGlobals();
+    dom.window.close();
+  }
+});
+
 test("Reader link activation uses the supplied callback without navigation or network reads", async () => {
   const dom = new JSDOM(
     "<!doctype html><html><body><div id=app></div></body></html>",

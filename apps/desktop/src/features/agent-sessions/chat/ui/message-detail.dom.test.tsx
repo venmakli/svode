@@ -205,6 +205,7 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
       expect(reads.length < 10).toBe(true);
 
       const first = paragraphs(view.container)[0];
+      expect(first.closest(".typeset")).not.toBeNull();
       await wait(400);
       expect(shownText(view.container).includes("Paragraph 12.")).toBe(true);
 

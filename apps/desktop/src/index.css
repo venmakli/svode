@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./shared/ui/typeset.css";
 
 @plugin "tailwind-scrollbar-hide";
 @import "tw-animate-css";
@@ -12,6 +13,24 @@
 @source "../node_modules/@streamdown/code/dist/*.js";
 
 @custom-variant dark (&:is(.dark *));
+
+/* Let Typeset own the flow instead of Streamdown's space-y utilities. */
+@layer utilities {
+  [data-markdown-reader] .typeset > * {
+    margin-block: revert-layer;
+  }
+}
+
+@layer components {
+  [data-markdown-reader] .typeset > div:not(.typeset-scroll) {
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+  }
+
+  [data-markdown-reader] .typeset > * + div:not(.typeset-scroll) {
+    margin-block-start: var(--typeset-flow);
+  }
+}
 
 [data-markdown-reader] [data-streamdown="code-block-body"] pre {
   white-space: pre;

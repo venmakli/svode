@@ -52,7 +52,7 @@ export function AgentMessageContent({
   const origin = useSessionFileOrigin(session);
   const observation = origin ? { origin, itemId } : null;
   if (media.length === 0) {
-    return <SessionFileObservationContext.Provider value={observation}><AgentText text={text} streaming={streaming} /></SessionFileObservationContext.Provider>;
+    return <SessionFileObservationContext.Provider value={observation}><AgentText text={text} streaming={streaming} typeset /></SessionFileObservationContext.Provider>;
   }
   const parts = agentMessageParts(itemId, text, media);
   return (
@@ -62,6 +62,7 @@ export function AgentMessageContent({
           <AgentText
             key={index}
             text={part.text}
+            typeset
             streaming={streaming && index === parts.length - 1}
           />
         ) : (
@@ -84,10 +85,12 @@ export function AgentMessageContent({
 export function AgentText({
   text,
   streaming = false,
+  typeset = false,
 }: {
   text: string;
   /** The agent is still writing it: its last line may grow. */
   streaming?: boolean;
+  typeset?: boolean;
 }) {
   const content = useMemo(
     () => withMediaImages(text, { complete: !streaming }),
@@ -99,6 +102,7 @@ export function AgentText({
     <MarkdownReader
       content={content}
       policy={agentTextPolicy}
+      typeset={typeset}
       stream={streaming ? "growing" : "complete"}
     />
   );

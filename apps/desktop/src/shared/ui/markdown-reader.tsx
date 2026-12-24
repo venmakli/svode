@@ -116,7 +116,35 @@ export function MarkdownReaderLink({
 
 const INLINE_CODE_CLASS = "rounded bg-muted px-1.5 py-0.5 font-mono text-sm";
 
+// Typeset styles semantic HTML. Keep Streamdown's parser and plugins, but
+// omit its competing typography, nested table scrollers and toolbar shell.
+const typesetComponents = {
+  h1: "h1",
+  h2: "h2",
+  h3: "h3",
+  h4: "h4",
+  h5: "h5",
+  h6: "h6",
+  ul: "ul",
+  ol: "ol",
+  li: "li",
+  blockquote: "blockquote",
+  hr: "hr",
+  strong: "strong",
+  table: ({ node: _node, ...props }) => (
+    <div className="typeset-scroll">
+      <table {...props} data-streamdown="table" />
+    </div>
+  ),
+  thead: "thead",
+  tbody: "tbody",
+  tr: "tr",
+  td: "td",
+  th: "th",
+} satisfies NonNullable<StreamdownProps["components"]>;
+
 export interface MarkdownReaderProps {
+  typeset?: boolean;
   className?: string;
   content: string;
   policy: MarkdownReaderPolicy;
@@ -135,11 +163,13 @@ export function MarkdownReader({
   content,
   policy,
   stream,
+  typeset = false,
 }: MarkdownReaderProps) {
   const readerRef = useRef<HTMLDivElement>(null);
   const colorScheme = useDocumentColorScheme();
   const components = useMemo<StreamdownProps["components"]>(
     () => ({
+      ...(typeset && typesetComponents),
       a: ({ node, children, href }) => {
         const shown = href
           ? policy.renderLink?.(href, children, textOf(node as HastNode))
@@ -163,7 +193,10 @@ export function MarkdownReader({
       ...(policy.renderInlineCode && {
         inlineCode: ({ children }) => {
           const element = (
-            <code className={INLINE_CODE_CLASS} data-streamdown="inline-code">
+            <code
+              className={typeset ? undefined : INLINE_CODE_CLASS}
+              data-streamdown="inline-code"
+            >
               {children}
             </code>
           );
@@ -175,7 +208,7 @@ export function MarkdownReader({
         },
       }),
     }),
-    [policy],
+    [policy, typeset],
   );
   const rehypePlugins = policy.renderImages
     ? imageReaderRehypePlugins
@@ -187,7 +220,7 @@ export function MarkdownReader({
   const body = useMemo(
     () => (
       <Streamdown
-        className="w-full min-w-0 max-w-full"
+        className={cn("w-full min-w-0 max-w-full", typeset && "typeset")}
         mode={stream ? "streaming" : "static"}
         parseIncompleteMarkdown={stream === "growing"}
         animated={false}
@@ -205,7 +238,15 @@ export function MarkdownReader({
         {content}
       </Streamdown>
     ),
-    [colorScheme, components, content, copyCode, rehypePlugins, stream],
+    [
+      colorScheme,
+      components,
+      content,
+      copyCode,
+      rehypePlugins,
+      stream,
+      typeset,
+    ],
   );
 
   useEffect(() => {
