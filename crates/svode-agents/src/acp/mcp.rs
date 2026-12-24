@@ -104,7 +104,7 @@ pub(crate) fn is_svode_server(agent: Option<AgentAdapterKind>, server: &str) -> 
         || (agent == Some(AgentAdapterKind::ClaudeCode) && server == CLAUDE_CODE_PLUGIN_SERVER)
 }
 
-/// Codex: kind `execute`, title `mcp.<server>.<tool>` and
+/// Codex: kind `execute`, title `<server>: <tool>` (formerly `mcp.<server>.<tool>`) and
 /// `_meta.is_mcp_tool_call`; `rawInput` holds `server`, `tool` and
 /// `arguments`, `rawOutput` the `CallToolResult` and an `error`.
 fn codex(facts: &CallFacts, known: &[McpTool]) -> Vec<McpCall> {
@@ -494,7 +494,7 @@ mod tests {
     fn a_codex_call_is_recognized_by_its_form_and_its_result_by_the_known_call() {
         let call = facts(json!({
             "kind": "execute",
-            "title": "mcp.svode.create_page",
+            "title": "svode: create_page",
             "rawInput": { "server": "svode", "tool": "create_page", "arguments": { "parentPath": "notes", "title": "A" } },
             "_meta": { "is_mcp_tool_call": true }
         }));

@@ -450,6 +450,56 @@ fn release_pins_fix_a_verifiable_tree_without_agent_binaries() {
 }
 
 #[tokio::test]
+async fn release_trees_recover_from_a_corrupt_update_without_replacing_the_previous_install() {
+    for pin in AgentAdapterKind::ALL.into_iter().filter_map(adapter_pin) {
+        let root = tempfile::tempdir().unwrap();
+        let store = AdapterStore::new(root.path().to_path_buf());
+        // Exercise the real package layout offline with small fixture archives.
+        let mut tree: serde_json::Value = serde_json::from_str(pin.manifest).unwrap();
+        let mut source = FixtureSource::default();
+        let mut adapter_url = None;
+        for package in tree["packages"].as_array_mut().unwrap() {
+            if package["optional"] == true {
+                continue;
+            }
+            let url = package["resolved"].as_str().unwrap().to_string();
+            let bytes = if package["path"] == format!("node_modules/{}", pin.package) {
+                assert_eq!(package["version"], pin.version);
+                adapter_url = Some(url.clone());
+                tarball(&[(pin.entry, "adapter", 0o644)])
+            } else {
+                tarball(&[("index.js", "dependency", 0o644)])
+            };
+            package["integrity"] = integrity(&bytes).into();
+            source.tarballs.insert(url, bytes);
+        }
+        let current = AdapterPin {
+            manifest: Box::leak(tree.to_string().into_boxed_str()),
+            ..*pin
+        };
+        let previous = AdapterPin {
+            version: "0.0.1",
+            ..current
+        };
+        let old = store.install(&previous, &source).await.unwrap();
+        let url = adapter_url.unwrap();
+        let good = source.tarballs.insert(url.clone(), vec![0]).unwrap();
+        assert_eq!(
+            store.install(&current, &source).await,
+            Err(AdapterError::Integrity {
+                package: pin.package.to_string()
+            })
+        );
+        assert_eq!(store.installed(&previous), Some(old));
+        assert_eq!(store.installed(&current), None);
+        source.tarballs.insert(url, good);
+        let installed = store.install(&current, &source).await.unwrap();
+        assert_eq!(store.installed(&current), Some(installed));
+        assert_eq!(store.installed(&previous), None);
+    }
+}
+
+#[tokio::test]
 async fn enabling_installs_only_a_missing_adapter() {
     let root = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();

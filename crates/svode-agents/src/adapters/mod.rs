@@ -23,8 +23,7 @@ pub use setup::{AdapterSetup, AgentSetup, agent_enabled};
 pub use source::{PackageSource, RegistryPackageSource};
 
 /// An adapter version fixed by the Svode release. `manifest` is the full
-/// resolved tree from the package's npm lockfile (`npm install
-/// --package-lock-only --ignore-scripts`): every package with its tarball
+/// resolved lockfile tree, including every package with its tarball
 /// URL and sha512 integrity; optional packages are the agents' platform
 /// binaries and are never installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +50,7 @@ const CLAUDE_AGENT_ACP: AdapterPin = AdapterPin {
 const CODEX_ACP: AdapterPin = AdapterPin {
     agent: AgentAdapterKind::Codex,
     package: "@agentclientprotocol/codex-acp",
-    version: "2.1.1",
+    version: "2.17.0",
     entry: "dist/index.js",
     node_major: 20,
     manifest: include_str!("pins/codex-acp.json"),
@@ -95,7 +94,7 @@ fn evaluate_cli_version(agent: AgentAdapterKind, version: Option<&str>) -> CliVe
     };
     let minimum = match agent {
         // Required by the pinned codex-acp.
-        AgentAdapterKind::Codex => "0.159.1",
+        AgentAdapterKind::Codex => "0.166.0",
         // The archived Kimi CLI 1.x installs the same command as Kimi Code.
         AgentAdapterKind::KimiCode if parsed.0 == 1 => "2.0.0",
         _ => return CliVersionStatus::Supported,

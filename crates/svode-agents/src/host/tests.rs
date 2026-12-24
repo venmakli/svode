@@ -641,7 +641,7 @@ async fn failed_adapter_enable_preserves_the_choice_and_can_be_retried() {
     .unwrap();
     svode_testkit::write_executable(
         bin.join(agent.executable()),
-        "#!/bin/sh\nprintf 'codex-cli 0.159.3\\n'\n",
+        "#!/bin/sh\nprintf 'codex-cli 0.166.0\\n'\n",
     )
     .unwrap();
 

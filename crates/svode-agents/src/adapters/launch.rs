@@ -319,8 +319,8 @@ mod tests {
     }
 
     const READY: Versions = Versions {
-        node: "v22.0.0",
-        cli: "codex-cli 0.159.2",
+        node: "v20.0.0",
+        cli: "codex-cli 0.166.0",
     };
 
     #[tokio::test]
@@ -333,10 +333,21 @@ mod tests {
         install(root.path(), pin.version);
         let store = AdapterStore::new(root.path().to_path_buf());
 
+        let mut routine = context(bin.path());
+        routine
+            .env
+            .insert("CODEX_ACP_PROMPT_SUGGESTIONS".into(), "true".into());
         let launch = store
-            .launch_plan(AgentAdapterKind::Codex, None, &context(bin.path()), &READY)
+            .launch_plan(AgentAdapterKind::Codex, None, &routine, &READY)
             .await
             .unwrap();
+        assert_eq!(
+            launch
+                .env
+                .get("CODEX_ACP_PROMPT_SUGGESTIONS")
+                .map(String::as_str),
+            Some("false")
+        );
         assert_eq!(launch.agent, "codex");
         assert_eq!(launch.program, bin.path().join("node"));
         assert!(launch.args[0].ends_with(pin.entry));
@@ -443,6 +454,13 @@ mod tests {
         assert_eq!(setup.cli.executable_path.as_deref(), codex.to_str());
         assert_eq!(setup.cli_version, CliVersionStatus::Supported);
         let launcher = root.join("codex").join(pin.version).join("svode-codex");
+        assert_eq!(
+            launch
+                .env
+                .get("CODEX_ACP_PROMPT_SUGGESTIONS")
+                .map(String::as_str),
+            Some("false")
+        );
         // The Space-local override reaches the launcher, and the version
         // check reads that executable, not the launcher.
         assert_eq!(
@@ -505,13 +523,13 @@ mod tests {
         );
         executable(bin.path(), "node");
         let old_node = Versions {
-            node: "v18.0.0",
-            cli: "codex-cli 0.159.2",
+            node: "v19.0.0",
+            cli: "codex-cli 0.166.0",
         };
         assert_eq!(
             plan(None, &old_node).await,
             LaunchUnavailable::NodeUnsupported {
-                version: "v18.0.0".into(),
+                version: "v19.0.0".into(),
                 required: 20
             }
         );
@@ -533,14 +551,14 @@ mod tests {
         fs::remove_dir_all(root.path().join("codex/0.0.1")).unwrap();
         let old_cli = Versions {
             node: "v22.0.0",
-            cli: "codex-cli 0.150.0\n",
+            cli: "codex-cli 0.165.9\n",
         };
         assert_eq!(
             plan(None, &old_cli).await,
             LaunchUnavailable::CliUnsupported {
                 agent: AgentAdapterKind::Codex,
-                version: "codex-cli 0.150.0".into(),
-                minimum: "0.159.1".into()
+                version: "codex-cli 0.165.9".into(),
+                minimum: "0.166.0".into()
             }
         );
         assert_eq!(
@@ -588,7 +606,7 @@ mod tests {
         let context = context(bin.path());
         for agent in AgentAdapterKind::ALL {
             let current = match agent {
-                AgentAdapterKind::Codex => "0.159.1",
+                AgentAdapterKind::Codex => "0.166.0",
                 AgentAdapterKind::ClaudeCode => "2.1.287",
                 AgentAdapterKind::Opencode => "2.0.22",
                 AgentAdapterKind::Cursor => "2026.10.01-e373342",
@@ -603,7 +621,7 @@ mod tests {
                 install_pin(root.path(), pin, pin.version);
             }
             for cli in [
-                "0.159.0",
+                "0.165.9",
                 "kimi, version 1.52.0",
                 current,
                 "9999.1.1",
@@ -625,7 +643,7 @@ mod tests {
                     (!cli.is_empty()).then_some(cli)
                 );
                 let excluded = match (agent, cli) {
-                    (AgentAdapterKind::Codex, "0.159.0") => Some("0.159.1"),
+                    (AgentAdapterKind::Codex, "0.165.9") => Some("0.166.0"),
                     (AgentAdapterKind::KimiCode, "kimi, version 1.52.0") => Some("2.0.0"),
                     _ => None,
                 };

@@ -2,62 +2,62 @@
  "packages": [
   {
    "path": "node_modules/@agentclientprotocol/codex-acp",
-   "version": "2.1.1",
-   "resolved": "https://registry.npmjs.org/@agentclientprotocol/codex-acp/-/codex-acp-2.1.1.tgz",
-   "integrity": "sha512-dppZxW3f8kNbTDbR25+lBLtNst5DIC/Sm7GtRF69PI1Ilqv12tDSsIb0hJQW0iNzkx+JdDvX76HOyv5Uibu1qQ=="
+   "version": "2.17.0",
+   "resolved": "https://registry.npmjs.org/@agentclientprotocol/codex-acp/-/codex-acp-2.17.0.tgz",
+   "integrity": "sha512-7Xnm2t5fqT2pU3TIzHA1Mck4mZj6yBHO+N0I0JssANxXnmAYG18YSG09BwoY055tFdTAJ+3GHi1RcxO4c1lREA=="
   },
   {
    "path": "node_modules/@agentclientprotocol/sdk",
-   "version": "1.6.0",
-   "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-1.6.0.tgz",
-   "integrity": "sha512-XxXrmX7aZkDgOB0Rg9cu+ZFyiUUc5lF2n9seO3Gc4OR+MTdfZOwIqF6m3LvsmmM8K3qgPmXkDH8/IFM2u9vdcQ=="
+   "version": "2.15.0",
+   "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-2.15.0.tgz",
+   "integrity": "sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg=="
   },
   {
    "path": "node_modules/@openai/codex",
-   "version": "0.159.3",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3.tgz",
-   "integrity": "sha512-hg4nlqCwRb87GocxNnHvz4sadOrdJ71mO0a4CUYWXjAozJe2gtuAdRFldKGSQXw9m7SgR4ydis12KDVVPgzDkQ=="
+   "version": "0.179.0",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0.tgz",
+   "integrity": "sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA=="
   },
   {
    "path": "node_modules/@openai/codex-darwin-arm64",
-   "version": "0.159.3-darwin-arm64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-darwin-arm64.tgz",
-   "integrity": "sha512-aI4UY14YURYxJxnRK+AE4QU+aek0mgtyyo7Rw9rNbCQUYETRQ0NYdJzU9ytljERGpPlht3dHHI1u4NhqHoDJDQ==",
+   "version": "0.179.0-darwin-arm64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-arm64.tgz",
+   "integrity": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
    "optional": true
   },
   {
    "path": "node_modules/@openai/codex-darwin-x64",
-   "version": "0.159.3-darwin-x64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-darwin-x64.tgz",
-   "integrity": "sha512-KTOQOD184DMXpR3TqnDUnLsgad14WJn+x3XmjBaXRHchKYGttjREwqrwzC61xQYFeh6VkogAceybR+SMbbgvYQ==",
+   "version": "0.179.0-darwin-x64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-x64.tgz",
+   "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
    "optional": true
   },
   {
    "path": "node_modules/@openai/codex-linux-arm64",
-   "version": "0.159.3-linux-arm64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-linux-arm64.tgz",
-   "integrity": "sha512-84C1yhAI+i0hqh77Akp/Ma09Z4d5oLKcZKqW1WZpEDh8bKbNvvbNEd6pE+GMUe2Kwg7jCbuvkRNH1zgK+SCM3Q==",
+   "version": "0.179.0-linux-arm64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-arm64.tgz",
+   "integrity": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
    "optional": true
   },
   {
    "path": "node_modules/@openai/codex-linux-x64",
-   "version": "0.159.3-linux-x64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-linux-x64.tgz",
-   "integrity": "sha512-xlHydfOksnNt/qz4BEVFvjMWunweaVSNtha/DkVUwWZnVZxbqiJwsXSl2iZDk04b6k/g0OI7jU06XqzHB2s5og==",
+   "version": "0.179.0-linux-x64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-x64.tgz",
+   "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
    "optional": true
   },
   {
    "path": "node_modules/@openai/codex-win32-arm64",
-   "version": "0.159.3-win32-arm64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-win32-arm64.tgz",
-   "integrity": "sha512-4C+EuH1zE4rO5w1MsrnS98Tvq6Ff4+zeNr3pVeR/UsQ+VrTY5BCA9nZuXuCXNLKak1tLOw81b+fQM4jKGFCeDA==",
+   "version": "0.179.0-win32-arm64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-win32-arm64.tgz",
+   "integrity": "sha512-qD1noukqopmXQG7PXztLkEGFQGVZGck+AsR5wOgyzHL3nmSHzTkD58IEh1eFwHCOuj4fYcTdLDno6lqc1d51hQ==",
    "optional": true
   },
   {
    "path": "node_modules/@openai/codex-win32-x64",
-   "version": "0.159.3-win32-x64",
-   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-win32-x64.tgz",
-   "integrity": "sha512-h8w5nslfQyoYbonZaRlLwvPKFS9Mcxz5vUeCeoHKF5SsZUP9jSBH7hxUdc8RWJffJtfbV2qxdnImVAj9zy2fwA==",
+   "version": "0.179.0-win32-x64",
+   "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-win32-x64.tgz",
+   "integrity": "sha512-+5PWoSzczP4pq5IiBTSSyQme0kbpYBRYqKbpZ8lxkH3InEa93WlHhYEAJ/yWem1zE2/YboHeF4hgoSC8Aj+mdg==",
    "optional": true
   },
   {
@@ -65,6 +65,12 @@
    "version": "4.1.1",
    "resolved": "https://registry.npmjs.org/bundle-name/-/bundle-name-4.1.1.tgz",
    "integrity": "sha512-DdH81/zPLVS11EUgWq3tEu/xn+EzljlMYooDNdzWEnFha3R3NBMpMV1UqYIpjYHV/SgpFKMIX1Oh7o06SjM/oA=="
+  },
+  {
+   "path": "node_modules/cross-spawn",
+   "version": "7.1.2",
+   "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+   "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="
   },
   {
    "path": "node_modules/default-browser",
@@ -115,10 +121,22 @@
    "integrity": "sha512-e6rvdUCiQCAuumZslxRJWR/Doq4VpPR82kqclvcS0efgt430SlGIk05vdCN58+VrzgtIcfNODjozVielycD4Sw=="
   },
   {
+   "path": "node_modules/isexe",
+   "version": "2.0.0",
+   "resolved": "https://registry.npmjs.org/isexe/-/isexe-2.0.0.tgz",
+   "integrity": "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw=="
+  },
+  {
    "path": "node_modules/open",
    "version": "11.0.4",
    "resolved": "https://registry.npmjs.org/open/-/open-11.0.4.tgz",
    "integrity": "sha512-++Zlftm0kVLPmzC06t6epuWmcRMDbI4z5P3NNX979WA/k23+NtSOynEGzsVfZwguKw2mi5umVgnBlJQMwRz4Pg=="
+  },
+  {
+   "path": "node_modules/path-key",
+   "version": "3.1.1",
+   "resolved": "https://registry.npmjs.org/path-key/-/path-key-3.1.1.tgz",
+   "integrity": "sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q=="
   },
   {
    "path": "node_modules/powershell-utils",
@@ -133,10 +151,28 @@
    "integrity": "sha512-DPe5pVFaAsinSaV6QjQ6gdiedWDcRCbUuiQfQa2wmWV7+xC9bGulGI8+TdRmoFkAPaBXk8CrAbnlY2ISniJ47Q=="
   },
   {
+   "path": "node_modules/shebang-command",
+   "version": "2.0.0",
+   "resolved": "https://registry.npmjs.org/shebang-command/-/shebang-command-2.0.0.tgz",
+   "integrity": "sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA=="
+  },
+  {
+   "path": "node_modules/shebang-regex",
+   "version": "3.0.0",
+   "resolved": "https://registry.npmjs.org/shebang-regex/-/shebang-regex-3.0.0.tgz",
+   "integrity": "sha512-7++dFhtcx3353uBaq8DDR4NuxBetBzC7ZQOhmTQInHEd6bSrXdiEyzCvG07Z44UYdLShWUyXt5M/yhz8ekcb1A=="
+  },
+  {
    "path": "node_modules/vscode-jsonrpc",
    "version": "9.0.3",
    "resolved": "https://registry.npmjs.org/vscode-jsonrpc/-/vscode-jsonrpc-9.0.3.tgz",
    "integrity": "sha512-qETYf9PCl1lVfwR+oBmMfc4vP2nqLNA35ABxorw3j06+xlKRgDVxbLgKm4Y/xPL0YWdeDjLoI4ImICIT3nB0zQ=="
+  },
+  {
+   "path": "node_modules/which",
+   "version": "2.0.2",
+   "resolved": "https://registry.npmjs.org/which/-/which-2.0.2.tgz",
+   "integrity": "sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA=="
   },
   {
    "path": "node_modules/wsl-utils",
@@ -146,9 +182,9 @@
   },
   {
    "path": "node_modules/zod",
-   "version": "4.6.5",
-   "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.5.tgz",
-   "integrity": "sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q=="
+   "version": "4.6.7",
+   "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+   "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="
   }
  ]
 }
