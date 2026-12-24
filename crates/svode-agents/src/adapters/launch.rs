@@ -333,21 +333,10 @@ mod tests {
         install(root.path(), pin.version);
         let store = AdapterStore::new(root.path().to_path_buf());
 
-        let mut routine = context(bin.path());
-        routine
-            .env
-            .insert("CODEX_ACP_PROMPT_SUGGESTIONS".into(), "true".into());
         let launch = store
-            .launch_plan(AgentAdapterKind::Codex, None, &routine, &READY)
+            .launch_plan(AgentAdapterKind::Codex, None, &context(bin.path()), &READY)
             .await
             .unwrap();
-        assert_eq!(
-            launch
-                .env
-                .get("CODEX_ACP_PROMPT_SUGGESTIONS")
-                .map(String::as_str),
-            Some("false")
-        );
         assert_eq!(launch.agent, "codex");
         assert_eq!(launch.program, bin.path().join("node"));
         assert!(launch.args[0].ends_with(pin.entry));
@@ -557,13 +546,7 @@ mod tests {
         assert_eq!(setup.cli.executable_path.as_deref(), codex.to_str());
         assert_eq!(setup.cli_version, CliVersionStatus::Supported);
         let launcher = root.join("codex").join(pin.version).join("svode-codex");
-        assert_eq!(
-            launch
-                .env
-                .get("CODEX_ACP_PROMPT_SUGGESTIONS")
-                .map(String::as_str),
-            Some("false")
-        );
+        assert!(!launch.env.contains_key("CODEX_ACP_PROMPT_SUGGESTIONS"));
         // The Space-local override reaches the launcher, and the version
         // check reads that executable, not the launcher.
         assert_eq!(

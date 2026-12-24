@@ -510,7 +510,7 @@ impl AdapterRuntimeRegistry {
         adapter_run: Option<(&Path, &InstalledAdapter)>,
         cwd: &Path,
     ) -> Option<AcpLaunch> {
-        let (program, args, mut env) = match self.acp_entrypoint(adapter)? {
+        let (program, args, env) = match self.acp_entrypoint(adapter)? {
             AcpEntrypoint::Command { args } => (
                 executable.to_path_buf(),
                 args.iter().map(|arg| arg.to_string()).collect(),
@@ -528,11 +528,6 @@ impl AdapterRuntimeRegistry {
                 )
             }
         };
-        if adapter == AgentAdapterKind::Codex {
-            // Air is required for typed failures, but also enables background
-            // sampling by default. Keep it off until DF-416C, always for Routines.
-            env.insert("CODEX_ACP_PROMPT_SUGGESTIONS".into(), "false".into());
-        }
         Some(AcpLaunch {
             agent: adapter.as_str().to_string(),
             program,
@@ -1568,13 +1563,7 @@ mod tests {
             )
             .unwrap();
         assert!(codex.acp_id_is_native);
-        assert_eq!(
-            codex
-                .env
-                .get("CODEX_ACP_PROMPT_SUGGESTIONS")
-                .map(String::as_str),
-            Some("false")
-        );
+        assert!(!codex.env.contains_key("CODEX_ACP_PROMPT_SUGGESTIONS"));
         assert!(codex.lists_catalog);
         assert!(codex.read_only_open);
         assert!(codex.reads_during_external_turn);

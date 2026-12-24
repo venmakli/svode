@@ -889,7 +889,7 @@ impl AgentRuntime {
         let managed_token = (purpose == ConnectionPurpose::Exclusive
             || self.inner.managed_connections)
             .then(new_managed_token);
-        Self::configure_launch(&mut command, &launch, managed_token.as_deref());
+        Self::configure_launch(&mut command, &launch, purpose, managed_token.as_deref());
         let tree = ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
             message: error.to_string(),
         })?;
@@ -915,6 +915,7 @@ impl AgentRuntime {
     fn configure_launch(
         command: &mut tokio::process::Command,
         launch: &AcpLaunch,
+        purpose: ConnectionPurpose,
         managed_token: Option<&str>,
     ) {
         if let Some(environment) = &launch.environment {
@@ -929,6 +930,13 @@ impl AgentRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Air is still needed for typed errors on Routine turns. Disable only
+        // its background sampling, leaving interactive settings to the user.
+        if purpose == ConnectionPurpose::Routine
+            && AgentAdapterKind::from_id(&launch.agent) == Some(AgentAdapterKind::Codex)
+        {
+            command.env("CODEX_ACP_PROMPT_SUGGESTIONS", "false");
+        }
         // Never inherit another managed launch's credential or let an
         // adapter descriptor impersonate this launch's provenance.
         let token_env = svode_tools::host::MANAGED_AGENT_TOKEN_ENV;
@@ -3926,8 +3934,7 @@ impl AgentRuntime {
         let response = connection
             .call(
                 acp::INITIALIZE,
-                // Do not request background generation before the composer is ready.
-                acp::initialize_request(session_failure, connection.interactive, false),
+                acp::initialize_request(session_failure, connection.interactive),
                 self.timeout(),
             )
             .await?;

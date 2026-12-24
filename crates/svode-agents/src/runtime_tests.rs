@@ -6809,6 +6809,7 @@ async fn only_codex_is_asked_for_typed_turn_errors() {
             || json!({ "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure"] } } }),
         );
         assert_eq!(capabilities["session"]["cursors"], json!({}));
+        assert_eq!(capabilities["session"]["promptSuggestions"], json!({}));
         assert_eq!(capabilities.get("_meta"), expected.as_ref(), "{agent}");
         assert_eq!(
             capabilities["elicitation"],
@@ -6835,7 +6836,7 @@ async fn a_codex_turn_the_provider_refuses_ends_error_with_its_one_error_item() 
         play(&mut agent, &log[..5])
     );
     let mut expected = log[0].1["params"]["clientCapabilities"].clone();
-    expected["session"]["cursors"] = json!({});
+    expected["session"] = json!({"cursors": {}, "promptSuggestions": {}});
     assert_eq!(received[0]["params"]["clientCapabilities"], expected);
 
     let mut subscription = runtime.subscribe(&key).unwrap();
@@ -9541,17 +9542,47 @@ async fn fork_cursor_requires_load_and_an_interactive_lease() {
     follow(&mut delivery, idle).await;
     assert!(available_points(&delivery.snapshot).is_empty());
     assert!(
-        acp::initialize_request(true, false, true)["clientCapabilities"]["session"]["cursors"]
-            .is_null()
+        acp::initialize_request(true, false)["clientCapabilities"]["session"]["cursors"].is_null()
     );
 }
 
 #[test]
-fn prompt_suggestions_capability_is_optional_and_preserves_air() {
+fn only_routine_codex_processes_override_the_prompt_suggestions_setting() {
+    const FLAG: &str = "CODEX_ACP_PROMPT_SUGGESTIONS";
+    use ConnectionPurpose::{Exclusive, Interactive, Routine};
+    for (mut plan, purpose, setting, expected) in [
+        (codex(), Interactive, None, None),
+        (codex(), Interactive, Some("false"), Some("false")),
+        (codex(), Exclusive, Some("true"), Some("true")),
+        (codex(), Routine, Some("true"), Some("false")),
+        (codex(), Routine, None, Some("false")),
+        (launch(), Routine, Some("true"), Some("true")),
+    ] {
+        if let Some(setting) = setting {
+            plan.environment = Some(LaunchEnvironment::new([(
+                OsString::from(FLAG),
+                OsString::from(setting),
+            )]));
+        }
+        if purpose == Routine && setting.is_some() {
+            plan.env.insert(FLAG.into(), "true".into());
+        }
+        let mut command = tokio::process::Command::new(&plan.program);
+        AgentRuntime::configure_launch(&mut command, &plan, purpose, None);
+        let value = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == FLAG)
+            .and_then(|(_, value)| value);
+        assert_eq!(value, expected.map(OsStr::new));
+    }
+}
+
+#[test]
+fn interactive_prompt_suggestions_preserve_air() {
     for air in [false, true] {
         for enabled in [false, true] {
-            let init = acp::initialize_request(air, true, enabled);
-            assert_eq!(init["clientCapabilities"]["session"]["cursors"], json!({}));
+            let init = acp::initialize_request(air, enabled);
             assert_eq!(init["protocolVersion"], 1);
             assert_eq!(init["clientInfo"]["name"], "svode");
             let client = &init["clientCapabilities"];
