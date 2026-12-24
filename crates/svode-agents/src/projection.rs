@@ -145,6 +145,11 @@ pub(crate) struct Projection {
     unstable_models: bool,
     /// When the runtime accepted the prompt of the live turn.
     turn_started: Option<Instant>,
+    /// Live prompt only. Closed on cancellation, error or connection loss,
+    /// even if the agent later reports end_turn or sends a late suggestion.
+    suggestions_open: bool,
+    /// Hidden until the live turn completes successfully.
+    candidate: Option<String>,
     /// When a live turn last changed the session: its accepted prompt, the
     /// agent's work during it and its end; `None` before the first turn
     /// (Stage 10 `02` C3). Opening, replay and changes outside a turn leave
@@ -188,6 +193,7 @@ impl Projection {
                 commands: Vec::new(),
                 usage: None,
                 title: None,
+                prompt_suggestion: None,
             },
             sender,
             details: HashMap::new(),
@@ -208,6 +214,8 @@ impl Projection {
             legacy_modes: false,
             unstable_models: false,
             turn_started: None,
+            suggestions_open: false,
+            candidate: None,
             turn_at: None,
             failure_revisions: HashMap::new(),
         }
@@ -263,6 +271,8 @@ impl Projection {
             return None;
         }
         self.open_message = None;
+        self.clear_suggestions();
+        self.suggestions_open = self.replay.is_none();
         self.turn_started = Some(Instant::now());
         self.set_turn(Some(turn_id.to_string()), TurnPhase::Running, None);
         let mut user = UserText::of_prompt(segments);
@@ -284,6 +294,7 @@ impl Projection {
 
     pub(crate) fn cancelling(&mut self) {
         if self.snapshot.turn.phase == TurnPhase::Running {
+            self.clear_suggestions();
             let turn = self.snapshot.turn.turn_id.clone();
             self.set_turn(turn, TurnPhase::Cancelling, self.snapshot.turn.last_outcome);
         }
@@ -298,6 +309,9 @@ impl Projection {
     ) -> bool {
         if !self.turn_active() || self.snapshot.turn.turn_id.as_deref() != Some(turn_id) {
             return false;
+        }
+        if reason != StopReason::EndTurn || error.is_some() {
+            self.clear_suggestions();
         }
         if let Some(pending) = self.snapshot.pending.clone() {
             self.resolve_pending(&pending.id, Self::pending_outcome(reason), None);
@@ -339,12 +353,16 @@ impl Projection {
             has_detail: false,
         });
         self.set_turn(Some(turn_id.to_string()), TurnPhase::None, Some(reason));
+        if let Some(text) = self.candidate.take() {
+            self.emit(Change::PromptSuggestion(Some(text)));
+        }
         true
     }
 
     /// The connection is gone: the active turn ends `interrupted` and an open
     /// request expires.
     pub(crate) fn interrupt(&mut self) {
+        self.clear_suggestions();
         match self.current_turn() {
             Some(turn_id) => {
                 self.finish_turn(&turn_id, StopReason::Interrupted, None);
@@ -440,6 +458,7 @@ impl Projection {
 
     pub(crate) fn set_connection(&mut self, connection: ConnectionState) {
         if self.snapshot.connection != connection {
+            self.clear_suggestions();
             self.emit(Change::Connection(connection));
         }
     }
@@ -567,12 +586,30 @@ impl Projection {
                     self.emit(Change::Usage(usage));
                 }
             }
-            Normalized::Title(title) => self.set_title(title),
-            Normalized::Failure { failure, title } => {
+            Normalized::SessionInfo {
+                title,
+                failure,
+                suggestions,
+            } => {
                 if let Some(title) = title {
                     self.set_title(title);
                 }
-                self.put_failure(failure);
+                if let Some(failure) = failure {
+                    self.put_failure(failure);
+                }
+                if self.suggestions_open
+                    && let Some(options) = suggestions
+                {
+                    // A suggestion must still fit a complete user message upon acceptance.
+                    let text = options
+                        .into_iter()
+                        .find(|text| text.len() <= self.retention.item_detail);
+                    if self.turn_active() {
+                        self.candidate = text;
+                    } else if self.snapshot.prompt_suggestion != text {
+                        self.emit(Change::PromptSuggestion(text));
+                    }
+                }
             }
             Normalized::None => {}
             Normalized::Generic(label) => {
@@ -588,6 +625,14 @@ impl Projection {
                     has_detail: false,
                 });
             }
+        }
+    }
+
+    fn clear_suggestions(&mut self) {
+        self.suggestions_open = false;
+        self.candidate = None;
+        if self.snapshot.prompt_suggestion.is_some() {
+            self.emit(Change::PromptSuggestion(None));
         }
     }
 
@@ -611,7 +656,10 @@ impl Projection {
         self.failure_revisions.insert(id.clone(), failure.revision);
         let kind = match failure.severity {
             FailureSeverity::Warning => ItemKind::Warning,
-            FailureSeverity::Error => ItemKind::Error,
+            FailureSeverity::Error => {
+                self.clear_suggestions();
+                ItemKind::Error
+            }
         };
         self.put_text_item(id, kind, failure.text);
     }

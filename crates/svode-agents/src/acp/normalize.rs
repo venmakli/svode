@@ -124,13 +124,12 @@ pub(crate) enum Normalized {
     /// The whole set of slash commands the agent offers now.
     Commands(Vec<SessionCommand>),
     Usage(SessionUsage),
-    /// The session title the agent reported.
-    Title(String),
-    /// A warning or error the agent typed in a session info update, with
-    /// the session title the same update reported.
-    Failure {
-        failure: SessionFailure,
+    /// Air can send all three in one update. An absent list leaves the
+    /// previous suggestion alone; an empty list withdraws it.
+    SessionInfo {
         title: Option<String>,
+        failure: Option<SessionFailure>,
+        suggestions: Option<Vec<String>>,
     },
     /// A known update that carries no activity (a session info update
     /// without a title, a reminder Kimi Code replays as user text).
@@ -249,17 +248,57 @@ fn normalize(
                     currency: bounded(&cost.currency, CURRENCY_LIMIT),
                 }),
         }),
+        wire::SessionUpdate::PromptSuggestionsUpdate { suggestions } => Normalized::SessionInfo {
+            title: None,
+            failure: None,
+            suggestions: Some(suggestion_texts(&suggestions, text_prompt)),
+        },
         wire::SessionUpdate::SessionInfoUpdate { title, meta } => {
             let title = title
                 .filter(|title| !title.trim().is_empty())
                 .map(|title| bounded(title.trim(), TITLE_LIMIT));
-            match (session_failure(meta.as_ref()), title) {
-                (Some(failure), title) => Normalized::Failure { failure, title },
-                (None, Some(title)) => Normalized::Title(title),
-                (None, None) => Normalized::None,
+            let failure = session_failure(meta.as_ref());
+            let suggestions = meta
+                .as_ref()
+                .filter(|_| agent == Some(AgentAdapterKind::Codex))
+                .and_then(|meta| meta.get("promptSuggestions"))
+                .map(|list| {
+                    suggestion_texts(&list["suggestions"], |entry| {
+                        entry.get("text")?.as_str().map(str::to_owned)
+                    })
+                });
+            if title.is_none() && failure.is_none() && suggestions.is_none() {
+                Normalized::None
+            } else {
+                Normalized::SessionInfo {
+                    title,
+                    failure,
+                    suggestions,
+                }
             }
         }
     }
+}
+
+/// Only a wholly textual option is safe to put into a plain-text draft.
+fn text_prompt(entry: &Value) -> Option<String> {
+    let mut text = String::new();
+    for block in entry.get("prompt")?.as_array()? {
+        if block.get("type")?.as_str()? != "text" {
+            return None;
+        }
+        text.push_str(block.get("text")?.as_str()?);
+    }
+    Some(text)
+}
+
+fn suggestion_texts(list: &Value, read: fn(&Value) -> Option<String>) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(read)
+        .filter(|text| !text.trim().is_empty())
+        .collect()
 }
 
 /// Commands with a name, in the agent's order; a name is what the user
@@ -1322,8 +1361,13 @@ mod tests {
                     "severity": "warning", "title": " Model metadata not found ", "actions": [] }),
                 None
             ),
-            Normalized::Failure {
-                failure: failure(FailureSeverity::Warning, 2, "Model metadata not found"),
+            Normalized::SessionInfo {
+                failure: Some(failure(
+                    FailureSeverity::Warning,
+                    2,
+                    "Model metadata not found"
+                )),
+                suggestions: None,
                 title: None
             }
         );
@@ -1333,12 +1377,13 @@ mod tests {
                     "title": "Config warning", "details": "line 3: unknown key" }),
                 Some("Renamed")
             ),
-            Normalized::Failure {
-                failure: failure(
+            Normalized::SessionInfo {
+                suggestions: None,
+                failure: Some(failure(
                     FailureSeverity::Error,
                     1,
                     "Config warning\n\nline 3: unknown key"
-                ),
+                )),
                 title: Some("Renamed".into())
             },
             "details follow the title and the title of the update stays"
@@ -1356,7 +1401,11 @@ mod tests {
                 json!({ "severity": "warning", "title": "no id" }),
                 Some("Title")
             ),
-            Normalized::Title("Title".into())
+            Normalized::SessionInfo {
+                title: Some("Title".into()),
+                failure: None,
+                suggestions: None
+            }
         );
     }
 

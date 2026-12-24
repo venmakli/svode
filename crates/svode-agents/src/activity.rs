@@ -499,6 +499,9 @@ pub struct SessionSnapshot {
     pub usage: Option<SessionUsage>,
     /// The session title the agent reported.
     pub title: Option<String>,
+    /// Only the current live turn's completed suggestion, never a history item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestion: Option<String>,
 }
 
 /// Exactly one change; applying deltas with consecutive `seq` to the
@@ -524,6 +527,7 @@ pub enum Change {
     Commands(Vec<SessionCommand>),
     Usage(SessionUsage),
     Title(String),
+    PromptSuggestion(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +643,7 @@ impl SessionSnapshot {
             Change::Commands(commands) => self.commands = commands.clone(),
             Change::Usage(usage) => self.usage = Some(usage.clone()),
             Change::Title(title) => self.title = Some(title.clone()),
+            Change::PromptSuggestion(text) => self.prompt_suggestion = text.clone(),
         }
         true
     }

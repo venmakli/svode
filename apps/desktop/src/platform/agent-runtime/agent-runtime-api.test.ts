@@ -164,11 +164,17 @@ test("a nested remote session key carries the copy lifetime and a retired stream
         },
       },
     };
+    const suggestion: AgentActivityMessageDto = {
+      type: "delta",
+      value: { seq: 10, change: "prompt_suggestion", value: "continue" },
+    };
     deliver(delta);
-    expect(received).toEqual([delta]);
+    deliver(suggestion);
+    expect(received).toEqual([delta, suggestion]);
     setActiveCopySession(72);
+    deliver(suggestion);
     deliver({ type: "unavailable" });
-    expect(received).toEqual([delta]);
+    expect(received).toEqual([delta, suggestion]);
   } finally {
     setActiveCopySession(undefined);
     clearNativeMocks();

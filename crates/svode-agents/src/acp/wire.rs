@@ -192,6 +192,10 @@ pub(crate) enum SessionUpdate {
         #[serde(rename = "configOptions", default)]
         config_options: Vec<Value>,
     },
+    PromptSuggestionsUpdate {
+        #[serde(default)]
+        suggestions: Value,
+    },
     SessionInfoUpdate {
         #[serde(default)]
         title: Option<String>,

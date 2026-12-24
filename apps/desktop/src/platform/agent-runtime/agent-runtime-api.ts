@@ -312,6 +312,8 @@ export interface AgentSessionSnapshotDto {
   usage: AgentSessionUsageDto | null;
   /** The session title the agent reported. */
   title: string | null;
+  /** Absent on older hosts and when the agent has no current suggestion. */
+  promptSuggestion?: string | null;
 }
 
 /** Exactly one change with seq = previous + 1. */
@@ -334,6 +336,7 @@ export type AgentSessionDeltaDto = { seq: number } & (
   | { change: "commands"; value: AgentSessionCommandDto[] }
   | { change: "usage"; value: AgentSessionUsageDto }
   | { change: "title"; value: string }
+  | { change: "prompt_suggestion"; value: string | null }
 );
 
 /** The snapshot first, then the deltas after it in seq order. */

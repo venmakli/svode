@@ -5,7 +5,7 @@ import {
   type AgentSessionKeyDto,
   type AgentSessionSnapshotDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
-import { applyAgentActivityMessage, withoutForkPoints } from "../model/activity";
+import { applyAgentActivityMessage, withoutTransientActivity } from "../model/activity";
 import * as m from "@/paraglide/messages.js";
 
 export {
@@ -67,7 +67,7 @@ export function openAgentSessionActivity(
     let current: AgentSessionSnapshotDto | null = null;
     const invalidate = () => {
       if (!current) return;
-      const retained = withoutForkPoints(current);
+      const retained = withoutTransientActivity(current);
       const changed = retained !== current;
       current = null;
       if (changed) onState(retained);

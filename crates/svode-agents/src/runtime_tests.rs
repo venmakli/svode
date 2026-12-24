@@ -121,17 +121,18 @@ fn attached(runtime: &AgentRuntime) -> (ConnectionId, ScriptedAgent) {
 }
 
 fn attached_with(runtime: &AgentRuntime, launch: &AcpLaunch) -> (ConnectionId, ScriptedAgent) {
+    attached_for(runtime, launch, ConnectionPurpose::Interactive)
+}
+
+fn attached_for(
+    runtime: &AgentRuntime,
+    launch: &AcpLaunch,
+    purpose: ConnectionPurpose,
+) -> (ConnectionId, ScriptedAgent) {
     let (client, agent) = tokio::io::duplex(4 * 1024 * 1024);
     let (client_read, client_write) = tokio::io::split(client);
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let id = runtime.attach(
-        launch,
-        client_read,
-        client_write,
-        None,
-        ConnectionPurpose::Interactive,
-        None,
-    );
+    let id = runtime.attach(launch, client_read, client_write, None, purpose, None);
     (
         id,
         ScriptedAgent {
@@ -9540,6 +9541,184 @@ async fn fork_cursor_requires_load_and_an_interactive_lease() {
     follow(&mut delivery, idle).await;
     assert!(available_points(&delivery.snapshot).is_empty());
     assert!(
-        acp::initialize_request(true, false)["clientCapabilities"]["session"]["cursors"].is_null()
+        acp::initialize_request(true, false, true)["clientCapabilities"]["session"]["cursors"]
+            .is_null()
+    );
+}
+
+#[test]
+fn prompt_suggestions_capability_is_optional_and_preserves_air() {
+    for air in [false, true] {
+        for enabled in [false, true] {
+            let init = acp::initialize_request(air, true, enabled);
+            assert_eq!(init["clientCapabilities"]["session"]["cursors"], json!({}));
+            assert_eq!(init["protocolVersion"], 1);
+            assert_eq!(init["clientInfo"]["name"], "svode");
+            let client = &init["clientCapabilities"];
+            assert_eq!(client["elicitation"], json!({"form": {}}));
+            assert_eq!(
+                client["session"].get("promptSuggestions"),
+                enabled.then(|| json!({})).as_ref()
+            );
+            assert_eq!(
+                client.pointer("/_meta/jetbrains/air/capabilities"),
+                air.then(|| json!(["sessionFailure"])).as_ref()
+            );
+        }
+    }
+}
+
+fn suggestions(text: &str) -> Value {
+    json!({"sessionUpdate":"prompt_suggestions_update", "suggestions":[
+        {"prompt":[{"type":"text","text":text}]}
+    ]})
+}
+
+#[tokio::test]
+async fn prompt_suggestions_are_ephemeral_ordered_and_bound_to_the_live_turn() {
+    let runtime = AgentRuntime::default();
+    let (key, mut agent, mut stream, prompt) = start_turn(&runtime).await;
+    agent.update("s1", suggestions("hidden")).await;
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"session_info_update","title":"sent"}),
+        )
+        .await;
+    follow(&mut stream, |state| state.title.as_deref() == Some("sent")).await;
+    assert_eq!(stream.snapshot.prompt_suggestion, None);
+    agent.update("s1", suggestions("early")).await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    let changes = follow(&mut stream, |state| state.prompt_suggestion.is_some()).await;
+    assert!(matches!(
+        changes.last().unwrap().change,
+        Change::PromptSuggestion(_)
+    ));
+    assert!(idle(&stream.snapshot));
+    assert_eq!(stream.snapshot.prompt_suggestion.as_deref(), Some("early"));
+    let items = stream.snapshot.items.clone();
+    agent.update("s1", suggestions("late")).await;
+    agent.update("s1", json!({"sessionUpdate":"session_info_update", "_meta":{"promptSuggestions":{"suggestions":[{"text":"Codex only"}]}}})).await;
+    agent.update("other", suggestions("foreign")).await;
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"session_info_update","title":"updated"}),
+        )
+        .await;
+    follow(&mut stream, |state| {
+        state.title.as_deref() == Some("updated")
+    })
+    .await;
+    assert_eq!(stream.snapshot.prompt_suggestion.as_deref(), Some("late"));
+    assert_eq!(runtime.subscribe(&key).unwrap().snapshot, stream.snapshot);
+    assert_eq!(stream.snapshot.items, items);
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"prompt_suggestions_update", "suggestions":[]}),
+        )
+        .await;
+    follow(&mut stream, |state| state.prompt_suggestion.is_none()).await;
+    agent.update("s1", suggestions("ready")).await;
+    follow(&mut stream, |state| state.prompt_suggestion.is_some()).await;
+    let next = runtime.prompt(&key, &[PromptPart::text("next")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    follow(&mut stream, |state| {
+        state.turn.turn_id.as_ref() == Some(&next)
+    })
+    .await;
+    assert_eq!(stream.snapshot.prompt_suggestion, None);
+    agent.update("s1", suggestions("withdraw")).await;
+    runtime.cancel(&key).unwrap();
+    agent.expect("session/cancel").await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut stream, idle).await;
+    agent.update("s1", suggestions("too late")).await;
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"session_info_update","title":"cancelled"}),
+        )
+        .await;
+    follow(&mut stream, |state| {
+        state.title.as_deref() == Some("cancelled")
+    })
+    .await;
+    assert_eq!(stream.snapshot.prompt_suggestion, None);
+    assert_eq!(runtime.subscribe(&key).unwrap().snapshot, stream.snapshot);
+}
+
+#[tokio::test]
+async fn codex_prompt_suggestions_keep_titles_and_typed_failures() {
+    let (runtime, key, mut agent, mut stream, _, prompt) = codex_turn().await;
+    let mut meta = air(json!({"id":"warn","severity":"warning","title":"notice"}));
+    meta["promptSuggestions"] =
+        json!({"suggestions":[{},{"text":" "},{"text":" ready "},{"text":"other"}]});
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"session_info_update","title":"title","_meta":meta}),
+        )
+        .await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut stream, |state| state.prompt_suggestion.is_some()).await;
+    assert_eq!(
+        stream.snapshot.prompt_suggestion.as_deref(),
+        Some(" ready ")
+    );
+    assert_eq!(stream.snapshot.title.as_deref(), Some("title"));
+    assert_eq!(
+        failure_items(&stream.snapshot),
+        vec![(ItemKind::Warning, "notice".into())]
+    );
+    agent.update("s1", json!({"sessionUpdate":"session_info_update","_meta":{"promptSuggestions":{"suggestions":false}}})).await;
+    follow(&mut stream, |state| state.prompt_suggestion.is_none()).await;
+    agent.update("s1", suggestions("visible")).await;
+    follow(&mut stream, |state| state.prompt_suggestion.is_some()).await;
+    let mut meta = air(json!({"id":"error","severity":"error","title":"failure"}));
+    meta["promptSuggestions"] = json!({"suggestions":[{"text":"must not appear"}]});
+    agent
+        .update(
+            "s1",
+            json!({"sessionUpdate":"session_info_update","title":"failed","_meta":meta}),
+        )
+        .await;
+    follow(&mut stream, |state| failure_items(state).len() == 2).await;
+    assert_eq!(stream.snapshot.title.as_deref(), Some("failed"));
+    assert_eq!(stream.snapshot.prompt_suggestion, None);
+    assert_eq!(runtime.subscribe(&key).unwrap().snapshot, stream.snapshot);
+}
+
+#[tokio::test]
+async fn routine_omits_prompt_suggestions_and_ignores_unsolicited_options_without_losing_air() {
+    let runtime = AgentRuntime::default();
+    let (id, mut agent) = attached_for(&runtime, &codex(), ConnectionPurpose::Routine);
+    let (key, ()) = tokio::join!(runtime.new_session(id, Path::new("/project"), &[]), async {
+        let init = agent.expect("initialize").await;
+        let capabilities = &init["params"]["clientCapabilities"];
+        assert!(capabilities["session"].is_null());
+        assert_eq!(
+            capabilities["_meta"]["jetbrains"]["air"]["capabilities"],
+            json!(["sessionFailure"])
+        );
+        agent
+            .reply(&init, json!({"protocolVersion":1,"agentCapabilities":{}}))
+            .await;
+        let new = agent.expect("session/new").await;
+        agent.reply(&new, json!({"sessionId":"s1"})).await;
+    });
+    let key = key.unwrap();
+    let mut stream = runtime.subscribe(&key).unwrap();
+    runtime.prompt(&key, &[PromptPart::text("run")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    agent.update("s1", suggestions("ignored")).await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut stream, idle).await;
+    agent.update("s1", json!({"sessionUpdate":"session_info_update","title":"done","_meta":{"promptSuggestions":{"suggestions":[{"text":"ignore me"}]}}})).await;
+    follow(&mut stream, |state| state.title.as_deref() == Some("done")).await;
+    assert_eq!(
+        runtime.subscribe(&key).unwrap().snapshot.prompt_suggestion,
+        None
     );
 }

@@ -177,3 +177,38 @@ test("fork points follow item updates and disappear on gaps until a fresh snapsh
   deliveries[1]({ type: "unavailable" });
   expect(available()).toBe(false);
 });
+
+test("prompt suggestions require continuous delivery from this session", () => {
+  const { transport, deliveries } = fakeTransport();
+  const states: AgentSessionSnapshotDto[] = [];
+  const activity = openAgentSessionActivity(
+    session,
+    (state) => states.push(state),
+    () => {},
+    transport,
+  );
+  const update = (seq: number, value: string | null) =>
+    ({ type: "delta", value: { seq, change: "prompt_suggestion", value } }) as const;
+  deliveries[0]({ type: "snapshot", value: activitySnapshot() });
+  expect(states.at(-1)?.promptSuggestion).toBeUndefined();
+  deliveries[0](update(1, "first"));
+  deliveries[0](update(1, "duplicate"));
+  expect(states.at(-1)?.promptSuggestion).toBe("first");
+  deliveries[0](update(3, "gap"));
+  expect(states.at(-1)?.promptSuggestion).toBeNull();
+  deliveries[0](update(2, "retired subscription"));
+  deliveries[1]({ type: "snapshot", value: activitySnapshot({
+    seq: 4, session: { ...session, sessionId: "another" }, promptSuggestion: "foreign",
+  }) });
+  expect(states.at(-1)?.promptSuggestion).toBeNull();
+  deliveries[1]({ type: "snapshot", value: activitySnapshot({ seq: 5, promptSuggestion: "restored" }) });
+  deliveries[1](update(6, "replacement"));
+  deliveries[1](update(7, null));
+  deliveries[1](update(8, "before disconnect"));
+  deliveries[1]({ type: "unavailable" });
+  expect(states.map((state) => state.promptSuggestion)).toEqual([
+    undefined, "first", null, "restored", "replacement", null, "before disconnect", null,
+  ]);
+  expect(states.every((state) => state.items.length === 0)).toBe(true);
+  activity.close();
+});

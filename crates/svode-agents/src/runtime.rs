@@ -3880,7 +3880,8 @@ impl AgentRuntime {
         let response = connection
             .call(
                 acp::INITIALIZE,
-                acp::initialize_request(session_failure, connection.interactive),
+                // Do not request background generation before the composer is ready.
+                acp::initialize_request(session_failure, connection.interactive, false),
                 self.timeout(),
             )
             .await?;
@@ -4641,7 +4642,12 @@ fn handle(connection: &Connection, message: Incoming) {
     }
 }
 
-fn apply(session: &Session, normalized: Normalized) {
+fn apply(session: &Session, mut normalized: Normalized) {
+    if !session.connection.interactive
+        && let Normalized::SessionInfo { suggestions, .. } = &mut normalized
+    {
+        *suggestions = None;
+    }
     session.projection.lock().unwrap().apply(normalized);
 }
 

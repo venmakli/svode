@@ -192,3 +192,78 @@ fn message_timestamp_ignores_invalid_metadata_other_adapters_and_non_messages() 
     assert!(matches!(tool.kind, ItemKind::ToolCall { .. }));
     assert_eq!(tool.message_timestamp_ms, None);
 }
+
+#[test]
+fn prompt_suggestions_accept_only_whole_bounded_options_and_never_replay() {
+    let mut projection = live_projection();
+    projection.retention.item_detail = 8;
+    let options = || {
+        normalize::session_update(json!({
+        "sessionId":"s1",
+        "update":{"sessionUpdate":"prompt_suggestions_update", "suggestions":[
+            null,
+            {"prompt":[{"type":"text","text":true}]},
+            {"prompt":[{"type":"text","text":"A"},{"type":"resource_link","uri":"file:///tmp/a"}]},
+            {"prompt":[{"type":"image","data":"AA=="}]},
+            {"prompt":[{"type":"other","text":"unknown"}]},
+            {"prompt":[{"type":"text","text":" \n "}]},
+            {"prompt":[{"type":"text","text":"12345"},{"type":"text","text":"6789"}]},
+            {"prompt":[{"type":"text","text":" ab "},{"type":"text","text":"c\nd "}]},
+            {"prompt":[{"type":"text","text":"later"}]}
+        ]}
+    }),None).unwrap().1
+    };
+    projection.replay = Some(Replay::default());
+    projection.apply(options());
+    projection.end_replay();
+    projection.apply(options());
+    assert_eq!(projection.snapshot.seq, 0);
+    for reason in [
+        StopReason::Error,
+        StopReason::Cancelled,
+        StopReason::Interrupted,
+        StopReason::Refusal,
+        StopReason::MaxTokens,
+        StopReason::EndTurn,
+    ] {
+        let turn = format!("{reason:?}");
+        projection.begin_turn(&turn, "input", vec![]).unwrap();
+        projection.apply(options());
+        assert_eq!(projection.snapshot.prompt_suggestion, None);
+        projection.finish_turn(&turn, reason, None);
+        if reason != StopReason::EndTurn {
+            projection.apply(options());
+            assert_eq!(projection.snapshot.prompt_suggestion, None);
+        }
+    }
+    assert_eq!(
+        projection.snapshot.prompt_suggestion.as_deref(),
+        Some(" ab c\nd ")
+    );
+    let mut snapshot = projection.subscribe().snapshot;
+    let mut changes = projection.subscribe().deltas;
+    projection.apply(normalize::session_update(json!({"sessionId":"s1","update":{"sessionUpdate":"prompt_suggestions_update","suggestions":[{"prompt":[]}]}}),None).unwrap().1);
+    let delta = serde_json::to_value(changes.try_recv().unwrap()).unwrap();
+    assert_eq!(delta["change"], "prompt_suggestion");
+    assert_eq!(delta["value"], serde_json::Value::Null);
+    assert!(snapshot.apply(&serde_json::from_value(delta).unwrap()));
+    assert_eq!(snapshot, projection.snapshot);
+    let old = serde_json::to_value(&snapshot).unwrap();
+    assert!(old.get("promptSuggestion").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionSnapshot>(old).unwrap(),
+        snapshot
+    );
+    projection.apply(options());
+    assert!(projection.snapshot.prompt_suggestion.is_some());
+    projection.set_connection(ConnectionState::Degraded);
+    projection.set_connection(ConnectionState::Ready);
+    projection.apply(options());
+    assert_eq!(projection.snapshot.prompt_suggestion, None);
+    projection.begin_turn("last", "input", vec![]).unwrap();
+    projection.apply(options());
+    projection.finish_turn("last", StopReason::EndTurn, None);
+    projection.interrupt();
+    projection.apply(options());
+    assert_eq!(projection.snapshot.prompt_suggestion, None);
+}

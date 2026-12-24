@@ -4,13 +4,14 @@ import type {
   AgentSessionSnapshotDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
 
-/** Retained history may remain visible during recovery, but its grants are stale. */
-export function withoutForkPoints(snapshot: AgentSessionSnapshotDto) {
+/** Retained history may remain visible during recovery, but grants and suggestions are stale. */
+export function withoutTransientActivity(snapshot: AgentSessionSnapshotDto) {
   if (!snapshot.items.some((item) => "forkAvailable" in item && item.forkAvailable)) {
-    return snapshot;
+    return snapshot.promptSuggestion ? { ...snapshot, promptSuggestion: null } : snapshot;
   }
   return {
     ...snapshot,
+    promptSuggestion: null,
     items: snapshot.items.map((item) =>
       "forkAvailable" in item && item.forkAvailable ? { ...item, forkAvailable: false } : item,
     ),
@@ -85,6 +86,8 @@ function applyChange(
       return { ...next, commands: delta.value };
     case "usage":
       return { ...next, usage: delta.value };
+    case "prompt_suggestion":
+      return { ...next, promptSuggestion: delta.value };
     case "title":
       return { ...next, title: delta.value };
   }
