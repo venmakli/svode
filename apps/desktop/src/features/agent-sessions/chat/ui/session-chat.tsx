@@ -308,6 +308,11 @@ export function SessionChat({
               sending={composer.sending || Boolean(continuation?.attaching)}
               canSend={canSend}
               placeholder={m.sessions_chat_placeholder_continue()}
+              promptSuggestion={
+                snapshot.writer === "acp" && snapshot.connection === "ready"
+                  ? snapshot.promptSuggestion
+                  : null
+              }
               autoFocus={requestedFocus || moveFocus}
               commands={snapshot.commands}
               controls={

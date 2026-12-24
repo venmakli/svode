@@ -2923,6 +2923,7 @@
   "sessions_chat_outcome_error": "The turn ended with an error",
   "sessions_chat_outcome_interrupted": "Interrupted: the result of the agent's last actions is unknown",
   "sessions_chat_placeholder_continue": "Message the agent",
+  "sessions_chat_prompt_suggestion": "Press Tab to insert “{text}”",
   "sessions_chat_placeholder_new": "Describe a task for {agent}",
   "sessions_chat_plan": "Plan",
   "sessions_chat_question_decline": "Don't answer",

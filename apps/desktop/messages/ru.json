@@ -2929,6 +2929,7 @@
   "sessions_chat_outcome_error": "Ход завершился ошибкой",
   "sessions_chat_outcome_interrupted": "Прервано: результат последних действий агента неизвестен",
   "sessions_chat_placeholder_continue": "Сообщение агенту",
+  "sessions_chat_prompt_suggestion": "Нажмите Tab, чтобы вставить «{text}»",
   "sessions_chat_placeholder_new": "Опишите задачу для {agent}",
   "sessions_chat_plan": "План",
   "sessions_chat_question_decline": "Не отвечать",

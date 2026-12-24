@@ -305,7 +305,7 @@ function isEmptyDraft(draft: ComposerDraft): boolean {
   );
 }
 
-export type ComposerKeyAction = "send" | "soft_break" | "stop" | null;
+export type ComposerKeyAction = "send" | "soft_break" | "stop" | "suggestion" | null;
 
 /**
  * What a key does in the composer: Enter sends and Shift+Enter breaks the
@@ -313,13 +313,20 @@ export type ComposerKeyAction = "send" | "soft_break" | "stop" | null;
  * running turn.
  */
 export function composerKeyAction(
-  event: Pick<KeyboardEvent, "key" | "shiftKey" | "isComposing" | "keyCode">,
+  event: Pick<KeyboardEvent,
+    "key" | "shiftKey" | "altKey" | "ctrlKey" | "metaKey" | "repeat" | "isComposing" | "keyCode"
+  >,
   turnRunning: boolean,
+  hasSuggestion = false,
 ): ComposerKeyAction {
   if (event.key === "Escape") return turnRunning ? "stop" : null;
-  if (event.key !== "Enter") return null;
-  // Safari reports the Enter that commits a composition as keyCode 229.
+  // Safari reports the key that commits a composition as keyCode 229.
   if (event.isComposing || event.keyCode === 229) return null;
+  if (event.key === "Tab" && hasSuggestion && !turnRunning && !event.repeat &&
+      !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    return "suggestion";
+  }
+  if (event.key !== "Enter") return null;
   return event.shiftKey ? "soft_break" : "send";
 }
 

@@ -8,13 +8,13 @@ import {
   draftAgent,
 } from "./agents";
 
-const key = (
-  init: Partial<
-    Pick<KeyboardEvent, "key" | "shiftKey" | "isComposing" | "keyCode">
-  >,
-) => ({
+const key = (init: KeyboardEventInit) => ({
   key: "Enter",
   shiftKey: false,
+  altKey: false,
+  ctrlKey: false,
+  metaKey: false,
+  repeat: false,
   isComposing: false,
   keyCode: 13,
   ...init,
@@ -26,6 +26,17 @@ test("Enter sends, Shift+Enter breaks the line and Enter during IME only commits
   expect(composerKeyAction(key({ isComposing: true }), false)).toBeNull();
   expect(composerKeyAction(key({ keyCode: 229 }), false)).toBeNull();
   expect(composerKeyAction(key({ key: "a" }), false)).toBeNull();
+});
+
+test("only a fresh, unmodified Tab accepts an available suggestion", () => {
+  const tab = key({ key: "Tab" });
+  expect(composerKeyAction(tab, false, true)).toBe("suggestion");
+  expect(composerKeyAction(tab, true, true)).toBeNull();
+  expect(composerKeyAction(tab, false)).toBeNull();
+  for (const modifier of ["shiftKey", "altKey", "ctrlKey", "metaKey", "repeat", "isComposing"]) {
+    expect(composerKeyAction({ ...tab, [modifier]: true }, false, true)).toBeNull();
+  }
+  expect(composerKeyAction({ ...tab, keyCode: 229 }, false, true)).toBeNull();
 });
 
 test("Esc stops a running turn and does nothing without one", () => {

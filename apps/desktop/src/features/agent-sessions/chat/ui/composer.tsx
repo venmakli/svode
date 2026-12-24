@@ -115,6 +115,7 @@ export interface ComposerProps {
   canSend: boolean;
   canStop?: boolean;
   placeholder: string;
+  promptSuggestion?: string | null;
   /** Controls inside the field, left of the primary action. */
   controls?: ReactNode;
   /** The agent's slash commands; without them `/` is a plain character. */
@@ -146,6 +147,7 @@ export function Composer({
   canSend,
   canStop = true,
   placeholder,
+  promptSuggestion,
   controls,
   commands = NO_COMMANDS,
   autoFocus = false,
@@ -272,6 +274,9 @@ export function Composer({
   );
 
   const sendDisabled = isDraftBlank(parts) || !canSend || sending;
+  const suggestion = canSend && !sending && !running && !dictating && parts.length === 0
+    ? promptSuggestion
+    : null;
 
   /**
    * The hotkey starts or stops dictation as ■; Esc cancels a recording
@@ -303,8 +308,25 @@ export function Composer({
         // Before the editor's own handling, which takes some keys.
         if (dictationKey(event.nativeEvent)) return;
         if (isKeyTaken(event.nativeEvent)) return;
-        const action = composerKeyAction(event.nativeEvent, running);
-        if (action === "send") {
+        const action = composerKeyAction(event.nativeEvent, running, Boolean(suggestion));
+        if (action === "suggestion" && suggestion) {
+          // A search input or a just-typed character may already be in Slate
+          // before the corresponding draft update reaches React.
+          const children = editor.children[0]?.children;
+          if (
+            event.nativeEvent.target !== document.activeElement ||
+            editor.api.isComposing() ||
+            !editor.api.isFocused() ||
+            children?.length !== 1 ||
+            children[0].text !== ""
+          ) return;
+          event.preventDefault();
+          editor.tf.withNewBatch(() => {
+            // An explicit position bypasses the @ and / combobox triggers.
+            editor.tf.insertText(suggestion, { at: editor.api.end([]) });
+            editor.tf.select(editor.api.end([]));
+          });
+        } else if (action === "send") {
           event.preventDefault();
           if (!running && !sendDisabled) onSend();
         } else if (action === "stop") {
@@ -349,6 +371,7 @@ export function Composer({
         boxRef={fieldBoxRef}
         sending={sending}
         placeholder={placeholder}
+        suggestion={suggestion}
         captureIntake={captureIntake}
         events={fieldEvents}
       />
@@ -433,6 +456,7 @@ const ComposerField = memo(function ComposerField({
   boxRef,
   sending,
   placeholder,
+  suggestion,
   captureIntake,
   events,
 }: {
@@ -443,10 +467,12 @@ const ComposerField = memo(function ComposerField({
   boxRef: RefObject<HTMLElement | null>;
   sending: boolean;
   placeholder: string;
+  suggestion?: string | null;
   captureIntake: () => () => boolean;
   events: FieldEvents;
 }) {
   const execution=useSessionExecution();
+  const description = suggestion ? m.sessions_chat_prompt_suggestion({ text: suggestion }) : undefined;
   return (
     <Plate
       editor={editor}
@@ -458,9 +484,12 @@ const ComposerField = memo(function ComposerField({
           data-slot="input-group-control"
           variant="none"
           aria-label={m.sessions_chat_composer_label()}
-          placeholder={placeholder}
+          placeholder={suggestion ?? placeholder}
+          aria-description={description}
+          title={description}
           className={cn(
             "min-h-11 px-3 pt-3 pb-1 text-sm",
+            suggestion && "**:data-slate-placeholder:truncate **:data-slate-placeholder:pe-6",
             sending && "text-muted-foreground",
           )}
           onPaste={(event) => pasteAttachments(editor,event,captureIntake(),execution?isRemoteCopyKey(execution.projectPath):undefined)}

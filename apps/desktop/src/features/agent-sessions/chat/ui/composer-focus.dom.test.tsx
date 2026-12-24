@@ -418,6 +418,142 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
 
   const chat = () => <SessionChat sessionId="codex:s1" session={key} scope={{ kind: "project", name: "Project", icon: null }} />;
 
+  async function suggest(value: string | null) {
+    const channel = channels.get(key.sessionId)!;
+    const index = channel.index++;
+    await act(async () => runCallback(channel.id, {
+      index,
+      message: { type: "delta", value: { seq: index, change: "prompt_suggestion", value } },
+    }));
+    await settle();
+  }
+
+  async function tab(init: KeyboardEventInit = {}) {
+    const event = new window.KeyboardEvent("keydown", {
+      key: "Tab", bubbles: true, cancelable: true, ...init,
+    });
+    await act(async () => { field().dispatchEvent(event); });
+    await settle();
+    return event.defaultPrevented;
+  }
+
+  focusTest("a suggestion stays out of the draft until Tab, then edits and sends once", async () => {
+    await mount(chat());
+    const text = "/review @source\n  include  spaces ";
+    await suggest(text);
+    expect(await fieldFocused()).toBe(false);
+    expect(field().querySelector("[data-slate-placeholder]")?.textContent).toBe(text);
+    expect(field().getAttribute("aria-description")).toBe(m.sessions_chat_prompt_suggestion({ text }));
+    expect(readComposerDraft(DRAFT)).toBeNull();
+    await focusField();
+    await pressEnter();
+    expect(prompts).toEqual([]);
+    await tab({ shiftKey: true });
+    await tab({ isComposing: true });
+    expect(stored()).toBe("");
+    expect(await tab()).toBe(true);
+    expect(stored()).toBe(text);
+    expect(await caret()).toBe(text.length);
+    expect(prompts).toEqual([]);
+    expect(field().hasAttribute("aria-description")).toBe(false);
+    await type("!");
+    await act(async () => root?.unmount());
+    await mount(chat());
+    expect(fieldText()).toBe(text + "!");
+    await focusField();
+    await pressEnter();
+    expect(prompts).toEqual([[{ type: "text", text: text + "!" }]]);
+    expect(stored()).toBe("");
+  });
+
+  focusTest("clearing any draft reveals only the latest offer, including after acceptance", async () => {
+    await mount(chat());
+    await focusField();
+    const edit = async (inputType: string) => {
+      await act(async () => {
+        field().dispatchEvent(new window.InputEvent("beforeinput", {
+          inputType, bubbles: true, cancelable: true,
+        }));
+      });
+      await settle();
+    };
+    const text = "A".repeat(500);
+    await suggest(text);
+    expect(field().title).toBe(m.sessions_chat_prompt_suggestion({ text }));
+    await type(" ");
+    expect(field().title).toBe("");
+    await tab();
+    expect(stored()).toBe(" ");
+    await edit("deleteContentBackward");
+    expect(field().title).toBe(m.sessions_chat_prompt_suggestion({ text }));
+    await edit("insertLineBreak");
+    await suggest("@");
+    expect(stored()).toBe("\n");
+    expect(field().title).toBe("");
+    await edit("deleteContentBackward");
+    expect(field().title).toBe(m.sessions_chat_prompt_suggestion({ text: "@" }));
+    await tab();
+    expect(stored()).toBe("@");
+    expect(document.querySelector('[role="combobox"]')).toBeNull();
+    await edit("deleteContentBackward");
+    await tab();
+    expect(stored()).toBe("@");
+    await suggest(null);
+    expect(stored()).toBe("@");
+    await edit("deleteContentBackward");
+    expect(field().title).toBe("");
+    await tab();
+    expect(stored()).toBe("");
+  });
+
+  focusTest("a read-only session does not offer a suggestion", async () => {
+    writer = "none";
+    await mount(chat());
+    await suggest("Do not accept");
+    await focusField();
+    await tab();
+    expect(stored()).toBe("");
+    expect(field().hasAttribute("aria-description")).toBe(false);
+  });
+
+  focusTest("Tab takes one undo step and a rejected prompt preserves the accepted draft", async () => {
+    await mount(chat());
+    await focusField();
+    const text = "Keep this\nwhole suggestion";
+    await suggest(text);
+    await tab();
+    await act(async () => {
+      field().dispatchEvent(new window.InputEvent("beforeinput", {
+        inputType: "historyUndo", bubbles: true, cancelable: true,
+      }));
+    });
+    await settle();
+    expect(stored()).toBe("");
+    expect(field().title).toContain(text);
+    await tab();
+    const send = deferred();
+    promptAnswer = () => send.promise;
+    await pressEnter();
+    await suggest("A later suggestion");
+    await tab();
+    expect(prompts).toEqual([[{ type: "text", text }]]);
+    await act(async () => send.reject({ kind: "agent_runtime", code: "turn_active", message: "busy" }));
+    await settle();
+    expect(stored()).toBe(text);
+    expect(field().title).toBe("");
+  });
+
+  focusTest("a file by itself hides suggestions and remains the only part on Tab", async () => {
+    const attachment = { path: "/project/note.md", name: "note.md" };
+    writeComposerDraft(DRAFT, { parts: [{ type: "attachment", attachment }] });
+    await mount(chat());
+    await suggest("See file");
+    await focusField();
+    await tab();
+    expect(field().title).toBe("");
+    expect(readComposerDraft(DRAFT)?.parts).toEqual([{ type: "attachment", attachment }]);
+  });
+
   focusTest("after an accepted send the empty field keeps focus and takes typing", async () => {
     writeComposerDraft(DRAFT, { parts: [{ type: "text", text: "Hello" }] });
     await mount(chat());

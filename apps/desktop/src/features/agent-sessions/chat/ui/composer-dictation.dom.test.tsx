@@ -101,6 +101,7 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
         sending={false}
         canSend
         placeholder="Message"
+        promptSuggestion="Continue"
       />
     );
   }
@@ -168,6 +169,22 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
 
   const microphone = () => button(m.voice_input_start({ shortcut: "Ctrl+Shift+M" }));
   const count = (command: string) => calls.filter((call) => call.command === command).length;
+
+  dictationTest("a recording takes precedence over suggestions in the empty field", async () => {
+    writeComposerDraft(DRAFT, null);
+    await render();
+    expect(composerField()?.title).toContain("Continue");
+    await click(microphone());
+    expect(composerField()?.title).toBe("");
+    await act(async () => {
+      composerField()?.dispatchEvent(
+        new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(storedText()).toBe("");
+    await click(button(m.voice_input_cancel()));
+    expect(composerField()?.title).toContain("Continue");
+  });
 
   dictationTest("■ puts the text after the draft for editing and sends nothing", async () => {
     await render();
