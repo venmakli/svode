@@ -1,0 +1,163 @@
+import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { CodeBlockCopyButton } from "@/components/ui/code-block";
+import {
+  Message,
+  MessageContent,
+  MessageFooter,
+} from "@/components/ui/message";
+import * as m from "@/paraglide/messages.js";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import type { AgentActivityItemDto, AgentSessionKeyDto } from "../api/chat";
+import { useVersionedItemDetail } from "../hooks/use-item-detail";
+import {
+  requiresSessionSource,
+  sessionFileAttachment,
+  useSessionFileOrigin,
+} from "../hooks/use-session-file";
+import { hasUserMessageText, messageParts } from "../model/attachments";
+import { AgentMessageContent } from "./agent-text";
+import { AttachmentBadge, ImageMark } from "./attachment-badge";
+import { detailNotice, detailText } from "./item-detail";
+
+export function ChatMessage({
+  session,
+  item,
+  interrupted,
+  streaming,
+}: {
+  session: AgentSessionKeyDto;
+  item: Extract<
+    AgentActivityItemDto,
+    { kind: "user_message" | "agent_message" }
+  >;
+  interrupted: boolean;
+  streaming: boolean;
+}) {
+  const { detail, current } = useVersionedItemDetail(
+    session,
+    item,
+    item.hasDetail,
+  );
+  const expanded = item.hasDetail ? detailText(detail) : null;
+  const text = expanded ?? item.summary;
+  // Display may fall back to a summary or an earlier read. Neither is a
+  // source for actions on the complete message or on any of its code blocks.
+  const complete =
+    !streaming &&
+    !interrupted &&
+    item.status !== "failed" &&
+    (!item.hasDetail ||
+      (current &&
+        detail?.outcome === "available" &&
+        detail.blocks[0]?.type === "text"));
+  const user = item.kind === "user_message";
+  const canCopy =
+    complete &&
+    (user ? hasUserMessageText(item.segments, text) : text.trim().length > 0);
+  const notice =
+    !user && item.hasDetail && detail && expanded === null
+      ? (detailNotice(detail) ?? m.sessions_chat_detail_not_provided())
+      : null;
+
+  return (
+    <Message align={user ? "end" : "start"}>
+      <MessageContent>
+        {user ? (
+          <Bubble variant="secondary" align="end">
+            <BubbleContent className="whitespace-pre-wrap">
+              <UserMessageText session={session} item={item} text={text} />
+            </BubbleContent>
+          </Bubble>
+        ) : (
+          <AgentMessageContent
+            session={session}
+            itemId={item.id}
+            text={text}
+            media={item.media}
+            streaming={streaming}
+            copyCode={canCopy}
+          />
+        )}
+        {notice !== null && (
+          <p
+            className="text-xs text-muted-foreground"
+            data-agent-message-incomplete
+          >
+            {m.sessions_chat_message_incomplete({ reason: notice })}
+          </p>
+        )}
+        {canCopy && (
+          <MessageFooter
+            key={JSON.stringify([
+              session.projectPath,
+              session.lease,
+              session.agent,
+              session.namespace,
+              session.sessionId,
+              item.id,
+            ])}
+          >
+            <CodeBlockCopyButton
+              key={text}
+              data-slot="message-copy-button"
+              type="button"
+              value={text}
+              copyLabel={m.sessions_chat_copy_message()}
+              copiedLabel={m.sessions_chat_copied()}
+              failedLabel={m.sessions_chat_copy_failed()}
+            />
+          </MessageFooter>
+        )}
+      </MessageContent>
+    </Message>
+  );
+}
+
+/**
+ * The user's message with its attachments as badges: its segments, and
+ * links the agent replayed as text; anything unrecognized stays text.
+ */
+function UserMessageText({
+  session,
+  item,
+  text,
+}: {
+  session: AgentSessionKeyDto;
+  text: string;
+  item: Extract<AgentActivityItemDto, { kind: "user_message" }>;
+}) {
+  const origin = useSessionFileOrigin(session);
+  const observe = origin
+    ? (
+        attachment: import("../model/attachments").Attachment,
+        reference: import("@/platform/content-source/content-source-api").SessionSourceReference,
+      ) =>
+        requiresSessionSource(origin, attachment.path) ||
+        attachment.source === "retained"
+          ? sessionFileAttachment(origin, attachment, reference)
+          : attachment
+    : undefined;
+  return messageParts(
+    item.segments,
+    text,
+    origin?.remote ?? isRemoteCopyKey(session.sessionId),
+    observe,
+    item.id,
+  ).map((part, index) => {
+    switch (part.type) {
+      case "text":
+        return <span key={index}>{part.text}</span>;
+      case "attachment":
+        return (
+          <AttachmentBadge
+            key={index}
+            attachment={part.attachment}
+            variant="outline"
+            className="bg-background"
+          />
+        );
+      case "image":
+        return <ImageMark key={index} name={part.name} />;
+    }
+  });
+}

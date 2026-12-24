@@ -200,6 +200,22 @@ export type MessagePart =
 /** `[@name](file://…)`: how Claude Code and Codex adapters replay a link. */
 const REPLAYED_LINK = /\[@([^\]\n]+)\]\((file:\/\/[^)\s]+)\)/g;
 
+/** A file alone can have a nonempty projected label. Never use the
+ * bounded segments to assemble the text of a long message. */
+export function hasUserMessageText(
+  segments: AgentMessageSegmentDto[],
+  text: string,
+): boolean {
+  let rest = text.replace(REPLAYED_LINK, "").trimStart();
+  for (const segment of segments) {
+    if (segment.type !== "link") continue;
+    const label = `@${segment.name}`;
+    if (!rest.startsWith(label)) break;
+    rest = rest.slice(label.length).trimStart();
+  }
+  return rest.length > 0;
+}
+
 /**
  * The parts of a user message: its segments, or its text when it has
  * none; links the adapter replayed as text become badges again, anything

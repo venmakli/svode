@@ -1,4 +1,3 @@
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useState, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -19,7 +18,6 @@ import {
   TriangleAlert,
   Wrench,
 } from "lucide-react";
-import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import {
   Trace,
   TraceCollapsible,
@@ -31,7 +29,6 @@ import {
   TraceTitle,
 } from "@/components/ui/trace";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
-import { Message, MessageContent } from "@/components/ui/message";
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -47,14 +44,11 @@ import type {
   AgentSessionSnapshotDto,
   AgentSessionStatusDto,
 } from "../api/chat";
-import { useItemDetail, useVersionedItemDetail } from "../hooks/use-item-detail";
+import { useItemDetail } from "../hooks/use-item-detail";
 import { useLiveEdgeMarker } from "../hooks/use-live-edge-marker";
 import { RevealedImagesProvider } from "../hooks/use-revealed-images";
-import { requiresSessionSource, SessionFileObservationContext, sessionFileAttachment, useSessionFileOrigin } from "../hooks/use-session-file";
-import { messageParts } from "../model/attachments";
-import { AgentMessageContent, AgentText } from "./agent-text";
+import { ChatMessage } from "./chat-message";
 import { ChatMediaView } from "./chat-media";
-import { AttachmentBadge, ImageMark } from "./attachment-badge";
 import {
   changedFilesKey,
   isExpanded,
@@ -77,7 +71,7 @@ import {
   type ToolRow,
 } from "../model/timeline";
 import { formatDuration } from "../model/format";
-import { detailNotice, detailText, ItemDetail } from "./item-detail";
+import { detailText, ItemDetail } from "./item-detail";
 import { LiveTurnEnd, LiveTurnMarker } from "./live-turn-marker";
 import { TurnChangedFiles } from "./turn-changed-files";
 import { TurnGallery } from "./turn-gallery";
@@ -287,30 +281,14 @@ function EntryView({
 }) {
   switch (entry.kind) {
     case "user":
-      return (
-        <Message align="end">
-          <MessageContent>
-            <Bubble variant="secondary" align="end">
-              <BubbleContent className="whitespace-pre-wrap">
-                <UserMessageText session={session} item={entry.item} />
-              </BubbleContent>
-            </Bubble>
-          </MessageContent>
-        </Message>
-      );
     case "message":
       return (
-        <Message>
-          <MessageContent>
-            <ItemText
-              session={session}
-              item={entry.item}
-              markdown
-              interrupted={answerInterrupted(turn, entry.id)}
-              streaming={turn.live && turn.entries.at(-1)?.id === entry.id}
-            />
-          </MessageContent>
-        </Message>
+        <ChatMessage
+          session={session}
+          item={entry.item}
+          interrupted={entry.kind === "message" && answerInterrupted(turn, entry.id)}
+          streaming={entry.kind === "message" && turn.live && turn.entries.at(-1)?.id === entry.id}
+        />
       );
     case "reasoning":
       return (
@@ -325,7 +303,7 @@ function EntryView({
           }
         >
           <div className="text-sm whitespace-pre-wrap text-muted-foreground">
-            <ItemText session={session} item={entry.item} />
+            <ReasoningText session={session} item={entry.item} />
           </div>
         </TraceStep>
       );
@@ -356,95 +334,15 @@ function EntryView({
   }
 }
 
-/** The text of an item: its summary, or its detail when it is longer. */
-function ItemText({
-  session,
-  item,
-  markdown = false,
-  interrupted = false,
-  streaming = false,
-}: {
-  session: AgentSessionKeyDto;
-  item: AgentActivityItemDto;
-  markdown?: boolean;
-  interrupted?: boolean;
-  /** The agent is still writing it. */
-  streaming?: boolean;
-}) {
-  const { detail, current } = useVersionedItemDetail(session, item, item.hasDetail);
-  const text = item.hasDetail
-    ? (detailText(detail) ?? item.summary)
-    : item.summary;
-  const origin = useSessionFileOrigin(session);
-  if (!markdown) return <>{text}</>;
-  if (item.kind !== "agent_message") return <SessionFileObservationContext.Provider value={origin ? { origin, itemId: item.id } : null}><AgentText text={text} /></SessionFileObservationContext.Provider>;
-  // The summary is the start of a longer answer: one the detail cannot
-  // show in full is marked so, not passed off as the whole answer.
-  const notice =
-    item.hasDetail && detail && detailText(detail) === null
-      ? (detailNotice(detail) ?? m.sessions_chat_detail_not_provided())
-      : null;
-  return (
-    <>
-      <AgentMessageContent
-        session={session}
-        itemId={item.id}
-        text={text}
-        media={item.media}
-        streaming={streaming}
-        copyCode={
-          !streaming && !interrupted && item.status !== "failed" && text.length > 0 &&
-          (!item.hasDetail || (current && detail?.outcome === "available" && detail.blocks[0]?.type === "text"))
-        }
-      />
-      {notice !== null && (
-        <p
-          className="text-xs text-muted-foreground"
-          data-agent-message-incomplete
-        >
-          {m.sessions_chat_message_incomplete({ reason: notice })}
-        </p>
-      )}
-    </>
-  );
-}
-
-/**
- * The user's message with its attachments as badges: its segments, and
- * links the agent replayed as text; anything unrecognized stays text.
- */
-function UserMessageText({
+function ReasoningText({
   session,
   item,
 }: {
   session: AgentSessionKeyDto;
-  item: Extract<AgentActivityItemDto, { kind: "user_message" }>;
+  item: Extract<AgentActivityItemDto, { kind: "reasoning" }>;
 }) {
   const detail = useItemDetail(session, item, item.hasDetail);
-  const text = item.hasDetail
-    ? (detailText(detail) ?? item.summary)
-    : item.summary;
-  const origin = useSessionFileOrigin(session);
-  const observe = origin ? (attachment: import("../model/attachments").Attachment, reference: import("@/platform/content-source/content-source-api").SessionSourceReference) =>
-    requiresSessionSource(origin, attachment.path) || attachment.source === "retained" ? sessionFileAttachment(origin, attachment, reference) : attachment
-    : undefined;
-  return messageParts(item.segments, text, origin?.remote ?? isRemoteCopyKey(session.sessionId), observe, item.id).map((part, index) => {
-    switch (part.type) {
-      case "text":
-        return <span key={index}>{part.text}</span>;
-      case "attachment":
-        return (
-          <AttachmentBadge
-            key={index}
-            attachment={part.attachment}
-            variant="outline"
-            className="bg-background"
-          />
-        );
-      case "image":
-        return <ImageMark key={index} name={part.name} />;
-    }
-  });
+  return <>{item.hasDetail ? (detailText(detail) ?? item.summary) : item.summary}</>;
 }
 
 function TraceStep({

@@ -153,7 +153,7 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
         root.render(
           <ThemeProvider theme="light" setTheme={() => {}}>
             <TooltipProvider>
-              <ChatTimeline session={key} snapshot={value} />
+              <ChatTimeline session={value.session} snapshot={value} />
             </TooltipProvider>
           </ThemeProvider>,
         );
@@ -283,6 +283,144 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     }
   });
 
+  const messageCopy = (container: Element, role: "start" | "end" = "start") =>
+    container.querySelector<HTMLButtonElement>(
+      `[data-slot="message"][data-align="${role}"] [data-slot="message-footer"] [data-slot="message-copy-button"]`,
+    );
+
+  test("message actions copy the original text for each role and keep focus through clipboard failure and retry", async () => {
+    const writes: string[] = [];
+    let denied = true;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(value: string) {
+          if (denied) throw new Error("denied");
+          writes.push(value);
+        },
+      },
+    });
+    try {
+      const markdown = "  [A](https://example.com)\n\n" + codeAnswer + "\n ";
+      const userText = "  check @a.md\n    [B](https://example.com/b)  ";
+      const prompt = snapshot({ ...message(false), summary: markdown }, false);
+      const user = prompt.items[0];
+      if (user.kind !== "user_message") throw new Error("expected user");
+      user.summary = userText;
+      user.segments = [
+        { type: "text", text: "  check " },
+        { type: "link", uri: "file:///private/a.md", name: "a.md" },
+        { type: "text", text: userText.slice(userText.indexOf("\n")) },
+      ];
+      const { container } = await mount(prompt);
+      const copyUser = messageCopy(container, "end")!;
+      const copyAnswer = messageCopy(container)!;
+      expect(
+        container.querySelectorAll('[data-slot="message-footer"]').length,
+      ).toBe(2);
+      expect(container.querySelectorAll(copySelector).length).toBe(2);
+      expect(copyUser.title).toBe(m.sessions_chat_copy_message());
+      expect(copyUser.type).toBe("button");
+      expect(copyAnswer.getAttribute("aria-label")).toBe(
+        m.sessions_chat_copy_message(),
+      );
+      expect(writes).toEqual([]);
+      copyUser.focus();
+      await act(async () => copyUser.click());
+      expect(copyUser.title).toBe(m.sessions_chat_copy_failed());
+      expect(document.activeElement).toBe(copyUser);
+      expect(writes).toEqual([]);
+      denied = false;
+      await act(async () => copyUser.click());
+      expect(document.activeElement).toBe(copyUser);
+      expect(copyUser.title).toBe(m.sessions_chat_copied());
+      expect(copyAnswer.title).toBe(m.sessions_chat_copy_message());
+      await act(async () => copyAnswer.click());
+      expect(writes).toEqual([userText, markdown]);
+      expect(reads).toEqual([]);
+    } finally {
+      await unmountAll();
+    }
+  });
+
+  test("only the current session’s full user detail is copied beyond bounded segments", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(value: string) {
+          writes.push(value);
+        },
+      },
+    });
+    try {
+      let resolve!: (value: AgentDetailOutcomeDto) => void;
+      answer = () =>
+        new Promise((done) => {
+          resolve = done;
+        });
+      const prompt = snapshot(message(false));
+      const user = prompt.items[0];
+      if (user.kind !== "user_message") throw new Error("expected user");
+      user.hasDetail = true;
+      const view = await mount(prompt);
+      const copy = () => messageCopy(view.container, "end");
+      expect(copy()).toBeNull();
+      const stale = resolve;
+      const full = "  " + "x".repeat(9000) + "\n  end  ";
+      const next = { ...prompt, session: { ...key, sessionId: "s2" } };
+      await view.update(next);
+      await wait(10);
+      await act(async () => stale(text("wrong session")));
+      expect(copy()).toBeNull();
+      await act(async () => resolve(text(full)));
+      await act(async () => copy()!.click());
+      expect(writes).toEqual([full]);
+      const spaces = " ".repeat(6000);
+      const withFile = {
+        ...user,
+        segments: [
+          { type: "link" as const, uri: "file:///private/n.md", name: "n.md" },
+          { type: "text" as const, text: spaces.slice(0, 4000) },
+        ],
+      };
+      await view.update({ ...next, items: [withFile] });
+      expect(copy()).toBeNull();
+      await wait(300);
+      await act(async () => resolve(text("@n.md" + spaces + full)));
+      await act(async () => copy()!.click());
+      expect(writes).toEqual([full, "@n.md" + spaces + full]);
+      expect(reads).toEqual(["user:t1", "user:t1", "user:t1"]);
+    } finally {
+      await unmountAll();
+    }
+  });
+
+  test("attachments alone and empty messages have no footer", async () => {
+    try {
+      const prompt = snapshot({ ...message(false), summary: "" }, false);
+      const user = prompt.items[0];
+      if (user.kind !== "user_message") throw new Error("expected user");
+      user.summary = "@n.md";
+      user.segments = [
+        { type: "link", uri: "file:///private/n.md", name: "n.md" },
+      ];
+      const view = await mount(prompt);
+      expect(
+        view.container.querySelector('[data-slot="message-footer"]'),
+      ).toBeNull();
+      await view.update({
+        ...prompt,
+        items: [
+          { ...user, segments: [], summary: "[@n.md](file:///private/n.md)" },
+        ],
+      });
+      expect(messageCopy(view.container, "end")).toBeNull();
+    } finally {
+      await unmountAll();
+    }
+  });
+
   const copySelector = '[data-slot="code-block-copy-button"]';
   const blockSelector = '[data-slot="code-block"]';
   const codeAnswer =
@@ -385,18 +523,22 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
       const view = await mount(snapshot(item()));
       const copy = () => view.container.querySelector(copySelector);
       expect(copy()).toBeNull();
+      expect(messageCopy(view.container)).toBeNull();
       const stale = resolve;
       await view.update(snapshot(item(), false));
       await act(async () => stale(text(source)));
       expect(copy()).toBeNull();
+      expect(messageCopy(view.container)).toBeNull();
       await wait(300);
       await act(async () => resolve(text(source)));
       expect(copy()).not.toBeNull();
+      expect(messageCopy(view.container)).not.toBeNull();
       expect(
         view.container.querySelector('[data-slot="code-block-title"]'),
       ).toBeNull();
       await view.update(snapshot(item(), false));
       expect(copy()).toBeNull();
+      expect(messageCopy(view.container)).toBeNull();
       await wait(300);
       await act(async () =>
         resolve({
@@ -408,14 +550,17 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
       );
       expect(view.container.querySelector(blockSelector)).not.toBeNull();
       expect(copy()).toBeNull();
+      expect(messageCopy(view.container)).toBeNull();
       const short = { ...message(false), summary: source };
       const stopped = snapshot(short, false);
       const end = stopped.items.at(-1)!;
       if (end.kind === "turn_outcome") end.reason = "max_tokens";
       await view.update(stopped);
       expect(copy()).toBeNull();
+      expect(messageCopy(view.container)).toBeNull();
       await view.update(snapshot(short, false));
       expect(copy()).not.toBeNull();
+      expect(messageCopy(view.container)).not.toBeNull();
     } finally {
       await unmountAll();
     }
