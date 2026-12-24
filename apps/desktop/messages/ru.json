@@ -3019,6 +3019,7 @@
   "sessions_chat_unsupported_title": "Агент не открывает эту сессию в чате",
   "sessions_chat_agent_unavailable_title": "Агент не готов",
   "sessions_chat_open_failed_title": "Не удалось открыть сессию",
+  "sessions_chat_qwen_legacy_drive_root": "Qwen Code не смог открыть старую сессию. Обновите Qwen Code или используемый им Node.js до версии LTS с исправлением (проверена 24.21.0). Затем откройте сессию снова.",
   "sessions_chat_no_terminal": "Этот агент не продолжает сессию в терминале",
   "sessions_chat_terminal_during_turn": "Доступно между ходами",
   "sessions_chat_unavailable_not_openable": "Чат не может открыть эту сессию",

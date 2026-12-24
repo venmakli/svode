@@ -389,6 +389,7 @@ export type AgentRuntimeErrorCode =
   | "session_not_found"
   | "connection_taken"
   | "open_unsupported"
+  | "qwen_legacy_drive_root"
   | "read_only_unsupported"
   | "writer_required"
   | "list_unsupported"

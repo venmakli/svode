@@ -426,8 +426,12 @@ function readSnapshot(
 }
 
 export function errorMessage(error: unknown): string {
-  if (agentRuntimeErrorCode(error) === "git_version_author_conflict")
-    return m.git_version_author_conflict_prompt();
+  switch (agentRuntimeErrorCode(error)) {
+    case "git_version_author_conflict":
+      return m.git_version_author_conflict_prompt();
+    case "qwen_legacy_drive_root":
+      return m.sessions_chat_qwen_legacy_drive_root();
+  }
   if (error && typeof error === "object" && "message" in error) {
     return String(error.message);
   }

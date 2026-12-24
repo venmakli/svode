@@ -28,6 +28,8 @@ pub enum AgentRuntimeError {
     /// The agent declares neither `session/load` nor `session/resume`.
     #[error("the agent cannot open existing sessions")]
     OpenUnsupported,
+    #[error("Qwen Code could not resolve the drive root of a legacy session")]
+    QwenLegacyDriveRoot,
     /// No recorded evidence that loading and closing a session add no
     /// turns or messages to the agent's conversation, none that they leave
     /// alone a turn another process may run in it, or the agent does not

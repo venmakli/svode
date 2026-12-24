@@ -2692,6 +2692,104 @@ async fn qwen_acp_global_catalog_omits_the_folder_filter() {
 }
 
 #[tokio::test]
+async fn qwen_legacy_open_failure_neither_retries_nor_keeps_a_writer() {
+    let legacy = Path::new(r"\\?\C:\Project");
+    let ordinary = Path::new(r"C:\Project");
+    let signature = "EISDIR: illegal operation on a directory, lstat 'C:'";
+    for (name, method, read_only, cwd, matches) in [
+        ("qwen-code", "session/load", true, legacy, true),
+        ("qwen-code", "session/load", false, legacy, true),
+        ("qwen-code", "session/resume", false, legacy, true),
+        ("qwen-code", "session/load", false, ordinary, false),
+        ("hermes", "session/load", false, legacy, false),
+    ] {
+        let runtime = AgentRuntime::default();
+        let (id, mut agent) = attached_with(
+            &runtime,
+            &AcpLaunch {
+                read_only_open: true,
+                ..listing(name)
+            },
+        );
+        let key = SessionKey::from_acp(name, "existing", false);
+        let (result, ()) = tokio::join!(
+            async {
+                if read_only {
+                    runtime
+                        .read_session(id, &key, cwd, ExternalLiveness::Free, false)
+                        .await
+                } else {
+                    runtime
+                        .open_session(
+                            id,
+                            &key,
+                            cwd,
+                            ExternalLiveness::Free,
+                            UnknownLiveness::Confirmed,
+                            &[],
+                        )
+                        .await
+                }
+            },
+            async {
+                agent
+                    .initialize(if method == "session/load" {
+                        json!({ "loadSession": true })
+                    } else {
+                        json!({ "sessionCapabilities": { "resume": {} } })
+                    })
+                    .await;
+                let request = agent.expect(method).await;
+                assert_eq!(request["params"]["cwd"], json!(cwd));
+                assert_eq!(request["params"]["sessionId"], "existing");
+                agent.send(json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "error": { "code": -32603, "message": "Internal error", "data": { "details": signature } }
+                })).await;
+                agent.silent().await;
+            }
+        );
+        if matches && cfg!(windows) {
+            assert_eq!(result, Err(AgentRuntimeError::QwenLegacyDriveRoot));
+        } else {
+            assert!(matches!(result, Err(AgentRuntimeError::Agent { .. })));
+        }
+        assert!(runtime.sessions().is_empty());
+        assert_eq!(runtime.writers().writer(&key), None);
+    }
+}
+
+#[test]
+fn qwen_legacy_drive_root_requires_the_same_drive_and_the_exact_failure() {
+    let legacy = Path::new(r"\\?\C:\Project");
+    let failure = acp::qwen::legacy_drive_root_failure;
+    let signature = "EISDIR: illegal operation on a directory, lstat 'C:'";
+    assert!(failure(legacy, signature));
+    assert!(failure(
+        legacy,
+        "Internal error: Error: EISDIR: illegal operation on a directory, lstat 'c:'"
+    ));
+    for path in [
+        r"C:\Project",
+        r"\\?\D:\Project",
+        r"\\?\UNC\server\share",
+        r"\\?\C:relative",
+    ] {
+        assert!(!failure(Path::new(path), signature));
+    }
+    for message in [
+        "Internal error",
+        "EISDIR",
+        "EACCES: permission denied, lstat 'C:'",
+        "EISDIR: illegal operation on a directory, stat 'C:'",
+        r"EISDIR: illegal operation on a directory, lstat 'C:\'",
+        r"EISDIR: illegal operation on a directory, lstat 'C:\Other'",
+    ] {
+        assert!(!failure(legacy, message));
+    }
+}
+
+#[tokio::test]
 async fn qwen_acp_replays_and_attaches_with_the_selected_spelling() {
     let temp = tempfile::tempdir().unwrap();
     let checked = temp.path().canonicalize().unwrap();

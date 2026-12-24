@@ -2679,11 +2679,7 @@ impl AgentRuntime {
         );
         session.listed.store(true, Ordering::Relaxed);
         let result = connection
-            .call(
-                method,
-                acp::open_session_request(&acp_id, directory.request_cwd(connection.adapter())),
-                self.timeout(),
-            )
+            .open_existing(method, &acp_id, directory, self.timeout())
             .await;
         // The replay arrives before the answer; apply all of it first.
         connection.rpc.barrier().await;
@@ -2789,11 +2785,7 @@ impl AgentRuntime {
             None,
         );
         let result = connection
-            .call(
-                acp::SESSION_LOAD,
-                acp::open_session_request(&acp_id, directory.request_cwd(connection.adapter())),
-                self.timeout(),
-            )
+            .open_existing(acp::SESSION_LOAD, &acp_id, directory, self.timeout())
             .await;
         connection.rpc.barrier().await;
         // Nothing the agent sends after the replay belongs to this reading.
@@ -4305,6 +4297,30 @@ impl Connection {
             };
         self.set_state(ConnectionState::Degraded);
         Err(error)
+    }
+
+    async fn open_existing(
+        &self,
+        method: &str,
+        id: &str,
+        directory: ExistingSessionDirectory<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, AgentRuntimeError> {
+        let adapter = self.adapter();
+        let cwd = directory.request_cwd(adapter);
+        match self
+            .call(method, acp::open_session_request(id, cwd), timeout)
+            .await
+        {
+            Err(AgentRuntimeError::Agent { message })
+                if cfg!(windows)
+                    && adapter == Some(AgentAdapterKind::QwenCode)
+                    && acp::qwen::legacy_drive_root_failure(cwd, &message) =>
+            {
+                Err(AgentRuntimeError::QwenLegacyDriveRoot)
+            }
+            other => other,
+        }
     }
 
     /// One agent call. Success restores a degraded connection; an error or

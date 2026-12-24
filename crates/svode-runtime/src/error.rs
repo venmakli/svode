@@ -1038,6 +1038,26 @@ mod tests {
     }
 
     #[test]
+    fn qwen_legacy_drive_root_survives_the_runtime_operation_wire() {
+        let error = crate::RuntimeError::from(AppError::from(
+            svode_agents::AgentRuntimeError::QwenLegacyDriveRoot,
+        ));
+        let wire = serde_json::to_value(error).unwrap();
+        let crate::RuntimeError::Operation { code, evidence } =
+            serde_json::from_value(wire).unwrap()
+        else {
+            panic!("missing operation error");
+        };
+        assert_eq!(code, "agent_runtime");
+        assert_eq!(evidence["kind"], "agent_runtime");
+        assert_eq!(evidence["code"], "qwen_legacy_drive_root");
+        assert_eq!(
+            evidence["message"],
+            "Qwen Code could not resolve the drive root of a legacy session"
+        );
+    }
+
+    #[test]
     fn publication_refusals_serialize_the_core_transport_shape() {
         use svode_core::git::publication::{BlockedSpace, PublicationBlockReason, SpaceBlockClass};
         let project = serde_json::to_value(AppError::from(

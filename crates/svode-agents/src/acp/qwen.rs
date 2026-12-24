@@ -50,6 +50,27 @@ fn differs_only_by_case(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Affected Node builds drop the root separator in realpathSync on a
+/// verbatim drive path. A failure on any other path is unrelated.
+pub(crate) fn legacy_drive_root_failure(cwd: &Path, message: &str) -> bool {
+    let Some(path) = cwd.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else {
+        return false;
+    };
+    let [drive, b':', b'\\', ..] = path.as_bytes() else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return false;
+    }
+    let Some((prefix, root)) =
+        message.rsplit_once("EISDIR: illegal operation on a directory, lstat '")
+    else {
+        return false;
+    };
+    (prefix.is_empty() || prefix.ends_with(": "))
+        && matches!(root.as_bytes(), [letter, b':', b'\''] if drive.eq_ignore_ascii_case(letter))
+}
+
 /// Qwen's Windows store folds case, and can report worktrees nested in a
 /// folder. The host checks these candidates against the real folder.
 pub(crate) fn report_may_belong_to_folder(

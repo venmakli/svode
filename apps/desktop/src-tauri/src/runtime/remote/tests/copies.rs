@@ -453,6 +453,22 @@ impl ServedCopy {
                 // Accept the create and lose the response before the client reads it.
                 return;
             }
+            if operation == "agent_runtime_open_session" && params["intent"] == "confirmed" {
+                let error = RuntimeError::from(svode_runtime::error::AppError::from(
+                    svode_agents::AgentRuntimeError::QwenLegacyDriveRoot,
+                ));
+                assert!(
+                    send(
+                        &mut channel,
+                        json!({
+                            "type":"reply", "id":request["id"], "instance_id":instance_id,
+                            "outcome":{"status":"error", "error":error}
+                        })
+                    )
+                    .await
+                );
+                continue;
+            }
             if operation == "content_source_issue"
                 && matches!(
                     params["kind"].as_str(),
@@ -2061,6 +2077,16 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
     assert_eq!(hot["sessions"][0]["id"], row["id"]);
     let opened = call(&left_route, "agent_runtime_open_session", json!({"projectPath":left_key, "sessionId":row["aliasIds"][0],"intent":"read","settings":[]})).await;
     assert_eq!(opened["session"], started["session"]);
+    assert!(matches!(
+        left_route.call(
+            "agent_runtime_open_session",
+            json!({"projectPath":left_key, "sessionId":row["id"], "intent":"confirmed", "settings":[]}),
+            None
+        ).await,
+        Err(RuntimeError::Operation { code, evidence })
+            if code == "agent_runtime" && evidence["kind"] == "agent_runtime"
+                && evidence["code"] == "qwen_legacy_drive_root"
+    ));
     let session = &started["session"];
     call(
         &left_route,

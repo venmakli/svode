@@ -89,6 +89,8 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
   /** Holds an opening in the chat back, as while its history loads. */
   let openingGate: Promise<void> | null = null;
   let openingOutcome: "opened" | "confirmation_required" = "opened";
+  let openingFailure: string | null = null;
+  const openedIds: unknown[] = [];
   const { mockNativeIpc } = await import("@/platform/native/testing");
   mockNativeIpc((command, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
@@ -107,11 +109,28 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
           sources: [],
         };
       case "agent_runtime_open_session": {
+        openedIds.push(payload.sessionId);
+        if (openingFailure) {
+          throw {
+            class: "operation",
+            code: "agent_runtime",
+            evidence: {
+              kind: "agent_runtime",
+              code: openingFailure,
+              message: "Internal error: EISDIR: illegal operation on a directory, lstat 'C:'",
+            },
+          };
+        }
+        const row = listed.find((entry) => entry.id === payload.sessionId);
         const outcome =
           openingOutcome === "opened"
             ? {
                 outcome: "opened",
-                session: { agent: "codex", namespace: "native", sessionId: "read" },
+                session: {
+                  agent: row?.source,
+                  namespace: "native",
+                  sessionId: row?.sourceSessionId,
+                },
                 liveness: "unknown",
               }
             : { outcome: "confirmation_required", turnOpen: false };
@@ -216,6 +235,8 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
       ];
       openingGate = null;
       openingOutcome = "opened";
+      openingFailure = null;
+      openedIds.length = 0;
       try {
         await fn();
       } finally {
@@ -367,6 +388,43 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
     await settle();
     await pastFocusRetries();
     expect(focusPlace()).toBe("composer");
+  });
+
+  for (const locale of ["ru", "en"] as const) {
+    focusTest(`the Qwen drive error explains recovery and retries only on request (${locale})`, async () => {
+      setLocale(locale, { reload: false });
+      try {
+        const target = { sessionId: `qwen-code:read-${locale}`, launchId: null };
+        listed = [session(target.sessionId, { source: "qwen-code" })];
+        openingFailure = "qwen_legacy_drive_root";
+        await show(target, fromRow());
+        expect(openedIds).toEqual([target.sessionId]);
+        const hint = m.sessions_chat_qwen_legacy_drive_root();
+        expect(hint).toContain("24.21.0");
+        expect(document.body.textContent?.split(hint)).toHaveLength(2);
+        expect(document.body.textContent).not.toContain("EISDIR");
+        expect(document.body.textContent).not.toContain("C:");
+        expect(field()).toBeNull();
+        const retry = [...document.querySelectorAll("button")].find(
+          (button) => button.textContent === m.sessions_chat_agent_retry(),
+        )!;
+        openingFailure = null;
+        await act(async () => retry.click());
+        await settle();
+        expect(openedIds).toEqual([target.sessionId, target.sessionId]);
+        expect(document.body.textContent).not.toContain(hint);
+        expect(field()).not.toBeNull();
+      } finally {
+        setLocale("en", { reload: false });
+      }
+    });
+  }
+
+  focusTest("a generic agent error containing the same text keeps its explanation", async () => {
+    openingFailure = "agent";
+    await show(READ, fromRow());
+    expect(document.body.textContent).toContain("EISDIR");
+    expect(document.body.textContent).not.toContain(m.sessions_chat_qwen_legacy_drive_root());
   });
 
   focusTest("a session that asks to load its history first lets the request lapse", async () => {
