@@ -61,7 +61,7 @@ const CODEX_ACP: AdapterPin = AdapterPin {
 const PI_ACP: AdapterPin = AdapterPin {
     agent: AgentAdapterKind::Pi,
     package: "pi-acp",
-    version: "0.0.34",
+    version: "0.0.36",
     entry: "dist/index.js",
     node_major: 20,
     manifest: include_str!("pins/pi-acp.json"),

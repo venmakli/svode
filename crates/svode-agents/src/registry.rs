@@ -654,8 +654,6 @@ pub enum AgentRestriction {
     NoTerminalContinuation,
     /// The agent runs its tools without asking for permission.
     NoPermissionRequests,
-    /// A turn the provider fails ends without its error.
-    TurnErrorsHidden,
 }
 
 impl AdapterRuntimeRegistry {
@@ -682,10 +680,9 @@ impl AdapterRuntimeRegistry {
                 restrictions: &[AgentRestriction::NoTerminalContinuation],
             },
             AgentAdapterKind::Pi => AgentVerdict::Limited {
-                restrictions: &[
-                    AgentRestriction::NoPermissionRequests,
-                    AgentRestriction::TurnErrorsHidden,
-                ],
+                // pi-acp 0.0.36 forwards provider errors. Its extension dialogs
+                // do not require permission for pi's built-in tools.
+                restrictions: &[AgentRestriction::NoPermissionRequests],
             },
         }
     }
@@ -1950,7 +1947,7 @@ mod tests {
             serde_json::to_value(registry.verdict(AgentAdapterKind::Pi)).unwrap(),
             serde_json::json!({
                 "state": "limited",
-                "restrictions": ["no_permission_requests", "turn_errors_hidden"]
+                "restrictions": ["no_permission_requests"]
             })
         );
         assert_eq!(

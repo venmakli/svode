@@ -470,6 +470,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pi_runs_the_selected_space_command_on_node_twenty_without_a_cli_floor() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let space = home.path().join("Space");
+        let root = home.path().join("adapters");
+        let agent = AgentAdapterKind::Pi;
+        let pin = adapter_pin(agent).unwrap();
+        install_pin(&root, pin, pin.version);
+        let store = AdapterStore::new(root);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(space.join(".svode")).unwrap();
+        executable(&bin, "node");
+        executable(&bin, "pi");
+        executable(&space, "my pi");
+        fs::write(
+            space.join(".svode/local.json"),
+            r#"{"agent":{"cliPaths":{"pi":"my pi"}}}"#,
+        )
+        .unwrap();
+        let mut context = context(&bin);
+        context.target.cwd = space.clone();
+        let key = "PI_ACP_PI_COMMAND";
+        context.env.insert(key.into(), "/provenance/pi".into());
+        let chosen = space.join("my pi");
+        let mut runner = Versions {
+            node: "v19.0.0",
+            cli: "dev build",
+        };
+        assert!(matches!(
+            store.launch_plan(agent, None, &context, &runner).await,
+            Err(LaunchUnavailable::NodeUnsupported { required: 20, .. })
+        ));
+        runner.node = "v20.0.0";
+        let setup = store
+            .agent_setup(agent, None, &context.target, &runner)
+            .await;
+        assert_eq!(setup.cli.executable_path.as_deref(), chosen.to_str());
+        let launch = store
+            .launch_plan(agent, None, &context, &runner)
+            .await
+            .unwrap();
+        assert_eq!(launch.program, bin.join("node"));
+        assert_eq!(launch.env.get(key).map(String::as_str), chosen.to_str());
+        assert!(launch.session_per_connection);
+    }
+
+    #[tokio::test]
     async fn codex_runs_the_executable_of_its_provenance_through_the_launcher() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("Svode данные").join("agent-adapters");

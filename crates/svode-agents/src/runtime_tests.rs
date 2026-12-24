@@ -6689,6 +6689,68 @@ async fn play(agent: &mut ScriptedAgent, log: &[(bool, Value)]) -> Vec<Value> {
     received
 }
 
+#[tokio::test]
+async fn pi_and_direct_agents_surface_a_refused_prompt_once_without_retrying() {
+    for (name, fixture) in [
+        ("pi", None),
+        ("opencode", Some("opencode-mcp")),
+        ("cursor", Some("cursor")),
+        ("hermes", Some("hermes")),
+        ("kimi-code", Some("kimi-code")),
+        ("grok-build", Some("grok-build")),
+        ("qwen-code", Some("qwen-code-mcp")),
+    ] {
+        let runtime = AgentRuntime::default();
+        let (id, mut agent) = attached_with(
+            &runtime,
+            &AcpLaunch {
+                agent: name.into(),
+                ..launch()
+            },
+        );
+        let (key, ()) = tokio::join!(runtime.new_session(id, Path::new("/project"), &[]), async {
+            if let Some(fixture) = fixture {
+                let log = recorded_log(&format!("e06/{fixture}.jsonl"));
+                play(&mut agent, &log[..2]).await;
+                let new = agent.expect("session/new").await;
+                agent.reply(&new, json!({ "sessionId": "s1" })).await;
+            } else {
+                agent
+                    .open_session_declaring(json!({
+                        "loadSession": true,
+                        "promptCapabilities": {"image": true},
+                        "sessionCapabilities": {"list": {}, "close": {}, "delete": {}}
+                    }))
+                    .await;
+            }
+        });
+        let key = key.unwrap();
+        let mut subscription = runtime.subscribe(&key).unwrap();
+        runtime.prompt(&key, &[PromptPart::text("hello")]).unwrap();
+        let prompt = agent.expect("session/prompt").await;
+        // pi-acp 0.0.36 turns a provider's failed message_end into this RPC error.
+        agent
+            .send(json!({
+                "jsonrpc": "2.0", "id": prompt["id"],
+                "error": {"code": -32603, "message": "Internal error: upstream provider error"}
+            }))
+            .await;
+        follow(&mut subscription, idle).await;
+        assert_eq!(
+            subscription.snapshot.turn.status,
+            SessionStatus::runtime(SessionState::Idle {
+                stop_reason: Some(StopReason::Error)
+            }),
+            "{name}"
+        );
+        let errors = failure_items(&subscription.snapshot);
+        assert_eq!(errors.len(), 1, "{name}");
+        assert_eq!(errors[0].0, ItemKind::Error);
+        assert!(errors[0].1.contains("upstream provider error"), "{name}");
+        agent.silent().await;
+    }
+}
+
 fn codex() -> AcpLaunch {
     AcpLaunch {
         agent: "codex".into(),

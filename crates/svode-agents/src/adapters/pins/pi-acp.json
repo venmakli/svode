@@ -8,9 +8,9 @@
   },
   {
    "path": "node_modules/cross-spawn",
-   "version": "7.0.6",
-   "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-   "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="
+   "version": "7.1.2",
+   "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+   "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="
   },
   {
    "path": "node_modules/isexe",
@@ -26,9 +26,9 @@
   },
   {
    "path": "node_modules/pi-acp",
-   "version": "0.0.34",
-   "resolved": "https://registry.npmjs.org/pi-acp/-/pi-acp-0.0.34.tgz",
-   "integrity": "sha512-MrCp37UbpUzkTkzTIMJQf1RYrT+kr4fgGDGFoLmBN26UupuCZp0XxVIY+7XYsMo3yDnzDeZUJ0jPyM3Si6Bkkg=="
+   "version": "0.0.36",
+   "resolved": "https://registry.npmjs.org/pi-acp/-/pi-acp-0.0.36.tgz",
+   "integrity": "sha512-/v+bzVxkHApmPWMbd1lVlN2DlgoWZ1mB/nYp3KqSvEkTpT0hT3ydv5c/5zsi6pCc5pjXKGN/nav/8hks6k8Dqg=="
   },
   {
    "path": "node_modules/shebang-command",
