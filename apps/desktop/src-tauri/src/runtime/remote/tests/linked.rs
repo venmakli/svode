@@ -599,7 +599,11 @@ async fn exercise(binary: PathBuf) {
         .follow(
             source.project_target(),
             Capability::AgentSessions,
-            session.origin_storage_key(),
+            svode_runtime::agent_sessions::ActivityTarget {
+                session: session.clone(),
+                assignment: None,
+            }
+            .object(),
             None,
         )
         .await

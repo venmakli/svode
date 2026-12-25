@@ -425,13 +425,17 @@ async fn exercise(binary: PathBuf) {
     // explicitly device-staged source through the existing custody owner.
     let client = reader.connect().await.unwrap();
     let session: SessionKey = serde_json::from_value(plain["session"].clone()).unwrap();
+    let activity_target = svode_runtime::agent_sessions::ActivityTarget {
+        session: session.clone(),
+        assignment: None,
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let mut activity = client
                 .follow(
                     reader.project_target(),
                     Capability::AgentSessions,
-                    session.origin_storage_key(),
+                    activity_target.object(),
                     None,
                 )
                 .await
@@ -493,7 +497,7 @@ async fn exercise(binary: PathBuf) {
         .follow(
             reader.project_target(),
             Capability::AgentSessions,
-            session.origin_storage_key(),
+            activity_target.object(),
             None,
         )
         .await

@@ -257,6 +257,10 @@ if (process.env.SVODE_UPDATE_FOOTER_DOM_PROCESS !== "1") {
       expect(doc.activeElement).toBe(updateItem());
       await key(doc.activeElement!, "Enter");
       expect(menu()).toBeNull();
+      // Radix dispatches close autofocus on a timer after the menu unmounts.
+      for (let attempt = 0; attempt < 30 && doc.activeElement !== trigger(); attempt++) {
+        await act(settle);
+      }
       expect(doc.activeElement).toBe(trigger());
       expect(requests.length).toBe(1);
       expect(aboutCheck().disabled).toBe(true);

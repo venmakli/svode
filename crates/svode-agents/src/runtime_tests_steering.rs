@@ -20,6 +20,12 @@ async fn start(
     .unwrap();
     let (key, ()) = tokio::join!(runtime.new_session(id, Path::new("/project"), &[]), async {
         let init = peer.expect("initialize").await;
+        assert_eq!(
+            init["params"]["clientCapabilities"].get("subagents"),
+            (purpose == ConnectionPurpose::Delegation)
+                .then(|| json!({}))
+                .as_ref()
+        );
         let mut response =
             json!({"protocolVersion":1, "agentInfo":{"name":pin.package,"version":pin.version}});
         if !supported.is_null() {
@@ -334,7 +340,7 @@ async fn air_child_question_blocks_steering_without_granting_a_stop() {
         &runtime,
         "codex",
         json!(true),
-        ConnectionPurpose::Interactive,
+        ConnectionPurpose::Delegation,
     )
     .await;
     let mut subscription = runtime.subscribe(turn.session()).unwrap();
