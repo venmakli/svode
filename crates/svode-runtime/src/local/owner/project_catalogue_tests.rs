@@ -903,7 +903,8 @@ async fn local_mcp_work_native_registered_alias_and_distinct_nested_source_share
 }
 
 #[tokio::test]
-async fn current_short_source_native_registered_alias_reuses_actual_store_then_served_index() {
+async fn current_short_source_native_registered_alias_reads_physical_index_without_opening_history()
+{
     use crate::mcp::context::{CallerPaths, resolve_context};
     use svode_core::{
         actors::resolver::ActorCatalogState, git::state::GitRuntime,
@@ -913,7 +914,11 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
     let f = Fixture::new().await;
     let root = f.project.clone();
     let child = root.join("child");
-    let startup = GlobalFixture::restart(f).await;
+    let (startup, ()) = GlobalFixture::restart_with(f, |_| {
+        fs::remove_file(database_path(&child)).unwrap();
+        fs::write(child.join("needle.md"), "---\ntitle: Needle\n---\n").unwrap();
+    })
+    .await;
     assert_eq!(
         startup
             .runtime
@@ -930,6 +935,27 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
         actors: Arc::new(ActorCatalogState::new()),
         access_store: startup.host.config_dir().join("repository-access.json"),
     };
+    let search = || {
+        startup.runtime.read_project_knowledge_with_services(
+            &root,
+            Some(services.clone()),
+            None,
+            Some("Needle"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+    };
+    let closed = search().await.unwrap();
+    assert_eq!(closed.search_items.len(), 1, "{closed:?}");
+    assert_eq!(
+        closed.search_items[0].source.space_id.as_deref(),
+        Some("child")
+    );
+    assert!(!database_path(&child).exists());
     let target = resolve_context(
         Some(startup.host.config_dir()),
         CallerPaths {
@@ -990,13 +1016,13 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
             .await
             .is_empty()
     );
-    assert_eq!(
+    assert!(
         startup
             .runtime
             .routines()
             .open_keys_for_project(&root)
-            .await,
-        [key.clone()]
+            .await
+            .is_empty()
     );
     drop(short);
     startup.runtime.sessions().close(&root).await;
@@ -1006,7 +1032,7 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
             .routines()
             .open_keys_for_project(&root)
             .await
-            .contains(&key)
+            .is_empty()
     );
 
     startup
@@ -1019,6 +1045,10 @@ async fn current_short_source_native_registered_alias_reuses_actual_store_then_s
         .await
         .unwrap();
     startup.runtime.await_index_tasks().await;
+    let open = search().await.unwrap();
+    assert_eq!(open.search_items.len(), 1, "{open:?}");
+    assert_eq!(open.search_items[0].node_id, closed.search_items[0].node_id);
+    assert!(!database_path(&child).exists());
     let served = admit().await;
     assert!(served.prepared().uses_served_index());
     let served_pool = startup.runtime.index().existing_pool(&key).await.unwrap();

@@ -762,7 +762,11 @@ async fn a_cancelled_cold_build_leaves_no_completed_check() {
     assert!(
         !session
             .index()
-            .verified_within(&root(project), RECHECK)
+            .verified_within(
+                &root(project),
+                RECHECK,
+                svode_core::index::freshness::IndexPreparation::Read
+            )
             .await
     );
     drop(session);
@@ -810,6 +814,17 @@ async fn an_index_that_cannot_be_prepared_is_unavailable_for_its_space_only() {
         .await;
     verified_at(&child);
     assert_eq!(paths(&child), ["brief.md"]);
+
+    let search = desktop.knowledge(project, "Needle").await;
+    assert_eq!(found_paths(&search), ["brief.md"]);
+    assert_eq!(search.status, "partial");
+    assert!(
+        search.diagnostics.iter().any(|d| d.space_id.is_none()
+            && d.code == "index_unavailable"
+            && !d.message.is_empty()),
+        "{:?}",
+        search.diagnostics
+    );
 
     // A registered child Space that is not ready is a Space error, not an
     // empty result.
@@ -988,7 +1003,7 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
     // A Search read that picked the session finishes on it while a window
     // opens the project; the handover closes the session after it.
     let request = RequestSession::default();
-    let read_project = request
+    let (read_project, preparation_error) = request
         .prepare_search(
             desktop.projects.sessions(),
             &desktop.index,
@@ -997,6 +1012,7 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
         )
         .await
         .unwrap();
+    assert!(preparation_error.is_none());
     let session_pool = request
         .selected_index(&desktop.index)
         .existing_pool(&root(project))
@@ -1078,6 +1094,7 @@ async fn search_repairs_the_index_of_a_project_without_a_window_in_its_session()
     assert_eq!(desktop.search(project, "Damaged").await, ["notes.md"]);
 
     desktop.projects.repair_project(project).await;
+    assert!(!project.join(".svode/routines.db").exists());
     assert!(desktop.search(project, "Damaged").await.is_empty());
     assert_eq!(desktop.search(project, "Notes").await, ["notes.md"]);
     assert!(!desktop.index.is_project_open(project).await);

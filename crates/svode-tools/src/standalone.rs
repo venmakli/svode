@@ -227,13 +227,10 @@ impl ToolHost for StandaloneHost {
     }
 
     async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
-        if let Err(error) = self.session.prepare_mutation(paths).await {
-            if self.session.standalone_requires_existing_routine_store() {
-                return Err(error.into());
-            }
-            tracing::warn!("the index a mutation publishes into could not be prepared: {error}");
-        }
-        Ok(())
+        self.session
+            .prepare_mutation(paths)
+            .await
+            .map_err(ToolError::from)
     }
 
     async fn verify_repository_access(

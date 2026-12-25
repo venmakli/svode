@@ -2402,3 +2402,48 @@ fn every_served_tool_answers_with_a_result_in_one_session() {
     assert_eq!(head(project), head_before, "no commit");
     assert_eq!(run_rows(&project.join(".svode/routines.db")), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn protected_profile_index_reads_leave_missing_history_absent() {
+    let fixture = fixture();
+    let project = &fixture.project;
+    let home = fixture.temp.path();
+    let config = home.join(".config");
+    let device = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        config.clone()
+    };
+    write(&device.join("app.svode.desktop.test/.rt/d"), "");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+    ];
+    let mut live = Live::start_with(home, &["--project", project.to_str().unwrap()], &env);
+    let search = live.ok("search_pages", json!({"query":"Notes"}));
+    assert_fresh(&search);
+    assert_eq!(result_paths(&search), ["notes.md"]);
+    let query = live.ok("query_collection_items", json!({"collectionPath":"tasks"}));
+    assert_eq!(query["items"][0]["meta"]["title"], "Alpha");
+    let knowledge = live.ok("search_knowledge", json!({"query":"Notes"}));
+    assert_eq!(knowledge["items"][0]["nodeId"], "page:root:notes.md");
+    let listed = live.ok("list_routines", json!({"spaceId":"root"}));
+    assert_eq!(
+        listed["diagnostics"][0]["code"], "routine_cache_unavailable",
+        "{listed}"
+    );
+    assert_eq!(listed["automaticAuthorityEnabled"], Value::Null);
+    if fixture.git {
+        let before = fs::read(project.join("notes.md")).unwrap();
+        let read = live.ok("read_page", json!({"path":"notes.md"}));
+        let write = live.call(
+            "write_page",
+            write_args("notes.md", "Rejected", &read["sourceVersion"]),
+        );
+        assert_eq!(business_code(&write), "INDEX_UNAVAILABLE", "{write}");
+        assert_eq!(fs::read(project.join("notes.md")).unwrap(), before);
+    }
+    live.finish();
+    assert!(!project.join(".svode/routines.db").exists());
+}

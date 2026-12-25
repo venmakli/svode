@@ -25,10 +25,10 @@ use crate::actors::resolver::ActorCatalogState;
 use crate::git::GitError;
 use crate::git::access::{RepositoryAccessSnapshot, RepositoryAccessState};
 use crate::git::state::GitRuntime;
-use crate::index::freshness::{IndexFreshness, IndexUnavailable};
+use crate::index::freshness::{IndexFreshness, IndexPreparation, IndexUnavailable};
 use crate::index::resolver::ProjectSpacesCache;
 use crate::index::state::IndexRuntimeState;
-use crate::index::update::IndexUpdateState;
+use crate::index::update::{IndexUpdateState, ReconcileTarget};
 use crate::index::{CurrentShortSourceGuard, IndexKey};
 use crate::page::PageSourceError;
 use crate::page::nonce::WriteNonceRegistry;
@@ -102,10 +102,6 @@ impl ProjectSession {
 
     pub fn require_existing_standalone_routine_store(&self) {
         self.routines.require_existing_standalone_store();
-    }
-
-    pub fn standalone_requires_existing_routine_store(&self) -> bool {
-        self.routines.standalone_requires_existing_store()
     }
 
     fn with_own_store(routines: RoutineStoreState) -> Self {
@@ -225,9 +221,20 @@ impl ProjectSession {
         &self,
         keys: &[IndexKey],
     ) -> Result<IndexFreshness, IndexUnavailable> {
+        self.prepare_keys(keys, ReconcileTarget::IndexOnly(None))
+            .await
+    }
+
+    async fn prepare_keys(
+        &self,
+        keys: &[IndexKey],
+        target: ReconcileTarget<'_>,
+    ) -> Result<IndexFreshness, IndexUnavailable> {
         let mut failures = Vec::new();
         for key in keys {
-            if let Err(error) = self.check_index(key).await {
+            let gate = self.index_check_gate(key).await;
+            let _check = gate.lock().await;
+            if let Err(error) = self.check_index(key, target).await {
                 failures.push(IndexUnavailable::failed(key, error));
             }
         }
@@ -237,12 +244,28 @@ impl ProjectSession {
         self.index.freshness(keys).await
     }
 
-    /// Prepare the exact current short source through the same index check
-    /// gate and actual shared Routine store. The borrow, not a cached flag or
-    /// caller-provided key, authorizes this one current observation.
+    /// Rebuild the index of a project opened only for Search.
+    pub async fn repair_index_for_read(
+        &self,
+        key: &IndexKey,
+    ) -> Result<(), crate::index::update::IndexUpdateError> {
+        let gate = self.index_check_gate(key).await;
+        let _check = gate.lock().await;
+        Box::pin(self.updates.repair_space_inner(
+            &self.index,
+            key,
+            self.git().cli().ok(),
+            ReconcileTarget::IndexOnly(None),
+        ))
+        .await
+    }
+
+    /// The original source authorizes this observation. Mutations and
+    /// Routine tools also hold the shared store through verification.
     pub async fn prepare_current_short_source(
         &self,
         source: &dyn CurrentShortSourceGuard,
+        preparation: IndexPreparation,
     ) -> Result<IndexFreshness, IndexUnavailable> {
         let key = source.key();
         let failed = |error: &dyn std::fmt::Display| {
@@ -254,30 +277,21 @@ impl ProjectSession {
         source.recheck().await.map_err(|error| failed(&error))?;
         let gate = self.index_check_gate(key).await;
         let _check = gate.lock().await;
-        // Refuse unknown/lost protected storage before opening or changing
-        // the index. Hold the same per-key store and source through the
-        // complete reconciliation and returned freshness observation.
-        // Keep the shared guarded SQLite/open and reconciliation
-        // futures off the caller's (potentially deeply nested) stack.
-        let store = Box::pin(self.routines.hold_current_short_source(source))
+        let store;
+        let target = match preparation {
+            IndexPreparation::Read => ReconcileTarget::IndexOnly(Some(source)),
+            IndexPreparation::WithProjection => {
+                store = Box::pin(self.routines.hold_current_short_source(source))
+                    .await
+                    .map_err(|error| failed(&error))?;
+                ReconcileTarget::WithProjection(Some(&store))
+            }
+        };
+        self.check_index(key, target)
             .await
             .map_err(|error| failed(&error))?;
-        self.index
-            .get_or_create_current_short_source(source)
-            .await
-            .map_err(|error| failed(&error))?;
-        if !self.index.verified_within(key, INDEX_RECHECK_WINDOW).await {
-            Box::pin(self.updates.reconcile_current_short_source(
-                &self.index,
-                self.git().cli().ok(),
-                &store,
-            ))
-            .await
-            .map_err(|error| failed(&error))?;
-        }
-        store.recheck().await.map_err(|error| failed(&error))?;
         let freshness = self.index.freshness(std::slice::from_ref(key)).await?;
-        store.recheck().await.map_err(|error| failed(&error))?;
+        target.recheck().await.map_err(|error| failed(&error))?;
         Ok(freshness)
     }
 
@@ -293,19 +307,36 @@ impl ProjectSession {
     async fn check_index(
         &self,
         key: &IndexKey,
+        target: ReconcileTarget<'_>,
     ) -> Result<(), crate::index::update::IndexUpdateError> {
-        let gate = self.index_check_gate(key).await;
-        let _check = gate.lock().await;
-        if self.standalone_requires_existing_routine_store() {
+        if matches!(target, ReconcileTarget::WithProjection(None))
+            && self.routines.standalone_requires_existing_store()
+        {
             self.updates.routines_pool(&self.index, key).await?;
         }
-        if self.index.verified_within(key, INDEX_RECHECK_WINDOW).await {
-            return Ok(());
+        let source = target.source();
+        if let Some(source) = source {
+            self.index
+                .get_or_create_current_short_source(source)
+                .await?;
         }
-        self.index.get_or_create(key).await?;
-        self.updates
-            .reconcile_space(&self.index, key, self.git().cli().ok())
+        if self
+            .index
+            .verified_within(key, INDEX_RECHECK_WINDOW, target.preparation())
             .await
+        {
+            return target.recheck().await;
+        }
+        if source.is_none() {
+            self.index.get_or_create(key).await?;
+        }
+        Box::pin(self.updates.reconcile_space_inner(
+            &self.index,
+            key,
+            self.git().cli().ok(),
+            target,
+        ))
+        .await
     }
 
     /// Brings the pools a managed mutation publishes into in line with the
@@ -313,8 +344,8 @@ impl ProjectSession {
     /// watcher the Routine observation baseline is the one of the last
     /// check, so changes made meanwhile by other programs would otherwise be
     /// reported as events of this mutation, and an item never observed as
-    /// created. A pool checked within the recheck window is not checked
-    /// again.
+    /// created. Only a check including the projection can satisfy this request
+    /// within the recheck window.
     pub async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), IndexUnavailable> {
         let Some(project) = self.project() else {
             return Ok(());
@@ -327,7 +358,9 @@ impl ProjectSession {
                 keys.push(key);
             }
         }
-        self.prepare_index(&keys).await.map(|_| ())
+        self.prepare_keys(&keys, ReconcileTarget::WithProjection(None))
+            .await
+            .map(|_| ())
     }
 
     /// Explicit verification of the repository access of the Space at
@@ -664,6 +697,83 @@ mod tests {
             .unwrap();
         assert!(rechecked.verified_at > first.verified_at);
         assert_eq!(pages(&session, &root_key).await, ["later.md", "note.md"]);
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_recent_read_cannot_certify_the_baseline_of_a_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        project(&root);
+        fs::write(root.join("schema.yaml"), "columns: []\nviews: []\n").unwrap();
+        let path = root.join("note.md");
+        fs::write(&path, "---\ntitle: Before\n---\n").unwrap();
+        let session = ProjectSession::new();
+        session.open_project(&root).await.unwrap();
+        let key = IndexKey::Root(root.clone());
+        session
+            .prepare_index(std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        assert!(!root.join(".svode/routines.db").exists());
+        assert!(
+            session
+                .index()
+                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::Read)
+                .await
+        );
+        assert!(
+            !session
+                .index()
+                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::WithProjection)
+                .await
+        );
+        session.prepare_mutation(&[path]).await.unwrap();
+        let pool = session
+            .index_updates()
+            .routines_pool(session.index(), &key)
+            .await
+            .unwrap();
+        let items: Vec<String> =
+            sqlx::query_scalar("SELECT entry_path FROM routine_observation_baseline")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(items, ["note.md"]);
+        session.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_projection_does_not_authorize_writing_after_store_loss() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        project(&root);
+        let path = root.join("note.md");
+        fs::write(&path, "# Note\n").unwrap();
+        let key = IndexKey::Root(root.clone());
+        let session = ProjectSession::standalone();
+        session.open_project(&root).await.unwrap();
+        session
+            .prepare_mutation(std::slice::from_ref(&path))
+            .await
+            .unwrap();
+        session.require_existing_standalone_routine_store();
+        session
+            .prepare_mutation(std::slice::from_ref(&path))
+            .await
+            .unwrap();
+        let db = root.join(".svode/routines.db");
+        fs::rename(&db, root.join("parked.db")).unwrap();
+        assert!(
+            session
+                .index()
+                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::WithProjection)
+                .await
+        );
+        assert!(session.prepare_mutation(&[path]).await.is_err());
+        session.prepare_index(&[key]).await.unwrap();
+        assert!(!db.exists());
         session.close().await;
     }
 

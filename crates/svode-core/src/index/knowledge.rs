@@ -867,6 +867,33 @@ fn finalize_merged_response(
     primary.status = combined_status(primary).to_string();
 }
 
+impl KnowledgeResponse {
+    /// Preserve the cause of a failed source check even when a previous
+    /// snapshot is readable or another Space can answer the search.
+    pub fn with_preparation_error(
+        mut self,
+        error: Option<super::freshness::IndexUnavailable>,
+    ) -> Self {
+        if let Some(error) = error {
+            for diagnostic in error.diagnostics {
+                if let Some(generic) = self.diagnostics.iter_mut().find(|item| {
+                    item.space_id == diagnostic.space_id
+                        && matches!(
+                            item.code.as_str(),
+                            "pool_unavailable" | "snapshot_unavailable"
+                        )
+                }) {
+                    *generic = diagnostic;
+                } else {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+            self.status = combined_status(&self).to_string();
+        }
+        self
+    }
+}
+
 fn combined_status(response: &KnowledgeResponse) -> &'static str {
     if response.readable_pools == 0 && !response.diagnostics.is_empty() {
         "error"

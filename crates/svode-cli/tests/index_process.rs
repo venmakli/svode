@@ -384,3 +384,45 @@ fn a_signal_during_an_index_build_closes_the_pools() {
     assert_fresh(&search);
     assert_eq!(paths(&search, "items"), ["notes/needle.md"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn protected_profile_index_reads_leave_missing_history_absent() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let home = fixture._temp.path();
+    let config = home.join(".config");
+    let device = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        config.clone()
+    };
+    write(
+        &device.join(common::process::TEST_IDENTIFIER).join(".rt/d"),
+        "",
+    );
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+    ];
+    let read = |args: &[&str]| {
+        let (exit, value) = common::process::json_with(root, args, None, &env);
+        assert_eq!(exit, 0, "{value}");
+        assert_fresh(&value);
+        value
+    };
+    assert_eq!(
+        paths(&read(&["search", "needle"]), "items"),
+        ["notes/needle.md"]
+    );
+    write(&root.join("latest.md"), "---\ntitle: Latest\n---\n");
+    assert_eq!(
+        read(&["knowledge", "search", "Latest"])["items"][0]["nodeId"],
+        "page:root:latest.md"
+    );
+    assert_eq!(
+        read(&["collection", "query", "--collection", "tasks"])["items"][0]["meta"]["title"],
+        "Alpha"
+    );
+    assert!(!root.join(".svode/routines.db").exists());
+}

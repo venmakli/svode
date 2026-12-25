@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use svode_core::index::IndexKey;
-use svode_core::index::freshness::IndexFreshness;
+use svode_core::index::freshness::{IndexFreshness, IndexUnavailable};
 use svode_core::index::knowledge::KnowledgeScope;
 use svode_core::index::state::IndexRuntimeState;
 use svode_core::runtime::session::{ProjectSession, SessionError};
@@ -390,6 +390,21 @@ impl RequestSession {
         Ok(session.prepare_index(&keys).await?)
     }
 
+    pub(crate) async fn prepare_session_search(
+        session: &ProjectSession,
+        project: &Path,
+        scope: &KnowledgeScope,
+    ) -> Result<(PathBuf, Option<IndexUnavailable>), SessionError> {
+        let project = session.open_project(project).await?;
+        // The snapshot read reports unavailable Spaces itself. A failed
+        // refresh of a ready Space also needs its preparation diagnostic.
+        let error = match session.index().keys_for_scope(project, scope).await {
+            Ok(keys) => session.prepare_index(&keys).await.err(),
+            Err(_) => None,
+        };
+        Ok((project.to_path_buf(), error))
+    }
+
     /// Prepares an index read of Search and returns the Project path it
     /// reads. A project a window has open is read from its runtime as it
     /// is; any other one from its session, picked as for a bridge read,
@@ -401,17 +416,11 @@ impl RequestSession {
         desktop: &IndexRuntimeState,
         project: &Path,
         scope: &KnowledgeScope,
-    ) -> Result<PathBuf, SessionError> {
+    ) -> Result<(PathBuf, Option<IndexUnavailable>), SessionError> {
         let Some(session) = self.index_session(sessions, desktop, project).await else {
-            return Ok(project.to_path_buf());
+            return Ok((project.to_path_buf(), None));
         };
-        let project = session.open_project(project).await?;
-        if let Ok(keys) = session.index().keys_for_scope(project, scope).await
-            && let Err(error) = session.prepare_index(&keys).await
-        {
-            tracing::warn!("the index of a Search read could not be prepared: {error}");
-        }
-        Ok(project.to_path_buf())
+        Self::prepare_session_search(&session, project, scope).await
     }
 
     /// Rebuilds every pool of a project no window has open in its session,
@@ -433,13 +442,8 @@ impl RequestSession {
                 return true;
             }
         };
-        let git = session.git().cli().ok();
         for key in session.index().keys_for_project(project).await {
-            if let Err(error) = session
-                .index_updates()
-                .repair_space(session.index(), &key, git)
-                .await
-            {
+            if let Err(error) = session.repair_index_for_read(&key).await {
                 tracing::warn!("project index repair failed for {key:?}: {error}");
             }
         }

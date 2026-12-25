@@ -1167,7 +1167,7 @@ async fn prepared_tool_host_uses_actual_short_read_and_mutation_owner() {
             .is_empty()
     );
     assert!(root.join(".svode/index.db").exists());
-    assert!(database_path(root).exists());
+    assert!(!database_path(root).exists());
     assert!(!f.placement.serves(root));
     assert!(f.placement.projects().routines().is_protected());
     assert_eq!(f.lifecycle.status().work.len(), 1);
@@ -1177,6 +1177,7 @@ async fn prepared_tool_host_uses_actual_short_read_and_mutation_owner() {
     )
     .await;
     assert!(!write.is_error, "{write:?}");
+    assert!(database_path(root).exists());
     let created = write.structured_content.unwrap();
     let path = created["path"]
         .as_str()

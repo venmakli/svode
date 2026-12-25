@@ -664,10 +664,14 @@ async fn current_short_source_native_unregistered_root_and_child_use_actual_shor
     assert_eq!(result.key, root_key);
     assert_eq!(result.space_dir, f.root);
     assert!(result.freshness.verified_at.is_some());
-    assert_eq!(
-        f.runtime.routines().open_keys_for_project(&f.root).await,
-        [root_key.clone()]
+    assert!(
+        f.runtime
+            .routines()
+            .open_keys_for_project(&f.root)
+            .await
+            .is_empty()
     );
+    assert!(!f.root.join(".svode/routines.db").exists());
     assert!(!f.root.join("child/.svode/routines.db").exists());
     assert!(!f.root.join("child/.svode/index.db").exists());
 
@@ -682,6 +686,18 @@ async fn current_short_source_native_unregistered_root_and_child_use_actual_shor
     };
     assert_eq!(child_result.key, child_key);
     assert_eq!(child_result.space_dir, f.root.join("child"));
+    assert!(!f.root.join("child/.svode/routines.db").exists());
+    for request in [&root, &child] {
+        let source = f
+            .runtime
+            .guard_admitted_local_mcp_key(&f.lifecycle, request, None)
+            .await
+            .unwrap();
+        f.runtime
+            .prepare_guarded_local_mcp_source(&source, IndexPreparation::WithProjection)
+            .await
+            .unwrap();
+    }
     let actual = f.runtime.routines().open_keys_for_project(&f.root).await;
     assert_eq!(actual.len(), 2);
     assert!(actual.contains(&root_key) && actual.contains(&child_key));
@@ -764,7 +780,7 @@ async fn current_short_source_native_unregistered_root_and_child_use_actual_shor
 }
 
 #[tokio::test]
-async fn current_short_source_native_unknown_history_refuses_before_index_or_store_repair() {
+async fn current_short_source_native_unknown_history_allows_search_but_refuses_mutation() {
     for mode in ["lost", "corrupt"] {
         let f = Fixture::new(IDLE_CLOSE, false).await;
         let admitted = admit_source(&f, None).await;
@@ -777,13 +793,24 @@ async fn current_short_source_native_unknown_history_refuses_before_index_or_sto
         let local = f.root.join(".svode/local.json");
         let before_db = std::fs::read(&db).ok();
         let before_local = std::fs::read(&local).ok();
+        let result = f
+            .runtime
+            .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+            .await
+            .unwrap();
+        assert!(result.freshness.verified_at.is_some());
+        assert!(f.root.join(".svode/index.db").exists());
+        let source = f
+            .runtime
+            .guard_admitted_local_mcp_key(&f.lifecycle, &admitted, None)
+            .await
+            .unwrap();
         assert!(
             f.runtime
-                .prepare_admitted_local_mcp_source(&f.lifecycle, &admitted)
+                .prepare_guarded_local_mcp_source(&source, IndexPreparation::WithProjection)
                 .await
                 .is_err()
         );
-        assert!(!f.root.join(".svode/index.db").exists());
         assert_eq!(std::fs::read(&db).ok(), before_db);
         assert_eq!(std::fs::read(&local).ok(), before_local);
         assert!(

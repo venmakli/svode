@@ -62,9 +62,17 @@ impl IndexUnavailable {
     }
 }
 
+/// A file check alone never certifies the baseline for a managed mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPreparation {
+    Read,
+    WithProjection,
+}
+
 /// Last completed check of one pool against its sources.
 #[derive(Debug, Clone)]
 pub(crate) struct Verification {
+    preparation: IndexPreparation,
     at: Instant,
     wall: String,
 }
@@ -105,10 +113,11 @@ impl IndexRuntimeState {
         }
     }
 
-    pub(crate) async fn record_verification(&self, key: &IndexKey) {
+    pub(crate) async fn record_verification(&self, key: &IndexKey, preparation: IndexPreparation) {
         self.verifications.lock().await.insert(
             key.clone(),
             Verification {
+                preparation,
                 at: Instant::now(),
                 wall: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             },
@@ -128,12 +137,21 @@ impl IndexRuntimeState {
     }
 
     /// Whether the last completed check of `key` is younger than `window`.
-    pub async fn verified_within(&self, key: &IndexKey, window: Duration) -> bool {
+    pub async fn verified_within(
+        &self,
+        key: &IndexKey,
+        window: Duration,
+        preparation: IndexPreparation,
+    ) -> bool {
         self.verifications
             .lock()
             .await
             .get(key)
-            .is_some_and(|verification| verification.at.elapsed() < window)
+            .is_some_and(|verification| {
+                verification.at.elapsed() < window
+                    && (preparation == IndexPreparation::Read
+                        || verification.preparation == preparation)
+            })
     }
 
     /// Freshness of the open pools of `keys` as this process holds them. It
@@ -264,7 +282,11 @@ mod tests {
         assert_eq!(fresh.status, IndexFreshnessStatus::Fresh);
         assert!(fresh.verified_at.is_some());
         assert!(fresh.diagnostics.is_empty());
-        assert!(state.verified_within(&key, Duration::from_secs(60)).await);
+        assert!(
+            state
+                .verified_within(&key, Duration::from_secs(60), IndexPreparation::Read)
+                .await
+        );
 
         sqlx::query("UPDATE knowledge_manifest SET failure_count = 2 WHERE singleton = 1")
             .execute(&state.existing_pool(&key).await.unwrap())
@@ -275,7 +297,11 @@ mod tests {
         assert_eq!(partial.diagnostics[0].code, "scan_incomplete");
 
         state.close_key(&key).await;
-        assert!(!state.verified_within(&key, Duration::from_secs(60)).await);
+        assert!(
+            !state
+                .verified_within(&key, Duration::from_secs(60), IndexPreparation::Read)
+                .await
+        );
         stores.close_key(&key).await;
     }
 

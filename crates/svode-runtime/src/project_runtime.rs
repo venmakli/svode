@@ -1177,7 +1177,7 @@ impl ProjectRuntime {
         filters: KnowledgeFilters,
     ) -> Result<KnowledgeResponse, SessionError> {
         let request = RequestSession::default();
-        let project = request
+        let (project, preparation_error) = request
             .prepare_search(
                 &self.sessions,
                 &self.index,
@@ -1197,7 +1197,8 @@ impl ProjectRuntime {
             search_limit,
             filters,
         )
-        .await)
+        .await
+        .with_preparation_error(preparation_error))
     }
 
     /// Knowledge snapshot, search and neighbors for a served or protected
@@ -1222,31 +1223,21 @@ impl ProjectRuntime {
                 let prepared = self
                     .prepare_registered_search_session(project, services)
                     .await?;
-                if let Some(session) = prepared.short_session() {
-                    let root = session.open_project(prepared.owner_project()).await?;
-                    let target_scope = scope.as_ref().unwrap_or(&KnowledgeScope::Project);
-                    if let Ok(keys) = session.index().keys_for_scope(root, target_scope).await
-                        && let Err(error) = session.prepare_index(&keys).await
-                    {
-                        tracing::warn!("the index of a Search read could not be prepared: {error}");
-                    }
-                    return Ok(svode_core::index::service::read_project_knowledge(
-                        session.index(),
-                        root,
-                        scope,
-                        query,
-                        node_offset,
-                        edge_offset,
-                        node_limit,
-                        edge_limit,
-                        search_limit,
-                        filters,
-                    )
-                    .await);
-                }
-                return Ok(svode_core::index::service::read_project_knowledge(
-                    &self.index,
-                    project,
+                let (index, root, preparation_error) =
+                    if let Some(session) = prepared.short_session() {
+                        let (root, error) = RequestSession::prepare_session_search(
+                            session,
+                            prepared.owner_project(),
+                            scope.as_ref().unwrap_or(&KnowledgeScope::Project),
+                        )
+                        .await?;
+                        (session.index(), root, error)
+                    } else {
+                        (&self.index, project.to_path_buf(), None)
+                    };
+                let result = svode_core::index::service::read_project_knowledge(
+                    index,
+                    &root,
                     scope,
                     query,
                     node_offset,
@@ -1256,7 +1247,13 @@ impl ProjectRuntime {
                     search_limit,
                     filters,
                 )
-                .await);
+                .await;
+                self.recheck_local_mcp_request(&prepared)
+                    .await
+                    .map_err(|_| {
+                        crate::error::AppError::PathNotAccessible(project.display().to_string())
+                    })?;
+                return Ok(result.with_preparation_error(preparation_error));
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -1339,13 +1336,8 @@ impl ProjectRuntime {
                                     return;
                                 }
                             };
-                            let git = session.git().cli().ok();
                             for key in session.index().keys_for_project(root).await {
-                                if let Err(error) = session
-                                    .index_updates()
-                                    .repair_space(session.index(), &key, git)
-                                    .await
-                                {
+                                if let Err(error) = session.repair_index_for_read(&key).await {
                                     tracing::warn!(
                                         "project index repair failed for {key:?}: {error}"
                                     );

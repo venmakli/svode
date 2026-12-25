@@ -11,7 +11,9 @@ use svode_core::agent_adapters::AgentId;
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::git::version_context::{VERSION_AUTHORITY_ACTIVE, VersionWork, scope_project};
 use svode_core::index::{
-    CurrentShortSourceGuard, freshness::IndexFreshness, knowledge::KnowledgeScope,
+    CurrentShortSourceGuard,
+    freshness::{IndexFreshness, IndexPreparation},
+    knowledge::KnowledgeScope,
 };
 use svode_core::routines::{
     model::{
@@ -492,7 +494,8 @@ impl ServerToolHost<'_> {
                 })?;
             self.placement
                 .projects()
-                .prepare_guarded_local_mcp_source(source)
+                // Only mutations and Routine tools retain short sources.
+                .prepare_guarded_local_mcp_source(source, IndexPreparation::WithProjection)
                 .await
                 .map_err(|error| source_error_for_key(error, key))?
         } else {

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlx::SqlitePool;
 
+use super::freshness::IndexPreparation;
 use super::manifest::SourceManifestRecord;
 use super::model::{IndexedPage, KnowledgeArtifact};
 use super::reconcile::{RECONCILE_ATTEMPTS, ReconcileOutcome, reconcile_pool_with_source};
@@ -25,6 +26,37 @@ pub enum IndexUpdateError {
     Routine(#[from] RoutineStoreError),
     #[error(transparent)]
     Observation(#[from] ObservationError),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReconcileTarget<'a> {
+    IndexOnly(Option<&'a dyn CurrentShortSourceGuard>),
+    WithProjection(Option<&'a CurrentShortRoutineStore<'a>>),
+}
+
+impl ReconcileTarget<'_> {
+    pub(crate) fn preparation(&self) -> IndexPreparation {
+        match self {
+            Self::IndexOnly(_) => IndexPreparation::Read,
+            Self::WithProjection(_) => IndexPreparation::WithProjection,
+        }
+    }
+
+    pub(crate) fn source(&self) -> Option<&dyn CurrentShortSourceGuard> {
+        match self {
+            Self::IndexOnly(source) => *source,
+            Self::WithProjection(store) => store.map(|store| store.source()),
+        }
+    }
+
+    pub(crate) async fn recheck(&self) -> Result<(), IndexUpdateError> {
+        match self {
+            Self::IndexOnly(Some(source)) => source.recheck().await?,
+            Self::WithProjection(Some(store)) => store.recheck().await?,
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -269,6 +301,23 @@ impl<'a> IndexUpdateState<'a> {
         Ok(())
     }
 
+    async fn finish_verification(
+        &self,
+        index_state: &IndexRuntimeState,
+        key: &IndexKey,
+        target: ReconcileTarget<'_>,
+    ) -> Result<(), IndexUpdateError> {
+        if let ReconcileTarget::WithProjection(store) = target {
+            self.sync_routine_projection_inner(index_state, key, store)
+                .await?;
+        }
+        target.recheck().await?;
+        index_state
+            .record_verification(key, target.preparation())
+            .await;
+        target.recheck().await
+    }
+
     pub async fn repair_space<E: GitDateExecutor>(
         &self,
         index_state: &IndexRuntimeState,
@@ -276,17 +325,23 @@ impl<'a> IndexUpdateState<'a> {
         executor: Option<&E>,
     ) -> Result<(), IndexUpdateError> {
         let short_store = self.hold_short_store(index_state, key).await?;
-        Box::pin(self.repair_space_inner(index_state, key, executor, short_store.as_ref())).await
+        Box::pin(self.repair_space_inner(
+            index_state,
+            key,
+            executor,
+            ReconcileTarget::WithProjection(short_store.as_ref()),
+        ))
+        .await
     }
 
-    async fn repair_space_inner<E: GitDateExecutor>(
+    pub(crate) async fn repair_space_inner<E: GitDateExecutor>(
         &self,
         index_state: &IndexRuntimeState,
         key: &IndexKey,
         executor: Option<&E>,
-        short_store: Option<&CurrentShortRoutineStore<'_>>,
+        target: ReconcileTarget<'_>,
     ) -> Result<(), IndexUpdateError> {
-        let source = short_store.map(|store| store.source());
+        let source = target.source();
         let pool = if let Some(source) = source {
             index_state
                 .get_or_create_current_short_source(source)
@@ -313,11 +368,7 @@ impl<'a> IndexUpdateState<'a> {
         .await?;
         check_short_source(source, key, &dir).await?;
         index_state.rebuild_source_backlinks(key).await?;
-        self.sync_routine_projection_inner(index_state, key, short_store)
-            .await?;
-        check_short_source(source, key, &dir).await?;
-        index_state.record_verification(key).await;
-        check_short_source(source, key, &dir).await?;
+        self.finish_verification(index_state, key, target).await?;
         // The request-specific observation is not detached quarantine
         // maintenance authority; an ordinary owner can do its own cleanup.
         if complete && source.is_none() {
@@ -340,53 +391,35 @@ impl<'a> IndexUpdateState<'a> {
         // This is also called from deeply nested ordinary mutation
         // futures. Keep the shared guarded reconciliation branch boxed.
         let short_store = self.hold_short_store(index_state, key).await?;
-        Box::pin(self.reconcile_space_inner(index_state, key, executor, short_store.as_ref())).await
-    }
-
-    pub(crate) async fn reconcile_current_short_source<E: GitDateExecutor>(
-        &self,
-        index_state: &IndexRuntimeState,
-        executor: Option<&E>,
-        store: &CurrentShortRoutineStore<'_>,
-    ) -> Result<(), IndexUpdateError> {
         Box::pin(self.reconcile_space_inner(
             index_state,
-            store.source().key(),
+            key,
             executor,
-            Some(store),
+            ReconcileTarget::WithProjection(short_store.as_ref()),
         ))
         .await
     }
 
-    async fn reconcile_space_inner<E: GitDateExecutor>(
+    pub(crate) async fn reconcile_space_inner<E: GitDateExecutor>(
         &self,
         index_state: &IndexRuntimeState,
         key: &IndexKey,
         executor: Option<&E>,
-        short_store: Option<&CurrentShortRoutineStore<'_>>,
+        target: ReconcileTarget<'_>,
     ) -> Result<(), IndexUpdateError> {
-        let source = short_store.map(|store| store.source());
+        let source = target.source();
         let flag = index_state.reconcile_active_flag(key).await;
         flag.store(true, Ordering::SeqCst);
         let _flag_guard = ActiveFlagGuard(flag);
         for _ in 0..RECONCILE_ATTEMPTS {
             match reconcile_pool_with_source(executor, index_state, key, source).await? {
                 ReconcileOutcome::Applied => {
-                    self.sync_routine_projection_inner(index_state, key, short_store)
-                        .await?;
-                    if let Some(store) = short_store {
-                        store.recheck().await?;
-                    }
-                    index_state.record_verification(key).await;
-                    if let Some(store) = short_store {
-                        store.recheck().await?;
-                    }
-                    return Ok(());
+                    return self.finish_verification(index_state, key, target).await;
                 }
                 ReconcileOutcome::Retry => continue,
                 ReconcileOutcome::Rebuild => {
                     return self
-                        .repair_space_inner(index_state, key, executor, short_store)
+                        .repair_space_inner(index_state, key, executor, target)
                         .await;
                 }
             }

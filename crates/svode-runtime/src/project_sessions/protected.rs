@@ -3,7 +3,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use svode_core::index::freshness::IndexUnavailable;
+use svode_core::index::freshness::{IndexPreparation, IndexUnavailable};
 use svode_core::index::{CurrentShortSourceGuard, IndexError};
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::session::SharedProjectSessionServices;
@@ -328,7 +328,8 @@ impl ProjectRuntime {
         let source = self
             .guard_admitted_local_mcp_key(lifecycle, request, requested)
             .await?;
-        self.prepare_guarded_local_mcp_source(&source).await
+        self.prepare_guarded_local_mcp_source(&source, IndexPreparation::Read)
+            .await
     }
 
     /// Retain the original physical source of the admitted call. Preparation
@@ -386,6 +387,7 @@ impl ProjectRuntime {
     pub async fn prepare_guarded_local_mcp_source(
         &self,
         source: &AdmittedShortSource<'_>,
+        preparation: IndexPreparation,
     ) -> Result<LocalMcpSourceObservation, ProtectedSessionError> {
         if !std::ptr::eq(self, source.runtime) {
             return Err(ProtectedSessionError::Unavailable);
@@ -393,7 +395,9 @@ impl ProjectRuntime {
         source.recheck_current().await?;
         let entry = &source.request.prepared().lease().entry;
         let freshness = match &entry.session {
-            Some(session) => Box::pin(session.prepare_current_short_source(source)).await?,
+            Some(session) => {
+                Box::pin(session.prepare_current_short_source(source, preparation)).await?
+            }
             // A served read observes current freshness of its existing
             // index, with no short pool or competing ordinary verification.
             None => {
