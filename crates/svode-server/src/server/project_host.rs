@@ -518,6 +518,31 @@ impl ProjectPlacement {
                 identity.config_dir(),
             ));
             agents.runtime().observe_turns(git.clone());
+            let weak = installation.clone();
+            agents.runtime().retain_background_work(move |key, cwd| {
+                let placement = ProjectPlacement(weak.upgrade()?);
+                let root = super::connection::attributed_project(&placement, key)
+                    .ok()?
+                    .or_else(|| placement.projects().project_for_path(cwd))?;
+                if !cwd.starts_with(&root) || !placement.serves(&root) {
+                    return None;
+                }
+                let claim = placement.projects().hold_project(&root)?;
+                let id =
+                    svode_runtime::session_attachments::project_id(placement.identity(), &root)
+                        .ok()?;
+                let work = placement
+                    .0
+                    .lifecycle
+                    .admit(svode_runtime::lifecycle::Work::Operation {
+                        operation: "agent_runtime_activity".into(),
+                        address: svode_runtime::channel::RequestAddress::Project {
+                            project: placement.identity().local_project_address(id),
+                        },
+                    })
+                    .ok()?;
+                Some(Arc::new((claim, work)))
+            });
             Installation {
                 identity,
                 projects,

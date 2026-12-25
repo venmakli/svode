@@ -1097,6 +1097,52 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         Ok(state.runtime().media(&session, &item_id, &segment_id))
     }
 
+    async fn agent_runtime_child_detail(
+        &self,
+        session: SessionKey,
+        assignment: String,
+        item_id: String,
+        project_path: Option<String>,
+    ) -> Result<DetailOutcome, AppError> {
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
+        Ok(self
+            .sessions()
+            .runtime()
+            .child_detail(&session, &assignment, &item_id)?)
+    }
+
+    async fn agent_runtime_child_media(
+        &self,
+        session: SessionKey,
+        assignment: String,
+        item_id: String,
+        segment_id: String,
+        project_path: Option<String>,
+    ) -> Result<MediaOutcome, AppError> {
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
+        Ok(self
+            .sessions()
+            .runtime()
+            .child_media(&session, &assignment, &item_id, &segment_id)?)
+    }
+
+    async fn agent_runtime_child_cancel(
+        &self,
+        session: SessionKey,
+        assignment: String,
+        child: String,
+        project_path: Option<String>,
+    ) -> Result<bool, AppError> {
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
+        Ok(self
+            .sessions()
+            .runtime()
+            .cancel_child(&session, &child, &assignment)?)
+    }
+
     async fn agent_runtime_fork_session(
         &self,
         project_path: String,
@@ -1357,9 +1403,10 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         if let Some(project) = &project_path
             && let Ok((_, queue)) = super::queue::scope(self, Path::new(project), &session)
         {
-            queue.writer_lost();
             let _guard = queue.gate.lock().await;
-            return Ok(connections.release_session(&session).await?);
+            connections.release_session(&session).await?;
+            queue.writer_lost();
+            return Ok(());
         }
         Ok(connections.release_session(&session).await?)
     }

@@ -19,7 +19,7 @@ export interface SessionActivity {
 }
 
 /** A chat and an in-flight send can keep following the same runtime activity. */
-export function createSessionActivity(session: AgentSessionKeyDto): SessionActivity {
+export function createSessionActivity(session: AgentSessionKeyDto, assignment?: string | null): SessionActivity {
   const listeners = new Set<() => void>();
   let current = EMPTY_ACTIVITY;
   let subscription: AgentActivitySubscription | null = null;
@@ -34,6 +34,8 @@ export function createSessionActivity(session: AgentSessionKeyDto): SessionActiv
       session,
       (snapshot) => publish({ snapshot, error: null }),
       (error) => publish({ snapshot: current.snapshot, error }),
+      undefined,
+      assignment,
     );
   };
 

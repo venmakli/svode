@@ -633,8 +633,11 @@ impl SessionFileProof {
     }
 }
 
+type BackgroundClaim = dyn Fn(&SessionKey, &Path) -> Option<TurnHold> + Send + Sync;
+
 #[derive(Default)]
 struct Inner {
+    background_claim: std::sync::OnceLock<Arc<BackgroundClaim>>,
     config: RuntimeConfig,
     managed_connections: bool,
     next_connection: AtomicU64,
@@ -788,6 +791,9 @@ struct Connection {
 }
 
 struct Session {
+    /// Updated under the projection lock, independently of turn settlement.
+    background: Mutex<Option<TurnHold>>,
+    retiring: AtomicBool,
     latest: Mutex<Option<TurnReceipt>>,
     /// True during the provider prompt. An outstanding injection owns the
     /// lock until its reply or connection loss, even if its caller goes away.
@@ -1026,6 +1032,21 @@ impl AgentRuntime {
         Ok(id)
     }
 
+    /// In-memory ACP endpoint for host delivery tests. No process or
+    /// production connection uses this transport.
+    #[cfg(feature = "test-support")]
+    pub fn attach_scripted(&self, launch: &AcpLaunch, io: tokio::io::DuplexStream) -> ConnectionId {
+        let (reader, writer) = tokio::io::split(io);
+        self.attach(
+            launch,
+            reader,
+            writer,
+            None,
+            ConnectionPurpose::Interactive,
+            None,
+        )
+    }
+
     /// Registers a connection over an already open transport.
     fn attach<R, W>(
         &self,
@@ -1062,7 +1083,9 @@ impl AgentRuntime {
             interactive: purpose != ConnectionPurpose::Routine,
             // DF-419E negotiates this on compatible interactive connections.
             address_admission: Mutex::new(()),
-            delegation: cfg!(test) && process.is_none() && purpose != ConnectionPurpose::Routine,
+            delegation: cfg!(any(test, feature = "test-support"))
+                && process.is_none()
+                && purpose != ConnectionPurpose::Routine,
             steering_supported: AtomicBool::new(false),
             exclusive: (purpose == ConnectionPurpose::Exclusive)
                 .then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
@@ -1297,7 +1320,7 @@ impl AgentRuntime {
         }
         let session = self.session(key)?;
         let projection = session.projection.lock().unwrap();
-        if projection.turn_active() {
+        if projection.busy() {
             return Err(AgentRuntimeError::TurnActive);
         }
         let id = *self
@@ -1351,7 +1374,7 @@ impl AgentRuntime {
             .ok_or(AgentRuntimeError::WriterRequired)?;
         let retirement = {
             let projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.busy() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             self.with_current_prompt_writer(writer, &session, false, || {
@@ -2246,7 +2269,7 @@ impl AgentRuntime {
             .ok_or(AgentRuntimeError::SessionNotFound)?;
         {
             let projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.busy() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             if session.connection.is_exclusive()
@@ -2315,7 +2338,7 @@ impl AgentRuntime {
         };
         {
             let projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.busy() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             if !session.unprompted.load(Ordering::Acquire) || session.listed.load(Ordering::Acquire)
@@ -2715,7 +2738,7 @@ impl AgentRuntime {
                 // Never attach over an actual active projection, even
                 // if its writer is concurrently retiring. The registry's
                 // claim below still decides ownership when it is idle.
-                if open.projection.lock().unwrap().turn_active() {
+                if open.projection.lock().unwrap().busy() {
                     return Err(AgentRuntimeError::TurnActive);
                 }
             } else if Arc::ptr_eq(&open.connection, connection)
@@ -2983,6 +3006,8 @@ impl AgentRuntime {
         let session = Arc::new(Session {
             fork_or_release: tokio::sync::Mutex::new(()),
             steering: Arc::default(),
+            background: Mutex::default(),
+            retiring: AtomicBool::new(false),
             latest: Mutex::default(),
             acp_id: acp_id.to_string(),
             connection: connection.clone(),
@@ -3062,8 +3087,12 @@ impl AgentRuntime {
             .fork_or_release
             .try_lock()
             .map_err(|_| AgentRuntimeError::TurnActive)?;
-        if session.projection.lock().unwrap().turn_active() {
-            return Err(AgentRuntimeError::TurnActive);
+        {
+            let projection = session.projection.lock().unwrap();
+            if projection.busy() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            session.retiring.store(true, Ordering::Release);
         }
         self.close_session(&session).await;
         self.delete_unprompted(&session).await;
@@ -3088,7 +3117,7 @@ impl AgentRuntime {
         };
         let retirement = {
             let projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.busy() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             let claim = session.writer.lock().unwrap();
@@ -3128,6 +3157,15 @@ impl AgentRuntime {
         }
         self.inner.catalog.changed(&session.connection.agent);
         exact_route
+    }
+
+    /// Retain the owning project when work first appears outside a prompt,
+    /// for example after resume. This is not a new turn or Git boundary.
+    pub fn retain_background_work(
+        &self,
+        claim: impl Fn(&SessionKey, &Path) -> Option<TurnHold> + Send + Sync + 'static,
+    ) {
+        assert!(self.inner.background_claim.set(Arc::new(claim)).is_ok());
     }
 
     /// The host that hears the start and end of every turn this runtime
@@ -3525,6 +3563,9 @@ impl AgentRuntime {
             .and_then(|request| request.terminal.take());
         {
             let mut projection = session.projection.lock().unwrap();
+            if session.retiring.load(Ordering::Acquire) {
+                return Err(AgentRuntimeError::WriterRequired);
+            }
             if projection.turn_active() || projection.pending().is_some() {
                 return Err(AgentRuntimeError::TurnActive);
             }
@@ -3758,6 +3799,13 @@ impl AgentRuntime {
                     None,
                 );
                 projection.finish_turn(&turn, reason, error);
+                session.refresh_background(
+                    &projection,
+                    settlement
+                        .as_ref()
+                        .and_then(|s| s.hold.as_ref())
+                        .or(_hold.as_ref()),
+                );
             }
             if let Some(inner) = session.connection.runtime.upgrade() {
                 inner.catalog.changed(&session.connection.agent);
@@ -3880,6 +3928,7 @@ impl AgentRuntime {
                 .expect("checked above");
             rpc.respond(id, acp::answer(&answer));
         })?;
+        session.refresh_background(&projection, None);
         Ok(AnswerOutcome::Accepted)
     }
 
@@ -3943,10 +3992,28 @@ impl AgentRuntime {
         listed
     }
 
+    /// An older client cannot receive a child request or assignment delta.
+    pub fn subscribe_legacy(
+        &self,
+        key: &SessionKey,
+    ) -> Result<SessionSubscription, AgentRuntimeError> {
+        let session = self.session(key)?;
+        if session.connection.delegation {
+            return Err(AgentRuntimeError::OpenUnsupported);
+        }
+        self.subscribe_root(session)
+    }
+
     /// Opening a session in a surface: it becomes the most recently opened
     /// one for the process detail bound.
     pub fn subscribe(&self, key: &SessionKey) -> Result<SessionSubscription, AgentRuntimeError> {
-        let session = self.session(key)?;
+        self.subscribe_root(self.session(key)?)
+    }
+
+    fn subscribe_root(
+        &self,
+        session: Arc<Session>,
+    ) -> Result<SessionSubscription, AgentRuntimeError> {
         session.opened.store(self.next_open(), Ordering::Relaxed);
         let subscription = session.projection.lock().unwrap().subscribe();
         Ok(SessionSubscription {
@@ -3997,13 +4064,13 @@ impl AgentRuntime {
     fn read_child<T>(
         &self,
         key: &SessionKey,
-        child: &str,
+        assignment: &str,
         read: impl FnOnce(&Projection) -> T,
     ) -> Result<T, AgentRuntimeError> {
         let session = self.session(key)?;
         let projection = session.projection.lock().unwrap();
         projection
-            .child(child)
+            .assigned_feed(assignment)
             .map(read)
             .ok_or(AgentRuntimeError::SessionNotFound)
     }
@@ -4012,9 +4079,9 @@ impl AgentRuntime {
     pub fn subscribe_child(
         &self,
         key: &SessionKey,
-        child: &str,
+        assignment: &str,
     ) -> Result<SessionSubscription, AgentRuntimeError> {
-        self.read_child(key, child, |feed| {
+        self.read_child(key, assignment, |feed| {
             let subscription = feed.subscribe();
             SessionSubscription {
                 snapshot: subscription.snapshot,
@@ -4026,20 +4093,20 @@ impl AgentRuntime {
     pub fn child_detail(
         &self,
         key: &SessionKey,
-        child: &str,
+        assignment: &str,
         item: &str,
     ) -> Result<DetailOutcome, AgentRuntimeError> {
-        self.read_child(key, child, |feed| feed.detail(item))
+        self.read_child(key, assignment, |feed| feed.detail(item))
     }
 
     pub fn child_media(
         &self,
         key: &SessionKey,
-        child: &str,
+        assignment: &str,
         item: &str,
         segment: &str,
     ) -> Result<MediaOutcome, AgentRuntimeError> {
-        self.read_child(key, child, |feed| feed.media(item, segment))
+        self.read_child(key, assignment, |feed| feed.media(item, segment))
     }
 
     pub fn detail(&self, key: &SessionKey, item_id: &str) -> DetailOutcome {
@@ -4398,15 +4465,33 @@ impl Session {
         )
     }
 
+    fn refresh_background(&self, projection: &Projection, original: Option<&TurnHold>) {
+        if !self.connection.delegation {
+            return;
+        }
+        let mut held = self.background.lock().unwrap();
+        if !projection.busy() {
+            held.take();
+        } else if !projection.turn_active() && held.is_none() {
+            // Exchange the turn lease for non-actionable background work.
+            // If shutdown already closed admission, keep existing custody.
+            // The queue's predecessor Settlement is independent of both.
+            *held = self
+                .connection
+                .runtime
+                .upgrade()
+                .and_then(|runtime| runtime.background_claim.get()?(&self.key(), &self.cwd))
+                .or_else(|| original.cloned());
+        }
+    }
+
     /// How long nothing has held the session's data; zero while its writer,
     /// a live turn or a subscriber does.
     fn idle_for(&self, now: Instant) -> Duration {
         let writer = self.writer.lock().unwrap().is_some();
         let held = writer || {
             let projection = self.projection.lock().unwrap();
-            projection.turn_active()
-                || projection.pending().is_some()
-                || projection.subscribers() > 0
+            projection.busy() || projection.subscribers() > 0
         };
         let mut idle_since = self.idle_since.lock().unwrap();
         if held {
@@ -4484,6 +4569,7 @@ impl Session {
             );
         }
         projection.interrupt();
+        self.background.lock().unwrap().take();
         self.writer.lock().unwrap().take();
         projection.set_writer(WriterState::None);
     }
@@ -4725,9 +4811,7 @@ impl Connection {
         self.holds.load(Ordering::SeqCst) > 0
             || self.sessions().iter().any(|session| {
                 let projection = session.projection.lock().unwrap();
-                projection.turn_active()
-                    || projection.pending().is_some()
-                    || projection.subscribers() > 0
+                projection.busy() || projection.subscribers() > 0
             })
     }
 
@@ -4934,6 +5018,9 @@ fn handle(connection: &Connection, message: Incoming) {
                 use normalize::delegation::{Patch, State};
                 let mut interactions = session.interactions.lock().unwrap();
                 let mut projection = session.projection.lock().unwrap();
+                if session.retiring.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Event::Child(child) = &event
                     && matches!(
                         child.state,
@@ -4943,7 +5030,11 @@ fn handle(connection: &Connection, message: Incoming) {
                 {
                     interactions.cancel(&mut projection, Some(&child.id), &connection.rpc);
                 }
+                let update = matches!(event, Event::Child(_));
                 projection.delegated(&address, event);
+                if update {
+                    session.refresh_background(&projection, None);
+                }
             }
             drop(admission);
             if let Some(runtime) = connection.runtime.upgrade() {
@@ -5063,7 +5154,8 @@ fn open_interaction(
     let child = (session.acp_id != session_id).then(|| session_id.to_owned());
     let mut interactions = session.interactions.lock().unwrap();
     let mut projection = session.projection.lock().unwrap();
-    if interactions.open.iter().any(|o| o.pending.child == child)
+    if session.retiring.load(Ordering::Acquire)
+        || interactions.open.iter().any(|o| o.pending.child == child)
         || !projection.accepts_request(child.as_deref())
     {
         connection.rpc.respond(id, acp::cancelled(kind));
@@ -5086,6 +5178,7 @@ fn open_interaction(
         rpc_id: id,
     });
     interactions.show_front(&mut projection);
+    session.refresh_background(&projection, None);
 }
 
 async fn collect_stderr(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>) {

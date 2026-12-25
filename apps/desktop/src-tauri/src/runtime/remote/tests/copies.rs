@@ -2049,6 +2049,7 @@ async fn message_timestamp_survives_remote_activity_scoping() {
     let state = remote.state.lock().await;
     let mut snapshot = json!({
         "session":{"agent":"qwen-code","namespace":"acp","sessionId":"host-session"},
+        "assignments":[{"parent":"host-session","child":"kid"},{"parent":"kid","child":"nested"}],
         "items":[{"kind":"user_message","segments":[],"messageTimestampMs":1791434345207_u64,"forkAvailable":true},
                  {"kind":"agent_message","media":[]}]
     });
@@ -2057,12 +2058,26 @@ async fn message_timestamp_survives_remote_activity_scoping() {
         "value":{"kind":"agent_message","media":[],"messageTimestampMs":1791434345405_u64,"forkAvailable":true}
     });
     remote
-        .scope_agent_activity(&client, &state, true, &mut snapshot)
+        .scope_agent_activity(&client, &state, "host-session", true, &mut snapshot)
         .unwrap();
     remote
-        .scope_agent_activity(&client, &state, false, &mut delta)
+        .scope_agent_activity(&client, &state, "host-session", false, &mut delta)
         .unwrap();
     assert_ne!(snapshot["session"]["sessionId"], "host-session");
+    assert_eq!(
+        snapshot["assignments"][0]["parent"],
+        snapshot["session"]["sessionId"]
+    );
+    assert_eq!(snapshot["assignments"][1]["parent"], "kid");
+    let mut row = json!({"change":"assignment","value":{"parent":"host-session","child":"kid"}});
+    remote
+        .scope_agent_activity(&client, &state, "host-session", false, &mut row)
+        .unwrap();
+    assert_eq!(row["value"], snapshot["assignments"][0]);
+    assert!(matches!(
+        remote.un_scope_agent_call(&client, "agent_runtime_child_cancel", &mut Map::new()),
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
     assert_eq!(
         snapshot["items"][0]["messageTimestampMs"],
         1791434345207_u64

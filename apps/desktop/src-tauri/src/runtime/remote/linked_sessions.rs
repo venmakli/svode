@@ -661,6 +661,9 @@ fn allowed(operation: &str) -> bool {
             | "agent_runtime_subscribe"
             | "agent_runtime_unsubscribe"
             | "agent_runtime_detail"
+            | "agent_runtime_child_detail"
+            | "agent_runtime_child_media"
+            | "agent_runtime_child_cancel"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
             | "agent_runtime_queue"
@@ -716,6 +719,9 @@ async fn dispatch_call(
     if matches!(
         operation,
         "agent_runtime_detail"
+            | "agent_runtime_child_detail"
+            | "agent_runtime_child_media"
+            | "agent_runtime_child_cancel"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
             | "agent_runtime_set_setting"

@@ -4779,3 +4779,315 @@ async fn protected_config_repair_rejects_lookalikes_and_ignores_missing_routine_
     client.close().await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn delegation_delivery_survives_local_detach_and_rejoins_on_owner_device() {
+    tokio::time::timeout(Duration::from_secs(30), exercise_delegation())
+        .await
+        .unwrap();
+}
+
+async fn exercise_delegation() {
+    use svode_core::runtime::identity::DeviceIdentity;
+    use svode_runtime::channel::{
+        ChannelStreamProvider, ClientClass, ClientHello, PositionedItem, ResolvedAddress,
+        StreamQuery,
+    };
+
+    use svode_runtime::{Capability, Connection, Projection, agent_sessions::ActivityTarget};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let f = RecoveryClaimFixture::new().await;
+    local_active_context::clean_open_project(&f).await;
+    let target = RequestAddress::Project {
+        project: f.host.local_project_address("unopened".into()),
+    };
+    let runtime = f.placement.agents().runtime();
+    let launch = svode_agents::AcpLaunch {
+        agent: "codex".into(),
+        program: "scripted".into(),
+        args: vec![],
+        env: Default::default(),
+        environment: None,
+        cwd: f.project.clone(),
+        acp_id_is_native: true,
+        lists_catalog: false,
+        read_only_open: false,
+        reads_during_external_turn: false,
+        writer_refusal: None,
+        session_per_connection: false,
+        keeps_loaded_sessions: false,
+        draft_session: Default::default(),
+    };
+    let (io, agent) = tokio::io::duplex(32768);
+    let id = runtime.attach_scripted(&launch, io);
+    let (reader, mut out) = tokio::io::split(agent);
+    let mut lines = BufReader::new(reader).lines();
+    let (key, ()) = tokio::join!(runtime.new_session(id, &f.project, &[]), async {
+        for result in [
+            json!({"protocolVersion":1,"agentCapabilities":{}}),
+            json!({"sessionId":"root"}),
+        ] {
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            out.write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let key = key.unwrap();
+    let (local, server) = local_active_context::connect_interface(&f).await;
+    let cap = Capability::AgentSessions;
+    assert!(
+        local
+            .hello()
+            .capabilities
+            .contains(&Capability::AgentDelegation)
+    );
+    assert!(
+        local
+            .follow(target.clone(), cap, key.origin_storage_key(), None)
+            .await
+            .is_err()
+    );
+    let root = ActivityTarget {
+        session: key.clone(),
+        assignment: None,
+    }
+    .object();
+    let mut stream = local
+        .follow(target.clone(), cap, root.clone(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Some(PositionedItem::Snapshot { .. })
+    ));
+    let update = |session: &str, value: Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":value}})
+        )
+    };
+    out.write_all(update("root",json!({"sessionUpdate":"subagent_update","sessionId":"kid","state":{"state":"running"},"capabilities":{"cancel":{}}})).as_bytes()).await.unwrap();
+    let Some(PositionedItem::Delta { value, .. }) = stream.next().await.unwrap() else {
+        panic!("assignment delta")
+    };
+    assert_eq!(value["change"], "assignment");
+    let assignment = value["value"]["id"].as_str().unwrap().to_owned();
+    // A draft's claim is not the interactive writer until its first prompt.
+    let denied = local
+        .call(
+            target.clone(),
+            "agent_runtime_child_cancel",
+            object(json!({"session":key,"assignment":assignment,"child":"kid"})),
+        )
+        .await;
+    assert!(
+        matches!(denied, Err(ChannelError::Operation(RuntimeError::Operation { evidence, .. })) if evidence["code"] == "writer_required")
+    );
+    let turn = runtime
+        .prompt(&key, &[svode_agents::prompt::PromptPart::text("delegate")])
+        .unwrap();
+    let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(request["method"], "session/prompt");
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}});
+    out.write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut receipt = runtime.interactive_session(&key).unwrap().latest.unwrap();
+    assert_eq!(receipt.id, turn);
+    assert_eq!(
+        *receipt.settled.wait_for(Option::is_some).await.unwrap(),
+        Some(svode_agents::status::StopReason::EndTurn)
+    );
+    let child = ActivityTarget {
+        session: key.clone(),
+        assignment: Some(assignment.clone()),
+    }
+    .object();
+    let mut feed = local
+        .follow(target.clone(), cap, child.clone(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        feed.next().await.unwrap(),
+        Some(PositionedItem::Snapshot { .. })
+    ));
+    out.write_all(update("kid",json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Read","content":[{"type":"content","content":{"type":"text","text":"child result"}}]})).as_bytes()).await.unwrap();
+    assert!(matches!(
+        feed.next().await.unwrap(),
+        Some(PositionedItem::Delta { .. })
+    ));
+    let resume = feed.resume_position();
+    let details =
+        |assignment: &str| object(json!({"session":key,"assignment":assignment,"itemId":"t"}));
+    drop((stream, feed));
+    // Dropping a stream only queues Stop. Round-trip a read before closing
+    // the pipe so the server can finish writing its outstanding frames.
+    let detail = local
+        .call(
+            target.clone(),
+            "agent_runtime_child_detail",
+            details(&assignment),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["blocks"][0]["text"], "child result");
+    local.close().await.unwrap();
+    server.await.unwrap();
+    assert!(f.lifecycle.status().work.iter().any(
+        |w| matches!(&w.work,Work::Operation{operation,..} if operation=="agent_runtime_activity")
+    ));
+    assert!(runtime.release_session(&key).await.is_err());
+    let permission = json!({"jsonrpc":"2.0","id":"late","method":"session/request_permission","params":{"sessionId":"kid","toolCall":{"toolCallId":"other","title":"Allow?"},"options":[{"optionId":"deny","name":"Deny","kind":"reject_once"}]}});
+    out.write_all(format!("{permission}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut watch = runtime.watch(&key).unwrap();
+    while watch.snapshot.pending.is_none() {
+        watch.snapshot.apply(&watch.deltas.recv().await.unwrap());
+    }
+    drop(watch);
+    let (io, server) = local_active_context::accepted_interface(&f).await;
+    let remote = ChannelClient::connect_owner(
+        io,
+        ClientHello {
+            client_class: ClientClass::Desktop,
+            ..hello()
+        },
+        DeviceIdentity {
+            id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            name: "Remote".into(),
+        },
+        Some(f.host.identity().machine.id),
+    )
+    .await
+    .unwrap();
+    assert!(
+        remote
+            .hello()
+            .capabilities
+            .contains(&Capability::AgentDelegation)
+    );
+    let mut feed = remote
+        .follow(target.clone(), cap, child.clone(), resume)
+        .await
+        .unwrap();
+    let Some(PositionedItem::Snapshot { value, .. }) = feed.next().await.unwrap() else {
+        panic!("restored child snapshot")
+    };
+    assert_eq!(value["pending"]["child"], "kid");
+    let mut stream = remote
+        .follow(target.clone(), cap, root, None)
+        .await
+        .unwrap();
+    let Some(PositionedItem::Snapshot { value, .. }) = stream.next().await.unwrap() else {
+        panic!("restored root snapshot")
+    };
+    assert_eq!(value["pending"]["child"], "kid");
+    let mut foreign = f.host.identity().owner();
+    foreign.participant_id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+    let forged = Connection::authenticated(Projection::Interface, foreign);
+    assert!(
+        ChannelStreamProvider::open(
+            &f.placement,
+            &forged,
+            &ResolvedAddress::Project(f.project.clone()),
+            cap,
+            &StreamQuery::Positioned {
+                object: child.clone(),
+                after: None
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        remote
+            .follow(
+                RequestAddress::Project {
+                    project: f.host.local_project_address("other".into())
+                },
+                cap,
+                child,
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        remote
+            .call(
+                target.clone(),
+                "agent_runtime_child_detail",
+                details("stale")
+            )
+            .await
+            .is_err()
+    );
+    let detail = remote
+        .call(
+            target.clone(),
+            "agent_runtime_child_detail",
+            details(&assignment),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["blocks"][0]["text"], "child result");
+    let answer = object(
+        json!({"session":key,"interaction":value["pending"]["id"],"answer":{"type":"option","optionId":"deny"}}),
+    );
+    assert_eq!(
+        remote
+            .call(target.clone(), "agent_runtime_answer", answer.clone())
+            .await
+            .unwrap()["outcome"],
+        "accepted"
+    );
+    assert_eq!(
+        remote
+            .call(target.clone(), "agent_runtime_answer", answer)
+            .await
+            .unwrap()["outcome"],
+        "not_pending"
+    );
+    let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["id"], "late");
+    let cancel = object(json!({"session":key,"assignment":assignment,"child":"kid"}));
+    assert_eq!(
+        remote
+            .call(target.clone(), "agent_runtime_child_cancel", cancel.clone())
+            .await
+            .unwrap(),
+        true
+    );
+    assert_eq!(
+        remote
+            .call(target.clone(), "agent_runtime_child_cancel", cancel)
+            .await
+            .unwrap(),
+        false
+    );
+    let cancel: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(cancel["params"]["sessionId"], "kid");
+    out.write_all(update("root",json!({"sessionUpdate":"subagent_update","sessionId":"kid","state":{"state":"idle","stopReason":"cancelled"}})).as_bytes()).await.unwrap();
+    while let Some(PositionedItem::Delta { value, .. }) = stream.next().await.unwrap() {
+        if value["value"]["state"]["idle"] == "cancelled" {
+            break;
+        }
+    }
+    drop((stream, feed));
+    remote
+        .call(target, "agent_runtime_child_detail", details(&assignment))
+        .await
+        .unwrap();
+    remote.close().await.unwrap();
+    server.await.unwrap();
+    assert!(!f.lifecycle.status().work.iter().any(
+        |w| matches!(&w.work, Work::Operation{operation,..} if operation=="agent_runtime_activity")
+    ));
+    runtime.release_session(&key).await.unwrap();
+    f.placement.projects().close_all(&f.placement).await;
+}

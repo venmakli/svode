@@ -212,3 +212,28 @@ test("prompt suggestions require continuous delivery from this session", () => {
   expect(states.every((state) => state.items.length === 0)).toBe(true);
   activity.close();
 });
+
+test("a child gap recovers the same assignment and a closed Peek ignores late deliveries", () => {
+  const { transport, deliveries } = fakeTransport();
+  const ids: (string | null | undefined)[] = [];
+  const receive = transport.subscribe;
+  transport.subscribe = (root, onMessage, assignment) => {
+    ids.push(assignment);
+    return receive(root, onMessage, assignment);
+  };
+  const states: AgentSessionSnapshotDto[] = [];
+  const start = (assignment: string) => openAgentSessionActivity(
+    session, (state) => states.push(state), () => {}, transport, assignment,
+  );
+  const first = start("work:first");
+  deliveries[0]({ type: "snapshot", value: activitySnapshot({ seq: 5 }) });
+  deliveries[0](connection(7));
+  deliveries[1]({ type: "snapshot", value: activitySnapshot({ seq: 10 }) });
+  first.close();
+  const second = start("work:second");
+  deliveries[2]({ type: "snapshot", value: activitySnapshot({ seq: 1 }) });
+  deliveries[1]({ type: "snapshot", value: activitySnapshot({ seq: 11 }) });
+  expect(ids).toEqual(["work:first", "work:first", "work:second"]);
+  expect(states.map((state) => state.seq)).toEqual([5, 10, 1]);
+  second.close();
+});

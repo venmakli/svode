@@ -138,6 +138,31 @@ pub enum ForkedSession {
     Unknown,
 }
 
+/// Only opt-in clients use this stream object. Old servers only know a
+/// bare SessionKey and must never interpret a child request as a root.
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityTarget {
+    pub session: SessionKey,
+    pub assignment: Option<String>,
+}
+
+impl ActivityTarget {
+    pub fn object(&self) -> String {
+        format!(
+            "delegation:{}",
+            serde_json::to_string(self).expect("string fields")
+        )
+    }
+
+    pub fn parse(object: &str) -> Result<Option<Self>, RuntimeError> {
+        object
+            .strip_prefix("delegation:")
+            .map(|raw| serde_json::from_str(raw).map_err(|_| RuntimeError::AddressDenied))
+            .transpose()
+    }
+}
+
 operations! {
     capability AgentSessions;
 
@@ -153,6 +178,15 @@ operations! {
           @channel ["projectPath" => project_path];
         Media => agent_runtime_media(session: SessionKey, item_id: String, segment_id: String, project_path: Option<String>)
           -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
+          @channel ["projectPath" => project_path];
+        ChildDetail => agent_runtime_child_detail(session: SessionKey, assignment: String, item_id: String, project_path: Option<String>)
+          -> DetailOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
+          @channel ["projectPath" => project_path];
+        ChildMedia => agent_runtime_child_media(session: SessionKey, assignment: String, item_id: String, segment_id: String, project_path: Option<String>)
+          -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
+          @channel ["projectPath" => project_path];
+        ChildCancel => agent_runtime_child_cancel(session: SessionKey, assignment: String, child: String, project_path: Option<String>)
+          -> bool, AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
           @channel ["projectPath" => project_path];
         ForkSession => agent_runtime_fork_session(project_path: String, session: SessionKey, item_id: String, seq: u64, fork_epoch: String)
           -> ForkedSession, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);

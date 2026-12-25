@@ -251,6 +251,11 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     if routine_confirmation {
         capabilities.push(Capability::RoutineRestartConfirmation);
     }
+    if hello.client_class == super::ClientClass::Desktop
+        && capabilities.contains(&Capability::AgentSessions)
+    {
+        capabilities.push(Capability::AgentDelegation);
+    }
     let hello = ServerHello {
         generation: GENERATION,
         machine: identity.machine.clone(),

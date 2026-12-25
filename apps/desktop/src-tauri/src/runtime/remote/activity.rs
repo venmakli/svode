@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
-use svode_agents::identity::SessionKey;
+use svode_runtime::agent_sessions::ActivityTarget;
 use svode_runtime::channel::{ChannelClient, ChannelError, PositionedItem, RequestAddress};
 use svode_runtime::stream::Stream;
 use svode_runtime::{Capability, RuntimeError};
@@ -112,10 +112,21 @@ impl RemoteProject {
         let mut session = params["session"].clone();
         let session = self.un_scope_session_key(&client, &mut session)?;
         let target = self.project_target();
-        let mut object = session.origin_storage_key();
-        if operation == "agent_runtime_queue_snapshot" {
-            object.insert_str(0, "queue:");
-        }
+        let assignment = params
+            .get("assignment")
+            .map(|id| decode::<String>(id.clone()))
+            .transpose()?;
+        let kind = if operation == "agent_runtime_queue_snapshot" {
+            ActivityKind::Queue
+        } else if params.get("delegation").and_then(Value::as_bool) == Some(true) {
+            ActivityKind::Delegated
+        } else {
+            ActivityKind::Legacy
+        };
+        let activity = ActivityTarget {
+            session,
+            assignment,
+        };
         // Establish the first snapshot before the subscription is returned.
         // Its stream is then driven on the same client as other operations.
         let id = NEXT_RESOURCE.fetch_add(1, Ordering::Relaxed);
@@ -127,7 +138,7 @@ impl RemoteProject {
             let mut stop = project.stopped.subscribe();
             tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => {},
-                _ = project.follow_activity(client, target, session, object, stream, ready) => {},
+                _ = project.follow_activity(client, target, activity, kind, stream, ready) => {},
             }
             project.state.lock().await.activities.remove(&id);
         });
@@ -143,12 +154,12 @@ impl RemoteProject {
         &self,
         mut client: Arc<ChannelClient>,
         target: RequestAddress,
-        session: SessionKey,
-        object: String,
+        activity: ActivityTarget,
+        kind: ActivityKind,
         stream: Stream,
         ready: tokio::sync::oneshot::Sender<Result<(), RuntimeError>>,
     ) {
-        let queue = object.starts_with("queue:");
+        let queue = kind == ActivityKind::Queue;
         let mut ready = Some(ready);
         let mut resume = None;
         let mut instance = client.hello().instance_id;
@@ -161,10 +172,23 @@ impl RemoteProject {
                 fail_activity(&mut ready, &stream, RuntimeError::CapabilityUnavailable);
                 return;
             }
+            let session = &activity.session;
+            let object = match activity_object(
+                &activity,
+                kind,
+                &client.hello().capabilities,
+                client.hello().instance_id != instance,
+            ) {
+                Ok(object) => object,
+                Err(error) => {
+                    fail_activity(&mut ready, &stream, error);
+                    return;
+                }
+            };
             if client.hello().instance_id != instance {
                 resume = None;
                 instance = client.hello().instance_id;
-                let session_id = self.state.lock().await.sessions.get(&session).cloned();
+                let session_id = self.state.lock().await.sessions.get(session).cloned();
                 if !queue && let Some(session_id) = session_id {
                     let _ = client
                         .call(
@@ -183,7 +207,7 @@ impl RemoteProject {
                 .follow(
                     target.clone(),
                     Capability::AgentSessions,
-                    object.clone(),
+                    object,
                     resume.take(),
                 )
                 .await
@@ -223,7 +247,13 @@ impl RemoteProject {
                         continue;
                     }
                     if self
-                        .scope_agent_activity(&client, &state, kind == "snapshot", &mut value)
+                        .scope_agent_activity(
+                            &client,
+                            &state,
+                            &session.session_id,
+                            kind == "snapshot",
+                            &mut value,
+                        )
                         .is_err()
                     {
                         fail_activity(&mut ready, &stream, RuntimeError::AddressDenied);
@@ -270,4 +300,68 @@ fn fail_activity(
         // Loss of delivery is not an agent stop or a session status change.
         let _ = stream.send(json!({"type": "unavailable"}));
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivityKind {
+    Legacy,
+    Delegated,
+    Queue,
+}
+
+fn activity_object(
+    target: &ActivityTarget,
+    kind: ActivityKind,
+    capabilities: &[Capability],
+    restarted: bool,
+) -> Result<String, RuntimeError> {
+    let supported =
+        kind == ActivityKind::Delegated && capabilities.contains(&Capability::AgentDelegation);
+    if target.assignment.is_some() && (!supported || restarted) {
+        return Err(RuntimeError::CapabilityUnavailable);
+    }
+    Ok(if supported {
+        target.object()
+    } else if kind == ActivityKind::Queue {
+        format!("queue:{}", target.session.origin_storage_key())
+    } else {
+        target.session.origin_storage_key()
+    })
+}
+
+#[test]
+fn delegation_requires_both_peers_and_never_reopens_a_child_on_restart() {
+    let mut target = ActivityTarget {
+        session: svode_agents::identity::SessionKey::from_acp("codex", "root", true),
+        assignment: None,
+    };
+    let caps = [Capability::AgentSessions, Capability::AgentDelegation];
+    for restarted in [false, true] {
+        assert_eq!(
+            activity_object(&target, ActivityKind::Queue, &caps, restarted).unwrap(),
+            format!("queue:{}", target.session.origin_storage_key())
+        );
+    }
+    for (client, server) in [
+        (ActivityKind::Legacy, &caps[..]),
+        (ActivityKind::Delegated, &caps[..1]),
+    ] {
+        assert_eq!(
+            activity_object(&target, client, server, false).unwrap(),
+            target.session.origin_storage_key()
+        );
+        target.assignment = Some("work:1".into());
+        assert!(activity_object(&target, client, server, false).is_err());
+        target.assignment = None;
+    }
+    assert_eq!(
+        activity_object(&target, ActivityKind::Delegated, &caps, false).unwrap(),
+        target.object()
+    );
+    target.assignment = Some("work:1".into());
+    assert_eq!(
+        activity_object(&target, ActivityKind::Delegated, &caps, false).unwrap(),
+        target.object()
+    );
+    assert!(activity_object(&target, ActivityKind::Delegated, &caps, true).is_err());
 }

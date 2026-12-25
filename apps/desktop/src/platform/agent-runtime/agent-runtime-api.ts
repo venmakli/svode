@@ -142,10 +142,19 @@ export type AgentActivityItemDto =
     | { kind: "user_message"; segments: AgentMessageSegmentDto[]; messageTimestampMs?: number; forkAvailable?: boolean }
     /** `media` stand at their places in the text, in order. */
     | { kind: "agent_message"; media: AgentMediaSegmentDto[]; messageTimestampMs?: number; forkAvailable?: boolean }
+    | {
+        kind: "directed";
+        sender: string | null;
+        recipient: string | null;
+        senderMessage: string | null;
+        recipientMessage: string | null;
+        media: AgentMediaSegmentDto[];
+      }
     | { kind: "reasoning" }
     /** `media` holds what the call produced or showed, in order. */
     | {
         kind: "tool_call";
+        sessions?: string[];
         tool: AgentToolKindDto;
         media: AgentMediaSegmentDto[];
         /** Without repeats, in order of first appearance. */
@@ -240,7 +249,9 @@ export interface AgentQuestionFieldDto {
 }
 
 export interface AgentPendingInteractionDto {
-  /** Runtime-assigned, unique within the session. */
+  child?: string;
+  remaining?: number;
+  /** Runtime-assigned, unique across session generations. */
   id: string;
   kind: AgentInteractionKindDto;
   title: string;
@@ -297,7 +308,30 @@ export interface AgentSessionUsageDto {
   cost: { amount: number; currency: string } | null;
 }
 
+export interface AgentAssignmentDto {
+  id: string;
+  group: string;
+  parent: string;
+  child: string;
+  number: number;
+  parentTurn: string | null;
+  afterItem: string | null;
+  title: string | null;
+  description: string | null;
+  state: "unknown" | "running" | "requires_action" | { idle: AgentStopReasonDto | null };
+  current: boolean;
+  canCancel: boolean;
+  waiting: boolean;
+  cancellation: "requested" | "unconfirmed" | null;
+  startedMs: number | null;
+  endedMs: number | null;
+  actions: number;
+  lastAction: string | null;
+  preview: string | null;
+}
+
 export interface AgentSessionSnapshotDto {
+  assignments?: AgentAssignmentDto[];
   forkEpoch?: string;
   seq: number;
   session: AgentSessionKeyDto;
@@ -320,6 +354,8 @@ export interface AgentSessionSnapshotDto {
 /** Exactly one change with seq = previous + 1. */
 export type AgentSessionDeltaDto = { seq: number } & (
   | { change: "item"; value: AgentActivityItemDto }
+  | { change: "assignment"; value: AgentAssignmentDto }
+  | { change: "forget_assignment"; value: string }
   | { change: "turn"; value: AgentTurnStateDto }
   /** A non-`pending` state clears the pending interaction. */
   | { change: "pending"; value: AgentPendingInteractionDto }
@@ -516,13 +552,16 @@ export function checkAgent(agent: string, lease?: string): Promise<AgentCheckDto
 export function subscribeAgentSession(
   session: AgentSessionKeyDto,
   onMessage: (message: AgentActivityMessageDto) => void,
+  // An opt-in consumer names null for the root or the exact assignment for a child.
+  assignment?: string | null,
 ): Promise<number> {
-  if (session.lease) return openLinkedSessionStream<number, AgentActivityMessageDto>(session.lease, "agent_runtime_subscribe", {session:wireSessionKey(session)}, onMessage);
-  return openRuntimeStream<number, AgentActivityMessageDto>(
-    "agent_runtime_subscribe",
-    { session:wireSessionKey(session) },
-    onMessage,
-  );
+  const target = {
+    session: wireSessionKey(session),
+    ...(assignment !== undefined && { delegation: true, assignment: assignment ?? undefined }),
+  };
+  return session.lease
+    ? openLinkedSessionStream<number, AgentActivityMessageDto>(session.lease, "agent_runtime_subscribe", target, onMessage)
+    : openRuntimeStream<number, AgentActivityMessageDto>("agent_runtime_subscribe", target, onMessage);
 }
 
 export function unsubscribeAgentSession(subscription: number, lease?: string): Promise<void> {
@@ -532,7 +571,11 @@ export function unsubscribeAgentSession(subscription: number, lease?: string): P
 export function readAgentActivityDetail(
   session: AgentSessionKeyDto,
   itemId: string,
+  assignment?: string,
 ): Promise<AgentDetailOutcomeDto> {
+  if (assignment !== undefined) {
+    return routedAgentCall<AgentDetailOutcomeDto>("agent_runtime_child_detail", { session, assignment, itemId });
+  }
   return routedAgentCall<AgentDetailOutcomeDto>("agent_runtime_detail", {
     session,
     itemId,
@@ -544,7 +587,11 @@ export function readAgentMedia(
   session: AgentSessionKeyDto,
   itemId: string,
   segmentId: string,
+  assignment?: string,
 ): Promise<AgentMediaOutcomeDto> {
+  if (assignment !== undefined) {
+    return routedAgentCall<AgentMediaOutcomeDto>("agent_runtime_child_media", { session, assignment, itemId, segmentId });
+  }
   return routedAgentCall<AgentMediaOutcomeDto>("agent_runtime_media", {
     session,
     itemId,
@@ -601,6 +648,13 @@ export async function forkAgentSession(
     }
     throw error;
   }
+}
+
+export function cancelAgentChild(
+  session: AgentSessionKeyDto,
+  { child, id }: Pick<AgentAssignmentDto, "child" | "id">,
+): Promise<boolean> {
+  return routedAgentCall<boolean>("agent_runtime_child_cancel", { session, child, assignment: id });
 }
 
 export function cancelAgentTurn(session: AgentSessionKeyDto): Promise<void> {

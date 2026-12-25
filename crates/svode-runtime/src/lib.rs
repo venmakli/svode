@@ -219,6 +219,7 @@ pub enum Capability {
     Collections,
     Index,
     AgentSessions,
+    AgentDelegation,
     Terminals,
     AppProcess,
     AppManifest,

@@ -958,6 +958,11 @@ impl AgentHost for ClientPlacement {
         session: &SessionKey,
         project: Option<&str>,
     ) -> Result<(), AppError> {
+        if self.source_caller.participant_id
+            != self.identity_host().identity().owner().participant_id
+        {
+            return Err(outside_project());
+        }
         authorize_session(
             &self.placement,
             session,
@@ -1021,7 +1026,7 @@ fn outside_project() -> AppError {
     AppError::PathNotAccessible("Address is outside the served project".into())
 }
 
-fn attributed_project(
+pub(super) fn attributed_project(
     placement: &ProjectPlacement,
     key: &SessionKey,
 ) -> Result<Option<PathBuf>, AppError> {
@@ -1083,6 +1088,10 @@ impl ChannelStreamProvider for ProjectPlacement {
             else {
                 return Err(RuntimeError::CapabilityUnavailable);
             };
+            if caller.identity().participant_id != self.identity().identity().owner().participant_id
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
             if let Some(object) = object.strip_prefix("queue:") {
                 let session: SessionKey =
                     serde_json::from_str(object).map_err(|_| RuntimeError::AddressDenied)?;
@@ -1095,16 +1104,27 @@ impl ChannelStreamProvider for ProjectPlacement {
                     &session,
                 ));
             }
-            let session: SessionKey =
-                serde_json::from_str(object).map_err(|_| RuntimeError::InvalidParameters {
-                    message: "Invalid session stream identifier".into(),
-                })?;
+            let (session, assignment, legacy) = match agent_sessions::ActivityTarget::parse(object)?
+            {
+                Some(target) => (target.session, target.assignment, false),
+                None => (
+                    serde_json::from_str(object).map_err(|_| RuntimeError::InvalidParameters {
+                        message: "Invalid session stream identifier".into(),
+                    })?,
+                    None,
+                    true,
+                ),
+            };
             authorize_session(self, &session, project).await?;
-            let subscription = self
-                .agents()
-                .runtime()
-                .subscribe(&session)
-                .map_err(AppError::from)?;
+            let runtime = self.agents().runtime();
+            let subscription = if let Some(id) = &assignment {
+                runtime.subscribe_child(&session, id)
+            } else if legacy {
+                runtime.subscribe_legacy(&session)
+            } else {
+                runtime.subscribe(&session)
+            }
+            .map_err(AppError::from)?;
             let snapshot = serde_json::to_value(&subscription.snapshot).map_err(|error| {
                 RuntimeError::ResponseEncoding {
                     message: error.to_string(),
@@ -1148,10 +1168,12 @@ impl ChannelStreamProvider for ProjectPlacement {
             Ok(StreamSource::positioned(items.map(move |mut item| {
                 match &mut item {
                     PositionedItem::Snapshot { value, .. }
-                    | PositionedItem::Delta { value, .. } => {
+                    | PositionedItem::Delta { value, .. }
+                        if assignment.is_none() =>
+                    {
                         attachments.project_history(&project_id, &session, value)
                     }
-                    PositionedItem::Gap => {}
+                    _ => {}
                 }
                 item
             })))

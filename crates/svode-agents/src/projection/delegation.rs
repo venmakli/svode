@@ -58,6 +58,29 @@ impl Projection {
         self.delegates.get(id).map(|child| &child.feed)
     }
 
+    /// An assignment id is minted once, even when the provider reuses a
+    /// child id after reconnect. Historical rows still open the same feed.
+    pub(crate) fn assigned_feed(&self, assignment: &str) -> Option<&Self> {
+        let row = self
+            .snapshot
+            .assignments
+            .iter()
+            .find(|row| row.id == assignment)?;
+        self.child(&row.child)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.turn_active()
+            || self.pending().is_some()
+            || self.snapshot.assignments.iter().any(|row| {
+                row.current
+                    && matches!(
+                        row.state,
+                        DelegateState::Running | DelegateState::RequiresAction
+                    )
+            })
+    }
+
     fn latest(&self, child: &str) -> Option<&Assignment> {
         self.snapshot
             .assignments

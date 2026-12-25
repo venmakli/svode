@@ -4,6 +4,9 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.89"
 
+[features]
+test-support = []
+
 [dependencies]
 svode-core = { path = "../svode-core" }
 svode-tools = { path = "../svode-tools" }

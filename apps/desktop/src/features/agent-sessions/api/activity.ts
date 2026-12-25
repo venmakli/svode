@@ -11,12 +11,14 @@ import * as m from "@/paraglide/messages.js";
 export {
   agentRuntimeErrorCode,
   answerAgentInteraction,
+  cancelAgentChild,
   cancelAgentTurn,
   promptAgentSession,
   readAgentActivityDetail,
 } from "@/platform/agent-runtime/agent-runtime-api";
 export type {
   AgentActivityItemDto,
+  AgentAssignmentDto,
   AgentAnswerOutcomeDto,
   AgentDetailOutcomeDto,
   AgentInteractionAnswerDto,
@@ -30,6 +32,7 @@ export interface AgentActivityTransport {
   subscribe: (
     session: AgentSessionKeyDto,
     onMessage: (message: AgentActivityMessageDto) => void,
+    assignment?: string | null,
   ) => Promise<number>;
   unsubscribe: (subscription: number, lease?: string) => Promise<void>;
 }
@@ -53,6 +56,7 @@ export function openAgentSessionActivity(
   onState: (state: AgentSessionSnapshotDto) => void,
   onError: (error: unknown) => void,
   transport: AgentActivityTransport = runtimeTransport,
+  assignment?: string | null,
 ): AgentActivitySubscription {
   let closed = false;
   let generation = 0;
@@ -95,7 +99,7 @@ export function openAgentSessionActivity(
         release(subscription);
         start();
       }
-    });
+    }, assignment);
     delivery = subscription;
     subscription.catch((error: unknown) => {
       if (!closed && own === generation) {

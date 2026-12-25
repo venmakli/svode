@@ -1452,6 +1452,7 @@ async fn exercise_owner_devices() {
         Capability::LocalAutomationHold,
         Capability::LocalMcpActiveContext,
         Capability::RoutineRestartConfirmation,
+        Capability::AgentDelegation,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
     assert_eq!(direct.owner_profile_at_handshake(), None);
@@ -1705,6 +1706,7 @@ async fn exercise_process() {
             Capability::LocalAutomationHold,
             Capability::LocalMcpActiveContext,
             Capability::RoutineRestartConfirmation,
+            Capability::AgentDelegation,
         ]
     );
 

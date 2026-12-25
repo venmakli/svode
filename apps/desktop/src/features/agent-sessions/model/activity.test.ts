@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentPendingInteractionDto } from "@/platform/agent-runtime/agent-runtime-api";
-import { applyAgentActivityMessage } from "./activity";
+import { applyAgentActivityMessage, withoutTransientActivity } from "./activity";
 import { activitySnapshot } from "./testing/activity";
 
 function permission(
@@ -175,4 +175,36 @@ test("a settings delta replaces the session settings", () => {
 
   expect(state.settings).toEqual([mode]);
   expect(state.seq).toBe(1);
+});
+
+test("assignment changes preserve history and a delivery gap invalidates grants and requests", () => {
+  const row = {
+    id: "work:1", group: "group", child: "kid", number: 1, parent: "s1",
+    parentTurn: "turn", afterItem: null, title: null, description: null,
+    state: "running" as const, current: true, canCancel: true, cancellation: null,
+    waiting: true, startedMs: 1, endedMs: null, actions: 2, lastAction: null, preview: null,
+  };
+  const first = activitySnapshot({
+    pending: { ...permission("pending"), child: "kid", remaining: 1 },
+    assignments: [row],
+  });
+  const retained = withoutTransientActivity(first);
+  expect(retained.pending).toBeNull();
+  expect(retained.assignments?.[0]).toMatchObject({
+    state: "unknown", current: false, waiting: false, canCancel: false,
+  });
+  const ended = { ...row, state: { idle: "end_turn" as const }, current: false, waiting: false, canCancel: false };
+  const renewed = { ...row, id: "work:2" };
+  let state = first;
+  for (const value of [ended, renewed, renewed]) {
+    state = stateOf(applyAgentActivityMessage(state, {
+      type: "delta", value: { seq: state.seq + 1, change: "assignment", value },
+    }));
+  }
+  expect(state.assignments).toEqual([ended, renewed]);
+  state = stateOf(applyAgentActivityMessage(state, {
+    type: "delta", value: { seq: 4, change: "forget_assignment", value: row.id },
+  }));
+  expect(state.assignments).toEqual([renewed]);
+  expect(state.turn).toBe(first.turn);
 });

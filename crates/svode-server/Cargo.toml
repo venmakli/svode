@@ -40,6 +40,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+svode-agents = { path = "../svode-agents", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 svode-runtime = { path = "../svode-runtime", features = ["test-support"] }
 tempfile = "3"

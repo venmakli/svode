@@ -6,6 +6,20 @@ import type {
 
 /** Retained history may remain visible during recovery, but grants and suggestions are stale. */
 export function withoutTransientActivity(snapshot: AgentSessionSnapshotDto) {
+  if (snapshot.pending || snapshot.assignments?.some((row) => row.current || row.waiting || row.canCancel)) {
+    snapshot = {
+      ...snapshot,
+      pending: null,
+      assignments: snapshot.assignments?.map((row) => ({
+        ...row,
+        state: typeof row.state === "string" ? "unknown" : row.state,
+        current: false,
+        canCancel: false,
+        waiting: false,
+        cancellation: row.cancellation ? "unconfirmed" : null,
+      })),
+    };
+  }
   if (!snapshot.items.some((item) => "forkAvailable" in item && item.forkAvailable)) {
     return snapshot.promptSuggestion ? { ...snapshot, promptSuggestion: null } : snapshot;
   }
@@ -59,6 +73,16 @@ function applyChange(
           : current.items.map((known, at) => (at === index ? item : known));
       return next;
     }
+    case "assignment": {
+      const rows = current.assignments ?? [];
+      const row = delta.value;
+      const assignments = rows.some((known) => known.id === row.id)
+        ? rows.map((known) => known.id === row.id ? row : known)
+        : [...rows, row];
+      return { ...next, assignments };
+    }
+    case "forget_assignment":
+      return { ...next, assignments: current.assignments?.filter((row) => row.id !== delta.value) };
     case "turn":
       return { ...next, turn: delta.value };
     case "pending":

@@ -75,6 +75,14 @@ impl RemoteProject {
         operation: &str,
         params: &mut Map<String, Value>,
     ) -> Result<(), RuntimeError> {
+        if operation.starts_with("agent_runtime_child_")
+            && !client
+                .hello()
+                .capabilities
+                .contains(&svode_runtime::Capability::AgentDelegation)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
         if !self.is_external() {
             if self.is_prepared_local() && operation == "terminal_register_agent_session" {
                 let pty = params.get_mut("ptyId").ok_or(RuntimeError::AddressDenied)?;
@@ -120,6 +128,9 @@ impl RemoteProject {
                 }
             }
             "agent_runtime_detail"
+            | "agent_runtime_child_detail"
+            | "agent_runtime_child_media"
+            | "agent_runtime_child_cancel"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
             | "agent_runtime_queue"
@@ -242,6 +253,7 @@ impl RemoteProject {
         &self,
         client: &ChannelClient,
         state: &Connected,
+        root: &str,
         snapshot: bool,
         value: &mut Value,
     ) -> Result<(), RuntimeError> {
@@ -277,15 +289,37 @@ impl RemoteProject {
             }
             return Ok(());
         }
+        // Only references to the root are SessionKeys. Child ids are local
+        // addresses inside this projection, including the parent of a grandchild.
+        let scope_root = |object: &mut Value| {
+            for field in ["parent", "sender", "recipient"] {
+                if object[field] == root {
+                    object[field] = json!(self.scope_agent_id(
+                        self.agent_owner(client),
+                        "runtime-session",
+                        root
+                    ));
+                }
+            }
+        };
         if snapshot {
             self.scope_session_key(self.agent_owner(client), &mut value["session"])?;
+            if let Some(rows) = value.get_mut("assignments").and_then(Value::as_array_mut) {
+                for row in rows {
+                    scope_root(row);
+                }
+            }
             if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
                 for item in items {
+                    scope_root(item);
                     self.scope_activity_item(state, item);
                 }
             }
         } else if value["change"] == "item" {
+            scope_root(&mut value["value"]);
             self.scope_activity_item(state, &mut value["value"]);
+        } else if value["change"] == "assignment" {
+            scope_root(&mut value["value"]);
         }
         Ok(())
     }
@@ -523,7 +557,9 @@ impl RemoteProject {
                     value["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
                 }
             }
-            "agent_runtime_detail" if self.is_external() || self.is_prepared_local() => {
+            "agent_runtime_detail" | "agent_runtime_child_detail"
+                if self.is_external() || self.is_prepared_local() =>
+            {
                 if let Some(blocks) = value.get_mut("blocks").and_then(Value::as_array_mut) {
                     for block in blocks {
                         if let Some(path) = block["path"].as_str() {
