@@ -1,8 +1,10 @@
 import type {
   AgentActivityItemDto,
+  AgentAssignmentDto,
   AgentSessionSnapshotDto,
   AgentSessionStatusDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
+import { groupAssignments } from "./delegation";
 import { createsMedia } from "./media";
 
 type ItemOf<K extends AgentActivityItemDto["kind"]> = Extract<
@@ -46,6 +48,8 @@ export type OutcomeItem =
   | StatusFailure;
 
 export type TimelineEntry =
+  | { kind: "delegation"; id: string; assignments: AgentAssignmentDto[] }
+  | { kind: "directed"; id: string; item: ItemOf<"directed"> }
   | { kind: "user"; id: string; item: ItemOf<"user_message"> }
   | { kind: "message"; id: string; item: ItemOf<"agent_message"> }
   | { kind: "reasoning"; id: string; item: ItemOf<"reasoning"> }
@@ -95,6 +99,7 @@ const SESSION_GROUP = "session";
 interface ItemGroup {
   id: string;
   items: AgentActivityItemDto[];
+  delegations?: AgentAssignmentDto[][];
 }
 
 /**
@@ -105,9 +110,10 @@ interface ItemGroup {
 export function projectTimeline(
   snapshot: Pick<AgentSessionSnapshotDto, "items" | "turn">,
   status: AgentSessionStatusDto | null = null,
+  assignments: AgentAssignmentDto[] = [],
+  child = false,
 ): TimelineTurn[] {
-  const liveTurn =
-    snapshot.turn.phase !== "none" ? snapshot.turn.turnId : null;
+  const liveTurn = snapshot.turn.phase !== "none" ? snapshot.turn.turnId : null;
   const groups: ItemGroup[] = [];
   for (const item of snapshot.items) {
     const id = item.turnId ?? SESSION_GROUP;
@@ -121,10 +127,22 @@ export function projectTimeline(
     if (known) known.items.push(item);
     else groups.push({ id, items: [item] });
   }
+  for (const rows of groupAssignments(assignments).values()) {
+    const { parentTurn, afterItem } = rows[0];
+    let group =
+      groups.find((g) => g.items.some((i) => i.id === afterItem)) ??
+      groups.find((g) => g.id === parentTurn);
+    if (!group) {
+      group = { id: parentTurn ?? SESSION_GROUP, items: [] };
+      if (afterItem || parentTurn) groups.unshift(group);
+      else groups.push(group);
+    }
+    (group.delegations ??= []).push(rows);
+  }
   const failedTurn = statusFailedTurn(groups, liveTurn, status);
   return groups.map((group, index) => {
     const live = group.id !== SESSION_GROUP && group.id === liveTurn;
-    const entries = projectTurn(group.items);
+    const entries = projectTurn(group.items, group.delegations);
     if (group === failedTurn) {
       entries.push({
         kind: "outcome",
@@ -137,7 +155,7 @@ export function projectTimeline(
       live,
       entries,
       summary:
-        live || group.id === SESSION_GROUP
+        live || child || group.id === SESSION_GROUP
           ? null
           : summarize(entries, group.items),
     };
@@ -163,7 +181,10 @@ function statusFailedTurn(
   return ended ? undefined : last;
 }
 
-function projectTurn(items: AgentActivityItemDto[]): TimelineEntry[] {
+function projectTurn(
+  items: AgentActivityItemDto[],
+  groups: AgentAssignmentDto[][] = [],
+): TimelineEntry[] {
   const toolIds = new Set(
     items.filter((item) => item.kind === "tool_call").map((item) => item.id),
   );
@@ -193,8 +214,19 @@ function projectTurn(items: AgentActivityItemDto[]): TimelineEntry[] {
     entries.push(entry);
   };
 
+  const place = (rows: AgentAssignmentDto[]) =>
+    push({
+      kind: "delegation",
+      id: "delegation:" + rows[0].group,
+      assignments: rows,
+    });
+  for (const rows of groups)
+    if (!items.some((item) => item.id === rows[0].afterItem)) place(rows);
   for (const item of items) {
     switch (item.kind) {
+      case "directed":
+        push({ kind: "directed", id: item.id, item });
+        break;
       case "user_message":
         push({ kind: "user", id: item.id, item });
         break;
@@ -247,6 +279,7 @@ function projectTurn(items: AgentActivityItemDto[]): TimelineEntry[] {
         push({ kind: "outcome", id: item.id, item });
         break;
     }
+    for (const rows of groups) if (rows[0].afterItem === item.id) place(rows);
   }
   return entries;
 }
@@ -270,6 +303,8 @@ function summarize(
   items: AgentActivityItemDto[],
 ): TurnSummary | null {
   const visible = new Set<string>();
+  for (const entry of entries)
+    if (entry.kind === "delegation") visible.add(entry.id);
   const user = entries.find((entry) => entry.kind === "user");
   if (user) visible.add(user.id);
   const lastMessage = lastWhere(entries, (entry) => entry.kind === "message");

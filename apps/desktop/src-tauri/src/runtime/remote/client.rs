@@ -326,6 +326,22 @@ impl RemoteProject {
                 .map(|_| ());
             tolerate_gone_space(result)?;
         }
+        // Streams open after session/new or load. Opt in before either
+        // can start an ACP process, including on an authenticated rejoin.
+        if hello.capabilities.contains(&Capability::AgentDelegation)
+            && hello
+                .capabilities
+                .contains(&Capability::AgentDelegationActivation)
+        {
+            client
+                .call(
+                    RequestAddress::Host,
+                    "agent_runtime_enable_delegation",
+                    Map::new(),
+                )
+                .await
+                .map_err(channel_error)?;
+        }
         if hello.capabilities.contains(&Capability::AgentSessions) {
             for runtime_id in state.catalogs.values_mut() {
                 let replacement = client

@@ -1002,6 +1002,10 @@ pub(crate) async fn start_resolved(
 }
 
 impl<T: AgentHost> AgentRuntimeOperations for T {
+    async fn agent_runtime_enable_delegation(&self) -> Result<(), AppError> {
+        Ok(self.sessions().enable_delegation(self.agent_client())?)
+    }
+
     async fn agent_runtime_queue(
         &self,
         session: SessionKey,
@@ -1199,7 +1203,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         }
         Ok(
             match agents
-                .open_session(
+                .open_for_client(
+                    Some(self.agent_client()),
                     &session.agent,
                     &key,
                     target.directory(),
@@ -1380,6 +1385,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         let agents = self.sessions();
         catalog
             .open_chat(
+                self.agent_client(),
                 project_path,
                 session_id,
                 intent,

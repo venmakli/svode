@@ -10,6 +10,7 @@ export {
   agentSettingRefusal,
   answerAgentInteraction,
   cancelAgentTurn,
+  cancelAgentChild,
   forkAgentSession,
   holdDraftAgent,
   lastAgentDeclarations,
@@ -22,6 +23,7 @@ export {
 } from "@/platform/agent-runtime/agent-runtime-api";
 export type {
   AgentActivityItemDto,
+  AgentAssignmentDto,
   AgentCheckDto,
   AgentDeclarationDto,
   AgentDetailBlockDto,

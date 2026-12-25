@@ -48,6 +48,7 @@ export function useVersionedItemDetail(
         session.agent,
         session.namespace,
         session.sessionId,
+        session.assignment,
         id,
       ])
     : null;

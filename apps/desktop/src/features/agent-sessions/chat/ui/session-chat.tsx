@@ -1,12 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { Copy, History, Info, RotateCw, SquareTerminal } from "lucide-react";
+import { useMemo, useEffect, useState, type ReactNode } from "react";
+import { Copy, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Skeleton } from "@/components/ui/skeleton";
 import type {
   AgentExternalLivenessDto,
   AgentSessionKeyDto,
-  AgentSessionSnapshotDto,
   AgentSessionValuesDto,
   AgentSettingValueDto,
 } from "../api/chat";
@@ -18,11 +16,15 @@ import {
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { sessionRuntimeMessage } from "../../model/runtime-status";
+import { withoutTransientActivity } from "../../model/activity";
 import { useSessionActivity } from "../hooks/use-session-activity";
 import { useSessionSettings } from "../hooks/use-session-settings";
 import { useSessionComposer } from "../hooks/use-session-composer";
 import { canSendToSession, type SendRefusal } from "../hooks/session-send";
-import type { AttachOutcome, ContinueRefusal } from "../hooks/use-session-opening";
+import type {
+  AttachOutcome,
+  ContinueRefusal,
+} from "../hooks/use-session-opening";
 import { takeEscape } from "@/shared/lib/escape-key";
 import type { ScopeMark } from "../../lib";
 import { isKeyTaken } from "../../lib/session-content";
@@ -33,12 +35,20 @@ import { AgentModelButton } from "./agent-button";
 import { unavailableText } from "./agent-recovery";
 import { ChatDropSurface } from "./chat-drop-surface";
 import { SessionForkContext, useSessionFork } from "../hooks/use-session-fork";
+import { HistoryHeader } from "./history-header";
+import { ChildPeeks } from "./child-peeks";
+import { ChildBadges } from "./child-badges";
+import { DelegationContext, useDelegation } from "../hooks/use-delegation";
 import { ChatTimeline } from "./chat-timeline";
 import { QueueList } from "./queue-list";
 import { Composer } from "./composer";
 import { PendingCard } from "./pending-card";
 import { ScopeLabel } from "./scope-mark";
-import { ContextIndicator, ModeSelect, SettingRefusalLine } from "./session-controls";
+import {
+  ContextIndicator,
+  ModeSelect,
+  SettingRefusalLine,
+} from "./session-controls";
 import * as m from "@/paraglide/messages.js";
 
 const BOTTOM_ATTRIBUTE = "data-session-chat-bottom";
@@ -96,9 +106,20 @@ export function SessionChat({
   /** Receives the session and its turn while the chat shows it, then null. */
   onStateChange?: (state: ChatSessionState | null) => void;
 }) {
-  const { snapshot, error, activity } = useSessionActivity(session, epoch);
+  const {
+    snapshot: delivered,
+    error,
+    activity,
+  } = useSessionActivity(session, epoch);
   const runtime = useSessionRuntime();
   const available = runtime.available && !error;
+  const snapshot = useMemo(
+    () =>
+      !available && delivered?.assignments?.length
+        ? withoutTransientActivity(delivered)
+        : delivered,
+    [delivered, available],
+  );
   // A replay carries no turn outcomes: the catalogue status tells whether
   // the last turn failed (DF-226 R3).
   const status = useAgentSessionCatalog(
@@ -118,13 +139,19 @@ export function SessionChat({
   const fork = useSessionFork(
     session,
     snapshot,
-    available && !composer.sending && !continuation?.attaching &&
+    available &&
+      !composer.sending &&
+      !continuation?.attaching &&
       !continuation?.refreshing,
     epoch,
   );
   // When the request card replaces the field, or the field comes back,
   // focus follows only if it was in what is being replaced. This is read
   // while the replaced part is still mounted.
+  const delegation = useDelegation(
+    snapshot?.assignments ?? [],
+    available && snapshot?.connection === "ready" && snapshot.writer === "acp",
+  );
   const pendingId = snapshot?.pending?.id ?? null;
   const [focusMove, setFocusMove] = useState({ pendingId, inside: false });
   if (focusMove.pendingId !== pendingId) {
@@ -156,20 +183,36 @@ export function SessionChat({
     if (shown) endComposerHandover(draftKey);
   }, [draftKey, shown]);
   const turnActive = composer.running || pendingId !== null;
-  const { agent, namespace, sessionId: keyId,lease,projectPath } = session;
+  const { agent, namespace, sessionId: keyId, lease, projectPath } = session;
   useEffect(() => {
     if (!shown) return;
     onStateChange?.({
-      session:{agent,namespace,sessionId:keyId,...(lease?{lease,projectPath}:{})},
+      session: {
+        agent,
+        namespace,
+        sessionId: keyId,
+        ...(lease ? { lease, projectPath } : {}),
+      },
       turnActive,
     });
-  }, [agent,keyId,namespace,lease,projectPath,onStateChange,shown,turnActive]);
+  }, [
+    agent,
+    keyId,
+    namespace,
+    lease,
+    projectPath,
+    onStateChange,
+    shown,
+    turnActive,
+  ]);
   useEffect(() => () => onStateChange?.(null), [onStateChange]);
 
   if (!snapshot) {
     return error ? (
       <ChatDropSurface refusal={m.sessions_chat_unavailable()}>
-        <ChatUnavailable retry={runtime.available ? () => activity?.refresh() : undefined} />
+        <ChatUnavailable
+          retry={runtime.available ? () => activity?.refresh() : undefined}
+        />
       </ChatDropSurface>
     ) : (
       <ChatDropSurface refusal={m.sessions_chat_history_loading()}>
@@ -182,10 +225,14 @@ export function SessionChat({
   }
 
   const pending = snapshot.pending;
-  const canSend = available && !composer.queue.busy && !composer.queue.data?.sendingOperation && canSendToSession(
-    snapshot,
-    read && !externalWriter && !continuation.attaching,
-  );
+  const canSend =
+    available &&
+    !composer.queue.busy &&
+    !composer.queue.data?.sendingOperation &&
+    canSendToSession(
+      snapshot,
+      read && !externalWriter && !continuation.attaching,
+    );
   // A send attaches a read session itself; Desktop asks for a confirmation
   // only while a turn is open (DF-231).
   const send = () => void composer.send();
@@ -198,9 +245,11 @@ export function SessionChat({
   const shownSettings = planning
     ? plannedSettings(snapshot.settings, composer.plan)
     : snapshot.settings;
-  const canChange = available && (planning
-    ? !composer.sending && !continuation.attaching
-    : snapshot.writer === "acp" && snapshot.connection !== "closed");
+  const canChange =
+    available &&
+    (planning
+      ? !composer.sending && !continuation.attaching
+      : snapshot.writer === "acp" && snapshot.connection !== "closed");
   const changing = planning ? null : settings.changing;
   const mode = sessionControls(shownSettings).mode;
   const changeSetting = (value: AgentSettingValueDto) => {
@@ -221,148 +270,177 @@ export function SessionChat({
         : null;
 
   return (
-    <ChatDropSurface
-      refusal={dropRefusal}
-      className="flex h-full min-h-0 flex-col"
-      onKeyDown={(event) => {
-        // Esc stops a running turn anywhere in the session, after menus
-        // and comboboxes had their chance to close.
-        if (event.key !== "Escape" || isKeyTaken(event.nativeEvent)) return;
-        if (!composer.running) return;
-        takeEscape(event.nativeEvent);
-        composer.stop();
-      }}
-    >
-      <SessionForkContext.Provider value={fork}>
-        <ChatTimeline
-          session={session}
-          workOwner={sessionId}
-          snapshot={snapshot}
-          status={status}
-          header={
-            <HistoryHeader
-              snapshot={snapshot}
-              onOpenInTerminal={onOpenInTerminal}
-              canOpenInTerminal={between}
-            />
-          }
-        />
-      </SessionForkContext.Provider>
-      {/* The timeline's column plus its padding and scrollbar room, so the
-          composer lines up with the messages. */}
-      <div
-        {...{ [BOTTOM_ATTRIBUTE]: "" }}
-        className="mx-auto flex max-h-[90%] w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2"
+    <DelegationContext.Provider value={delegation}>
+      <ChatDropSurface
+        refusal={dropRefusal}
+        className="flex h-full min-h-0 flex-col"
+        onKeyDown={(event) => {
+          // Esc stops a running turn anywhere in the session, after menus
+          // and comboboxes had their chance to close.
+          if (event.key !== "Escape" || isKeyTaken(event.nativeEvent)) return;
+          if (!composer.running || pending?.child) return;
+          takeEscape(event.nativeEvent);
+          composer.stop();
+        }}
       >
-        {composer.refusal && <RefusalLine refusal={composer.refusal} />}
-        {settings.refusal && (
-          <SettingRefusalLine refusal={settings.refusal} settings={snapshot.settings} />
-        )}
-        {continuation?.refusal &&
-          continuation.refusal.outcome !== "setting_refused" && (
-            <ContinueRefusalLine refusal={continuation.refusal} />
-          )}
-        {!available && (
-          <p className="text-xs text-muted-foreground">
-            {sessionRuntimeMessage(runtime)}
-            {Boolean(error) && runtime.available && (
-              <Button className="ms-2" size="xs" variant="outline" onClick={() => activity?.refresh(true)}>
-                {m.sessions_chat_agent_retry()}
-              </Button>
-            )}
-          </p>
-        )}
-        {available && composer.confirmation && read && !pending && (
-          <AttachConfirmation
-            onConfirm={() => void composer.confirmSend()}
-            onCancel={composer.cancelConfirmation}
-          />
-        )}
-        {composer.draft.notSent && !planRefusal && (
-          <p className="pb-1 text-xs text-destructive">
-            {m.sessions_chat_not_sent()}
-          </p>
-        )}
-        {composer.queue.error && (
-          <p role="alert" className="text-xs text-destructive">{composer.queue.error}</p>
-        )}
-        <QueueList queue={composer.queue} commands={snapshot.commands} />
-        {pending ? (
-          <fieldset disabled={!available} className="m-0 min-w-0 border-0 p-0">
-          <PendingCard
+        <SessionForkContext.Provider value={fork}>
+          <ChatTimeline
             session={session}
-            pending={pending}
-            toolCall={toolCallOf(snapshot, pending.toolCallId)}
-            takeFocus={moveFocus}
-            cancelling={composer.cancelling}
-            error={composer.answerError}
-            onAnswer={(answer) => void composer.answer(pending.id, answer)}
-            onStop={composer.stop}
+            workOwner={sessionId}
+            snapshot={snapshot}
+            status={status}
+            header={
+              <HistoryHeader
+                snapshot={snapshot}
+                onOpenInTerminal={onOpenInTerminal}
+                canOpenInTerminal={between}
+              />
+            }
           />
-          </fieldset>
-        ) : externalWriter ? (
-          <ExternalWriter continuation={continuation} available={available} />
-        ) : (
-          <div>
-            {planRefusal && (
-              <div className="pb-1">
-                <SettingRefusalLine refusal={planRefusal} settings={snapshot.settings} />
-              </div>
+        </SessionForkContext.Provider>
+        {/* The timeline's column plus its padding and scrollbar room, so the
+          composer lines up with the messages. */}
+        <div
+          {...{ [BOTTOM_ATTRIBUTE]: "" }}
+          ref={(node) => delegation.setBottom(node)}
+          tabIndex={-1}
+          className="mx-auto flex max-h-[90%] w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2"
+        >
+          {composer.refusal && <RefusalLine refusal={composer.refusal} />}
+          {settings.refusal && (
+            <SettingRefusalLine
+              refusal={settings.refusal}
+              settings={snapshot.settings}
+            />
+          )}
+          {continuation?.refusal &&
+            continuation.refusal.outcome !== "setting_refused" && (
+              <ContinueRefusalLine refusal={continuation.refusal} />
             )}
-            <Composer
-              draftKey={composer.draftKey}
-              parts={composer.draft.parts}
-              onPartsChange={composer.setParts}
-              onSend={send}
-              onCheckAttachmentSend={composer.checkAttachmentOutcome}
-              onDictatedSend={composer.sendDictated}
-              onStop={composer.stop}
-              during={composer.queue.during}
-              running={composer.running}
-              cancelling={composer.cancelling}
-              canStop={available}
-              sending={composer.sending || Boolean(continuation?.attaching)}
-              canSend={canSend}
-              placeholder={m.sessions_chat_placeholder_continue()}
-              promptSuggestion={
-                snapshot.writer === "acp" && snapshot.connection === "ready"
-                  ? snapshot.promptSuggestion
-                  : null
-              }
-              autoFocus={requestedFocus || moveFocus}
-              commands={snapshot.commands}
-              controls={
-                <AgentModelButton
-                  agent={session.agent}
-                  draft={null}
-                  settings={shownSettings}
-                  unavailableModel={
-                    planning ? (continuation.sessionValues?.unavailableModel ?? null) : null
-                  }
+          {!available && (
+            <p className="text-xs text-muted-foreground">
+              {sessionRuntimeMessage(runtime)}
+              {Boolean(error) && runtime.available && (
+                <Button
+                  className="ms-2"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => activity?.refresh(true)}
+                >
+                  {m.sessions_chat_agent_retry()}
+                </Button>
+              )}
+            </p>
+          )}
+          {available && composer.confirmation && read && !pending && (
+            <AttachConfirmation
+              onConfirm={() => void composer.confirmSend()}
+              onCancel={composer.cancelConfirmation}
+            />
+          )}
+          {composer.draft.notSent && !planRefusal && (
+            <p className="pb-1 text-xs text-destructive">
+              {m.sessions_chat_not_sent()}
+            </p>
+          )}
+          {composer.queue.error && (
+            <p role="alert" className="text-xs text-destructive">
+              {composer.queue.error}
+            </p>
+          )}
+          <ChildBadges />
+          <QueueList queue={composer.queue} commands={snapshot.commands} />
+          {pending ? (
+            <fieldset
+              disabled={!available}
+              className="m-0 min-w-0 border-0 p-0"
+            >
+              <PendingCard
+                key={pending.id}
+                session={session}
+                pending={pending}
+                toolCall={
+                  pending.child
+                    ? null
+                    : toolCallOf(snapshot, pending.toolCallId)
+                }
+                takeFocus={moveFocus}
+                cancelling={!pending.child && composer.cancelling}
+                error={composer.answerError}
+                onAnswer={(answer) => void composer.answer(pending.id, answer)}
+                onStop={composer.stop}
+              />
+            </fieldset>
+          ) : externalWriter ? (
+            <ExternalWriter continuation={continuation} available={available} />
+          ) : (
+            <div>
+              {planRefusal && (
+                <div className="pb-1">
+                  <SettingRefusalLine
+                    refusal={planRefusal}
+                    settings={snapshot.settings}
+                  />
+                </div>
+              )}
+              <Composer
+                draftKey={composer.draftKey}
+                parts={composer.draft.parts}
+                onPartsChange={composer.setParts}
+                onSend={send}
+                onCheckAttachmentSend={composer.checkAttachmentOutcome}
+                onDictatedSend={composer.sendDictated}
+                onStop={composer.stop}
+                during={composer.queue.during}
+                running={composer.running}
+                cancelling={composer.cancelling}
+                canStop={available}
+                sending={composer.sending || Boolean(continuation?.attaching)}
+                canSend={canSend}
+                placeholder={m.sessions_chat_placeholder_continue()}
+                promptSuggestion={
+                  snapshot.writer === "acp" && snapshot.connection === "ready"
+                    ? snapshot.promptSuggestion
+                    : null
+                }
+                autoFocus={requestedFocus || moveFocus}
+                commands={snapshot.commands}
+                controls={
+                  <AgentModelButton
+                    agent={session.agent}
+                    draft={null}
+                    settings={shownSettings}
+                    unavailableModel={
+                      planning
+                        ? (continuation.sessionValues?.unavailableModel ?? null)
+                        : null
+                    }
+                    canChange={canChange}
+                    changing={changing}
+                    onChange={changeSetting}
+                  />
+                }
+              />
+            </div>
+          )}
+          <ComposerFooter>
+            {scope && <ScopeLabel mark={scope} />}
+            <div className="ms-auto flex min-w-0 items-center gap-1">
+              {mode && (
+                <ModeSelect
+                  mode={mode}
                   canChange={canChange}
-                  changing={changing}
+                  changing={changing === mode.id}
                   onChange={changeSetting}
                 />
-              }
-            />
-          </div>
-        )}
-        <ComposerFooter>
-          {scope && <ScopeLabel mark={scope} />}
-          <div className="ms-auto flex min-w-0 items-center gap-1">
-            {mode && (
-              <ModeSelect
-                mode={mode}
-                canChange={canChange}
-                changing={changing === mode.id}
-                onChange={changeSetting}
-              />
-            )}
-            <ContextIndicator usage={snapshot.usage} />
-          </div>
-        </ComposerFooter>
-      </div>
-    </ChatDropSurface>
+              )}
+              <ContextIndicator usage={snapshot.usage} />
+            </div>
+          </ComposerFooter>
+        </div>
+      </ChatDropSurface>
+      <ChildPeeks session={session} />
+    </DelegationContext.Provider>
   );
 }
 
@@ -372,66 +450,6 @@ export function ComposerFooter({ children }: { children: ReactNode }) {
       {children}
     </div>
   );
-}
-
-function HistoryHeader({
-  snapshot,
-  onOpenInTerminal,
-  canOpenInTerminal,
-}: {
-  snapshot: AgentSessionSnapshotDto;
-  onOpenInTerminal?: (() => void) | null;
-  canOpenInTerminal: boolean;
-}) {
-  const { history } = snapshot;
-  if (history.truncatedItems) {
-    return (
-      <Marker variant="border">
-        <MarkerIcon>
-          <History />
-        </MarkerIcon>
-        <MarkerContent>
-          {m.sessions_chat_history_truncated({
-            count: history.truncatedItems,
-          })}
-        </MarkerContent>
-        {onOpenInTerminal && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="ms-auto"
-            disabled={!canOpenInTerminal}
-            title={canOpenInTerminal ? undefined : m.sessions_chat_terminal_during_turn()}
-            onClick={onOpenInTerminal}
-          >
-            <SquareTerminal data-icon="inline-start" />
-            {m.sessions_action_open_in_terminal()}
-          </Button>
-        )}
-      </Marker>
-    );
-  }
-  if (history.available && snapshot.items.length === 0) {
-    return (
-      <Marker variant="border">
-        <MarkerIcon>
-          <Info />
-        </MarkerIcon>
-        <MarkerContent>{m.sessions_chat_history_empty()}</MarkerContent>
-      </Marker>
-    );
-  }
-  if (!history.available && history.source === "none") {
-    return (
-      <Marker variant="border">
-        <MarkerIcon>
-          <Info />
-        </MarkerIcon>
-        <MarkerContent>{m.sessions_chat_history_not_provided()}</MarkerContent>
-      </Marker>
-    );
-  }
-  return null;
 }
 
 function RefusalLine({ refusal }: { refusal: SendRefusal }) {
@@ -504,9 +522,16 @@ function ExternalWriter({
     <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
       <div className="min-w-0 flex-1">
         <p>{m.sessions_chat_external_writer()}</p>
-        <p className="text-xs text-muted-foreground">{m.sessions_chat_snapshot()}</p>
+        <p className="text-xs text-muted-foreground">
+          {m.sessions_chat_snapshot()}
+        </p>
       </div>
-      <Button size="sm" variant="outline" disabled={refreshing || !available} onClick={refresh}>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={refreshing || !available}
+        onClick={refresh}
+      >
         <RotateCw data-icon="inline-start" />
         {refreshing
           ? m.sessions_chat_snapshot_refreshing()
@@ -543,7 +568,11 @@ function ChatUnavailable({ retry }: { retry?: () => void }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-sm text-muted-foreground">
       {m.sessions_chat_unavailable()}
-      {retry && <Button size="sm" variant="outline" onClick={retry}>{m.sessions_chat_agent_retry()}</Button>}
+      {retry && (
+        <Button size="sm" variant="outline" onClick={retry}>
+          {m.sessions_chat_agent_retry()}
+        </Button>
+      )}
     </div>
   );
 }

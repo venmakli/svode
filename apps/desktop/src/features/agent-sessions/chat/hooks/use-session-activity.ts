@@ -9,16 +9,25 @@ const noopSubscribe = () => () => undefined;
  * Live activity of a session: a snapshot, then its deltas. A gap in
  * delivery or an explicit reopen starts again from a runtime snapshot.
  */
-export function useSessionActivity(session: AgentSessionKeyDto | null, epoch = 0) {
+export function useSessionActivity(
+  session: AgentSessionKeyDto | null,
+  epoch = 0,
+) {
   const agent = session?.agent;
   const namespace = session?.namespace;
   const sessionId = session?.sessionId;
-  const lease=session?.lease;const projectPath=session?.projectPath;
+  const assignment = session?.assignment ?? null;
+  const lease = session?.lease;
+  const projectPath = session?.projectPath;
   const activity = useMemo(
-    () => agent && namespace && sessionId
-      ? createSessionActivity({ agent, namespace, sessionId,lease,projectPath })
-      : null,
-    [agent, namespace, sessionId,lease,projectPath],
+    () =>
+      agent && namespace && sessionId
+        ? createSessionActivity(
+            { agent, namespace, sessionId, lease, projectPath },
+            assignment,
+          )
+        : null,
+    [agent, namespace, sessionId, lease, projectPath, assignment],
   );
   const state = useSyncExternalStore(
     activity?.subscribe ?? noopSubscribe,
@@ -26,7 +35,10 @@ export function useSessionActivity(session: AgentSessionKeyDto | null, epoch = 0
   );
   const followed = useRef({ activity, epoch });
   useLayoutEffect(() => {
-    if (followed.current.activity === activity && followed.current.epoch !== epoch) {
+    if (
+      followed.current.activity === activity &&
+      followed.current.epoch !== epoch
+    ) {
       activity?.refresh();
     }
     followed.current = { activity, epoch };

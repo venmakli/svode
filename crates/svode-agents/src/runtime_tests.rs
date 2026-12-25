@@ -121,7 +121,7 @@ fn attached(runtime: &AgentRuntime) -> (ConnectionId, ScriptedAgent) {
 }
 
 fn attached_with(runtime: &AgentRuntime, launch: &AcpLaunch) -> (ConnectionId, ScriptedAgent) {
-    attached_for(runtime, launch, ConnectionPurpose::Interactive)
+    attached_for(runtime, launch, ConnectionPurpose::Delegation)
 }
 
 fn attached_for(
@@ -6839,6 +6839,7 @@ async fn a_codex_turn_the_provider_refuses_ends_error_with_its_one_error_item() 
     );
     let mut expected = log[0].1["params"]["clientCapabilities"].clone();
     expected["session"] = json!({"cursors": {}, "promptSuggestions": {}});
+    expected["subagents"] = json!({});
     assert_eq!(received[0]["params"]["clientCapabilities"], expected);
 
     let mut subscription = runtime.subscribe(&key).unwrap();
@@ -9544,7 +9545,8 @@ async fn fork_cursor_requires_load_and_an_interactive_lease() {
     follow(&mut delivery, idle).await;
     assert!(available_points(&delivery.snapshot).is_empty());
     assert!(
-        acp::initialize_request(true, false)["clientCapabilities"]["session"]["cursors"].is_null()
+        acp::initialize_request(true, false, false)["clientCapabilities"]["session"]["cursors"]
+            .is_null()
     );
 }
 
@@ -9584,7 +9586,7 @@ fn only_routine_codex_processes_override_the_prompt_suggestions_setting() {
 fn interactive_prompt_suggestions_preserve_air() {
     for air in [false, true] {
         for enabled in [false, true] {
-            let init = acp::initialize_request(air, enabled);
+            let init = acp::initialize_request(air, enabled, true);
             assert_eq!(init["protocolVersion"], 1);
             assert_eq!(init["clientInfo"]["name"], "svode");
             let client = &init["clientCapabilities"];

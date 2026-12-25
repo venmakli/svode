@@ -18,6 +18,7 @@ import type { Attachment } from "../model/attachments";
 
 /** Captured execution source (not the active artifact route). */
 export interface SessionFileOrigin {
+  assignment?: string;
   intent: Omit<SessionSourceIntent, "reference">;
   openingEpoch: number;
   /** The existing device-local chat carve-out never applies to a linked host. */
@@ -47,6 +48,7 @@ export function useSessionFileOrigin(
     project)!;
   const { agent, namespace, sessionId, lease } = session;
   return {
+    ...(session.assignment && { assignment: session.assignment }),
     intent: {
       projectPath,
       session: { agent, namespace, sessionId },
@@ -85,6 +87,9 @@ export function sessionFileAttachment(
   attachment: Attachment,
   reference: SessionSourceReference,
 ): Attachment {
+  if (origin.assignment && reference.kind === "activity") {
+    reference = { ...reference, item: { ...reference.item, assignment: origin.assignment } };
+  }
   return {
     ...attachment,
     source: attachment.source === "retained" ? "retained" : "session",

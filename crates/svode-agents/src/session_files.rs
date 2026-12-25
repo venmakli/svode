@@ -40,6 +40,8 @@ pub enum FileSelector {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ItemFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
     pub item_id: String,
     pub selector: FileSelector,
 }
@@ -163,7 +165,9 @@ pub(crate) fn observed_file(
         }
         FileSelector::Media { segment_id, path } => {
             let media = match &item.kind {
-                ItemKind::AgentMessage { media } | ItemKind::ToolCall { media, .. } => media,
+                ItemKind::AgentMessage { media }
+                | ItemKind::Directed { media, .. }
+                | ItemKind::ToolCall { media, .. } => media,
                 _ => return None,
             };
             media

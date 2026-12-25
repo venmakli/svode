@@ -220,6 +220,8 @@ pub enum Capability {
     Index,
     AgentSessions,
     AgentDelegation,
+    /// Per-client activation, separate from read-only delegation streams.
+    AgentDelegationActivation,
     Terminals,
     AppProcess,
     AppManifest,

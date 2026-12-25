@@ -233,7 +233,7 @@ function heldMediaOf(
   }
   if (!data || !session) return null;
   return {
-    key: media.key,
+    key: session.assignment ? JSON.stringify([session.assignment, media.key]) : media.key,
     name: name(media.mimeType),
     family: media.kind,
     load: async () => {

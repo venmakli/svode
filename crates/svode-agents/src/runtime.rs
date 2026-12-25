@@ -569,7 +569,7 @@ pub struct SessionFileProof {
     runtime: AgentRuntime,
     key: SessionKey,
     session: Weak<Session>,
-    locator: crate::session_files::ItemFile,
+    locator: Arc<crate::session_files::ItemFile>,
     observed: String,
     cwd: PathBuf,
     checked: Arc<Mutex<((u64, u64), bool)>>,
@@ -599,6 +599,15 @@ impl SessionFileProof {
     pub fn current(&self) -> bool {
         self.current_session().is_some_and(|session| {
             let projection = session.projection.lock().unwrap();
+            let projection = match &self.locator.assignment {
+                Some(id) => {
+                    let Some(feed) = projection.assigned_feed(id) else {
+                        return false;
+                    };
+                    feed
+                }
+                None => &projection,
+            };
             let revision = projection.observation_revision();
             let mut checked = self.checked.lock().unwrap();
             if checked.0 != revision {
@@ -738,6 +747,7 @@ impl Drop for ExclusiveRetirement<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ConnectionPurpose {
     Interactive,
+    Delegation,
     Exclusive,
     Routine,
 }
@@ -1042,7 +1052,7 @@ impl AgentRuntime {
             reader,
             writer,
             None,
-            ConnectionPurpose::Interactive,
+            ConnectionPurpose::Delegation,
             None,
         )
     }
@@ -1081,11 +1091,8 @@ impl AgentRuntime {
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
             interactive: purpose != ConnectionPurpose::Routine,
-            // DF-419E negotiates this on compatible interactive connections.
             address_admission: Mutex::new(()),
-            delegation: cfg!(any(test, feature = "test-support"))
-                && process.is_none()
-                && purpose != ConnectionPurpose::Routine,
+            delegation: purpose == ConnectionPurpose::Delegation,
             steering_supported: AtomicBool::new(false),
             exclusive: (purpose == ConnectionPurpose::Exclusive)
                 .then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
@@ -1142,6 +1149,14 @@ impl AgentRuntime {
     /// available agent. An agent that fails to start leaves no process.
     pub async fn acquire(&self, launch: AcpLaunch) -> Result<ConnectionLease, AgentRuntimeError> {
         self.acquire_for(launch, ConnectionPurpose::Interactive)
+            .await
+    }
+
+    pub(crate) async fn acquire_delegating(
+        &self,
+        launch: AcpLaunch,
+    ) -> Result<ConnectionLease, AgentRuntimeError> {
+        self.acquire_for(launch, ConnectionPurpose::Delegation)
             .await
     }
 
@@ -2734,6 +2749,9 @@ impl AgentRuntime {
             return Err(AgentRuntimeError::SessionNotFound);
         }
         if let Ok(open) = self.session(key) {
+            if open.connection.delegation && !connection.delegation {
+                return Err(AgentRuntimeError::OpenUnsupported);
+            }
             if connection.is_exclusive() {
                 // Never attach over an actual active projection, even
                 // if its writer is concurrently retiring. The registry's
@@ -2886,6 +2904,9 @@ impl AgentRuntime {
             )
         {
             return Err(AgentRuntimeError::SessionNotFound);
+        }
+        if !connection.delegation && self.delegates(key) {
+            return Err(AgentRuntimeError::OpenUnsupported);
         }
         if let Ok(open) = self.session(key)
             && open.writer.lock().unwrap().is_some()
@@ -3992,6 +4013,11 @@ impl AgentRuntime {
         listed
     }
 
+    pub(crate) fn delegates(&self, key: &SessionKey) -> bool {
+        self.session(key)
+            .is_ok_and(|session| session.connection.delegation)
+    }
+
     /// An older client cannot receive a child request or assignment delta.
     pub fn subscribe_legacy(
         &self,
@@ -4045,6 +4071,10 @@ impl AgentRuntime {
         }
         let (observed, revision) = {
             let projection = session.projection.lock().unwrap();
+            let projection = match &locator.assignment {
+                Some(id) => projection.assigned_feed(id)?,
+                None => &projection,
+            };
             (
                 projection.observed_file(&locator)?,
                 projection.observation_revision(),
@@ -4054,7 +4084,7 @@ impl AgentRuntime {
             runtime: self.clone(),
             key: key.clone(),
             session: Arc::downgrade(&session),
-            locator,
+            locator: Arc::new(locator),
             observed,
             cwd: session.cwd.clone(),
             checked: Arc::new(Mutex::new((revision, true))),
@@ -4217,7 +4247,11 @@ impl AgentRuntime {
         let response = connection
             .call(
                 acp::INITIALIZE,
-                acp::initialize_request(session_failure, connection.interactive),
+                acp::initialize_request(
+                    session_failure,
+                    connection.interactive,
+                    connection.delegation,
+                ),
                 self.timeout(),
             )
             .await?;

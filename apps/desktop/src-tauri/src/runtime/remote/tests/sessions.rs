@@ -35,7 +35,7 @@ async fn subscribe(
     window: &str,
     session: &Value,
 ) -> Result<(Value, tokio::sync::mpsc::UnboundedReceiver<Value>), RuntimeError> {
-    let params = json!({"session":session});
+    let params = json!({"session":session,"delegation":true});
     let route = routes
         .route_call(window, "agent_runtime_subscribe", &params)?
         .unwrap();

@@ -62,6 +62,7 @@ export function useMediaView(
     session?.agent,
     session?.namespace,
     session?.sessionId,
+    session?.assignment,
     media.key,
     sessionAttachment?.sessionFile,
     linked?.lease,

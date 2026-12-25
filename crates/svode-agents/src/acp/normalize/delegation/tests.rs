@@ -173,14 +173,9 @@ fn codex_matrix_preserves_failures_only_with_air_and_selects_the_expected_protoc
         let mode = row["mode"].as_str().unwrap();
         let air = mode != "std";
         if let Some(request) = row.get("initialize") {
-            let mut future = initialize_request(air, true);
-            assert!(future["clientCapabilities"].get("subagents").is_none());
-            if mode != "old" {
-                future["clientCapabilities"]["subagents"] = json!({});
-            }
-            assert_eq!(future, *request);
+            assert_eq!(initialize_request(air, true, mode != "old"), *request);
             assert!(
-                initialize_request(air, false)["clientCapabilities"]
+                initialize_request(air, false, true)["clientCapabilities"]
                     .get("subagents")
                     .is_none()
             );

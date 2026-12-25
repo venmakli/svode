@@ -613,7 +613,7 @@ async fn activity(
     let id = project
         .call(
             "agent_runtime_subscribe",
-            json!({"session": session}),
+            json!({"session": session, "delegation": true}),
             Some(stream),
         )
         .await

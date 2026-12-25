@@ -112,6 +112,7 @@ pub struct AgentSessionHost {
 #[derive(Default)]
 struct ClientResources {
     clients: HashSet<AgentClientId>,
+    delegation: HashSet<AgentClientId>,
     catalog: CatalogDemand,
     drafts: HashMap<u64, DraftHold>,
     deliveries: HashMap<u64, Delivery>,
@@ -125,6 +126,7 @@ struct Delivery {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DraftMode {
     Shared,
+    Delegating,
     Exclusive,
 }
 
@@ -211,7 +213,7 @@ struct DraftAttempt(Arc<DraftSelection>);
 impl Drop for DraftAttempt {
     fn drop(&mut self) {
         let target = match self.0.mode {
-            DraftMode::Shared => DRAFT_READY,
+            DraftMode::Shared | DraftMode::Delegating => DRAFT_READY,
             DraftMode::Exclusive => DRAFT_RETIRED,
         };
         self.0.transition(DRAFT_SELECTED, target);
@@ -400,6 +402,28 @@ impl AgentSessionHost {
         client
     }
 
+    /// The Desktop negotiates this before opening a draft or an existing chat.
+    pub fn enable_delegation(&self, client: AgentClientId) -> Result<(), AgentRuntimeError> {
+        let mut resources = self.resources.lock().unwrap();
+        if !resources.clients.contains(&client) {
+            return Err(AgentRuntimeError::ConnectionClosed);
+        }
+        resources.delegation.insert(client);
+        Ok(())
+    }
+
+    fn chat_mode(&self, client: AgentClientId) -> DraftMode {
+        if self.resources.lock().unwrap().delegation.contains(&client) {
+            DraftMode::Delegating
+        } else {
+            DraftMode::Shared
+        }
+    }
+
+    pub fn supports_session(&self, client: AgentClientId, key: &SessionKey) -> bool {
+        self.chat_mode(client) == DraftMode::Delegating || !self.runtime.delegates(key)
+    }
+
     /// Start a separately attributed launch. The caller keeps the lease while
     /// recording its run and sends the first prompt through this same runtime.
     pub async fn launch_session(
@@ -468,6 +492,7 @@ impl AgentSessionHost {
         mode: DraftMode,
     ) -> Result<ConnectionLease, ConnectRefusal> {
         let lease = match mode {
+            DraftMode::Delegating => self.runtime.acquire_delegating(launch.clone()).await,
             DraftMode::Shared => self.runtime.acquire(launch.clone()).await,
             DraftMode::Exclusive => self.runtime.acquire_exclusive(launch.clone()).await,
         }
@@ -508,7 +533,7 @@ impl AgentSessionHost {
     /// created in `cwd` now, so its settings and commands show in the
     /// draft; the catalogue lists it only after its first prompt.
     pub async fn hold_draft(&self, client: AgentClientId, agent: &str, cwd: &Path) -> DraftAgent {
-        self.hold_draft_inner(client, agent, cwd, DraftMode::Shared)
+        self.hold_draft_inner(client, agent, cwd, self.chat_mode(client))
             .await
     }
 
@@ -674,7 +699,7 @@ impl AgentSessionHost {
             let closed = match &session.selected {
                 Some(selected) => runtime.release_selected_first(selected).await,
                 // Only the legacy shared path may use key-based fallback.
-                None if selection.mode == DraftMode::Shared => {
+                None if selection.mode != DraftMode::Exclusive => {
                     runtime.release_session(&session.key).await
                 }
                 None => Err(AgentRuntimeError::WriterRequired),
@@ -755,7 +780,7 @@ impl AgentSessionHost {
             turn_hold,
             admission,
             None,
-            DraftMode::Shared,
+            self.chat_mode(client),
         ))
         .await
     }
@@ -789,7 +814,7 @@ impl AgentSessionHost {
             turn_hold,
             admission,
             Some(accepted),
-            DraftMode::Shared,
+            self.chat_mode(client),
         ))
         .await
     }
@@ -1276,7 +1301,7 @@ impl AgentSessionHost {
             };
         };
         let selection = &draft.selection;
-        if mode == DraftMode::Shared && selection.session.is_none() {
+        if mode != DraftMode::Exclusive && selection.session.is_none() {
             return Ok(None);
         }
         if selection.selected() {
@@ -1364,12 +1389,31 @@ impl AgentSessionHost {
         settings: &[SettingValue],
         native: Option<&NativeSessionSettings>,
     ) -> Result<SessionOpening, AgentRuntimeError> {
+        self.open_for_client(
+            None, agent, session, directory, liveness, turn_open, intent, settings, native,
+        )
+        .await
+    }
+
+    pub async fn open_for_client<'a>(
+        &self,
+        client: Option<AgentClientId>,
+        agent: &str,
+        session: &SessionKey,
+        directory: impl Into<ExistingSessionDirectory<'a>>,
+        liveness: ExternalLiveness,
+        turn_open: bool,
+        intent: OpenIntent,
+        settings: &[SettingValue],
+        native: Option<&NativeSessionSettings>,
+    ) -> Result<SessionOpening, AgentRuntimeError> {
         let directory = directory.into();
         if self.runtime.writers().writer(session) == Some(Writer::Pty) {
             return Ok(SessionOpening::TerminalActive);
         }
-        let lease = match self.acquire(agent).await {
-            Ok(lease) => lease,
+        let mode = client.map_or(DraftMode::Shared, |id| self.chat_mode(id));
+        let lease = match self.acquire_launch(agent, mode).await {
+            Ok((lease, _)) => lease,
             Err(ConnectRefusal::Unavailable(reason)) => {
                 return Ok(SessionOpening::Unavailable { reason });
             }
@@ -1646,6 +1690,7 @@ impl AgentSessionHost {
         let drafts = {
             let mut resources = self.resources.lock().unwrap();
             resources.clients.remove(&client);
+            resources.delegation.remove(&client);
             resources.deliveries.retain(|_, delivery| {
                 if delivery.client == client {
                     delivery.task.abort();

@@ -4851,6 +4851,21 @@ async fn exercise_delegation() {
             .await
             .is_err()
     );
+    let opt_in = "agent_runtime_enable_delegation";
+    assert!(
+        local
+            .call(
+                target.clone(),
+                "agent_runtime_cancel",
+                object(json!({"session":key}))
+            )
+            .await
+            .is_err()
+    );
+    local
+        .call(RequestAddress::Host, opt_in, Default::default())
+        .await
+        .unwrap();
     let root = ActivityTarget {
         session: key.clone(),
         assignment: None,
@@ -4971,6 +4986,10 @@ async fn exercise_delegation() {
             .capabilities
             .contains(&Capability::AgentDelegation)
     );
+    remote
+        .call(RequestAddress::Host, opt_in, Default::default())
+        .await
+        .unwrap();
     let mut feed = remote
         .follow(target.clone(), cap, child.clone(), resume)
         .await

@@ -123,6 +123,11 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
   let openingOutcome: (intent: string) => unknown = () => ({
     outcome: "unsupported",
   });
+  let delegated:
+    | ((args: Record<string, unknown>, publish: (snapshot: unknown) => void) => void)
+    | undefined;
+  const cancellations: Record<string, unknown>[] = [];
+  const detailReads: Record<string, unknown>[] = [];
   /** Writer and turn of the snapshot a chat subscription delivers. */
   let snapshotWriter: "none" | "acp" = "none";
   let snapshotTurn: "none" | "running" = "none";
@@ -207,6 +212,35 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
       openings.push(payload.intent as string);
       return openingOutcome(payload.intent as string);
     }
+    if (delegated && command === "agent_runtime_queue_snapshot") {
+      if (payload.channel) return 20;
+      return {
+        revision: 1,
+        paused: null,
+        sendingOperation: null,
+        rows: [
+          {
+            id: "queued",
+            version: 1,
+            message: { parts: [{ type: "text", text: "Next prompt" }] },
+            editing: false,
+            sending: false,
+            uncertain: false,
+          },
+        ],
+      };
+    }
+    if (command === "agent_runtime_child_detail") {
+      detailReads.push(payload);
+      return {
+        outcome: "available",
+        blocks: [{ type: "text", text: "Child only details" }],
+      };
+    }
+    if (command === "agent_runtime_child_cancel") {
+      cancellations.push(payload);
+      return false;
+    }
     if (command === "agent_runtime_subscribe") {
       const channel = payload.channel as { id: number };
       const internals = (
@@ -216,6 +250,16 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
           };
         }
       ).__TAURI_INTERNALS__;
+      if (delegated) {
+        let index = 0;
+        delegated(payload, (value) =>
+          internals.runCallback(channel.id, {
+            index: index++,
+            message: { type: "snapshot", value },
+          }),
+        );
+        return channel.id;
+      }
       setTimeout(() =>
         internals.runCallback(channel.id, {
           index: 0,
@@ -337,6 +381,9 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
         for (const root of mounted.splice(0)) {
           await act(async () => root.unmount());
         }
+        delegated = undefined;
+        cancellations.length = 0;
+        detailReads.length = 0;
         document.body.innerHTML = "";
         window.localStorage.clear();
       }
@@ -371,6 +418,385 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
     await render(target);
     return { openChanges };
   }
+
+  function childRow(name: string, parent = "root") {
+    return {
+      id: "work:" + name,
+      child: name,
+      parent,
+      group: parent,
+      number: 1,
+      parentTurn: parent === "root" ? "replay:1" : "work:" + parent,
+      afterItem: "u1",
+      title: name,
+      description: "Inspect " + name,
+      state: "running",
+      current: true,
+      canCancel: false,
+      waiting: false,
+      cancellation: null,
+      startedMs: Date.now() - 4000,
+      endedMs: null,
+      actions: 3,
+      lastAction: "Read " + name,
+      preview: null,
+    };
+  }
+  async function delegatedChat(
+    main: boolean,
+    rows: unknown[],
+    child?: (id: string, show: (value: unknown) => void) => void,
+    items?: unknown[],
+  ) {
+    const key = { agent: "codex", namespace: "native", sessionId: "root" };
+    const id = main ? "codex:main-delegates" : "codex:peek-delegates";
+    listed = [
+      session({
+        id,
+        title: "Root",
+        capabilities: { canResume: true, canOpenInChat: true },
+      }),
+    ];
+    openingOutcome = () => ({
+      outcome: "opened",
+      session: key,
+      liveness: "free",
+    });
+    const snapshot = {
+      ...readSnapshot(key, "acp", "none"),
+      ...(items && { items }),
+    };
+    let send!: (value: unknown) => void;
+    delegated = (args, publish) => {
+      expect(args.delegation).toBe(true);
+      if (args.assignment) return child?.(String(args.assignment), publish);
+      send = publish;
+      publish({ ...snapshot, assignments: rows });
+    };
+    writeComposerDraft(sessionDraftKey(id), {
+      parts: [{ type: "text", text: "Retained draft" }],
+    });
+    await mountPeek("/project", { sessionId: id, launchId: null }, false, main);
+    return async (assignments: unknown[], pending: unknown = null) => {
+      await act(async () => send({ ...snapshot, assignments, pending }));
+      await settle();
+    };
+  }
+
+  peekTest(
+    "delegation in the main chat isolates delayed reads, retries only the feed and resolves the right permission tool",
+    async () => {
+      const a = childRow("Delayed");
+      const b = { ...childRow("Retry"), waiting: true };
+      const key = { agent: "codex", namespace: "native", sessionId: "root" };
+      const snap = readSnapshot(key, "none", "none");
+      const tool = {
+        ...snap.items[0],
+        id: "t",
+        kind: "tool_call",
+        tool: "execute",
+        summary: "Parent tool",
+        media: [],
+        locations: [],
+        mcpCalls: [],
+      };
+      const rows = [a, b, childRow("Other")];
+      let late!: (snapshot: unknown) => void;
+      let attempts = 0;
+      const show = await delegatedChat(
+        true,
+        rows,
+        (id, publish) => {
+          if (id === a.id) {
+            late = publish;
+            return;
+          }
+          if (++attempts === 1) throw new Error("offline");
+          publish({
+            ...snap,
+            items: [
+              { ...tool, turnId: id, summary: "Child tool", hasDetail: true },
+              {
+                ...snap.items[0],
+                turnId: id,
+                kind: "reasoning",
+                summary: "Private reasoning",
+              },
+              {
+                ...snap.items[0],
+                id: "p",
+                turnId: id,
+                kind: "plan",
+                entries: [{ content: "Child plan", status: "completed" }],
+              },
+              {
+                ...snap.items[0],
+                id: "answer",
+                turnId: id,
+                kind: "agent_message",
+                summary: "Child result",
+                media: [],
+              },
+            ],
+          });
+        },
+        [snap.items[0], tool],
+      );
+      expect(
+        document.querySelectorAll("[data-child-badges] button"),
+      ).toHaveLength(3);
+      const retry = buttonByLabel(
+        "Retry · " + m.sessions_status_requires_action(),
+      );
+      expect(document.querySelector("[data-child-badges] button")).toBe(retry);
+      await click(buttonByLabel("Delayed · " + m.sessions_status_running()));
+      expect(
+        document.querySelector("[role=dialog] [aria-busy=true]"),
+      ).not.toBeNull();
+      await click(buttonByLabel(m.peek_close()));
+      await click(retry);
+      await click(buttonByText(m.sessions_chat_agent_retry()));
+      expect(attempts).toBe(2);
+      await act(async () =>
+        late({
+          ...snap,
+          items: [{ ...snap.items[0], summary: "Old assignment" }],
+        }),
+      );
+      await settle();
+      const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
+      expect(dialog.textContent).not.toContain("Old assignment");
+      expect(dialog.textContent).toContain("Child result");
+      expect(dialog.textContent).toContain("Child plan");
+      await pressEscape(dialog.querySelector("button")!);
+      expect(document.body.textContent).not.toContain("Private reasoning");
+      await show(rows, {
+        id: "req",
+        kind: "permission",
+        toolCallId: "t",
+        title: "Confirm",
+        options: [{ label: "No", id: "deny", kind: "reject_once" }],
+        fields: [],
+        state: "pending",
+        child: "Retry",
+      });
+      const card = document.querySelector(
+        '[role=region][aria-label="' +
+          m.sessions_chat_request_permission() +
+          '"]',
+      )!;
+      expect(card.textContent).toContain("Child tool");
+      expect(card.textContent).not.toContain("Parent tool");
+      expect(detailReads.at(-1)?.assignment).toBe(b.id);
+      expect(card.textContent).toContain("Child only details");
+    },
+  );
+
+  peekTest(
+    "delegation opens an earlier assignment with the same child's full retained history",
+    async () => {
+      const current = childRow("Scout");
+      const previous = {
+        ...current,
+        id: "old",
+        group: "first",
+        description: "Earlier task",
+        current: false,
+        state: { idle: "end_turn" },
+        endedMs: Date.now(),
+      };
+      let selected = "";
+      await delegatedChat(true, [previous, current], (id, publish) => {
+        selected = id;
+        const snapshot = readSnapshot(
+          { agent: "codex", namespace: "native", sessionId: "root" },
+          "none",
+          "none",
+        );
+        publish({
+          ...snapshot,
+          items: [
+            {
+              ...snapshot.items[0],
+              turnId: previous.id,
+              summary: "Earlier result",
+            },
+            {
+              ...snapshot.items[0],
+              id: "u2",
+              turnId: current.id,
+              summary: "Later result",
+            },
+          ],
+        });
+      });
+      await click(
+        document.querySelector(
+          '[data-slot="collapsible-trigger"][aria-expanded="false"]',
+        )!,
+      );
+      await click(
+        Array.from(document.querySelectorAll("button")).find((el) =>
+          el.textContent?.includes("Earlier task"),
+        ),
+      );
+      expect(selected).toBe(previous.id);
+      const dialog = document.querySelector("[role=dialog]")!;
+      expect(dialog.textContent).toContain("Earlier result");
+      expect(dialog.textContent).toContain("Later result");
+      expect(buttonByText(m.sessions_child_stop())).toBeUndefined();
+    },
+  );
+
+  peekTest(
+    "delegation folds only on success, respects manual expansion and keeps errors visible",
+    async () => {
+      const row = childRow("Scout");
+      const show = await delegatedChat(true, [row]);
+      const toggle = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-slot="collapsible-trigger"]',
+        )!;
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(document.body.textContent).toContain("Read Scout");
+      const done = {
+        ...row,
+        state: { idle: "end_turn" },
+        endedMs: Date.now() - 4900,
+        preview: "Only the answer",
+      };
+      const badge = buttonByLabel("Scout · " + m.sessions_status_running());
+      await act(async () => badge.focus());
+      await show([done]);
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      });
+      expect(buttonByLabel("Scout · " + m.sessions_status_done())).toBeNull();
+      expect(
+        document.activeElement?.closest("[data-session-chat-bottom]"),
+      ).not.toBeNull();
+      await click(toggle());
+      expect(document.body.textContent).toContain("Only the answer");
+      await show([row]);
+      await show([{ ...done, preview: null }]);
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(document.body.textContent).not.toContain("Only the answer");
+      await show([{ ...row, state: "unknown", current: false }]);
+      expect(document.body.textContent).toContain(m.sessions_status_unknown());
+      await show([{ ...row, state: { idle: "error" } }]);
+      await click(toggle());
+      expect(toggle().textContent).toContain(m.sessions_status_error());
+      expect(
+        buttonByLabel("Scout · " + m.sessions_status_error()),
+      ).not.toBeNull();
+    },
+  );
+
+  peekTest(
+    "delegation above Session Peek switches siblings, nests history and returns focus to the request",
+    async () => {
+      const locale = getLocale();
+      setLocale("ru", { reload: false });
+      try {
+        const a = childRow("Alpha");
+        const b = { ...childRow("Beta"), canCancel: true };
+        const g = { ...childRow("Gamma", "Beta"), waiting: true };
+        const rows = [a, b, g];
+        const key = { agent: "codex", namespace: "native", sessionId: "root" };
+        const show = await delegatedChat(false, rows, (id, publish) => {
+          const snap = readSnapshot(key, "none", "none");
+          publish({
+            ...snap,
+            items: [
+              {
+                ...snap.items[0],
+                turnId: id,
+                summary:
+                  "History " + id + " [@plan.md](file:///project/plan.md)",
+              },
+            ],
+          });
+        });
+        const dialogs = () =>
+          document.querySelectorAll<HTMLElement>('[role="dialog"]');
+        expect(
+          buttonByLabel("Gamma · " + m.sessions_status_requires_action()),
+        ).not.toBeNull();
+        const bottom = document.querySelector("[data-session-chat-bottom]")!;
+        expect(bottom.textContent).toContain("Next prompt");
+        expect(bottom.querySelector("[data-child-badges]")?.textContent).not.toContain("Next prompt");
+        const more = buttonByLabel(m.sessions_child_more({ count: 2 }));
+        await click(more);
+        await click(
+          Array.from(document.querySelectorAll("[role=menuitem]")).find((el) =>
+            el.textContent?.includes("Alpha"),
+          ),
+        );
+        expect(dialogs()[1].textContent).toContain("History work:Alpha");
+        await pressEscape(dialogs()[1].querySelector("button")!);
+        expect(document.activeElement).toBe(more);
+        const alpha = Array.from(document.querySelectorAll("button")).find(
+          (el) => el.textContent?.includes("Inspect Alpha"),
+        )!;
+        await click(alpha);
+        expect(dialogs()).toHaveLength(2);
+        expect(buttonByText(m.sessions_child_stop())).toBeUndefined();
+        await click(buttonByLabel(m.sessions_child_switch()));
+        await click(
+          Array.from(document.querySelectorAll("[role=menuitem]")).find((el) =>
+            el.textContent?.includes("Beta"),
+          ),
+        );
+        expect(dialogs()).toHaveLength(2);
+        expect(dialogs()[1].textContent).toContain("History work:Beta");
+        await click(buttonByText(m.sessions_child_stop()));
+        expect(cancellations.at(-1)?.child).toBe("Beta");
+        expect(dialogs()[1].textContent).toContain(
+          m.sessions_child_uncertain(),
+        );
+        await click(
+          Array.from(dialogs()[1].querySelectorAll("button")).find((el) =>
+            el.textContent?.includes("Inspect Gamma"),
+          ),
+        );
+        expect(dialogs()).toHaveLength(3);
+        await click(
+          dialogs()[2].querySelector('button[aria-label="plan.md"]')!,
+        );
+        expect(openedAttachments.at(-1)).toBe("/project/plan.md");
+        await pressEscape(dialogs()[2].querySelector("button")!);
+        expect(dialogs()).toHaveLength(2);
+        await pressEscape(dialogs()[1].querySelector("button")!);
+        expect(document.activeElement).toBe(alpha);
+        expect(document.body.textContent).toContain("Retained draft");
+        await show(rows, {
+          id: "p",
+          kind: "permission",
+          title: "Allow?",
+          options: [{ label: "No", id: "deny", kind: "reject_once" }],
+          fields: [],
+          state: "pending",
+          child: "Gamma",
+          remaining: 1,
+        });
+        await click(
+          buttonByLabel("Gamma · " + m.sessions_status_requires_action()),
+        );
+        await click(buttonByText(m.sessions_child_answer()));
+        expect(dialogs()).toHaveLength(1);
+        expect(bottom.textContent).toContain("Next prompt");
+        expect(document.activeElement?.textContent).toContain(
+          m.sessions_child_from({ name: "Gamma" }),
+        );
+        expect(document.activeElement?.textContent).toContain(
+          m.sessions_child_remaining({ count: 1 }),
+        );
+      } finally {
+        setLocale(locale, { reload: false });
+      }
+    },
+  );
 
   peekTest(
     "the session peek shows the Changes of the session's Space before Expand",
@@ -2703,8 +3129,17 @@ function installDomGlobals(dom: JSDOM) {
     ShadowRoot: dom.window.ShadowRoot,
     SVGElement: dom.window.SVGElement,
     ResizeObserver: class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
       disconnect() {}
-      observe() {}
+      observe(node: Element) {
+        if (node.hasAttribute("data-child-badges")) {
+          const width = node.closest('[role="dialog"]') ? 240 : 820;
+          this.callback(
+            [{ contentRect: { width } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+        }
+      }
       unobserve() {}
     },
     document: dom.window.document,

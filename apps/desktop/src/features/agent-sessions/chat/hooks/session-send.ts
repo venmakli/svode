@@ -289,7 +289,7 @@ export function resumeSessionSend(target: SessionSendTarget) {
 function startSend(target: SessionSendTarget) {
   const { draftKey, sessionId } = target;
   const copySession = getActiveCopySession();
-  const activity = target.activity ?? createSessionActivity(target.session);
+  const activity = target.activity ?? createSessionActivity(target.session, null);
   let settled = false;
   let deadline: number | undefined;
   let check: () => void = () => undefined;

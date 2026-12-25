@@ -255,6 +255,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
         && capabilities.contains(&Capability::AgentSessions)
     {
         capabilities.push(Capability::AgentDelegation);
+        capabilities.push(Capability::AgentDelegationActivation);
     }
     let hello = ServerHello {
         generation: GENERATION,

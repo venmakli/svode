@@ -399,6 +399,7 @@ impl AgentSessionCatalog {
 
     pub async fn open_chat(
         &self,
+        client: AgentClientId,
         project_path: String,
         session_id: String,
         intent: OpenIntent,
@@ -413,7 +414,8 @@ impl AgentSessionCatalog {
             return Ok(SessionOpening::Unsupported);
         };
         Ok(agents
-            .open_session(
+            .open_for_client(
+                Some(client),
                 &target.agent,
                 &target.key,
                 target.directory(),

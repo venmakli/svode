@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertCircle,
   Brain,
@@ -36,6 +36,7 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  useMessageScroller,
 } from "@/components/ui/message-scroller";
 import { cn } from "@/shared/lib/utils";
 import type {
@@ -48,6 +49,8 @@ import { useItemDetail } from "../hooks/use-item-detail";
 import { useLiveEdgeMarker } from "../hooks/use-live-edge-marker";
 import { useMessageCalendar } from "../hooks/use-message-calendar";
 import { RevealedImagesProvider } from "../hooks/use-revealed-images";
+import { useChildNavigation } from "../hooks/use-delegation";
+import { ChildGroup, DirectedMessage, ToolChildren } from "./child-group";
 import { ChatMessage } from "./chat-message";
 import { ChatMediaView } from "./chat-media";
 import {
@@ -91,7 +94,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const { agent, namespace, sessionId, projectPath, lease } = props.session;
   return (
     // External images shown stay shown while the timeline is open (`08` R3).
-    <RevealedImagesProvider owner={JSON.stringify([projectPath,lease,agent,namespace,sessionId])}>
+    <RevealedImagesProvider
+      owner={JSON.stringify([projectPath, lease, agent, namespace, sessionId])}
+    >
       <TimelineView {...props} />
     </RevealedImagesProvider>
   );
@@ -118,7 +123,16 @@ function TimelineView({
   const [manual, setManual] = useState<ManualExpansion>({});
   const toggle = (id: string, open: boolean) =>
     setManual((current) => ({ ...current, [id]: open }));
-  const turns = projectTimeline(snapshot, status);
+  const navigation = useChildNavigation();
+  const parent = session.assignment
+    ? navigation?.rows.find((row) => row.id === session.assignment)?.child
+    : session.sessionId;
+  const turns = projectTimeline(
+    snapshot,
+    status,
+    navigation?.rows.filter((row) => row.parent === parent),
+    Boolean(session.assignment),
+  );
   useSessionWorkPublisher(workOwner, turns);
   const marker = useLiveEdgeMarker(snapshot);
   const visibleTurns = useMessageCalendar();
@@ -160,11 +174,29 @@ function TimelineView({
           </MessageScrollerContent>
         </MessageScrollerViewport>
         <MessageScrollerButton aria-label={m.sessions_chat_scroll_to_end()} />
+        {session.assignment &&
+          turns.some((turn) => turn.id === session.assignment) && (
+            <AssignmentAnchor id={session.assignment} />
+          )}
         <TurnRail turns={turns} hiddenTurns={snapshot.history.truncatedTurns} />
         <LiveTurnEnd live={marker !== null} />
       </MessageScroller>
     </MessageScrollerProvider>
   );
+}
+
+function AssignmentAnchor({ id }: { id: string }) {
+  const { scrollToMessage } = useMessageScroller();
+  const aligned = useRef(false);
+  useEffect(() => {
+    if (aligned.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      scrollToMessage(id, { align: "start" });
+      aligned.current = true;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [id, scrollToMessage]);
+  return null;
 }
 
 function TurnView({
@@ -200,9 +232,14 @@ function TurnView({
       <TurnGallery key={`gallery:${turn.id}`} session={session} turn={turn} />
     ) : null;
   const changes = turnChanges(turn);
-  const webPreviewsRow = changes && changes.files.length > 0 ? (
-    <TurnWebPreviews key={`web-previews:${turn.id}`} changes={changes} session={session} />
-  ) : null;
+  const webPreviewsRow =
+    changes && changes.files.length > 0 ? (
+      <TurnWebPreviews
+        key={`web-previews:${turn.id}`}
+        changes={changes}
+        session={session}
+      />
+    ) : null;
   const changesRow = changes ? (
     <MessageScrollerItem key={changedFilesKey(turn)}>
       <TurnChangedFiles
@@ -214,6 +251,16 @@ function TurnView({
     </MessageScrollerItem>
   ) : null;
   const rows: ReactNode[] = [];
+  if (session.assignment)
+    rows.push(
+      <MessageScrollerItem key={"assignment:" + turn.id} messageId={turn.id}>
+        <Marker variant="separator">
+          <MarkerContent>
+            <AssignmentLabel id={turn.id} />
+          </MarkerContent>
+        </Marker>
+      </MessageScrollerItem>,
+    );
   if (summary && summary.afterId === null) rows.push(summaryRow);
   for (const { entry, date } of entries) {
     rows.push(
@@ -241,6 +288,12 @@ function TurnView({
   }
   rows.push(galleryRow, webPreviewsRow, changesRow);
   return <>{rows}</>;
+}
+
+function AssignmentLabel({ id }: { id: string }) {
+  const navigation = useChildNavigation();
+  const assignment = navigation?.rows.find((row) => row.id === id);
+  return assignment?.description || assignment?.title || m.sessions_chat_turn();
 }
 
 function TurnSummaryRow({
@@ -292,6 +345,16 @@ function EntryView({
   onOpenChange: (open: boolean) => void;
 }) {
   switch (entry.kind) {
+    case "delegation":
+      return (
+        <ChildGroup
+          rows={entry.assignments}
+          open={open}
+          onOpenChange={onOpenChange}
+        />
+      );
+    case "directed":
+      return <DirectedMessage session={session} item={entry.item} />;
     case "user":
     case "message":
       return (
@@ -299,8 +362,14 @@ function EntryView({
           date={date}
           session={session}
           item={entry.item}
-          interrupted={entry.kind === "message" && answerInterrupted(turn, entry.id)}
-          streaming={entry.kind === "message" && turn.live && turn.entries.at(-1)?.id === entry.id}
+          interrupted={
+            entry.kind === "message" && answerInterrupted(turn, entry.id)
+          }
+          streaming={
+            entry.kind === "message" &&
+            turn.live &&
+            turn.entries.at(-1)?.id === entry.id
+          }
         />
       );
     case "reasoning":
@@ -355,7 +424,9 @@ function ReasoningText({
   item: Extract<AgentActivityItemDto, { kind: "reasoning" }>;
 }) {
   const detail = useItemDetail(session, item, item.hasDetail);
-  return <>{item.hasDetail ? (detailText(detail) ?? item.summary) : item.summary}</>;
+  return (
+    <>{item.hasDetail ? (detailText(detail) ?? item.summary) : item.summary}</>
+  );
 }
 
 function TraceStep({
@@ -472,7 +543,12 @@ function ToolRowView({
         )
       }
     >
-      {open && <ItemDetail session={session} item={item} />}
+      {open && (
+        <>
+          <ToolChildren ids={item.sessions} />
+          <ItemDetail session={session} item={item} />
+        </>
+      )}
     </TraceStep>
   );
 }

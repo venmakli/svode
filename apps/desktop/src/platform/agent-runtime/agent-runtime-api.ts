@@ -6,6 +6,8 @@ export interface AgentSessionKeyDto {
   agent: string;
   namespace: "native" | "acp";
   sessionId: string;
+  /** Read scope inside this session. Never part of the provider key. */
+  assignment?: string;
   /** Device-local admission; never sent as a provider key. */
   lease?: string;
   projectPath?: string;
@@ -571,7 +573,7 @@ export function unsubscribeAgentSession(subscription: number, lease?: string): P
 export function readAgentActivityDetail(
   session: AgentSessionKeyDto,
   itemId: string,
-  assignment?: string,
+  assignment = session.assignment,
 ): Promise<AgentDetailOutcomeDto> {
   if (assignment !== undefined) {
     return routedAgentCall<AgentDetailOutcomeDto>("agent_runtime_child_detail", { session, assignment, itemId });
@@ -587,7 +589,7 @@ export function readAgentMedia(
   session: AgentSessionKeyDto,
   itemId: string,
   segmentId: string,
-  assignment?: string,
+  assignment = session.assignment,
 ): Promise<AgentMediaOutcomeDto> {
   if (assignment !== undefined) {
     return routedAgentCall<AgentMediaOutcomeDto>("agent_runtime_child_media", { session, assignment, itemId, segmentId });

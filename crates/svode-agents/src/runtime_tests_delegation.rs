@@ -666,3 +666,38 @@ async fn detached_children_retain_the_host_but_not_the_receipt_or_git_turn() {
     agent.silent().await;
     runtime.release_session(&key).await.unwrap();
 }
+
+#[tokio::test]
+async fn session_file_observation_is_scoped_to_the_selected_child() {
+    let runtime = AgentRuntime::default();
+    let (key, mut agent, mut sub, _prompt) = start_turn(&runtime).await;
+    for id in ["a", "b"] {
+        agent.update("s1", child(id, "running")).await;
+        agent.update(id,json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Read","locations":[{"path":format!("/{id}.pdf")}]})).await;
+    }
+    sync(&mut agent, &mut sub, "ready").await;
+    let proof = |assignment: Option<String>| {
+        runtime.observe_session_file(
+            &key,
+            crate::session_files::ItemFile {
+                assignment,
+                item_id: "t".into(),
+                selector: crate::session_files::FileSelector::ToolLocation {
+                    path: "/a.pdf".into(),
+                },
+            },
+        )
+    };
+    let issued = proof(Some(work(&runtime, &key, "a"))).unwrap();
+    assert!(issued.current());
+    assert!(proof(None).is_none());
+    assert!(proof(Some(work(&runtime, &key, "b"))).is_none());
+    agent
+        .update(
+            "a",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","locations":[]}),
+        )
+        .await;
+    sync(&mut agent, &mut sub, "changed").await;
+    assert!(!issued.current());
+}

@@ -29,7 +29,7 @@ export type SessionFileSelector =
 export type SessionSourceReference =
   | {
       kind: "activity";
-      item: { itemId: string; selector: SessionFileSelector };
+      item: { itemId: string; assignment?: string; selector: SessionFileSelector };
     }
   | { kind: "custody"; reference: string };
 

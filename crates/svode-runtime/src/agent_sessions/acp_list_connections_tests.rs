@@ -847,6 +847,46 @@ async fn a_draft_starts_its_ready_agent_and_its_hold_keeps_the_connection() {
 }
 
 #[tokio::test]
+async fn delegation_is_opt_in_and_does_not_reuse_a_legacy_process() {
+    let runtime = runtime();
+    let (connections, _) = owner(&runtime, vec![("codex", Ok(session_agent("codex", false)))]);
+    let project = tempfile::tempdir().unwrap();
+    let legacy = connections.open_client();
+    let desktop = connections.open_client();
+    connections.enable_delegation(desktop).unwrap();
+    let old = connections
+        .hold_draft(legacy, "codex", project.path())
+        .await;
+    assert!(old.hold.is_some());
+    let draft = connections
+        .hold_draft(desktop, "codex", project.path())
+        .await;
+    assert!(draft.hold.is_some());
+    let start = connections
+        .start_session_with(
+            desktop,
+            "codex",
+            project.path(),
+            &[],
+            &[PromptPart::text("hello")],
+            draft.hold,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let svode_agents::host::sessions::SessionStart::Started { session, .. } = start else {
+        panic!()
+    };
+    assert!(runtime.subscribe_legacy(&session).is_err());
+    assert!(!connections.supports_session(legacy, &session));
+    assert!(connections.supports_session(desktop, &session));
+    connections.release_client(desktop);
+    assert!(connections.enable_delegation(desktop).is_err());
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_accepted() {
     let runtime = runtime();
     let (connections, _) = owner(

@@ -26,7 +26,14 @@ import type {
   AgentSessionKeyDto,
   AgentToolKindDto,
 } from "../api/chat";
-import { SessionFileObservationContext, useSessionFileOrigin } from "../hooks/use-session-file";
+import {
+  SessionFileObservationContext,
+  useSessionFileOrigin,
+} from "../hooks/use-session-file";
+import { useChildNavigation } from "../hooks/use-delegation";
+import { childName } from "../model/delegation";
+import { toolCallOf } from "../model/timeline";
+import { useSessionActivity } from "../hooks/use-session-activity";
 import { useItemDetail } from "../hooks/use-item-detail";
 import { questionItems, questionValues } from "../model/question-form";
 import { AgentText } from "./agent-text";
@@ -60,14 +67,28 @@ export function PendingCard({
   onAnswer: (answer: AgentInteractionAnswerDto) => void;
   onStop: () => void;
 }) {
+  const navigation = useChildNavigation();
   const cardRef = useRef<HTMLElement>(null);
+  const initiator = pending.child
+    ? navigation?.rows
+        .slice()
+        .reverse()
+        .find((row) => row.child === pending.child)
+    : undefined;
+  const scope = initiator ? { ...session, assignment: initiator.id } : null;
+  const child = useSessionActivity(pending.toolCallId ? scope : null);
+  const subject = pending.child
+    ? child.snapshot
+      ? toolCallOf(child.snapshot, pending.toolCallId)
+      : null
+    : toolCall;
   useEffect(() => {
     if (takeFocus) cardRef.current?.focus({ preventScroll: true });
     // Only the card's appearance moves focus.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending.id]);
 
-  const stop = (
+  const stop = !pending.child && (
     <Button
       type="button"
       variant="ghost"
@@ -83,7 +104,10 @@ export function PendingCard({
 
   return (
     <section
-      ref={cardRef}
+      ref={(node) => {
+        cardRef.current = node;
+        navigation?.setPending(node);
+      }}
       tabIndex={-1}
       role="region"
       aria-live="polite"
@@ -94,11 +118,25 @@ export function PendingCard({
       }
       className="flex max-h-[60vh] flex-col gap-3 rounded-xl border bg-background p-3 shadow-xs outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     >
+      {pending.child || pending.remaining ? (
+        <p className="text-xs text-muted-foreground wrap-anywhere">
+          {m.sessions_child_from({
+            name: initiator
+              ? childName(initiator)
+              : pending.child
+                ? m.sessions_child_directed()
+                : m.sessions_child_parent(),
+          })}
+          {pending.remaining
+            ? " · " + m.sessions_child_remaining({ count: pending.remaining })
+            : null}
+        </p>
+      ) : null}
       {pending.kind === "permission" ? (
         <PermissionContent
-          session={session}
+          session={scope ?? session}
           pending={pending}
-          toolCall={toolCall}
+          toolCall={subject}
           disabled={cancelling}
           onAnswer={onAnswer}
           stop={stop}
@@ -158,7 +196,13 @@ function PermissionContent({
   );
 }
 
-function CardHeading({ stop, children }: { stop: ReactNode; children: ReactNode }) {
+function CardHeading({
+  stop,
+  children,
+}: {
+  stop: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="flex shrink-0 items-start gap-2">
       <h3 className="min-w-0 flex-1 text-sm font-medium break-words whitespace-pre-wrap">
@@ -228,7 +272,10 @@ function RequestSubject({
         (detail?.outcome === "available" ? (
           detail.blocks.map((block, index) =>
             block.type === "text" || block.type === "excerpt" ? (
-              <SessionFileObservationContext.Provider key={index} value={origin ? { origin, itemId:item.id } : null}>
+              <SessionFileObservationContext.Provider
+                key={index}
+                value={origin ? { origin, itemId: item.id } : null}
+              >
                 <SubjectText
                   text={block.type === "text" ? block.text : excerptText(block)}
                   markdown={item.tool === "switch_mode"}
@@ -365,10 +412,16 @@ function QuestionField({ field }: { field: AgentQuestionFieldDto }) {
         </QuestionnaireChoices>
       ) : input.type === "boolean" ? (
         <QuestionnaireChoices>
-          <QuestionnaireChoice value="true" defaultChecked={input.default === true}>
+          <QuestionnaireChoice
+            value="true"
+            defaultChecked={input.default === true}
+          >
             {m.sessions_chat_question_yes()}
           </QuestionnaireChoice>
-          <QuestionnaireChoice value="false" defaultChecked={input.default === false}>
+          <QuestionnaireChoice
+            value="false"
+            defaultChecked={input.default === false}
+          >
             {m.sessions_chat_question_no()}
           </QuestionnaireChoice>
         </QuestionnaireChoices>

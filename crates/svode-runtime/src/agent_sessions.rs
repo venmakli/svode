@@ -167,6 +167,9 @@ operations! {
     capability AgentSessions;
 
     trait AgentRuntimeOperations {
+        EnableDelegation => agent_runtime_enable_delegation()
+          -> (), AppError; Host, Subscription; |_p| Address::Host;
+          @channel [];
         Subscribe => agent_runtime_subscribe(session: SessionKey)
           -> u64, RuntimeError; Host, Subscription; |_p| Address::Host;
           @stream positioned;

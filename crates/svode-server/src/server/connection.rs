@@ -766,7 +766,7 @@ impl AgentHost for ClientPlacement {
         if caller.identity.participant_id != self.source_caller.participant_id {
             return None;
         }
-        Some(Self::new(
+        let worker = Self::new(
             self.placement.clone(),
             None,
             self.lifecycle.clone(),
@@ -778,7 +778,10 @@ impl AgentHost for ClientPlacement {
             },
             caller.identity.device_id.to_string(),
             caller.identity,
-        ))
+        );
+        // A server-side queue worker consumes canonical projections itself.
+        worker.sessions().enable_delegation(worker.client).ok()?;
+        Some(worker)
     }
     fn queue_hold(&self, project: &Path) -> Option<TurnHold> {
         self.placement.projects().hold_repository(project)
@@ -962,6 +965,9 @@ impl AgentHost for ClientPlacement {
             != self.identity_host().identity().owner().participant_id
         {
             return Err(outside_project());
+        }
+        if !self.sessions().supports_session(self.client, session) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
         }
         authorize_session(
             &self.placement,

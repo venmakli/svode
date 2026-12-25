@@ -9,7 +9,17 @@ export type ManualExpansion = Readonly<Record<string, boolean>>;
  * calls — and the last error of a turn with its detail. Everything else
  * stays folded until the user opens it.
  */
-export function autoExpanded(turn: TimelineTurn, entry: TimelineEntry): boolean {
+export function autoExpanded(
+  turn: TimelineTurn,
+  entry: TimelineEntry,
+): boolean {
+  if (entry.kind === "delegation")
+    return !entry.assignments.every(
+      (row) =>
+        !row.waiting &&
+        typeof row.state === "object" &&
+        row.state.idle === "end_turn",
+    );
   if (entry.kind === "notice" && entry.item.kind === "error") {
     const lastError = lastWhere(
       turn.entries,
