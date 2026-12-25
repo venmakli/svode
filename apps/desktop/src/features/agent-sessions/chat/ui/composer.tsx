@@ -6,6 +6,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -42,7 +43,9 @@ import { isResourceDrag } from "@/features/space/resource-drag";
 import { useSpace, getSpaceSnapshot } from "@/features/space";
 import { getActiveCopySession,isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useAttachmentSendProgress } from "../hooks/chat-attachment-send";
-import { matchesPhysicalShortcut } from "@/shared/lib/keyboard-shortcuts";
+import { TurnActions } from "./turn-actions";
+import type { SessionQueue } from "../hooks/use-session-queue";
+import { isMacKeyboardPlatform, matchesPhysicalShortcut } from "@/shared/lib/keyboard-shortcuts";
 import { cn } from "@/shared/lib/utils";
 import {
   ATTACHMENT_ELEMENT,
@@ -106,7 +109,7 @@ export interface ComposerProps {
   /** Sends a completed ↑ through an existing session's draft. */
   onDictatedSend?: () => void;
   onStop: () => void;
-  /** A turn runs: the one action is stop, and the draft can still be typed. */
+  during?: SessionQueue["during"];
   running: boolean;
   cancelling: boolean;
   /** The prompt is on its way; the text stays until the runtime takes it. */
@@ -141,6 +144,7 @@ export function Composer({
   onCheckAttachmentSend,
   onDictatedSend,
   onStop,
+  during,
   running,
   cancelling,
   sending,
@@ -328,7 +332,13 @@ export function Composer({
           });
         } else if (action === "send") {
           event.preventDefault();
-          if (!running && !sendDisabled) onSend();
+          if (editor.api.isComposing() || event.repeat) return;
+          if (running && during?.enabled && !sending && !isDraftBlank(parts) && !event.altKey) {
+            if (!event.metaKey && !event.ctrlKey) during.send(during.primary);
+            else if (event.metaKey === isMacKeyboardPlatform() && event.ctrlKey !== event.metaKey) {
+              during.send("enqueue");
+            }
+          } else if (!running && !sendDisabled) onSend();
         } else if (action === "stop") {
           takeEscape(event.nativeEvent);
           if (canStop) onStop();
@@ -375,7 +385,7 @@ export function Composer({
         captureIntake={captureIntake}
         events={fieldEvents}
       />
-      <InputGroupAddon align="block-end" className="gap-1 pt-1">
+      <InputGroupAddon align="block-end" className="flex-wrap gap-1 pt-1">
         {showsRecordingRow(dictation.state) ? (
           <RecordingRow
             dictation={dictation}
@@ -392,7 +402,7 @@ export function Composer({
         <ComposerFieldContext.Provider value={field}>
           {controls}
         </ComposerFieldContext.Provider>
-        <div className="ms-auto flex items-center gap-2">
+        <div className="ms-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
           {attachmentProgress ? (
             <>
               <span className="text-xs text-muted-foreground" role="status">
@@ -419,6 +429,7 @@ export function Composer({
             </span>
           )}
           <VoiceInputButton dictation={dictation} disabled={sending} />
+          {during && !sending && !isDraftBlank(parts) && <TurnActions action={during} focus={field.focus}/>}
           <PrimaryAction
             running={running}
             cancelling={cancelling}
@@ -574,5 +585,111 @@ function PrimaryAction({
     >
       {sending ? <Loader2 className="animate-spin" /> : <ArrowUp />}
     </InputGroupButton>
+  );
+}
+
+/** Queue edits use the same parts and plugins in an independent editor.
+ * They never register as the session draft or as a dictation target. */
+export function QueueEditor({
+  parts,
+  commands,
+  disabled,
+  onSave,
+  onCancel,
+  takeFocus,
+}: {
+  parts: DraftPart[];
+  commands: AgentSessionCommandDto[];
+  disabled: boolean;
+  onSave: (parts: DraftPart[]) => void;
+  onCancel: () => void;
+  takeFocus: boolean;
+}) {
+  const editor = usePlateEditor({
+    plugins: COMPOSER_PLUGINS,
+    value: draftValue(parts),
+  });
+  const execution = useSessionExecution();
+  const [blank, setBlank] = useState(false);
+  const intake = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    intake.current = disabled ? null : {};
+    return () => {
+      intake.current = null;
+    };
+  }, [disabled, execution?.lease]);
+  const captureIntake = () => {
+    const token = intake.current;
+    return () => !!token && intake.current === token;
+  };
+  useEffect(() => {
+    editor.setOption(SessionCommandsPlugin, "commands", commands);
+  }, [commands, editor]);
+  useEffect(() => {
+    if (
+      takeFocus &&
+      (document.activeElement === document.body ||
+        document.activeElement?.closest('[role="menu"]'))
+    )
+      editor.tf.focus({ edge: "endEditor" });
+  }, [editor, takeFocus]);
+  function save() {
+    const next = draftParts(editor.children);
+    if (!disabled && !isDraftBlank(next)) onSave(next);
+  }
+  return (
+    <InputGroup className="h-auto flex-col items-stretch">
+      <Plate
+        editor={editor}
+        onChange={({ value }) => setBlank(isDraftBlank(draftParts(value)))}
+      >
+        <EditorContainer className="max-h-28 min-h-0 overflow-y-auto">
+          <Editor
+            variant="none"
+            className="p-2 text-sm"
+            aria-label={m.sessions_queue_edit()}
+            readOnly={disabled}
+            onPaste={(event) =>
+              pasteAttachments(
+                editor,
+                event,
+                captureIntake(),
+                execution ? isRemoteCopyKey(execution.projectPath) : undefined,
+              )
+            }
+            onKeyDown={(event) => {
+              if (isKeyTaken(event.nativeEvent) || editor.api.isComposing())
+                return;
+              if (composerKeyAction(event.nativeEvent, false) === "send") {
+                event.preventDefault();
+                save();
+              }
+            }}
+          />
+        </EditorContainer>
+      </Plate>
+      <InputGroupAddon align="block-end" className="flex-wrap">
+        <AttachMenu
+          editor={editor}
+          disabled={disabled}
+          commands={commands.length > 0}
+          captureIntake={captureIntake}
+        />
+        <InputGroupButton
+          className="ms-auto"
+          disabled={disabled}
+          onClick={onCancel}
+        >
+          {m.sessions_queue_cancel()}
+        </InputGroupButton>
+        <InputGroupButton
+          variant="default"
+          disabled={disabled || blank}
+          onClick={save}
+        >
+          {m.sessions_queue_save()}
+        </InputGroupButton>
+      </InputGroupAddon>
+    </InputGroup>
   );
 }

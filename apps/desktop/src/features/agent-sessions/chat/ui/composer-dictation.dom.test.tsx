@@ -82,6 +82,7 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
   /** What each send carried. */
   const sent: string[] = [];
   let stops = 0;
+  let running = false;
 
   function Harness({ shown }: { shown: boolean }) {
     const [draft, update] = useComposerDraft(DRAFT);
@@ -96,7 +97,8 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
         onStop={() => {
           stops += 1;
         }}
-        running={false}
+        running={running}
+        during={running ? { enabled: true, primary: "steer", send: (mode) => sent.push(mode) } : undefined}
         cancelling={false}
         sending={false}
         canSend
@@ -112,6 +114,7 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
       calls.length = 0;
       sent.length = 0;
       stops = 0;
+      running = false;
       activeModel = "turbo";
       owner = null;
       results = [];
@@ -307,6 +310,17 @@ if (process.env.SVODE_COMPOSER_DICTATION_DOM !== "1") {
     await click(button(m.voice_input_cancel()));
     expect(Boolean(microphone())).toBe(true);
     expect(storedText()).toBe("Please");
+  });
+
+  dictationTest("a running turn never converts dictation into an automatic queue or steering request", async () => {
+    running = true;
+    results.push({ outcome: "text", text: "more" });
+    await render();
+    await click(microphone());
+    expect(button(m.voice_input_stop_and_send())?.disabled ?? true).toBe(true);
+    await click(button(m.voice_input_stop()));
+    expect(sent).toHaveLength(0);
+    expect(storedText()).toContain("more");
   });
 
   dictationTest("Esc cancels the recording, not the turn, and the draft stays", async () => {

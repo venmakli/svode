@@ -34,6 +34,7 @@ import { unavailableText } from "./agent-recovery";
 import { ChatDropSurface } from "./chat-drop-surface";
 import { SessionForkContext, useSessionFork } from "../hooks/use-session-fork";
 import { ChatTimeline } from "./chat-timeline";
+import { QueueList } from "./queue-list";
 import { Composer } from "./composer";
 import { PendingCard } from "./pending-card";
 import { ScopeLabel } from "./scope-mark";
@@ -181,7 +182,7 @@ export function SessionChat({
   }
 
   const pending = snapshot.pending;
-  const canSend = available && canSendToSession(
+  const canSend = available && !composer.queue.busy && !composer.queue.data?.sendingOperation && canSendToSession(
     snapshot,
     read && !externalWriter && !continuation.attaching,
   );
@@ -251,7 +252,7 @@ export function SessionChat({
           composer lines up with the messages. */}
       <div
         {...{ [BOTTOM_ATTRIBUTE]: "" }}
-        className="mx-auto flex w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2"
+        className="mx-auto flex max-h-[90%] w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2"
       >
         {composer.refusal && <RefusalLine refusal={composer.refusal} />}
         {settings.refusal && (
@@ -282,6 +283,10 @@ export function SessionChat({
             {m.sessions_chat_not_sent()}
           </p>
         )}
+        {composer.queue.error && (
+          <p role="alert" className="text-xs text-destructive">{composer.queue.error}</p>
+        )}
+        <QueueList queue={composer.queue} commands={snapshot.commands} />
         {pending ? (
           <fieldset disabled={!available} className="m-0 min-w-0 border-0 p-0">
           <PendingCard
@@ -312,6 +317,7 @@ export function SessionChat({
               onCheckAttachmentSend={composer.checkAttachmentOutcome}
               onDictatedSend={composer.sendDictated}
               onStop={composer.stop}
+              during={composer.queue.during}
               running={composer.running}
               cancelling={composer.cancelling}
               canStop={available}

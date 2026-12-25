@@ -33,6 +33,7 @@ import {
   subscribeSessionSend,
   type SendRefusal,
 } from "./session-send";
+import { useSessionQueue } from "./use-session-queue";
 import { useComposerDraft } from "./use-composer-draft";
 import type { AttachOutcome } from "./use-session-opening";
 
@@ -121,15 +122,19 @@ export function useSessionComposer(
   const running = snapshot ? snapshot.turn.phase !== "none" : false;
   const cancelling = snapshot?.turn.phase === "cancelling";
 
+  const sending = sendState.busy || Boolean(draft.sending);
+  const queue = useSessionQueue(target, snapshot, available, sending);
+  const stopQueue = queue.stop;
   const stop = useCallback(() => {
     if (!available || !running || cancelling) return;
+    if (stopQueue) return stopQueue();
     void cancelAgentTurn(session).catch((error: unknown) => {
       setStopRefusal({
         code: agentRuntimeErrorCode(error),
         message: errorMessage(error),
       });
     });
-  }, [available, cancelling, running, session]);
+  }, [available, cancelling, running, session, stopQueue]);
 
   const answer = useCallback(
     async (interaction: string, value: AgentInteractionAnswerDto) => {
@@ -152,7 +157,8 @@ export function useSessionComposer(
     setParts: (parts: DraftPart[]) => updateDraft({ parts, notSent: false }),
     plan,
     choose,
-    sending: sendState.busy || Boolean(draft.sending),
+    sending,
+    queue,
     checkAttachmentOutcome: draft.sending?.attachment
       ? () => checkSessionAttachmentOutcome(target)
       : undefined,

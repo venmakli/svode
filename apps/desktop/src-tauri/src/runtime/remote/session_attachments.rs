@@ -61,6 +61,57 @@ pub(crate) struct DeviceIntent {
     settings: Vec<Value>,
     hold: Option<u64>,
     mark: Option<Value>,
+    queue: Option<DeviceQueue>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum DeviceQueue {
+    Enqueue {
+        expected_turn: String,
+    },
+    Save {
+        expected_turn: Option<String>,
+        row: Uuid,
+        version: u64,
+    },
+    Send {
+        expected_turn: String,
+        mode: svode_runtime::agent_sessions::queue::Mode,
+    },
+}
+
+impl DeviceQueue {
+    fn request(self, attempt: Uuid, parts: Vec<Value>, mark: Option<Value>) -> Value {
+        let message = json!({"attempt":attempt,"parts":parts,"mark":mark});
+        let (expected, action) = match self {
+            Self::Enqueue { expected_turn } => (
+                Some(expected_turn),
+                json!({"kind":"enqueue","message":message}),
+            ),
+            Self::Save {
+                expected_turn,
+                row,
+                version,
+            } => (
+                expected_turn,
+                json!({"kind":"save","message":message,"row":row,"version":version}),
+            ),
+            Self::Send {
+                expected_turn,
+                mode,
+            } => (
+                Some(expected_turn),
+                json!({"kind":"send","mode":mode,"source":{"kind":"draft","message":message}}),
+            ),
+        };
+        json!({"operation":attempt,"expectedTurn":expected,"action":action})
+    }
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -352,6 +403,9 @@ impl RemoteProject {
             Err(ChannelError::Operation(RuntimeError::OperationKeyMismatch)) => {
                 // This key may already identify a prior accepted prompt.
                 stage.armed = false;
+                if intent.queue.is_some() {
+                    return Err(RuntimeError::OperationOutcomeUnknown);
+                }
                 return self.check_chat_send(attempt).await;
             }
             Err(_) => {
@@ -416,6 +470,34 @@ impl RemoteProject {
         }
         if let Some(stream) = stream {
             stream.send(json!({"phase":"sending","sentBytes":sent,"totalBytes":total}));
+        }
+        if let Some(queue) = intent.queue {
+            if target["kind"] != "existing" {
+                return Err(RuntimeError::AddressDenied);
+            }
+            let key = OperationKey {
+                instance_id: client.hello().instance_id,
+                key: attempt,
+            };
+            let operation = "agent_runtime_queue";
+            let params = object(
+                json!({"session":target["session"],"request":queue.request(attempt,parts,intent.mark)}),
+            );
+            let mut value = match client
+                .call_keyed(request.clone(), operation, params, key)
+                .await
+            {
+                Ok(value) => value,
+                Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
+                    self.recover_key(request, operation, key).await?
+                }
+                Err(error) => return Err(channel_error(error)),
+            };
+            // Only a rejected operation may leave an unclaimed staging attempt.
+            // Retained files have already changed consumer on the server.
+            stage.armed = value["applied"] != true;
+            self.scope_queue(&mut value["snapshot"])?;
+            return Ok(value);
         }
         // From this boundary the host owns the accepted attempt. A lost
         // reply is never permission to release bytes or send a second prompt.

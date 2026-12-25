@@ -389,6 +389,26 @@ impl ServedCopy {
             }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
+            if operation == "agent_runtime_queue"
+                && request["type"] == "request"
+                && !params["request"]["action"]["message"]["attempt"].is_null()
+            {
+                let message = &params["request"]["action"]["message"];
+                assert_eq!(request["key"]["key"], message["attempt"]);
+                assert_eq!(params["session"]["sessionId"], "same");
+                assert_eq!(
+                    message["parts"][1],
+                    json!({"type":"device","slot":0,"name":"Device.txt"})
+                );
+                assert_eq!(self.uploaded.lock().unwrap().as_slice(), b"device bytes");
+                let mut created = self.created.lock().unwrap();
+                assert!(created.is_none(), "queued upload repeated");
+                *created = Some((
+                    request["key"].clone(),
+                    json!({"applied":true,"snapshot":{"rows":[{"message":message}]}}),
+                ));
+                return;
+            }
             if operation == "session_attachments_send" && request["type"] == "request" {
                 assert_eq!(params["attempt"], request["key"]["key"]);
                 let value = json!({"status":"accepted","session":{"agent":"fixture","namespace":"acp","sessionId":"new-session"},
@@ -505,6 +525,7 @@ impl ServedCopy {
                 | "create_template"
                 | "attachments_import_file"
                 | "agent_sessions_reenter"
+                | "agent_runtime_queue"
                     if request["type"] == "operation_outcome" =>
                 {
                     let created = self.created.lock().unwrap();
@@ -705,6 +726,13 @@ impl ServedCopy {
                         Some("fixture:acp:same" | "fixture:acp:alias")
                     ));
                     json!({"outcome": "opened", "session": {"agent": "fixture", "namespace": "acp", "sessionId": "same"}})
+                }
+                "agent_runtime_queue" => {
+                    assert_eq!(params["session"]["sessionId"], "same");
+                    assert_eq!(params["request"]["operation"], request["key"]["key"]);
+                    let message = &params["request"]["action"]["message"];
+                    assert_eq!(message["parts"][0]["path"], "host-child/Plan.md");
+                    json!({"applied":true,"snapshot":{"rows":[{"message":message}]}})
                 }
                 "agent_runtime_prompt"
                 | "agent_runtime_detail"
@@ -2054,6 +2082,7 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
     left.agent_caps.store(true, Ordering::Relaxed);
     right.agent_caps.store(true, Ordering::Relaxed);
     let routes = test_routes();
+    left.chat_caps.store(true, Ordering::Relaxed);
     let left_key = routes.prepare_copy(left.address.clone(), left.connector());
     let right_key = routes.prepare_copy(right.address.clone(), right.connector());
     let left_route = choose(&routes, &left_key).await;
@@ -2145,6 +2174,24 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
         json!({"session":session,"prompt":[{"type":"text","text":"Continue"}]}),
     )
     .await;
+    let device = dir.path().join("device.txt");
+    std::fs::write(&device, b"device bytes").unwrap();
+    let payload = serde_json::from_value(json!({
+        "target":{"kind":"existing","session":session},
+        "parts":[{"type":"text","text":"read"},{"type":"device","path":device,"name":"Device.txt"}],
+        "settings":[],"queue":{"kind":"enqueue","expectedTurn":"same-turn"}
+    }))
+    .unwrap();
+    let uploaded = left_route
+        .send_chat_attachments(uuid::Uuid::new_v4(), payload, None, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(uploaded["applied"], true);
+    let queued = call(&left_route,"agent_runtime_queue",json!({"projectPath":left_key,"session":session,"request":{"operation":test_id(),"expectedTurn":"same-turn","action":{"kind":"enqueue","message":{"parts":[{"type":"file","name":"Plan.md","path":format!("{left_child}/Plan.md")}]}}}})).await;
+    assert_eq!(
+        queued["snapshot"]["rows"][0]["message"]["parts"][0]["path"],
+        format!("{left_child}/Plan.md")
+    );
     let detail = call(
         &left_route,
         "agent_runtime_detail",

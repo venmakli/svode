@@ -299,3 +299,29 @@ export function attachmentRefusal(reason: string): string {
       return reason;
   }
 }
+
+export async function withQueueUpload<T>(
+  key: string,
+  upload: (
+    signal: AbortSignal,
+    progress: (value: Progress) => void,
+  ) => Promise<T>,
+) {
+  const flight: Flight = {
+    controller: new AbortController(),
+    progress: { phase: "uploading", sentBytes: 0, totalBytes: 0 },
+  };
+  flights.set(key, flight);
+  update(key);
+  try {
+    return await upload(flight.controller.signal, (progress) => {
+      flight.progress = progress;
+      update(key);
+    });
+  } finally {
+    if (flights.get(key) === flight) {
+      flights.delete(key);
+      update(key);
+    }
+  }
+}

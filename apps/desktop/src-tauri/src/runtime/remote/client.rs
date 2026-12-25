@@ -1308,7 +1308,9 @@ impl RemoteProject {
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
         admitted_client: Option<&Arc<ChannelClient>>,
     ) -> Result<Value, RuntimeError> {
-        if declaration.channel_stream {
+        if declaration.channel_stream
+            || (operation == "agent_runtime_queue_snapshot" && stream.is_some())
+        {
             if declaration.capability == Capability::Git {
                 return self
                     .git_transfer_subscription(operation, target, params, stream)
@@ -1647,7 +1649,20 @@ impl RemoteProject {
             let value = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
             *value = self.relative_value(value)?;
         }
-        if let Some(parts) = params.get_mut("prompt").and_then(Value::as_array_mut) {
+        let prompt = if operation == "agent_runtime_queue" {
+            let action = &mut params
+                .get_mut("request")
+                .ok_or(RuntimeError::AddressDenied)?["action"];
+            let container = if action["kind"] == "send" {
+                &mut action["source"]
+            } else {
+                action
+            };
+            container.pointer_mut("/message/parts")
+        } else {
+            params.get_mut("prompt")
+        };
+        if let Some(parts) = prompt.and_then(Value::as_array_mut) {
             for part in parts {
                 if part["kind"] == "file" || part["type"] == "file" {
                     part["path"] = json!(self.relative_prompt_file(
@@ -1692,6 +1707,11 @@ impl RemoteProject {
             None
         };
         let mut key = (declaration.kind == Kind::Create).then(|| client.operation_key());
+        if operation == "agent_runtime_queue"
+            && let Some(key) = &mut key
+        {
+            key.key = decode(params["request"]["operation"].clone())?;
+        }
         if operation == "terminal_spawn_session" {
             let attempt = params
                 .get("attemptId")

@@ -112,7 +112,10 @@ impl RemoteProject {
         let mut session = params["session"].clone();
         let session = self.un_scope_session_key(&client, &mut session)?;
         let target = self.project_target();
-        let object = session.origin_storage_key();
+        let mut object = session.origin_storage_key();
+        if operation == "agent_runtime_queue_snapshot" {
+            object.insert_str(0, "queue:");
+        }
         // Establish the first snapshot before the subscription is returned.
         // Its stream is then driven on the same client as other operations.
         let id = NEXT_RESOURCE.fetch_add(1, Ordering::Relaxed);
@@ -145,6 +148,7 @@ impl RemoteProject {
         stream: Stream,
         ready: tokio::sync::oneshot::Sender<Result<(), RuntimeError>>,
     ) {
+        let queue = object.starts_with("queue:");
         let mut ready = Some(ready);
         let mut resume = None;
         let mut instance = client.hello().instance_id;
@@ -161,7 +165,7 @@ impl RemoteProject {
                 resume = None;
                 instance = client.hello().instance_id;
                 let session_id = self.state.lock().await.sessions.get(&session).cloned();
-                if let Some(session_id) = session_id {
+                if !queue && let Some(session_id) = session_id {
                     let _ = client
                         .call(
                             target.clone(),
@@ -206,6 +210,17 @@ impl RemoteProject {
                     let state = self.state.lock().await;
                     if self.require_client(&state, &client).is_err() {
                         break;
+                    }
+                    // Queue changes invalidate the read, which also checks steering
+                    // against the current agent connection and active turn.
+                    if queue {
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(Ok(()));
+                        }
+                        if !stream.send(json!({"type":"changed"})) {
+                            return;
+                        }
+                        continue;
                     }
                     if self
                         .scope_agent_activity(&client, &state, kind == "snapshot", &mut value)

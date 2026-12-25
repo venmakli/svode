@@ -3,6 +3,7 @@ import * as bunTest from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useEffect, useRef, useState } from "react";
+import type { QueueAction, QueueSnapshot, QueueRow, QueueReply } from "@/platform/agent-runtime/agent-queue";
 import type { Root } from "react-dom/client";
 import type { AgentSessionKeyDto } from "@/platform/agent-runtime/agent-runtime-api";
 import { JSDOM } from "jsdom";
@@ -15,7 +16,7 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
     });
     if (child.status !== 0) throw new Error(child.stdout + child.stderr);
     expect(child.status).toBe(0);
-  }, 30_000);
+  }, 60_000);
 } else {
   const { mock } = bunTest;
   const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -117,10 +118,28 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
   /** The activity channel of each session and its next message index. */
   const channels = new Map<string, { id: number; index: number }>();
 
+  const queueRequests: { expectedTurn: string | null; action: QueueAction }[] = [];
+  let queue: QueueSnapshot | null = null;
+  let queueChannel = 0;
+  let queueRead: (() => Promise<QueueSnapshot>) | null = null;
+  let queueReply: ((action: QueueAction) => Promise<QueueReply>) | null = null;
+  let legacyStops = 0;
   const { mockNativeIpc, mockNativeWindow } = await import("@/platform/native/testing");
   mockNativeIpc((command, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
     switch (command) {
+      case "agent_runtime_queue_snapshot":
+        if (!queue) throw new Error("Old server");
+        if (payload.channel) {
+          queueChannel = (payload.channel as { id: number }).id;
+          return 5;
+        }
+        return queueRead ? queueRead() : queue;
+      case "agent_runtime_queue": {
+        const request = payload.request as typeof queueRequests[number];
+        queueRequests.push(request);
+        return queueReply ? queueReply(request.action) : { applied: true, snapshot: queue };
+      }
       case "agent_runtime_subscribe": {
         const channel = payload.channel as { id: number };
         const session = payload.session as AgentSessionKeyDto;
@@ -164,9 +183,11 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
       case "agent_runtime_answer":
         answers.push(payload.answer);
         return null;
+      case "agent_runtime_cancel":
+        legacyStops++;
+        return null;
       case "agent_runtime_unsubscribe":
       case "agent_runtime_release_draft":
-      case "agent_runtime_cancel":
         return null;
     }
     if (command.startsWith("plugin:")) return 1;
@@ -197,6 +218,13 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
       prompts.length = 0;
       marks.length = 0;
       answers.length = 0;
+      queue = null;
+      queueChannel = 0;
+      queueRead = null;
+      queueRequests.length = 0;
+      legacyStops = 0;
+      queueReply = null;
+      setLocale("en", { reload: false });
       try {
         await fn();
       } finally {
@@ -1244,6 +1272,387 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
       expect(fieldText()).toBe("черн");
     });
   }
+
+  function queueData(rows: QueueRow[] = [], steer = true): QueueSnapshot {
+    return {
+      revision: 1,
+      rows,
+      steerTurn: steer ? "turn-1" : undefined,
+      paused: null,
+      sendingOperation: null,
+    };
+  }
+  function queueRow(text: string): QueueRow {
+    return {
+      id: text,
+      version: 1,
+      editing: false,
+      sending: false,
+      uncertain: false,
+      message: { parts: [{ type: "text", text }] },
+    };
+  }
+  async function keyDown(
+    target: Element,
+    key: string,
+    init: KeyboardEventInit = {},
+  ) {
+    await act(async () => {
+      target.dispatchEvent(
+        new window.KeyboardEvent("keydown", {
+          key,
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        }),
+      );
+    });
+    await settle();
+  }
+  async function click(target: HTMLElement) {
+    await act(async () => target.click());
+    await settle();
+  }
+  async function menu(trigger: string, label: string) {
+    await keyDown(button(trigger), "Enter");
+    const item = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ).find((el) => el.textContent?.startsWith(label));
+    expect(item).toBeDefined();
+    await click(item!);
+  }
+  async function duringTurn() {
+    await mount(chat());
+    await act(async () => turnChange("running"));
+    await settle();
+  }
+  focusTest(
+    "queue: steering and explicit queue shortcut use the active turn and preserve IME",
+    async () => {
+      queue = queueData();
+      await duringTurn();
+      expect(button(m.sessions_queue_steer())).toBeUndefined();
+      await focusField();
+      await type("A");
+      await keyDown(field(), "Enter", { isComposing: true });
+      await keyDown(field(), "Enter", { keyCode: 229 });
+      await keyDown(field(), "Enter", { shiftKey: true });
+      expect(queueRequests).toHaveLength(0);
+      await pressEnter();
+      expect(queueRequests[0]).toMatchObject({
+        expectedTurn: "turn-1",
+        action: { kind: "send", mode: "steer", source: { kind: "draft" } },
+      });
+      expect(stored()).toBe("");
+      expect(await fieldFocused()).toBe(true);
+      await type("B");
+      await keyDown(field(), "Enter", { ctrlKey: true });
+      expect(queueRequests[1].action.kind).toBe("enqueue");
+      const platform = navigator.platform;
+      Object.defineProperty(navigator, "platform", {
+        value: "MacIntel",
+        configurable: true,
+      });
+      try {
+        await type("C");
+        await keyDown(field(), "Enter", { metaKey: true });
+        expect(queueRequests[2].action.kind).toBe("enqueue");
+      } finally {
+        Object.defineProperty(navigator, "platform", {
+          value: platform,
+          configurable: true,
+        });
+      }
+      expect(prompts).toEqual([]);
+    },
+  );
+  focusTest(
+    "queue: fallback, ordered attachments, rejected replacement and PendingCard Stop",
+    async () => {
+      setLocale("ru", { reload: false });
+      queue = queueData([], false);
+      writeComposerDraft(DRAFT, {
+        parts: [
+          { type: "text", text: "A" },
+          {
+            type: "attachment",
+            attachment: { path: "/project/a.md", name: "a.md" },
+          },
+          { type: "text", text: "B" },
+        ],
+      });
+      await duringTurn();
+      expect(button("В очередь")).toBeDefined();
+      await focusField();
+      await pressEnter();
+      expect(queueRequests[0].action).toMatchObject({
+        kind: "enqueue",
+        message: {
+          parts: [
+            { type: "text", text: "A" },
+            { type: "file", path: "/project/a.md", name: "a.md" },
+            { type: "text", text: "B" },
+          ],
+        },
+      });
+      await focusField();
+      await type("keep");
+      queueReply = async () => ({
+        applied: false,
+        reason: { kind: "stale" },
+        snapshot: queue!,
+      });
+      await menu(m.sessions_queue_menu(), m.sessions_queue_replace());
+      expect(queueRequests[1].action).toMatchObject({
+        kind: "send",
+        mode: "replace",
+      });
+      expect(stored()).toBe("keep");
+      expect(document.body.textContent).toContain(m.sessions_queue_stale());
+      await act(async () => pendingChange("pending"));
+      await settle();
+      expect(field()).toBeNull();
+      queueReply = null;
+      await click(button(m.sessions_chat_stop()));
+      expect(queueRequests[2].action.kind).toBe("stop");
+      expect(stored()).toBe("keep");
+    },
+  );
+  focusTest(
+    "queue: paused snapshot, inline edit and Escape preserve main draft and restore focus",
+    async () => {
+      const row = queueRow("original");
+      queue = { ...queueData([row]), paused: { kind: "stopped" } };
+      writeComposerDraft(DRAFT, { parts: [{ type: "text", text: "draft" }] });
+      await duringTurn();
+      expect(await fieldFocused()).toBe(false);
+      const label = m.sessions_queue_count({ count: 1 });
+      await click(button(label));
+      expect(document.body.textContent).toContain(m.sessions_queue_stopped());
+      await click(button(m.sessions_queue_resume()));
+      expect(queueRequests[0].action).toEqual({ kind: "resume", revision: 1 });
+      await click(button(label));
+      queueReply = async (action) => {
+        const current = queue!.rows[0];
+        queue = {
+          ...queue!,
+          revision: queue!.revision + 1,
+          rows: [
+            {
+              ...current,
+              editing: action.kind === "edit",
+              version: current.version + 1,
+            },
+          ],
+        };
+        return { applied: true, snapshot: queue };
+      };
+      const trigger = m.sessions_queue_actions() + " · 1";
+      await menu(trigger, m.sessions_queue_edit());
+      await pastFocusRetries();
+      const editor = document.querySelector<HTMLElement>(
+        '[aria-label="' + m.sessions_queue_edit() + '"]',
+      )!;
+      expect(editor.contains(document.activeElement)).toBe(true);
+      await keyDown(editor, "Escape");
+      expect(queueRequests.at(-1)?.action).toEqual({
+        kind: "cancel_edit",
+        row: "original",
+        version: 2,
+      });
+      expect(document.activeElement === button(trigger)).toBe(true);
+      await menu(trigger, m.sessions_queue_edit());
+      await pastFocusRetries();
+      await type("!");
+      await click(button(m.sessions_queue_save()));
+      expect(queueRequests.at(-1)?.action).toMatchObject({
+        kind: "save",
+        row: "original",
+        version: 4,
+        message: { parts: [{ type: "text", text: "original!" }] },
+      });
+      expect(stored()).toBe("draft");
+      expect(legacyStops).toBe(0);
+    },
+  );
+  focusTest(
+    "queue: Stop can revoke a pending replacement of B, updates come only from the server",
+    async () => {
+      queue = queueData(["A", "B", "C"].map(queueRow), false);
+      await duringTurn();
+      const wait = deferred();
+      queueReply = async (action) => {
+        if (action.kind === "send") await wait.promise;
+        return { applied: action.kind === "stop", snapshot: queue! };
+      };
+      await menu(
+        m.sessions_queue_actions() + " · 2",
+        m.sessions_queue_replace(),
+      );
+      expect(queueRequests[0].action).toMatchObject({
+        kind: "send",
+        mode: "replace",
+        source: { kind: "row", row: "B", version: 1 },
+      });
+      await click(button(m.sessions_chat_stop()));
+      expect(queueRequests[1]).toMatchObject({
+        action: { kind: "stop" },
+        expectedTurn: "turn-1",
+      });
+      await act(async () => wait.resolve("done"));
+      await settle();
+      expect(document.querySelectorAll("li")).toHaveLength(3);
+      queue = {
+        ...queueData([{ ...queueRow("B"), uncertain: true }]),
+        paused: { kind: "unconfirmed" },
+        revision: 3,
+      };
+      await act(async () =>
+        runCallback(queueChannel, { index: 0, message: { type: "changed" } }),
+      );
+      await settle();
+      expect(document.querySelectorAll("li")).toHaveLength(1);
+      expect(button(m.sessions_queue_resume()).disabled).toBe(true);
+      expect(document.body.textContent).toContain(
+        m.sessions_queue_unconfirmed(),
+      );
+      await menu(m.sessions_queue_actions() + " · 1", m.sessions_queue_steer() + " · " + m.sessions_queue_retry());
+      expect(queueRequests[2].action).toMatchObject({
+        kind: "send", mode: "steer", source: { row: "B", confirmDuplicate: true },
+      });
+    },
+  );
+  focusTest(
+    "queue: a late acknowledgement preserves typing and focus outside, cancellation suppresses retries",
+    async () => {
+      queue = queueData();
+      await mount(chat());
+      await focusField();
+      await type("one");
+      await act(async () => turnChange("running"));
+      await settle();
+      const wait = deferred();
+      queueReply = async () => {
+        await wait.promise;
+        return { applied: true, snapshot: queue! };
+      };
+      await pressEnter();
+      await type("next");
+      await act(async () => turnChange("cancelling"));
+      await pressEnter();
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      await act(async () => elsewhere.focus());
+      await act(async () => wait.resolve("done"));
+      await settle();
+      expect(stored()).toBe("next");
+      expect(queueRequests).toHaveLength(1);
+      expect(await fieldFocused()).toBe(false);
+      expect(document.activeElement === elsewhere).toBe(true);
+    },
+  );
+  focusTest(
+    "queue: old server keeps draft and legacy Stop, unavailable writer cannot enqueue",
+    async () => {
+      await duringTurn();
+      await focusField();
+      await type("draft");
+      await pressEnter();
+      expect(stored()).toBe("draft");
+      await keyDown(field(), "Escape");
+      expect(legacyStops).toBe(1);
+      await act(async () => root?.unmount());
+      writer = "none";
+      queue = queueData();
+      await duringTurn();
+      await pressEnter();
+      expect(button(m.sessions_queue_steer())).toBeUndefined();
+      expect(queueRequests).toHaveLength(0);
+      expect(stored()).toBe("draft");
+    },
+  );
+
+  focusTest(
+    "queue: refresh support before acting on a new turn, no stale shortcut or automatic retry",
+    async () => {
+      queue = queueData([], false);
+      await mount(chat());
+      await focusField();
+      await type("clarify");
+      const wait = deferred();
+      queueRead = async () => {
+        await wait.promise;
+        return queueData();
+      };
+      await act(async () => turnChange("running"));
+      await pressEnter();
+      expect(queueRequests).toHaveLength(0);
+      expect(stored()).toBe("clarify");
+      await act(async () => wait.resolve("ok"));
+      await settle();
+      expect(button(m.sessions_queue_steer())).toBeDefined();
+      queueReply = async () => {
+        throw { class: "operation_outcome_unknown" };
+      };
+      await pressEnter();
+      expect(stored()).toBe("clarify");
+      expect(document.body.textContent).toContain(
+        m.sessions_queue_unconfirmed(),
+      );
+      expect(queueRequests).toHaveLength(1);
+      expect(await fieldFocused()).toBe(true);
+    },
+  );
+  focusTest(
+    "queue: initial disconnect recovers without typing, idle row sends only the selected entry",
+    async () => {
+      queue = queueData([queueRow("A"), queueRow("B")]);
+      queueRead = async () => {
+        throw { class: "runtime_unavailable" };
+      };
+      await mount(chat());
+      queueRead = null;
+      await act(
+        async () => new Promise((resolve) => setTimeout(resolve, 1600)),
+      );
+      expect(queueChannel).toBeTruthy();
+      expect(await fieldFocused()).toBe(false);
+      await menu(m.sessions_queue_actions() + " · 2", m.sessions_queue_now());
+      expect(queueRequests[0]).toMatchObject({
+        expectedTurn: null,
+        action: {
+          kind: "send",
+          mode: "prompt",
+          source: { kind: "row", row: "B" },
+        },
+      });
+      await menu(
+        m.sessions_queue_actions() + " · 1",
+        m.sessions_queue_remove(),
+      );
+      expect(queueRequests[1].action).toEqual({
+        kind: "remove",
+        row: "A",
+        version: 1,
+      });
+    },
+  );
+  focusTest(
+    "queue: menu Escape returns to the composer and does not stop; Queue is explicit",
+    async () => {
+      queue = queueData();
+      await duringTurn();
+      await focusField();
+      await type("later");
+      await keyDown(button(m.sessions_queue_menu()), "Enter");
+      await keyDown(document.querySelector('[role="menuitem"]')!, "Escape");
+      expect(await fieldFocused()).toBe(true);
+      expect(queueRequests).toHaveLength(0);
+      await menu(m.sessions_queue_menu(), m.sessions_queue_enqueue());
+      expect(queueRequests[0].action.kind).toBe("enqueue");
+      expect(stored()).toBe("");
+    },
+  );
 
   function snapshot(session: AgentSessionKeyDto) {
     return {

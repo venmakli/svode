@@ -437,3 +437,40 @@ export function errorMessage(error: unknown): string {
   }
   return String(error);
 }
+
+/** Queue sends share the normal input buffer, but never infer acceptance
+ * from a turn change: only this operation's receipt can clear the draft. */
+export async function sendDuringTurn(
+  target: SessionSendTarget,
+  deliver: (draft: ComposerDraft) => Promise<void>,
+) {
+  const { draftKey } = target;
+  const draft = readComposerDraft(draftKey);
+  if (
+    !draft ||
+    draft.sending ||
+    draftSendActive(draftKey) ||
+    isDraftBlank(draft.parts) ||
+    getSpaceSnapshot().activeRootPath !==
+      (target.artifactProjectPath ?? target.projectPath) ||
+    getActiveCopySession() !== target.copySession
+  )
+    return;
+  beginDraftSend(draftKey);
+  setSendState(draftKey, { ...IDLE, busy: true });
+  let refusal: SendRefusal | null = null;
+  try {
+    await deliver(draft);
+  } catch (error) {
+    refusal = refused(error);
+    recheckAttachments();
+  } finally {
+    updateComposerDraft(draftKey, (latest) =>
+      endDraftSend(
+        draftKey,
+        !refusal && latest.parts === draft.parts ? { parts: [] } : latest,
+      ),
+    );
+    setSendState(draftKey, { ...IDLE, refusal });
+  }
+}

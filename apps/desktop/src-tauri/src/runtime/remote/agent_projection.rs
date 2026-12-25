@@ -122,6 +122,8 @@ impl RemoteProject {
             "agent_runtime_detail"
             | "agent_runtime_media"
             | "agent_runtime_prompt"
+            | "agent_runtime_queue"
+            | "agent_runtime_queue_snapshot"
             | "agent_runtime_fork_session"
             | "agent_runtime_set_setting"
             | "agent_runtime_cancel"
@@ -309,6 +311,30 @@ impl RemoteProject {
         }
     }
 
+    pub(super) fn scope_queue(&self, snapshot: &mut Value) -> Result<(), RuntimeError> {
+        if self.is_external() {
+            for row in snapshot["rows"]
+                .as_array_mut()
+                .ok_or(RuntimeError::AddressDenied)?
+            {
+                for part in row["message"]["parts"]
+                    .as_array_mut()
+                    .ok_or(RuntimeError::AddressDenied)?
+                {
+                    if part["type"] == "file" {
+                        let path = part["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
+                        let mut key = self.artifact_key(path.trim_end_matches('/'))?;
+                        if path.ends_with('/') {
+                            key.push('/');
+                        }
+                        part["path"] = json!(key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn scope_agent_result(
         &self,
         client: &ChannelClient,
@@ -331,6 +357,8 @@ impl RemoteProject {
             state.sessions.insert(session, id.to_owned());
         }
         match operation {
+            "agent_runtime_queue_snapshot" => self.scope_queue(value)?,
+            "agent_runtime_queue" => self.scope_queue(&mut value["snapshot"])?,
             "agent_sessions_list"
             | "agent_sessions_list_saved"
             | "agent_sessions_refresh"
