@@ -33,4 +33,5 @@ pub use runtime::{
     ExclusiveSourceStamp, ExistingSessionDirectory, ForkResult, IdleExclusiveWriter,
     LaunchEnvironment, LaunchRefused, LaunchTerminal, LaunchValues, Retention, RuntimeConfig,
     SessionFileProof, SessionSubscription, SessionTurnWitness, SessionWriterWitness, SettingValue,
+    SteerOutcome,
 };

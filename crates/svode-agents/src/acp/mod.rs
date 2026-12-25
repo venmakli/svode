@@ -26,6 +26,7 @@ pub(crate) const SESSION_FORK: &str = "session/fork";
 pub(crate) const SESSION_LOAD: &str = "session/load";
 pub(crate) const SESSION_RESUME: &str = "session/resume";
 pub(crate) const SESSION_PROMPT: &str = "session/prompt";
+pub(crate) const SESSION_STEERING: &str = "_session/steering";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
 pub(crate) const SESSION_CLOSE: &str = "session/close";
 pub(crate) const SESSION_LIST: &str = "session/list";
@@ -224,6 +225,20 @@ pub(crate) fn prompt_request(session_id: &str, blocks: &[PromptBlock]) -> Value 
         })
         .collect();
     json!({ "sessionId": session_id, "prompt": prompt })
+}
+
+/// Only the audited adapter builds guarantee that idle steering cannot
+/// start a turn. A custom peer advertising the same flag is insufficient.
+pub(crate) fn supports_steering(response: &Value, pin: &crate::adapters::AdapterPin) -> bool {
+    response["_meta"]["steering"]["supported"] == true
+        && response["agentInfo"]["name"] == pin.package
+        && response["agentInfo"]["version"] == pin.version
+}
+
+pub(crate) fn steering_request(session_id: &str, blocks: &[PromptBlock]) -> Value {
+    let mut request = prompt_request(session_id, blocks);
+    request["_meta"] = json!({"steering":{"idleBehavior":"promptRequired"}});
+    request
 }
 
 pub(crate) fn cancel_notification(session_id: &str) -> Value {

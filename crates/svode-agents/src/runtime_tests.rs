@@ -10084,3 +10084,6 @@ async fn fork_live_before_first_user_and_after_reply_excludes_optimistic_prompt(
     }
     agent.silent().await;
 }
+
+#[path = "runtime_tests_steering.rs"]
+mod steering;

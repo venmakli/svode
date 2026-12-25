@@ -2,6 +2,7 @@
 //! pending interactions, independent of any mounted UI surface or window.
 
 mod fork;
+mod steering;
 pub use fork::ForkResult;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -11,6 +12,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
+pub use steering::SteerOutcome;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -736,6 +738,7 @@ enum ConnectionPurpose {
 }
 
 struct Connection {
+    steering_supported: AtomicBool,
     interactive: bool,
     runtime: Weak<Inner>,
     agent: String,
@@ -779,6 +782,9 @@ struct Connection {
 }
 
 struct Session {
+    /// True during the provider prompt. An outstanding injection owns the
+    /// lock until its reply or connection loss, even if its caller goes away.
+    steering: Arc<tokio::sync::Mutex<bool>>,
     /// Serialize fork dispatch with an ordinary terminal handoff, including provider close.
     fork_or_release: tokio::sync::Mutex<()>,
     acp_id: String,
@@ -1013,6 +1019,7 @@ impl AgentRuntime {
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
             interactive: purpose != ConnectionPurpose::Routine,
+            steering_supported: AtomicBool::new(false),
             exclusive: (purpose == ConnectionPurpose::Exclusive)
                 .then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
             managed_token,
@@ -2919,6 +2926,7 @@ impl AgentRuntime {
                 });
         let session = Arc::new(Session {
             fork_or_release: tokio::sync::Mutex::new(()),
+            steering: Arc::default(),
             acp_id: acp_id.to_string(),
             connection: connection.clone(),
             cwd: cwd.to_path_buf(),
@@ -3603,15 +3611,30 @@ impl AgentRuntime {
             if let Some(observer) = &observer {
                 observer.began(&boundary, version_work).await;
             }
-            let cancelled = session.projection.lock().unwrap().cancel_requested();
-            let dispatched_at = (terminal.is_some() && !cancelled).then(SystemTime::now);
-            let (reason, error, definitive) = if cancelled {
-                (StopReason::Cancelled, None, true)
-            } else {
-                let (response, definitive) = session
-                    .connection
-                    .call_observed(acp::SESSION_PROMPT, request, None)
-                    .await;
+            let (pending, dispatched_at) = {
+                let mut steering = session.steering.lock().await;
+                let projection = session.projection.lock().unwrap();
+                if projection.cancel_requested() {
+                    (None, None)
+                } else {
+                    let dispatched_at = terminal.as_ref().map(|_| SystemTime::now());
+                    let pending = session
+                        .connection
+                        .rpc
+                        .begin_request(acp::SESSION_PROMPT, request);
+                    *steering = pending.is_some();
+                    (Some(pending), dispatched_at)
+                }
+            };
+            let (reason, error, definitive) = if let Some(pending) = pending {
+                let reply = match pending {
+                    Some(pending) => session.connection.rpc.finish_request(pending, None).await,
+                    None => acp::rpc::RpcReply::unknown(RpcError::Closed),
+                };
+                let (response, definitive) = session.connection.observe_reply(reply).await;
+                // Keep the original turn and host Work until any injection
+                // resolves. The next prompt cannot overtake the response.
+                *session.steering.lock().await = false;
                 match response {
                     Ok(response) => match normalize::prompt_outcome(response) {
                         Ok((reason, error)) => (reason, error, definitive),
@@ -3629,6 +3652,8 @@ impl AgentRuntime {
                         definitive,
                     ),
                 }
+            } else {
+                (StopReason::Cancelled, None, true)
             };
             let observed_at = terminal.as_ref().map(|_| SystemTime::now());
             // Updates the agent sent before its answer belong to this turn;
@@ -3938,6 +3963,11 @@ impl AgentRuntime {
                 self.timeout(),
             )
             .await?;
+        let steering = connection.interactive
+            && connection
+                .adapter()
+                .and_then(crate::adapters::adapter_pin)
+                .is_some_and(|pin| acp::supports_steering(&response, pin));
         let info = acp::agent_info(response).map_err(|message| {
             connection.set_state(ConnectionState::Degraded);
             AgentRuntimeError::Protocol { message }
@@ -3947,6 +3977,9 @@ impl AgentRuntime {
             .lock()
             .unwrap()
             .insert(connection.agent.clone(), info.clone());
+        connection
+            .steering_supported
+            .store(steering, Ordering::Release);
         *connection.info.lock().unwrap() = Some(info);
         connection.set_state(ConnectionState::Ready);
         if !connection.is_exclusive() {
@@ -4439,16 +4472,14 @@ impl Connection {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, AgentRuntimeError> {
-        self.call_observed(method, params, timeout).await.0
+        let reply = self.rpc.request(method, params, timeout).await;
+        self.observe_reply(reply).await.0
     }
 
-    async fn call_observed(
+    async fn observe_reply(
         &self,
-        method: &str,
-        params: Value,
-        timeout: Option<Duration>,
+        reply: acp::rpc::RpcReply,
     ) -> (Result<Value, AgentRuntimeError>, bool) {
-        let reply = self.rpc.request(method, params, timeout).await;
         let result = match reply.result {
             Ok(value) => {
                 self.set_state(ConnectionState::Ready);

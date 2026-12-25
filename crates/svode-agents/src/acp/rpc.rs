@@ -56,7 +56,7 @@ pub(crate) struct RpcReply {
 }
 
 impl RpcReply {
-    fn unknown(error: RpcError) -> Self {
+    pub(crate) fn unknown(error: RpcError) -> Self {
         Self {
             result: Err(error),
             definitive: false,

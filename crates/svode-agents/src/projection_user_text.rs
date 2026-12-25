@@ -12,6 +12,8 @@ use crate::registry::{
 /// What later chunks of a user message extend besides its detail.
 #[derive(Default)]
 pub(super) struct UserText {
+    /// A locally projected prompt is complete before its first native echo.
+    pub(super) complete: bool,
     /// Segments of a message with links or images as the agent sent them.
     segments: Vec<MessageSegment>,
     /// Bytes of text put in `segments`, also beyond their bound.
@@ -39,6 +41,7 @@ impl UserText {
     /// The text of a prompt with its `segments`.
     pub(super) fn of_prompt(segments: Vec<MessageSegment>) -> Self {
         Self {
+            complete: true,
             segment_text: text_bytes(&segments),
             segments: bounded_segments(segments),
             block: None,

@@ -276,6 +276,45 @@ impl Projection {
         self.suggestions_open = self.replay.is_none();
         self.turn_started = Some(Instant::now());
         self.set_turn(Some(turn_id.to_string()), TurnPhase::Running, None);
+        self.project_prompt(format!("user:{turn_id}"), text, segments);
+        Some(())
+    }
+
+    pub(crate) fn injected(
+        &mut self,
+        turn: &str,
+        message: Option<&str>,
+        text: String,
+        segments: Vec<MessageSegment>,
+    ) {
+        if let Some(id) = message {
+            match self.snapshot.items.iter().find(|item| item.id == id) {
+                Some(item)
+                    if item.turn_id.as_deref() == Some(turn)
+                        && matches!(item.kind, ItemKind::UserMessage { .. }) =>
+                {
+                    return;
+                }
+                None => {
+                    self.project_prompt(id.into(), &text, segments);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // No shared identity: retain an acknowledgement distinct from
+        // native user chunks, even if their text happens to match.
+        let id = self.local_id(turn, "steer");
+        self.put_text_item(
+            id,
+            ItemKind::Generic {
+                label: format!("✓ {}", normalize::bounded(&text, 128)),
+            },
+            text,
+        );
+    }
+
+    fn project_prompt(&mut self, id: String, text: &str, segments: Vec<MessageSegment>) {
         let mut user = UserText::of_prompt(segments);
         let block = user.extend(
             DetailBlock::Text {
@@ -284,8 +323,7 @@ impl Projection {
             text,
             self.retention.item_detail,
         );
-        self.put_user_message(format!("user:{turn_id}"), user, block, None);
-        Some(())
+        self.put_user_message(id, user, block, None);
     }
 
     /// Cancel was requested for the active turn.
@@ -837,6 +875,12 @@ impl Projection {
         };
         if native && self.cursors.is_some() {
             self.note_native_message(&id, role);
+        }
+        if role == MessageRole::User
+            && native
+            && self.user_texts.get(&id).is_some_and(|user| user.complete)
+        {
+            return;
         }
         self.open_message = Some((role, id.clone()));
         let known = match self.details.get(&id) {
