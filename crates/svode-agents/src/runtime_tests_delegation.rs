@@ -362,3 +362,161 @@ async fn tree_shares_history_and_detail_limits_without_forgetting_ownership() {
     assert!(kid.items.len() + nested.items.len() + rows.len() + sub.snapshot.items.len() <= 5);
     assert_eq!(sub.snapshot, runtime.subscribe(&root).unwrap().snapshot);
 }
+
+fn addressed(mut request: Value, child: &str) -> Value {
+    request["params"]["sessionId"] = json!(child);
+    request
+}
+
+fn form(id: &str, child: &str) -> Value {
+    addressed(serde_json::from_str(&question(json!(id))).unwrap(), child)
+}
+
+#[tokio::test]
+async fn requests_are_fifo_across_owners_and_outlive_the_parent_turn() {
+    let runtime = AgentRuntime::default();
+    let (key, mut agent, mut sub, prompt) = start_turn(&runtime).await;
+    for id in ["a", "b"] {
+        agent.update("s1", child(id, "running")).await;
+    }
+    agent.send(permission(json!("root"))).await;
+    let first = until_pending(&mut sub).await;
+    let mut second = addressed(permission(json!("kid")), "a");
+    second["params"]["toolCall"]["title"] = json!("child action");
+    agent.send(second).await;
+    agent.send(form("question", "b")).await;
+    agent.update("s1", child("a", "unknown")).await;
+    sync(&mut agent, &mut sub, "ready").await;
+    assert_eq!(sub.snapshot.pending.as_ref().unwrap().id, first.id);
+    assert_eq!(sub.snapshot.pending.as_ref().unwrap().remaining, 2);
+    assert!(sub.snapshot.assignments.iter().all(|r| r.waiting));
+    assert_eq!(summary_of(&sub.snapshot, "t1"), "Run npm test");
+    let feed = runtime.subscribe_child(&key, "a").unwrap().snapshot;
+    assert_eq!(summary_of(&feed, "t1"), "child action");
+    let second = feed.pending.unwrap();
+    assert_eq!(
+        runtime.answer(&key, &second.id, option("allow")),
+        Ok(AnswerOutcome::NotPending { state: None })
+    );
+    runtime.answer(&key, &first.id, option("reject")).unwrap();
+    assert_eq!(agent.recv().await["id"], "root");
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut sub, idle).await;
+    let card = sub.snapshot.pending.as_ref().unwrap();
+    assert_eq!(card.child.as_deref(), Some("a"));
+    assert_eq!(card.id, second.id);
+    assert_eq!(card.remaining, 1);
+    let session = runtime.interactive_session(&key).unwrap();
+    assert!(session.pending);
+    let mut settled = session.latest.unwrap().settled;
+    assert_eq!(
+        *settled.wait_for(Option::is_some).await.unwrap(),
+        Some(StopReason::EndTurn)
+    );
+    assert_eq!(
+        runtime.prompt(&key, &[PromptPart::text("later")]),
+        Err(AgentRuntimeError::TurnActive)
+    );
+    runtime.answer(&key, &card.id, option("allow")).unwrap();
+    assert_eq!(agent.recv().await["id"], "kid");
+    assert_eq!(
+        runtime.answer(&key, &card.id, option("allow")),
+        Ok(AnswerOutcome::NotPending {
+            state: Some(InteractionState::Answered)
+        })
+    );
+    let card = runtime.subscribe(&key).unwrap().snapshot.pending.unwrap();
+    assert_eq!(card.child.as_deref(), Some("b"));
+    assert_eq!(card.remaining, 0);
+    runtime
+        .answer(&key, &card.id, InteractionAnswer::Decline)
+        .unwrap();
+    let reply = agent.recv().await;
+    assert_eq!(reply["id"], "question");
+    assert_eq!(reply["result"]["action"], "decline");
+    sync(&mut agent, &mut sub, "done").await;
+    assert!(sub.snapshot.pending.is_none());
+    assert_eq!(sub.snapshot, runtime.subscribe(&key).unwrap().snapshot);
+    agent.silent().await;
+}
+
+#[tokio::test]
+async fn cancel_checks_current_assignment_grant_and_never_ends_other_work() {
+    use crate::activity::ChildCancellation;
+    let runtime = AgentRuntime::default();
+    let (key, mut agent, mut sub, _) = start_turn(&runtime).await;
+    let mut start = child("a", "running");
+    start["capabilities"] = json!({"cancel":{}});
+    agent.update("s1", start.clone()).await;
+    agent.update("a", child("b", "running")).await;
+    agent.send(form("nested", "b")).await;
+    agent.send(addressed(permission(json!("kid")), "a")).await;
+    agent.send(permission(json!("root"))).await;
+    sync(&mut agent, &mut sub, "ready").await;
+    let work = sub.snapshot.assignments[0].id.clone();
+    assert!(sub.snapshot.assignments[0].can_cancel);
+    let mut revoke = start.clone();
+    revoke["capabilities"] = json!({});
+    agent.update("s1", revoke).await;
+    sync(&mut agent, &mut sub, "revoked").await;
+    assert!(!runtime.cancel_child(&key, "a", &work).unwrap());
+    assert!(!runtime.cancel_child(&key, "b", &work).unwrap());
+    agent.silent().await;
+    agent.update("s1", start.clone()).await;
+    sync(&mut agent, &mut sub, "granted").await;
+    assert!(runtime.cancel_child(&key, "a", &work).unwrap());
+    assert!(!runtime.cancel_child(&key, "a", &work).unwrap());
+    let reply = agent.recv().await;
+    assert_eq!(reply["id"], "kid");
+    assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(
+        agent.expect("session/cancel").await["params"]["sessionId"],
+        "a"
+    );
+    sync(&mut agent, &mut sub, "requested").await;
+    assert_eq!(
+        sub.snapshot.assignments[0].cancellation,
+        Some(ChildCancellation::Requested)
+    );
+    agent.update("s1", stopped("a", "end_turn")).await;
+    agent.update("s1", start).await;
+    agent.send(form("next", "a")).await;
+    sync(&mut agent, &mut sub, "next").await;
+    assert_eq!(
+        sub.snapshot.assignments[0].state,
+        DelegateState::Idle(Some(StopReason::EndTurn))
+    );
+    assert!(sub.snapshot.assignments[1].waiting);
+    assert_eq!(sub.snapshot.pending.as_ref().unwrap().remaining, 2);
+    assert!(!runtime.cancel_child(&key, "a", &work).unwrap());
+    let next = sub.snapshot.assignments[2].id.clone();
+    assert!(runtime.cancel_child(&key, "a", &next).unwrap());
+    let reply = agent.recv().await;
+    assert_eq!(reply["id"], "next");
+    assert_eq!(reply["result"]["action"], "cancel");
+    assert_eq!(
+        agent.expect("session/cancel").await["params"]["sessionId"],
+        "a"
+    );
+    agent.update("s1", child("a", "unknown")).await;
+    sync(&mut agent, &mut sub, "uncertain").await;
+    assert_eq!(
+        sub.snapshot.assignments[2].cancellation,
+        Some(ChildCancellation::Unconfirmed)
+    );
+    assert_eq!(
+        sub.snapshot.pending.as_ref().unwrap().child.as_deref(),
+        Some("b")
+    );
+    assert_eq!(sub.snapshot.pending.as_ref().unwrap().remaining, 1);
+    agent.silent().await;
+    drop(agent);
+    follow(&mut sub, idle).await;
+    assert!(sub.snapshot.pending.is_none());
+    assert!(
+        sub.snapshot
+            .assignments
+            .iter()
+            .all(|r| !r.waiting && !r.can_cancel)
+    );
+}

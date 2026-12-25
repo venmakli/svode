@@ -413,7 +413,12 @@ pub struct QuestionField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInteraction {
-    /// Runtime-assigned, unique within the session.
+    /// The owning feed. None denotes the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<String>,
+    #[serde(default)]
+    pub remaining: usize,
+    /// Unique across session generations.
     pub id: String,
     pub kind: InteractionKind,
     /// The tool call a permission is for, or the question message.
@@ -501,6 +506,13 @@ pub enum DelegateState {
     Idle(Option<StopReason>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildCancellation {
+    Requested,
+    Unconfirmed,
+}
+
 /// A single assignment, in declaration order. The group is anchored in
 /// the immediate parent's timeline. All descendant summaries live at the
 /// root so a closed child view need not subscribe to find active work.
@@ -519,6 +531,10 @@ pub struct Assignment {
     pub state: DelegateState,
     pub current: bool,
     pub can_cancel: bool,
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub cancellation: Option<ChildCancellation>,
     pub started_ms: Option<u64>,
     pub ended_ms: Option<u64>,
     pub actions: u64,

@@ -3,7 +3,7 @@
 //! flat, separately addressable feeds, never recursively routed sessions.
 use super::*;
 use crate::acp::normalize::delegation::{Block, Child, Event, Patch, State};
-use crate::activity::{Assignment, DelegateState};
+use crate::activity::{Assignment, ChildCancellation, DelegateState};
 
 pub(super) struct Delegate {
     pub(super) feed: Projection,
@@ -84,6 +84,9 @@ impl Projection {
                 if row.current {
                     row.current = false;
                     row.can_cancel = false;
+                    if row.cancellation.is_some() {
+                        row.cancellation = Some(ChildCancellation::Unconfirmed);
+                    }
                     if !matches!(row.state, DelegateState::Idle(_)) {
                         row.state = DelegateState::Unknown;
                     }
@@ -177,7 +180,7 @@ impl Projection {
             let after = owner.snapshot.items.iter().rev().find(|item| {
                 !matches!(&item.kind, ItemKind::ToolCall { sessions, .. } if !sessions.is_empty())
             }).map(|i| i.id.clone());
-            let id = self.local_id("assignment", "work");
+            let id = format!("work:{}", ulid::Ulid::new());
             let group = self
                 .snapshot
                 .assignments
@@ -206,6 +209,8 @@ impl Projection {
                 state: DelegateState::Unknown,
                 current: false,
                 can_cancel: false,
+                waiting: false,
+                cancellation: None,
                 started_ms: None,
                 ended_ms: None,
                 actions: 0,
@@ -295,7 +300,15 @@ impl Projection {
         if active && live {
             row.started_ms.get_or_insert_with(now_ms);
         }
-        row.can_cancel = delegate.cancel
+        if matches!(row.state, DelegateState::Idle(_)) {
+            row.cancellation = None;
+        } else if row.cancellation.is_some()
+            && (!delegate.cancel || row.state == DelegateState::Unknown)
+        {
+            row.cancellation = Some(ChildCancellation::Unconfirmed);
+        }
+        row.can_cancel = row.cancellation.is_none()
+            && delegate.cancel
             && row.current
             && matches!(
                 row.state,
@@ -307,6 +320,78 @@ impl Projection {
             None
         };
         self.publish(row);
+    }
+
+    pub(crate) fn request_child_cancel(&mut self, child: &str, assignment: &str) -> bool {
+        let Some(mut row) = self
+            .latest(child)
+            .filter(|r| r.id == assignment && r.can_cancel)
+            .cloned()
+        else {
+            return false;
+        };
+        row.can_cancel = false;
+        row.cancellation = Some(ChildCancellation::Requested);
+        self.publish(row);
+        true
+    }
+
+    pub(crate) fn child_cancel_unconfirmed(&mut self, child: &str) {
+        if let Some(mut row) = self.latest(child).cloned() {
+            row.cancellation = Some(ChildCancellation::Unconfirmed);
+            self.publish(row);
+        }
+    }
+
+    pub(crate) fn child_of(&self, parent: &str, id: &str) -> bool {
+        self.latest(id).is_some_and(|r| r.parent == parent)
+    }
+
+    pub(crate) fn accepts_request(&self, child: Option<&str>) -> bool {
+        self.snapshot.connection != ConnectionState::Closed
+            && child.is_none_or(|id| {
+                self.replay.is_none()
+                    && self.latest(id).is_some_and(|r| {
+                        !matches!(r.state, DelegateState::Idle(_)) && r.cancellation.is_none()
+                    })
+            })
+    }
+
+    pub(crate) fn open_request(&mut self, request: &PendingInteraction, tool: Option<ToolUpdate>) {
+        if let Some(id) = &request.child {
+            let mut row = self.latest(id).unwrap().clone();
+            let feed = &mut self.delegates.get_mut(id).unwrap().feed;
+            if let Some(tool) = tool {
+                feed.merge_tool_call(tool);
+            }
+            feed.set_pending(request.clone());
+            row.waiting = true;
+            self.publish(row);
+            self.bound_tree();
+        } else if let Some(tool) = tool {
+            self.merge_tool_call(tool);
+        }
+    }
+
+    pub(crate) fn close_request(
+        &mut self,
+        request: PendingInteraction,
+        answer: Option<&InteractionAnswer>,
+    ) {
+        if let Some(id) = &request.child {
+            let mut row = self.latest(id).unwrap().clone();
+            let feed = &mut self.delegates.get_mut(id).unwrap().feed;
+            feed.set_pending(request.clone());
+            feed.record_interaction(&request, answer);
+            row.waiting = false;
+            self.publish(row);
+            self.bound_tree();
+        } else {
+            self.record_interaction(&request, answer);
+        }
+        if self.pending().is_some_and(|front| front.id == request.id) {
+            self.set_pending(request);
+        }
     }
 
     fn apply_feed(&mut self, event: Event) {

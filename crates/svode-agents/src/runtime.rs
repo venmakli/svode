@@ -809,7 +809,6 @@ struct Session {
     projection: Mutex<Projection>,
     /// Locked before `projection` wherever both are held.
     interactions: Mutex<Interactions>,
-    next_interaction: AtomicU64,
     /// The ACP writer slot of the session while this runtime drives it;
     /// none for a session read without a writer.
     writer: Mutex<Option<WriterClaim>>,
@@ -821,7 +820,7 @@ struct Session {
 
 #[derive(Default)]
 struct Interactions {
-    open: Option<OpenRequest>,
+    open: Vec<OpenRequest>,
     /// Outcome of every resolved interaction of the session, so a repeated
     /// or stale answer learns it without a side effect.
     resolved: HashMap<String, InteractionState>,
@@ -829,16 +828,51 @@ struct Interactions {
 
 /// The agent request behind the pending interaction.
 struct OpenRequest {
-    interaction: String,
+    pending: PendingInteraction,
     rpc_id: Value,
-    kind: InteractionKind,
 }
 
 impl Interactions {
-    fn close(&mut self, state: InteractionState) -> Option<OpenRequest> {
-        let open = self.open.take()?;
-        self.resolved.insert(open.interaction.clone(), state);
-        Some(open)
+    fn show_front(&self, projection: &mut Projection) {
+        if let Some(first) = self.open.first() {
+            let mut card = first.pending.clone();
+            card.remaining = self.open.len() - 1;
+            projection.set_pending(card);
+        }
+    }
+
+    fn close(
+        &mut self,
+        projection: &mut Projection,
+        child: Option<&str>,
+        state: InteractionState,
+        answer: Option<&InteractionAnswer>,
+    ) -> Option<Value> {
+        let index = self
+            .open
+            .iter()
+            .position(|o| o.pending.child.as_deref() == child)?;
+        let OpenRequest {
+            mut pending,
+            rpc_id,
+        } = self.open.remove(index);
+        self.resolved.insert(pending.id.clone(), state);
+        pending.state = state;
+        projection.close_request(pending, answer);
+        self.show_front(projection);
+        Some(rpc_id)
+    }
+
+    fn cancel(&mut self, projection: &mut Projection, child: Option<&str>, rpc: &RpcClient) {
+        if let Some(kind) = self
+            .open
+            .iter()
+            .find(|o| o.pending.child.as_deref() == child)
+            .map(|o| o.pending.kind)
+            && let Some(id) = self.close(projection, child, InteractionState::Cancelled, None)
+        {
+            rpc.respond(id, acp::cancelled(kind));
+        }
     }
 }
 
@@ -2971,7 +3005,6 @@ impl AgentRuntime {
                 .with_fork_cursors(fork),
             ),
             interactions: Mutex::new(Interactions::default()),
-            next_interaction: AtomicU64::new(0),
             writer: Mutex::new(claim),
             opened: AtomicU64::new(self.next_open()),
             idle_since: Mutex::new(None),
@@ -3450,7 +3483,7 @@ impl AgentRuntime {
                 return Err(AgentRuntimeError::WriterRequired);
             };
             let projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.turn_active() || projection.pending().is_some() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             self.with_current_prompt_writer(request.writer, &session, request.mode.first(), || {
@@ -3492,7 +3525,7 @@ impl AgentRuntime {
             .and_then(|request| request.terminal.take());
         {
             let mut projection = session.projection.lock().unwrap();
-            if projection.turn_active() {
+            if projection.turn_active() || projection.pending().is_some() {
                 return Err(AgentRuntimeError::TurnActive);
             }
             if let Some(canonical) = canonical {
@@ -3707,7 +3740,9 @@ impl AgentRuntime {
                     *held.outcome.lock().unwrap() = if !projection.is_active_turn(&turn) {
                         StopReason::Interrupted
                     } else if matches!(reason, StopReason::EndTurn | StopReason::Cancelled)
-                        && (error.is_some() || !definitive || projection.pending().is_some())
+                        && (error.is_some()
+                            || !definitive
+                            || interactions.open.iter().any(|o| o.pending.child.is_none()))
                     {
                         StopReason::Error
                     } else if reason == StopReason::EndTurn && projection.cancel_requested() {
@@ -3716,7 +3751,12 @@ impl AgentRuntime {
                         reason
                     };
                 }
-                interactions.close(Projection::pending_outcome(reason));
+                interactions.close(
+                    &mut projection,
+                    None,
+                    Projection::pending_outcome(reason),
+                    None,
+                );
                 projection.finish_turn(&turn, reason, error);
             }
             if let Some(inner) = session.connection.runtime.upgrade() {
@@ -3766,6 +3806,44 @@ impl AgentRuntime {
                 .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), true))
     }
 
+    /// Recheck the root writer and its route at dispatch, while both the
+    /// request queue and assignment projection are locked by the caller.
+    fn with_interactive_writer<T>(
+        &self,
+        key: &SessionKey,
+        session: &Arc<Session>,
+        act: impl FnOnce(&RpcClient) -> T,
+    ) -> Result<T, AgentRuntimeError> {
+        let witness = self
+            .observe_canonical_session_writer(key)
+            .ok_or(AgentRuntimeError::WriterRequired)?;
+        self.with_current_prompt_writer(&witness, session, false, || act(&session.connection.rpc))
+            .ok_or(AgentRuntimeError::ConnectionClosed)
+    }
+
+    /// True means the notification was queued. Only the agent reports the outcome.
+    pub fn cancel_child(
+        &self,
+        key: &SessionKey,
+        child: &str,
+        assignment: &str,
+    ) -> Result<bool, AgentRuntimeError> {
+        let session = self.session(key)?;
+        let mut interactions = session.interactions.lock().unwrap();
+        let mut projection = session.projection.lock().unwrap();
+        self.with_interactive_writer(key, &session, |rpc| {
+            if !projection.request_child_cancel(child, assignment) {
+                return false;
+            }
+            interactions.cancel(&mut projection, Some(child), rpc);
+            let queued = rpc.notify(acp::SESSION_CANCEL, acp::cancel_notification(child));
+            if !queued {
+                projection.child_cancel_unconfirmed(child);
+            }
+            queued
+        })
+    }
+
     /// Answers the pending interaction `interaction` once. Any other call —
     /// a repeat, a stale surface, an unknown id — gets `not_pending` with the
     /// interaction's state and sends nothing. An answer that does not fit
@@ -3778,29 +3856,30 @@ impl AgentRuntime {
     ) -> Result<AnswerOutcome, AgentRuntimeError> {
         let session = self.session(key)?;
         let mut interactions = session.interactions.lock().unwrap();
-        if interactions
+        let Some(open) = interactions
             .open
-            .as_ref()
-            .is_none_or(|open| open.interaction != interaction)
-        {
+            .first()
+            .filter(|o| o.pending.id == interaction)
+        else {
             return Ok(AnswerOutcome::NotPending {
                 state: interactions.resolved.get(interaction).copied(),
             });
-        }
-        let mut projection = session.projection.lock().unwrap();
-        let pending = projection
-            .pending()
-            .expect("an open request is the pending interaction");
-        interaction::validate(pending, &answer)
+        };
+        interaction::validate(&open.pending, &answer)
             .map_err(|message| AgentRuntimeError::InvalidAnswer { message })?;
-        let open = interactions
-            .close(InteractionState::Answered)
-            .expect("checked above");
-        session
-            .connection
-            .rpc
-            .respond(open.rpc_id, acp::answer(&answer));
-        projection.resolve_pending(&open.interaction, InteractionState::Answered, Some(&answer));
+        let child = open.pending.child.clone();
+        let mut projection = session.projection.lock().unwrap();
+        self.with_interactive_writer(key, &session, |rpc| {
+            let id = interactions
+                .close(
+                    &mut projection,
+                    child.as_deref(),
+                    InteractionState::Answered,
+                    Some(&answer),
+                )
+                .expect("checked above");
+            rpc.respond(id, acp::answer(&answer));
+        })?;
         Ok(AnswerOutcome::Accepted)
     }
 
@@ -4325,7 +4404,9 @@ impl Session {
         let writer = self.writer.lock().unwrap().is_some();
         let held = writer || {
             let projection = self.projection.lock().unwrap();
-            projection.turn_active() || projection.subscribers() > 0
+            projection.turn_active()
+                || projection.pending().is_some()
+                || projection.subscribers() > 0
         };
         let mut idle_since = self.idle_since.lock().unwrap();
         if held {
@@ -4353,12 +4434,7 @@ impl Session {
             return false;
         }
         projection.cancelling();
-        if let Some(open) = interactions.close(InteractionState::Cancelled) {
-            self.connection
-                .rpc
-                .respond(open.rpc_id, acp::cancelled(open.kind));
-            projection.resolve_pending(&open.interaction, InteractionState::Cancelled, None);
-        }
+        interactions.cancel(&mut projection, None, &self.connection.rpc);
         // Enqueue the notification before the prompt can settle and release
         // this session to a different turn.
         self.connection
@@ -4397,8 +4473,16 @@ impl Session {
     /// `interrupted`, an open request expires and the writer slot is free.
     fn end(&self) {
         let mut interactions = self.interactions.lock().unwrap();
-        interactions.close(InteractionState::Expired);
         let mut projection = self.projection.lock().unwrap();
+        while let Some(open) = interactions.open.first() {
+            let child = open.pending.child.clone();
+            interactions.close(
+                &mut projection,
+                child.as_deref(),
+                InteractionState::Expired,
+                None,
+            );
+        }
         projection.interrupt();
         self.writer.lock().unwrap().take();
         projection.set_writer(WriterState::None);
@@ -4641,7 +4725,9 @@ impl Connection {
         self.holds.load(Ordering::SeqCst) > 0
             || self.sessions().iter().any(|session| {
                 let projection = session.projection.lock().unwrap();
-                projection.turn_active() || projection.subscribers() > 0
+                projection.turn_active()
+                    || projection.pending().is_some()
+                    || projection.subscribers() > 0
             })
     }
 
@@ -4844,11 +4930,21 @@ fn handle(connection: &Connection, message: Incoming) {
                         ..
                     }
                 );
-            session
-                .projection
-                .lock()
-                .unwrap()
-                .delegated(&address, event);
+            {
+                use normalize::delegation::{Patch, State};
+                let mut interactions = session.interactions.lock().unwrap();
+                let mut projection = session.projection.lock().unwrap();
+                if let Event::Child(child) = &event
+                    && matches!(
+                        child.state,
+                        Patch::Set(State::Idle(_) | State::Disconnected)
+                    )
+                    && projection.child_of(&address, &child.id)
+                {
+                    interactions.cancel(&mut projection, Some(&child.id), &connection.rpc);
+                }
+                projection.delegated(&address, event);
+            }
             drop(admission);
             if let Some(runtime) = connection.runtime.upgrade() {
                 if declares {
@@ -4946,7 +5042,7 @@ fn request_question(connection: &Connection, id: Value, params: &RawValue) {
 
 /// Keeps an agent request pending in the session until the user answers
 /// it, the turn is cancelled or the connection is lost. A second concurrent
-/// request, or one for an unknown session, is answered `cancel`. The tool
+/// request by the same participant, or one for an unknown session, is answered `cancel`. The tool
 /// call of a permission is merged into its timeline item first, so the
 /// subject of the request is there when the request appears.
 #[allow(clippy::too_many_arguments)]
@@ -4960,38 +5056,36 @@ fn open_interaction(
     options: Vec<InteractionOption>,
     fields: Vec<QuestionField>,
 ) {
-    let Some(session) = connection.session(session_id) else {
+    let Some(session) = connection.owner(session_id) else {
         connection.rpc.respond(id, acp::cancelled(kind));
         return;
     };
+    let child = (session.acp_id != session_id).then(|| session_id.to_owned());
     let mut interactions = session.interactions.lock().unwrap();
-    if interactions.open.is_some() {
+    let mut projection = session.projection.lock().unwrap();
+    if interactions.open.iter().any(|o| o.pending.child == child)
+        || !projection.accepts_request(child.as_deref())
+    {
         connection.rpc.respond(id, acp::cancelled(kind));
         return;
     }
-    let interaction = format!(
-        "interaction:{}",
-        session.next_interaction.fetch_add(1, Ordering::Relaxed) + 1
-    );
-    interactions.open = Some(OpenRequest {
-        interaction: interaction.clone(),
-        rpc_id: id,
-        kind,
-    });
-    let mut projection = session.projection.lock().unwrap();
-    let tool_call_id = tool_call.as_ref().map(|call| call.id.clone());
-    if let Some(call) = tool_call {
-        projection.merge_tool_call(call);
-    }
-    projection.set_pending(PendingInteraction {
-        id: interaction,
+    let pending = PendingInteraction {
+        id: format!("interaction:{}", ulid::Ulid::new()),
+        child,
+        remaining: 0,
         kind,
         title,
-        tool_call_id,
+        tool_call_id: tool_call.as_ref().map(|call| call.id.clone()),
         options,
         fields,
         state: InteractionState::Pending,
+    };
+    projection.open_request(&pending, tool_call);
+    interactions.open.push(OpenRequest {
+        pending,
+        rpc_id: id,
     });
+    interactions.show_front(&mut projection);
 }
 
 async fn collect_stderr(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>) {

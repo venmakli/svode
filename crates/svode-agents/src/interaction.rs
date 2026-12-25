@@ -173,6 +173,8 @@ mod tests {
     fn question(fields: Vec<QuestionField>) -> PendingInteraction {
         PendingInteraction {
             id: "interaction:1".into(),
+            child: None,
+            remaining: 0,
             kind: InteractionKind::Question,
             title: "Codex needs your input".into(),
             tool_call_id: None,

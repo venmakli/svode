@@ -66,6 +66,8 @@ fn delta(seq: u64) -> SessionDelta {
 fn permission(state: InteractionState) -> PendingInteraction {
     PendingInteraction {
         id: "interaction:1".into(),
+        child: None,
+        remaining: 0,
         kind: InteractionKind::Permission,
         title: "touch probe.txt".into(),
         tool_call_id: Some("call_1".into()),

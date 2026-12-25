@@ -326,3 +326,52 @@ async fn steering_refuses_pending_permission_and_incompatible_rpc_method() {
     assert!(!runtime.supports_steering(&turn));
     peer.silent().await;
 }
+
+#[tokio::test]
+async fn air_child_question_blocks_steering_without_granting_a_stop() {
+    let runtime = AgentRuntime::default();
+    let (turn, mut peer, _) = start(
+        &runtime,
+        "codex",
+        json!(true),
+        ConnectionPurpose::Interactive,
+    )
+    .await;
+    let mut subscription = runtime.subscribe(turn.session()).unwrap();
+    peer.update(
+        "s1",
+        json!({"sessionUpdate":"subagent_spawned","subagentSessionId":"kid","capabilities":{}}),
+    )
+    .await;
+    let mut request: Value = serde_json::from_str(&question(json!(55))).unwrap();
+    request["params"]["sessionId"] = json!("kid");
+    peer.send(request).await;
+    let pending = until_pending(&mut subscription).await;
+    let row = &subscription.snapshot.assignments[0];
+    assert!(row.waiting && !row.can_cancel);
+    assert!(!runtime.cancel_for_replacement(&turn));
+    assert!(
+        !runtime
+            .cancel_child(turn.session(), "kid", &row.id)
+            .unwrap()
+    );
+    assert_eq!(
+        runtime
+            .steer(&turn, &[PromptPart::text("wait")])
+            .await
+            .unwrap(),
+        SteerOutcome::Unavailable
+    );
+    peer.silent().await;
+    peer.update("s1",json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"kid","state":"cancelled"})).await;
+    let reply = peer.recv().await;
+    assert_eq!(reply["id"], 55);
+    assert_eq!(reply["result"]["action"], "cancel");
+    assert_eq!(
+        runtime.answer(turn.session(), &pending.id, InteractionAnswer::Decline),
+        Ok(AnswerOutcome::NotPending {
+            state: Some(InteractionState::Cancelled)
+        })
+    );
+    peer.silent().await;
+}

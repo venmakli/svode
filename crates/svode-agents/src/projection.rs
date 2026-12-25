@@ -369,9 +369,6 @@ impl Projection {
         if reason != StopReason::EndTurn || error.is_some() {
             self.clear_suggestions();
         }
-        if let Some(pending) = self.snapshot.pending.clone() {
-            self.resolve_pending(&pending.id, Self::pending_outcome(reason), None);
-        }
         self.open_message = None;
         if let Some(error) = error {
             // A typed terminal error takes the place of the item its failure
@@ -415,19 +412,11 @@ impl Projection {
         true
     }
 
-    /// The connection is gone: the active turn ends `interrupted` and an open
-    /// request expires.
+    /// After expiring open requests, end the active turn as interrupted.
     pub(crate) fn interrupt(&mut self) {
         self.clear_suggestions();
-        match self.current_turn() {
-            Some(turn_id) => {
-                self.finish_turn(&turn_id, StopReason::Interrupted, None);
-            }
-            None => {
-                if let Some(pending) = self.snapshot.pending.clone() {
-                    self.resolve_pending(&pending.id, InteractionState::Expired, None);
-                }
-            }
+        if let Some(turn_id) = self.current_turn() {
+            self.finish_turn(&turn_id, StopReason::Interrupted, None);
         }
     }
 
@@ -448,23 +437,12 @@ impl Projection {
         self.refresh_status();
     }
 
-    /// Closes the pending interaction with `state` and records it in the
-    /// timeline with the answer that closed it.
-    pub(crate) fn resolve_pending(
+    fn record_interaction(
         &mut self,
-        id: &str,
-        state: InteractionState,
+        pending: &PendingInteraction,
         answer: Option<&InteractionAnswer>,
     ) {
-        let Some(mut pending) = self
-            .snapshot
-            .pending
-            .clone()
-            .filter(|pending| pending.id == id)
-        else {
-            return;
-        };
-        pending.state = state;
+        let state = pending.state;
         let option = match answer {
             Some(InteractionAnswer::Option { option_id }) => pending
                 .options
@@ -489,9 +467,7 @@ impl Projection {
             summary: normalize::bounded(&pending.title, SUMMARY_LIMIT),
             has_detail: false,
         };
-        self.emit(Change::Pending(pending));
         self.upsert(record);
-        self.refresh_status();
     }
 
     /// The tool call a permission request is for, merged into its timeline
@@ -1476,11 +1452,11 @@ fn status_of(
     pending: Option<&PendingInteraction>,
 ) -> SessionStatus {
     SessionStatus::runtime(match (phase, pending) {
-        (TurnPhase::None, _) => SessionState::Idle {
-            stop_reason: outcome,
-        },
         (_, Some(pending)) => SessionState::RequiresAction {
             request: pending.kind,
+        },
+        (TurnPhase::None, _) => SessionState::Idle {
+            stop_reason: outcome,
         },
         (_, None) => SessionState::Running,
     })
