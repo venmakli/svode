@@ -845,6 +845,326 @@ fn a_field_change_records_its_routine_event_without_the_edits_of_other_programs(
     assert!(runs.is_empty());
 }
 
+#[cfg(unix)]
+fn profile_command(home: &Path, root: &Path, protected: bool, args: &[&str]) -> (i32, Value) {
+    let config = home.join(".config");
+    if protected {
+        let device = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support")
+        } else {
+            config.clone()
+        };
+        let marker = device.join(TEST_IDENTIFIER).join(".rt/d");
+        if !marker.exists() {
+            write(&marker, "");
+        }
+    }
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+    ];
+    common::process::json_with(root, args, None, &env)
+}
+
+#[cfg(unix)]
+fn set_status(
+    root: &Path,
+    status: &str,
+    process: impl FnOnce(&[&str]) -> (i32, Value),
+) -> (i32, Value) {
+    let fields = input(root, "fields.json", &json!({"Status":status}).to_string());
+    process(&[
+        "item",
+        "fields",
+        "set",
+        "--path",
+        "tasks/alpha.md",
+        "--fields-file",
+        &fields,
+    ])
+}
+
+#[cfg(unix)]
+async fn seed_previous_run(root: &Path) {
+    use svode_core::index::IndexKey;
+    use svode_core::routines::{
+        model::{RoutineRunLaunch, RoutineRunTerminalStatus},
+        operational::{NewRoutineRun, create_run, record_remote_claim, record_terminal_outcome},
+        store_state::RoutineStoreState,
+    };
+    let stores = RoutineStoreState::new();
+    let pool = stores
+        .get_or_create(&IndexKey::Root(root.to_owned()), root)
+        .await
+        .unwrap();
+    let created = "2026-12-01T01:00:00Z";
+    create_run(
+        &pool,
+        NewRoutineRun {
+            routine_run_id: "previous",
+            routine_id: "former",
+            owner_path: "tasks",
+            trigger_type: "manual",
+            definition_fingerprint: "old",
+            definition_json: "{}",
+            launch_id: "original",
+            source: "codex",
+            source_session_id: None,
+            agent_session_id: "original-session",
+            created_at: created,
+            launch: &RoutineRunLaunch::Acp,
+        },
+    )
+    .await
+    .unwrap();
+    record_terminal_outcome(
+        &pool,
+        "previous",
+        RoutineRunTerminalStatus::Stopped,
+        None,
+        "cancelled",
+        "2026-12-01T01:00:01Z",
+    )
+    .await
+    .unwrap();
+    record_remote_claim(
+        &pool,
+        "tasks",
+        "former",
+        "remote-key",
+        "old",
+        "another",
+        created,
+    )
+    .await
+    .unwrap();
+    stores.close_all().await;
+}
+
+#[cfg(unix)]
+async fn managed_status_events(db: &Path) -> Vec<(String, String, Value)> {
+    use sqlx::Row;
+    rows(
+        db,
+        "SELECT event_key, queue_key, property_key, payload_json, state
+        FROM routine_event_queue ORDER BY queue_key",
+    )
+    .await
+    .into_iter()
+    .map(|row| {
+        let payload: Value = serde_json::from_str(row.get("payload_json")).unwrap();
+        assert_eq!(row.get::<String, _>("property_key"), "Status");
+        assert_eq!(row.get::<String, _>("state"), "pending");
+        assert_eq!(payload["sourceKind"], "managed");
+        assert_eq!(payload["oldValue"], "External");
+        (
+            row.get("event_key"),
+            row.get("queue_key"),
+            payload["newValue"].clone(),
+        )
+    })
+    .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn index_reads_preserve_routine_history_across_profiles() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for protected in [false, true] {
+        let Some((temp, root)) = fixture() else {
+            return;
+        };
+        let home = temp.path();
+        let process = |args: &[&str]| profile_command(home, &root, protected, args);
+        let db = root.join(".svode/routines.db");
+        let index = root.join(".svode/index.db");
+        let page = root.join("tasks/alpha.md");
+
+        // Each read runs in a fresh process. Even a successful rebuild
+        // confers no authority to open, create or replace history.
+        let check_reads = |label: &str| {
+            let bytes = fs::read(&db).ok();
+            let inode = fs::metadata(&db).ok().map(|m| m.ino());
+            let check_history = || {
+                assert_eq!(fs::metadata(&db).ok().map(|m| m.ino()), inode);
+                assert!(fs::read(&db).ok() == bytes);
+            };
+            if index.exists() {
+                fs::remove_file(&index).unwrap();
+            }
+            for stage in ["cold", "warm", "rebuilt"] {
+                if stage == "rebuilt" {
+                    write(&index, "broken index");
+                }
+                let title = format!("{label}{stage}");
+                write(
+                    &page,
+                    &format!("---\ntitle: {title}\nStatus: External\nEstimate: 8\n---\n"),
+                );
+                let (exit, result) = process(&["search", &title]);
+                assert_eq!(exit, 0, "{result}");
+                assert_eq!(result["index"]["status"], "fresh", "{result}");
+                assert_eq!(result["items"][0]["path"], "tasks/alpha.md", "{result}");
+                check_history();
+            }
+            fs::remove_file(&index).unwrap();
+            fs::create_dir(&index).unwrap();
+            let (exit, result) = process(&["search", label]);
+            assert_eq!(exit, 1, "{result}");
+            assert_eq!(code(&result), "INDEX_UNAVAILABLE");
+            check_history();
+            fs::remove_dir(&index).unwrap();
+        };
+
+        check_reads("missing");
+        if protected {
+            let before = fs::read(&page).unwrap();
+            let (exit, result) = set_status(&root, "Denied", process);
+            assert_eq!(exit, 1, "{result}");
+            assert_eq!(fs::read(&page).unwrap(), before);
+            assert!(!db.exists());
+        }
+        runtime.block_on(seed_previous_run(&root));
+        check_reads("healthy");
+        fs::remove_file(&db).unwrap();
+        write(&db, "unreadable history");
+        check_reads("unavailable");
+        if protected {
+            let before = fs::read(&page).unwrap();
+            let (exit, result) = set_status(&root, "Denied", process);
+            assert_eq!(exit, 1, "{result}");
+            assert_eq!(fs::read(&page).unwrap(), before);
+            assert_eq!(fs::read(&db).unwrap(), b"unreadable history");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn routine_history_recovery_matches_control_after_restart_and_in_one_session() {
+    use sqlx::Row;
+    use std::fs;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut control = None;
+    for (same_session, search) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Some((temp, root)) = fixture() else {
+            return;
+        };
+        let home = temp.path();
+        let host = svode_tools::standalone::StandaloneHost::new("test");
+        host.require_existing_routine_store();
+        let command = |args: &[&str]| {
+            use std::ffi::OsString;
+            if !same_session {
+                return profile_command(home, &root, true, args);
+            }
+            let mut raw = vec![OsString::from("svode"), OsString::from("--json")];
+            raw.extend(args.iter().map(OsString::from));
+            let rendered = runtime.block_on(svode_cli::run(
+                &host,
+                svode_cli::parse(&raw).unwrap(),
+                &root,
+            ));
+            (
+                rendered.exit,
+                serde_json::from_str(&rendered.stdout).unwrap(),
+            )
+        };
+        let db = root.join(".svode/routines.db");
+        let page = root.join("tasks/alpha.md");
+
+        write(
+            &root.join("tasks/.routines/status.md"),
+            &event_routine("01arz3ndektsv4rrffq69g5fav", "Status"),
+        );
+        write(
+            &root.join("tasks/.routines/estimate.md"),
+            &event_routine("01arz3ndektsv4rrffq69g5fb0", "Estimate"),
+        );
+        runtime.block_on(enable_event_routines(&root));
+        runtime.block_on(seed_previous_run(&root));
+        write(
+            &page,
+            "---\ntitle: Initial\nStatus: External\nEstimate: 8\n---\n",
+        );
+        let (exit, result) = set_status(&root, "Started", command);
+        assert_eq!(exit, 0, "{result}");
+        let events = || runtime.block_on(managed_status_events(&db));
+        let first = events();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].2, "Started");
+
+        let saved = home.join("saved.db");
+        fs::rename(&db, &saved).unwrap();
+        {
+            let before = fs::read(&page).unwrap();
+            let (exit, result) = set_status(&root, "Denied", command);
+            assert_eq!(exit, 1, "{result}");
+            assert_eq!(fs::read(&page).unwrap(), before);
+        }
+        assert!(!db.exists());
+        // Both runs start the managed change from the same external edit.
+        // The optional search happens while the original store is unavailable.
+        write(
+            &page,
+            "---\ntitle: Updated\nStatus: External\nEstimate: 12\n---\n",
+        );
+        let external = fs::read(&page).unwrap();
+        if search {
+            let (exit, result) = command(&["search", "Updated"]);
+            assert_eq!(exit, 0, "{result}");
+            if !same_session {
+                assert_eq!(result["items"][0]["path"], "tasks/alpha.md");
+            }
+        }
+        assert_eq!(fs::read(&page).unwrap(), external);
+        assert!(!db.exists());
+        fs::rename(&saved, &db).unwrap();
+        assert_eq!(events(), first);
+        let (exit, result) = set_status(&root, "Done", command);
+        assert_eq!(exit, 0, "{result}");
+        runtime.block_on(host.close());
+        let after = events();
+        assert_eq!(after.len(), 2);
+        assert!(after.contains(&first[0]));
+        assert!(after.iter().any(|entry| entry.2 == "Done"));
+        let baseline = runtime.block_on(rows(
+            &db,
+            "SELECT snapshot_json FROM routine_observation_baseline
+            WHERE entry_path='tasks/alpha.md'",
+        ));
+        let snapshot: Value = serde_json::from_str(baseline[0].get("snapshot_json")).unwrap();
+        assert_eq!(snapshot["fields"]["Status"], "Done");
+        assert_eq!(snapshot["fields"]["Estimate"], 12);
+        let runs = runtime.block_on(rows(
+            &db,
+            "SELECT routine_run_id, terminal_reason FROM routine_runs",
+        ));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].get::<String, _>("routine_run_id"), "previous");
+        assert_eq!(runs[0].get::<String, _>("terminal_reason"), "cancelled");
+        let claims = runtime.block_on(rows(&db, "SELECT run_key FROM routine_remote_claims"));
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].get::<String, _>("run_key"), "remote-key");
+        if let Some(expected) = &control {
+            assert_eq!(&after, expected);
+        } else {
+            control = Some(after);
+        }
+    }
+}
+
 #[test]
 fn a_change_in_a_child_space_publishes_into_the_index_of_that_space() {
     let Some((_temp, root)) = fixture() else {

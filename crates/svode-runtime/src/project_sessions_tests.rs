@@ -762,11 +762,7 @@ async fn a_cancelled_cold_build_leaves_no_completed_check() {
     assert!(
         !session
             .index()
-            .verified_within(
-                &root(project),
-                RECHECK,
-                svode_core::index::freshness::IndexPreparation::Read
-            )
+            .verified_within(&root(project), RECHECK)
             .await
     );
     drop(session);

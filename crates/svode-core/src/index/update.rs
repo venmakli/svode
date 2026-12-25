@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlx::SqlitePool;
 
-use super::freshness::IndexPreparation;
 use super::manifest::SourceManifestRecord;
 use super::model::{IndexedPage, KnowledgeArtifact};
 use super::reconcile::{RECONCILE_ATTEMPTS, ReconcileOutcome, reconcile_pool_with_source};
@@ -35,13 +34,6 @@ pub(crate) enum ReconcileTarget<'a> {
 }
 
 impl ReconcileTarget<'_> {
-    pub(crate) fn preparation(&self) -> IndexPreparation {
-        match self {
-            Self::IndexOnly(_) => IndexPreparation::Read,
-            Self::WithProjection(_) => IndexPreparation::WithProjection,
-        }
-    }
-
     pub(crate) fn source(&self) -> Option<&dyn CurrentShortSourceGuard> {
         match self {
             Self::IndexOnly(source) => *source,
@@ -312,9 +304,7 @@ impl<'a> IndexUpdateState<'a> {
                 .await?;
         }
         target.recheck().await?;
-        index_state
-            .record_verification(key, target.preparation())
-            .await;
+        index_state.record_verification(key).await;
         target.recheck().await
     }
 

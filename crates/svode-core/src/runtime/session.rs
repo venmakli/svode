@@ -320,10 +320,10 @@ impl ProjectSession {
                 .get_or_create_current_short_source(source)
                 .await?;
         }
-        if self
-            .index
-            .verified_within(key, INDEX_RECHECK_WINDOW, target.preparation())
-            .await
+        // Without a watcher, an external edit can follow even a recent
+        // projection check. Only reads may reuse that observation.
+        if matches!(target, ReconcileTarget::IndexOnly(_))
+            && self.index.verified_within(key, INDEX_RECHECK_WINDOW).await
         {
             return target.recheck().await;
         }
@@ -344,8 +344,8 @@ impl ProjectSession {
     /// watcher the Routine observation baseline is the one of the last
     /// check, so changes made meanwhile by other programs would otherwise be
     /// reported as events of this mutation, and an item never observed as
-    /// created. Only a check including the projection can satisfy this request
-    /// within the recheck window.
+    /// created. Reconcile the projection before each mutation, including
+    /// mutations within the read recheck window.
     pub async fn prepare_mutation(&self, paths: &[PathBuf]) -> Result<(), IndexUnavailable> {
         let Some(project) = self.project() else {
             return Ok(());
@@ -719,16 +719,13 @@ mod tests {
         assert!(
             session
                 .index()
-                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::Read)
+                .verified_within(&key, INDEX_RECHECK_WINDOW)
                 .await
         );
-        assert!(
-            !session
-                .index()
-                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::WithProjection)
-                .await
-        );
-        session.prepare_mutation(&[path]).await.unwrap();
+        session
+            .prepare_mutation(std::slice::from_ref(&path))
+            .await
+            .unwrap();
         let pool = session
             .index_updates()
             .routines_pool(session.index(), &key)
@@ -740,6 +737,24 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(items, ["note.md"]);
+
+        // Even a checked projection can become stale before the next write.
+        fs::write(&path, "---\ntitle: External\n---\n").unwrap();
+        assert!(
+            session
+                .index()
+                .verified_within(&key, INDEX_RECHECK_WINDOW)
+                .await
+        );
+        session.prepare_mutation(&[path]).await.unwrap();
+        let title: String = sqlx::query_scalar(
+            "SELECT json_extract(snapshot_json, '$.title')
+             FROM routine_observation_baseline WHERE entry_path = 'note.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(title, "External");
         session.close().await;
     }
 
@@ -768,7 +783,7 @@ mod tests {
         assert!(
             session
                 .index()
-                .verified_within(&key, INDEX_RECHECK_WINDOW, IndexPreparation::WithProjection)
+                .verified_within(&key, INDEX_RECHECK_WINDOW)
                 .await
         );
         assert!(session.prepare_mutation(&[path]).await.is_err());
