@@ -82,6 +82,22 @@ impl Layout {
         PrivateFileLock::acquire(self.root(), RUNTIME_LOCK_FILE, LockMode::ExclusiveTry, true)
     }
 
+    pub(super) fn restart_lease_held(&self) -> Result<bool, InstallError> {
+        // Do not create a missing lock file under a shared transaction.
+        // ExclusiveTry returns None for both contention and absence.
+        if PrivateFileLock::acquire(
+            self.root(),
+            RUNTIME_LOCK_FILE,
+            LockMode::ExclusiveTry,
+            false,
+        )?
+        .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(PrivateFileLock::acquire_existing_shared_try(self.root(), RUNTIME_LOCK_FILE)?.is_some())
+    }
+
     pub(super) fn acquire_shared_runtime_lease(&self) -> Result<RuntimeLease, InstallError> {
         let lock = PrivateFileLock::acquire(
             self.root(),

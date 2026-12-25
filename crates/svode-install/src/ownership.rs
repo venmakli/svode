@@ -109,7 +109,7 @@ impl InstalledPeerImage {
     /// Only read immutable bytes outside the selection lock. The observation
     /// is usable only after the original generation has been revalidated.
     pub fn for_observation(layout: &Layout) -> Result<Self, InstallError> {
-        select_peer(layout, Selection::Observe)?.recheck_for_observation(layout)
+        select_peer(layout, Selection::Join)
     }
 
     pub fn executable(&self) -> &Path {
@@ -133,7 +133,30 @@ impl InstalledPeerImage {
     /// Reuse the same verified immutable image for the lifetime of a single
     /// authenticated stream. No transaction or runtime lease is retained.
     pub fn recheck_for_observation(self, layout: &Layout) -> Result<Self, InstallError> {
-        select_peer(layout, Selection::Recheck(Box::new(self)))
+        recheck_selection(
+            layout,
+            Selection::Join,
+            self.runtime,
+            self.executable,
+            Ok(self.image),
+        )
+    }
+
+    fn validate(&self, runtime: &Runtime, executable: &Path) -> Result<(), InstallError> {
+        if self.executable != executable
+            || self.runtime.record != runtime.record
+            || self.runtime.local_observation != runtime.local_observation
+            || self.runtime.image_sha256 != runtime.image_sha256
+        {
+            return Err(missing_active());
+        }
+        if let Some(image) = &self.image {
+            if !runtime.has_canonical_server() {
+                return Err(missing_active());
+            }
+            image.recheck()?;
+        }
+        Ok(())
     }
 }
 
@@ -141,56 +164,63 @@ pub fn observe_installed_peer(layout: &Layout) -> Result<InstalledPeerImage, Ins
     select_peer(layout, Selection::Join)
 }
 
+#[derive(Clone, Copy)]
 enum Selection {
     Launch,
     Join,
-    Observe,
-    Recheck(Box<InstalledPeerImage>),
 }
 
 fn select_peer(layout: &Layout, selection: Selection) -> Result<InstalledPeerImage, InstallError> {
-    // Peer verification may run alongside the server's MCP ingress check.
-    // Both are readers of the same installed generation.
+    let (runtime, executable) = with_selection(layout, selection, |runtime, executable| {
+        Ok((runtime, executable))
+    })?;
+    // A slow digest must not exclude the old server's restart reservation.
+    // Even a failed read may be the result of retiring the original image.
+    let image = runtime.observe_image();
+    #[cfg(all(test, unix))]
+    selection_tests::pause_reader();
+    recheck_selection(layout, selection, runtime, executable, image)
+}
+
+fn recheck_selection(
+    layout: &Layout,
+    selection: Selection,
+    runtime: Runtime,
+    executable: PathBuf,
+    image: Result<Option<crate::image::Observation>, InstallError>,
+) -> Result<InstalledPeerImage, InstallError> {
+    with_selection(layout, selection, |current, binary| {
+        if current.dir != runtime.dir {
+            return Err(crate::host_inspection::update_in_progress());
+        }
+        let peer = InstalledPeerImage {
+            executable,
+            runtime,
+            image: image?,
+        };
+        peer.validate(&current, &binary)?;
+        Ok(peer)
+    })
+}
+
+fn with_selection<T>(
+    layout: &Layout,
+    selection: Selection,
+    check: impl FnOnce(Runtime, PathBuf) -> Result<T, InstallError>,
+) -> Result<T, InstallError> {
     let transaction = layout.try_shared_installation_lock()?;
     #[cfg(unix)]
     let _transaction = transaction;
     #[cfg(windows)]
     let _transaction = transaction.ok_or_else(missing_active)?;
-    match &selection {
+    match selection {
         Selection::Launch => layout.guard_ordinary_pending()?,
-        _ => layout.guard_peer_selection()?,
+        Selection::Join => layout.guard_peer_selection()?,
     }
     let runtime = prepared_previous(layout)?.ok_or_else(missing_active)?;
     layout::check_installed_files(&runtime)?;
     let executable = owned_server_binary(&runtime)?;
-    if let Selection::Recheck(previous) = selection {
-        if previous.runtime.dir != runtime.dir {
-            return Err(crate::host_inspection::update_in_progress());
-        }
-        if previous.executable != executable
-            || previous.runtime.record != runtime.record
-            || previous.runtime.local_observation != runtime.local_observation
-            || previous.runtime.image_sha256 != runtime.image_sha256
-        {
-            return Err(missing_active());
-        }
-        if let Some(image) = &previous.image {
-            if !runtime.has_canonical_server() {
-                return Err(missing_active());
-            }
-            image.recheck()?;
-        }
-        return Ok(*previous);
-    }
-    if matches!(selection, Selection::Observe) {
-        drop(_transaction);
-    }
-    let image = runtime.observe_image()?;
-    Ok(InstalledPeerImage {
-        executable,
-        runtime,
-        image,
-    })
+    check(runtime, executable)
 }
 
 fn owned_server_binary(runtime: &Runtime) -> Result<PathBuf, InstallError> {
@@ -748,3 +778,6 @@ pub(crate) fn active_desktop(layout: &Layout) -> Option<Runtime> {
             && runtime.runs("svode")
     })
 }
+
+#[cfg(all(test, unix))]
+mod selection_tests;

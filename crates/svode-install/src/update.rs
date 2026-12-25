@@ -494,22 +494,45 @@ impl Layout {
 
     /// The client waits on its own deadline while publication owns the lock.
     pub fn try_install_status(&self) -> Result<InstallStatus, InstallError> {
+        // The replacement needs a shared prehost check before it can finish
+        // Booting. Pollers must not take an exclusive lock away from it.
+        let transaction = self.try_shared_installation_lock()?;
+        #[cfg(unix)]
+        let transaction = Some(transaction);
+        if let Some(_transaction) = transaction {
+            let pending = self.read_pending()?;
+            if pending.as_ref().is_none_or(|p| p.phase != Phase::Booting)
+                || self.restart_lease_held()?
+            {
+                return self.status_snapshot(pending);
+            }
+        }
+        // Never upgrade in place. Re-read the journal and re-prove idleness
+        // under exclusive ownership before attempting recovery.
         let _transaction = self
             .try_installation_lock()?
             .ok_or_else(update_in_progress)?;
         self.locked_status()
     }
 
+    #[cfg(unix)]
+    fn restart_lease_held(&self) -> Result<bool, InstallError> {
+        Ok(self.try_idle_installation()?.is_none())
+    }
+
     fn locked_status(&self) -> Result<InstallStatus, InstallError> {
         self.recover_abandoned_restart()?;
+        self.status_snapshot(self.read_pending()?)
+    }
+
+    fn status_snapshot(&self, pending: Option<Pending>) -> Result<InstallStatus, InstallError> {
         let active = self.active();
         let active_id = active
             .as_ref()
             .map(runtime_id)
             .transpose()?
             .map(str::to_owned);
-        let pending = self
-            .read_pending()?
+        let pending = pending
             .map(|pending| {
                 self.pending_runtime(&pending.candidate)
                     .map(|candidate| pending_status(pending, candidate))

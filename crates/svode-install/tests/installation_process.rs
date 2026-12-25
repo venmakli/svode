@@ -2007,12 +2007,31 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
         let id = reserve_idle_restart(&layout);
         let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
         drop(transaction);
+        // The replacement's prehost read and a concurrent client polling
+        // status must both succeed while its inherited lease is live.
+        let ingress = File::open(layout.root().parent().unwrap()).unwrap();
+        ingress.lock_shared().unwrap();
+        assert!(
+            layout
+                .try_install_status()
+                .unwrap()
+                .pending
+                .unwrap()
+                .restarting
+        );
         assert_eq!(fs::read(layout.launcher("svode")).unwrap(), launcher_b);
         drop(handoff);
         if interrupted {
             assert!(
+                matches!(layout.try_install_status(), Err(e) if e.code == "INSTALL_UPDATE_IN_PROGRESS")
+            );
+            assert_eq!(fs::read(layout.launcher("svode")).unwrap(), launcher_b);
+        }
+        drop(ingress);
+        if interrupted {
+            assert!(
                 layout
-                    .install_status()
+                    .try_install_status()
                     .unwrap()
                     .pending
                     .unwrap()
