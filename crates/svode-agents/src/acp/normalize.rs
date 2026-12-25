@@ -1,6 +1,10 @@
 //! ACP v1 wire messages → Svode activity changes. The only place that reads
 //! ACP session updates; historical replay and live turns share it.
 
+// DF-419B enables this path for controlled connections before live negotiation.
+#[cfg(test)]
+pub(crate) mod delegation;
+
 use serde_json::Value;
 use svode_core::agent_adapters::AgentAdapterKind;
 
