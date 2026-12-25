@@ -6742,7 +6742,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         let before = status(&client).await.unwrap();
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
-        let mut params = object(json!({
+        let params = object(json!({
             "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
             "routineId": routine_id,
         }));
@@ -6771,6 +6771,28 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         let rejoined = status(&second).await.unwrap();
         assert_eq!(rejoined.instance_id, instance);
         assert_eq!(rejoined.work, live.work);
+        let dispatch = async |key| {
+            second
+                .call_keyed(target.clone(), operation, params.clone(), key)
+                .await
+                .unwrap()
+        };
+        let wait_until_idle = async || {
+            while !status(&second).await.unwrap().work.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let prompts = || {
+            fs::read_to_string(provider.with_extension("prompted"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let focused = dispatch(second.operation_key()).await;
+        assert_eq!(focused["status"], "focused");
+        assert_eq!(focused["routineRunId"], launched["routineRunId"]);
+        assert_eq!(focused["agentSessionId"], launched["agentSessionId"]);
+        assert_eq!(status(&second).await.unwrap().work, live.work);
         let outcome = second
             .operation_outcome(target.clone(), operation, key)
             .await
@@ -6779,16 +6801,16 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             matches!(outcome, svode_runtime::channel::OperationOutcome::Completed { value } if value == launched)
         );
         fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
-        loop {
-            if status(&second).await.unwrap().work.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        params.insert("limit".into(), json!(10));
+        wait_until_idle().await;
+        let mut history_params = params.clone();
+        history_params.insert("limit".into(), json!(10));
         let history: svode_core::routines::model::RoutineHistoryPage = serde_json::from_value(
             second
-                .call(target, Operation::ReadHistory.name(), params)
+                .call(
+                    target.clone(),
+                    Operation::ReadHistory.name(),
+                    history_params,
+                )
                 .await
                 .unwrap(),
         )
@@ -6801,13 +6823,19 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             history.entries[0].outcome,
             Some(svode_core::routines::model::RoutineRunTerminalStatus::Done)
         );
-        assert_eq!(
-            fs::read_to_string(provider.with_extension("prompted"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
+        assert_eq!(prompts(), 1);
+        fs::write(
+            provider.with_extension("next-session"),
+            "next-fixture-session",
+        )
+        .unwrap();
+        let next = dispatch(second.operation_key()).await;
+        assert_eq!(next["status"], "started", "{next}");
+        assert_ne!(next["routineRunId"], launched["routineRunId"]);
+        assert_ne!(next["agentSessionId"], launched["agentSessionId"]);
+        assert_eq!(dispatch(key).await, launched);
+        wait_until_idle().await;
+        assert_eq!(prompts(), 2);
         assert!(matches!(
             request_stop(&second, None).await.unwrap(),
             StopOutcome::Stopping
@@ -8416,12 +8444,18 @@ while IFS= read -r line; do
                         sleep 0.02; i=$((i+1))
                     done;;
             esac
+            i=0
+            while [ -f "$0.hold-child" ] && [ "$i" -lt 750 ]; do
+                sleep 0.02; i=$((i+1))
+            done
             printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
     esac
 done
 "#,
     )
     .unwrap();
+    let anchor = f.config.join("routine-discovery-integrity-v1");
+    fs::write(&anchor, "stale").unwrap();
     open_clean_current_fixture(&f).await;
 
     let listener = f
@@ -8671,6 +8705,8 @@ done
         .as_str()
         .unwrap()
         .to_owned();
+    let hold_child = provider.with_extension("hold-child");
+    fs::write(&hold_child, "").unwrap();
     let alias_started = alias
         .call(
             alias_run.address.clone(),
@@ -8692,6 +8728,41 @@ done
         .as_str()
         .unwrap()
         .to_owned();
+
+    // A second caller can add a sibling while the child's original turn stays live.
+    let parent = connect_agent_with_context(
+        &f.config,
+        Placement::Standalone,
+        "create-sibling",
+        AgentHelloContext {
+            project_path: Some(svode_core::system_path::user_facing_path(&f.project)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let live = f.lifecycle.accepted_routine_prompts();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].scope().routine_run_id, child_run_id);
+    let sibling = external_tool(
+        &parent,
+        "create_space",
+        json!({"name":"Sibling","folder":"sibling","gitType":"independent"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sibling["structuredContent"]["space"]["folder"], "sibling",
+        "{sibling}"
+    );
+    assert!(database_path(&f.project.join("sibling")).is_file());
+    let after = f.lifecycle.accepted_routine_prompts();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].turn_id(), live[0].turn_id());
+    assert_eq!(after[0].work_id(), live[0].work_id());
+    assert_eq!(fs::read_to_string(anchor).unwrap(), "stale");
+    parent.close().await.unwrap();
+    fs::remove_file(hold_child).unwrap();
     wait_for_work_empty(&f.lifecycle).await;
 
     let child_pool = f

@@ -1949,6 +1949,7 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
     registry::add(&f.config, "third", third.to_str().unwrap()).unwrap();
     let history = database_path(&f.project);
     fs::write(&history, b"damaged history").unwrap();
+    fs::write(f.replacement.join("neighbor.md"), "Neighbor body").unwrap();
     let anchor = f.config.join("routine-discovery-integrity-v1");
     fs::write(&anchor, b"damaged anchor").unwrap();
     let report = f.placement.recover_prepared_startup().await.unwrap();
@@ -1957,7 +1958,7 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
         svode_runtime::project_runtime::StartupRecoveryState::Clean
     );
     let (client, server) = protected_topology_client(&f).await;
-    let list = async || {
+    let list = async |client: &ChannelClient| {
         client
             .call(
                 RequestAddress::Host,
@@ -1967,14 +1968,14 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
             .await
             .unwrap()
     };
-    let open = async |id: &str, path: &Path| {
+    let open = async |client: &ChannelClient, id: &str, path: &Path| {
         client.call_keyed(
         RequestAddress::Host, LOCAL_SELECT_OPERATION,
         object(json!({"address":f.host.local_project_address(id.into()), "expectedPath":path, "recordOpen":false})),
         client.operation_key(),
     ).await
     };
-    let rows = list().await;
+    let rows = list(&client).await;
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert!(
         rows.as_array()
@@ -1983,7 +1984,7 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
             .all(|row| row["status"] == "ready")
     );
     assert_eq!(
-        open("unopened", &f.alias).await.unwrap()["outcome"],
+        open(&client, "unopened", &f.alias).await.unwrap()["outcome"],
         "opened"
     );
     let parked = f.project.with_file_name("parked");
@@ -1996,13 +1997,13 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
                 .await
                 .unwrap();
         }
-        let rows = list().await;
+        let rows = list(&client).await;
         assert_eq!(rows[0]["status"], "ready");
         assert_eq!(rows[1]["status"], "ready");
         assert_eq!(rows[2]["projectRestriction"], "unverified");
-        assert!(open("third", &third).await.is_err());
+        assert!(open(&client, "third", &third).await.is_err());
         assert_eq!(
-            open("second", &f.replacement).await.unwrap()["outcome"],
+            open(&client, "second", &f.replacement).await.unwrap()["outcome"],
             "opened"
         );
     }
@@ -2013,16 +2014,39 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
         .await
         .unwrap();
     assert!(
-        list()
+        list(&client)
             .await
             .as_array()
             .unwrap()
             .iter()
             .all(|row| row["status"] == "ready")
     );
+    client.close().await.unwrap();
+    server.await.unwrap();
+
+    let (rejoined, server) = protected_topology_client(&f).await;
+    let rows = list(&rejoined).await;
+    assert_eq!(rows[1]["status"], "ready");
+    assert_eq!(
+        open(&rejoined, "second", &f.replacement).await.unwrap()["outcome"],
+        "opened"
+    );
+    let neighbor = f.host.local_project_address("second".into());
+    let page = rejoined
+        .call(
+            RequestAddress::Space {
+                project: neighbor,
+                space_id: None,
+            },
+            "read_page",
+            object(json!({"path":"neighbor.md"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["body"], "Neighbor body");
     assert_eq!(fs::read(history).unwrap(), b"damaged history");
     assert_eq!(fs::read(anchor).unwrap(), b"damaged anchor");
-    client.close().await.unwrap();
+    rejoined.close().await.unwrap();
     server.await.unwrap();
 }
 
