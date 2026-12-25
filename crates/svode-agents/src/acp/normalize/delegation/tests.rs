@@ -130,6 +130,7 @@ fn only_explicit_session_links_replace_links_without_losing_tool_output() {
     let Event::Activity {
         change: Normalized::Tool(tool),
         links: Some(links),
+        tool_start: true,
     } = linked
     else {
         panic!()
@@ -143,7 +144,8 @@ fn only_explicit_session_links_replace_links_without_losing_tool_output() {
             ),
             Event::Activity {
                 change: Normalized::Tool(_),
-                links: None
+                links: None,
+                ..
             }
         ));
     }
@@ -154,7 +156,8 @@ fn only_explicit_session_links_replace_links_without_losing_tool_output() {
         event(json!({"sessionUpdate":"future","sessionId":"kid"})),
         Event::Activity {
             change: Normalized::Generic(_),
-            links: None
+            links: None,
+            ..
         }
     ));
 }

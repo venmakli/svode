@@ -87,5 +87,5 @@ pub enum SessionOpening {
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ActivityMessage {
     Snapshot(Box<SessionSnapshot>),
-    Delta(SessionDelta),
+    Delta(Box<SessionDelta>),
 }

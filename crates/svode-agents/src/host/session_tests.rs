@@ -52,6 +52,7 @@ fn snapshot(seq: u64) -> SessionSnapshot {
         title: None,
         fork_epoch: None,
         prompt_suggestion: None,
+        assignments: Vec::new(),
     }
 }
 

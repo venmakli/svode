@@ -114,9 +114,19 @@ pub enum ItemKind {
         media: Vec<MediaSegment>,
     },
     Reasoning,
+    /// One side of a session-directed message. No implied echo at its peer.
+    Directed {
+        sender: Option<String>,
+        recipient: Option<String>,
+        sender_message: Option<String>,
+        recipient_message: Option<String>,
+        media: Vec<MediaSegment>,
+    },
     /// `media` holds the files and media the call produced or showed, in
     /// order.
     ToolCall {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
         tool: ToolKind,
         #[serde(default)]
         media: Vec<MediaSegment>,
@@ -482,6 +492,40 @@ pub struct SessionUsage {
 // `f64` rules out a derived `Eq`; the agent never sends NaN in JSON.
 impl Eq for SessionUsage {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateState {
+    Unknown,
+    Running,
+    RequiresAction,
+    Idle(Option<StopReason>),
+}
+
+/// A single assignment, in declaration order. The group is anchored in
+/// the immediate parent's timeline. All descendant summaries live at the
+/// root so a closed child view need not subscribe to find active work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Assignment {
+    pub id: String,
+    pub group: String,
+    pub parent: String,
+    pub child: String,
+    pub number: u64,
+    pub parent_turn: Option<String>,
+    pub after_item: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub state: DelegateState,
+    pub current: bool,
+    pub can_cancel: bool,
+    pub started_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+    pub actions: u64,
+    pub last_action: Option<String>,
+    pub preview: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
@@ -493,6 +537,8 @@ pub struct SessionSnapshot {
     pub connection: ConnectionState,
     pub turn: TurnState,
     pub items: Vec<ActivityItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<Assignment>,
     pub pending: Option<PendingInteraction>,
     pub history: HistoryState,
     pub writer: WriterState,
@@ -514,6 +560,8 @@ pub struct SessionSnapshot {
 pub enum Change {
     /// Insert or replace the item with this id.
     Item(ActivityItem),
+    Assignment(Box<Assignment>),
+    ForgetAssignment(String),
     Turn(TurnState),
     /// Set the pending interaction; a non-`pending` state clears it with
     /// that outcome.
@@ -630,6 +678,13 @@ impl SessionSnapshot {
                 Some(known) => *known = item.clone(),
                 None => self.items.push(item.clone()),
             },
+            Change::Assignment(row) => {
+                match self.assignments.iter_mut().find(|known| known.id == row.id) {
+                    Some(known) => *known = *row.clone(),
+                    None => self.assignments.push(*row.clone()),
+                }
+            }
+            Change::ForgetAssignment(id) => self.assignments.retain(|row| row.id != *id),
             Change::Turn(turn) => self.turn = turn.clone(),
             Change::Pending(pending) => {
                 self.pending = (pending.state == InteractionState::Pending).then(|| pending.clone())

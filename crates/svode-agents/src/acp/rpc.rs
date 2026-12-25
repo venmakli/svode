@@ -45,6 +45,9 @@ pub(crate) enum Incoming {
     },
     /// Resolved once everything received before it has been handled.
     Barrier(oneshot::Sender<()>),
+    /// Wire-order boundary: later notifications can precede the caller
+    /// waking up and sending its barrier.
+    Loaded(String),
 }
 
 /// The ordinary RPC result plus whether its wire envelope is a definitive
@@ -64,7 +67,12 @@ impl RpcReply {
     }
 }
 
-type Waiters = Mutex<Option<HashMap<u64, oneshot::Sender<RpcReply>>>>;
+struct Waiter {
+    sender: oneshot::Sender<RpcReply>,
+    load: Option<String>,
+}
+
+type Waiters = Mutex<Option<HashMap<u64, Waiter>>>;
 
 pub(crate) struct RpcClient {
     outgoing: mpsc::UnboundedSender<String>,
@@ -163,7 +171,15 @@ impl RpcClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         match self.waiters.lock().unwrap().as_mut() {
-            Some(waiters) => waiters.insert(id, sender),
+            Some(waiters) => waiters.insert(
+                id,
+                Waiter {
+                    sender,
+                    load: (method == super::SESSION_LOAD)
+                        .then(|| params["sessionId"].as_str().map(String::from))
+                        .flatten(),
+                },
+            ),
             None => return None,
         };
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -267,7 +283,7 @@ impl RpcClient {
 fn fail_pending(waiters: &Waiters) {
     let pending = waiters.lock().unwrap().take();
     for (_, waiter) in pending.into_iter().flatten() {
-        let _ = waiter.send(RpcReply::unknown(RpcError::Closed));
+        let _ = waiter.sender.send(RpcReply::unknown(RpcError::Closed));
     }
 }
 
@@ -342,7 +358,12 @@ fn route(message: Message, waiters: &Waiters, incoming: &mpsc::UnboundedSender<I
                 }),
                 None => Ok(message.result.unwrap_or(Value::Null)),
             };
-            let _ = waiter.send(RpcReply { result, definitive });
+            if result.is_ok()
+                && let Some(id) = waiter.load
+            {
+                let _ = incoming.send(Incoming::Loaded(id));
+            }
+            let _ = waiter.sender.send(RpcReply { result, definitive });
         }
         (None, None) => {}
     }

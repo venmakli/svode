@@ -32,6 +32,7 @@ use self::user_text::UserText;
 
 #[path = "projection_cursors.rs"]
 mod cursors;
+mod delegation;
 #[path = "projection_user_text.rs"]
 mod user_text;
 use crate::runtime::Retention;
@@ -110,6 +111,8 @@ pub(crate) struct Subscription {
 
 pub(crate) struct Projection {
     snapshot: SessionSnapshot,
+    delegates: HashMap<String, delegation::Delegate>,
+    assignment: Option<String>,
     cursors: Option<cursors::ForkCursors>,
     sender: broadcast::Sender<SessionDelta>,
     details: HashMap<String, Detail>,
@@ -174,6 +177,8 @@ impl Projection {
     ) -> Self {
         let (sender, _) = broadcast::channel(DELTA_BUFFER);
         Self {
+            delegates: HashMap::new(),
+            assignment: None,
             cursors: None,
             snapshot: SessionSnapshot {
                 seq: 0,
@@ -186,6 +191,7 @@ impl Projection {
                     status: SessionStatus::runtime(SessionState::Idle { stop_reason: None }),
                 },
                 items: Vec::new(),
+                assignments: Vec::new(),
                 pending: None,
                 history,
                 writer,
@@ -234,6 +240,12 @@ impl Projection {
 
     /// The agent answered `session/load`: the replay is complete.
     pub(crate) fn end_replay(&mut self) {
+        if self.replay.is_none() {
+            return;
+        }
+        for child in self.delegates.values_mut() {
+            child.feed.end_replay();
+        }
         self.show_held_user(None);
         self.replay = None;
         self.open_message = None;
@@ -242,6 +254,11 @@ impl Projection {
     /// Consumers holding a delivery of this session.
     pub(crate) fn subscribers(&self) -> usize {
         self.sender.receiver_count()
+            + self
+                .delegates
+                .values()
+                .map(|d| d.feed.subscribers())
+                .sum::<usize>()
     }
 
     pub(crate) fn subscribe(&self) -> Subscription {
@@ -499,6 +516,7 @@ impl Projection {
         if self.snapshot.connection != connection {
             self.clear_suggestions();
             self.emit(Change::Connection(connection));
+            self.delegate_connection(connection);
         }
     }
 
@@ -801,7 +819,9 @@ impl Projection {
             .snapshot
             .items
             .iter()
-            .filter(|item| current.is_none() || item.turn_id != current)
+            .filter(|item| {
+                self.assignment.is_some() || current.is_none() || item.turn_id != current
+            })
             .map(|item| {
                 let text_held = matches!(item.kind, ItemKind::AgentMessage { .. });
                 (item.id.clone(), text_held)
@@ -824,6 +844,12 @@ impl Projection {
                 freed += self.set_detail(&id, Detail::Released);
             }
             freed += self.release_media(&id);
+        }
+        for child in self.delegates.values_mut() {
+            if freed >= need {
+                break;
+            }
+            freed += child.feed.release_detail(need - freed);
         }
         freed
     }
@@ -1066,7 +1092,11 @@ impl Projection {
         });
     }
 
-    fn upsert_tool(&mut self, mut update: ToolUpdate) {
+    fn upsert_tool(&mut self, update: ToolUpdate) {
+        self.linked_tool(update, None);
+    }
+
+    fn linked_tool(&mut self, mut update: ToolUpdate, links: Option<Vec<String>>) {
         self.open_message = None;
         let known = self
             .snapshot
@@ -1097,7 +1127,12 @@ impl Projection {
             calls,
         );
         let media = self.tool_segments(&update.id.clone(), tool, status, &paths, &mut update);
+        let sessions = links.unwrap_or_else(|| match known.as_ref().map(|item| &item.kind) {
+            Some(ItemKind::ToolCall { sessions, .. }) => sessions.clone(),
+            _ => Vec::new(),
+        });
         let kind = ItemKind::ToolCall {
+            sessions,
             tool,
             media,
             locations: paths.locations(tool, status),
@@ -1277,6 +1312,7 @@ impl Projection {
         self.compact_bytes = self.compact_bytes - old + compact_size(&item);
         self.emit(Change::Item(item));
         self.enforce_session_bounds();
+        self.bound_tree();
     }
 
     /// Evicts the oldest turns whole while the session is over its item or
@@ -1286,27 +1322,34 @@ impl Projection {
         while self.snapshot.items.len() > self.retention.session_items
             || self.compact_bytes > self.retention.session_bytes
         {
-            let current = self.current_turn();
-            let Some(oldest) = self
+            if !self.evict_oldest_turn() {
+                break;
+            }
+        }
+    }
+
+    fn evict_oldest_turn(&mut self) -> bool {
+        let current = self.current_turn();
+        let Some(oldest) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.turn_id.is_none() || item.turn_id != current)
+        else {
+            return false;
+        };
+        let ids: Vec<String> = match &oldest.turn_id {
+            Some(turn) => self
                 .snapshot
                 .items
                 .iter()
-                .find(|item| item.turn_id.is_none() || item.turn_id != current)
-            else {
-                return;
-            };
-            let ids: Vec<String> = match &oldest.turn_id {
-                Some(turn) => self
-                    .snapshot
-                    .items
-                    .iter()
-                    .filter(|item| item.turn_id.as_ref() == Some(turn))
-                    .map(|item| item.id.clone())
-                    .collect(),
-                None => vec![oldest.id.clone()],
-            };
-            self.evict(ids);
-        }
+                .filter(|item| item.turn_id.as_ref() == Some(turn))
+                .map(|item| item.id.clone())
+                .collect(),
+            None => vec![oldest.id.clone()],
+        };
+        self.evict(ids);
+        true
     }
 
     fn evict(&mut self, item_ids: Vec<String>) {
@@ -1402,7 +1445,9 @@ impl Projection {
         if self.turn_active() {
             return self.snapshot.turn.turn_id.clone();
         }
-        self.replay.as_ref().and_then(|replay| replay.turn.clone())
+        self.assignment
+            .clone()
+            .or_else(|| self.replay.as_ref().and_then(|replay| replay.turn.clone()))
     }
 
     fn next_replay_turn(&mut self) {
@@ -1494,7 +1539,9 @@ fn segment_size(segment: &MessageSegment) -> usize {
 /// The media segments an item kind carries.
 fn media_of(kind: &ItemKind) -> &[MediaSegment] {
     match kind {
-        ItemKind::AgentMessage { media } | ItemKind::ToolCall { media, .. } => media,
+        ItemKind::AgentMessage { media }
+        | ItemKind::Directed { media, .. }
+        | ItemKind::ToolCall { media, .. } => media,
         _ => &[],
     }
 }
@@ -1544,15 +1591,31 @@ fn compact_size(item: &ActivityItem) -> usize {
             ItemKind::Generic { label } => label.len(),
             ItemKind::Plan { entries } => entries.iter().map(|entry| entry.content.len()).sum(),
             ItemKind::Interaction { option, .. } => option.as_ref().map_or(0, String::len),
+            ItemKind::Directed {
+                sender,
+                recipient,
+                sender_message,
+                recipient_message,
+                ..
+            } => [sender, recipient, sender_message, recipient_message]
+                .into_iter()
+                .flatten()
+                .map(String::len)
+                .sum(),
             ItemKind::ToolCall {
+                sessions,
                 locations,
                 mcp_calls,
                 ..
             } => {
-                locations
+                sessions
                     .iter()
-                    .map(|location| location.path.len() + ITEM_OVERHEAD / 4)
+                    .map(|id| id.len() + ITEM_OVERHEAD / 4)
                     .sum::<usize>()
+                    + locations
+                        .iter()
+                        .map(|location| location.path.len() + ITEM_OVERHEAD / 4)
+                        .sum::<usize>()
                     + mcp_calls
                         .iter()
                         .map(|call| call.server.len() + call.tool.len())
@@ -1794,12 +1857,14 @@ mod tests {
             ItemKind::ToolCall {
                 tool: ToolKind::Execute,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: location(root.join("notes/a.md"), FileChange::Modified),
                 mcp_calls: svode_call("svode", "write_page", true),
             },
             ItemKind::ToolCall {
                 tool: ToolKind::Execute,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: location(root.join("notes/B.md"), FileChange::Created),
                 mcp_calls: svode_call("svode", "create_page", true),
             },
@@ -1822,6 +1887,7 @@ mod tests {
             vec![ItemKind::ToolCall {
                 tool: ToolKind::Execute,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: Vec::new(),
                 mcp_calls: svode_call("svode", "create_page", true),
             }]
@@ -1849,12 +1915,14 @@ mod tests {
                 ItemKind::ToolCall {
                     tool: ToolKind::Other,
                     media: Vec::new(),
+                    sessions: Vec::new(),
                     locations: location(root.join("notes/E06 page.md"), FileChange::Created),
                     mcp_calls: svode_call("plugin_svode_svode", "create_page", true),
                 },
                 ItemKind::ToolCall {
                     tool: ToolKind::Other,
                     media: Vec::new(),
+                    sessions: Vec::new(),
                     locations: location(root.join("notes/a.md"), FileChange::Modified),
                     mcp_calls: svode_call("svode", "write_page", true),
                 },
@@ -1880,12 +1948,14 @@ mod tests {
                 ItemKind::ToolCall {
                     tool: ToolKind::Execute,
                     media: Vec::new(),
+                    sessions: Vec::new(),
                     locations: Vec::new(),
                     mcp_calls: svode_call("svode", "write_page", true),
                 },
                 ItemKind::ToolCall {
                     tool: ToolKind::Execute,
                     media: Vec::new(),
+                    sessions: Vec::new(),
                     locations: Vec::new(),
                     mcp_calls: svode_call("svode", "read_page", false),
                 },
@@ -1901,6 +1971,7 @@ mod tests {
             vec![ItemKind::ToolCall {
                 tool: ToolKind::Other,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: Vec::new(),
                 mcp_calls: svode_call("svode", "delete_page", true),
             }]
@@ -1920,6 +1991,7 @@ mod tests {
             vec![ItemKind::ToolCall {
                 tool: ToolKind::Execute,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: Vec::new(),
                 mcp_calls: Vec::new(),
             }]
@@ -1935,6 +2007,7 @@ mod tests {
             vec![ItemKind::ToolCall {
                 tool: ToolKind::Other,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: Vec::new(),
                 mcp_calls: Vec::new(),
             }]
@@ -1955,6 +2028,7 @@ mod tests {
             vec![ItemKind::ToolCall {
                 tool: ToolKind::Edit,
                 media: Vec::new(),
+                sessions: Vec::new(),
                 locations: vec![ToolLocation {
                     path,
                     change: Some(FileChange::Modified),

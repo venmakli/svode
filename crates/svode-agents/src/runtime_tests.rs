@@ -1925,6 +1925,7 @@ async fn a_session_reopened_after_reconnect_is_restored_from_its_replay_without_
             ),
             (
                 ItemKind::ToolCall {
+                    sessions: Vec::new(),
                     tool: crate::activity::ToolKind::Read,
                     media: Vec::new(),
                     locations: Vec::new(),
@@ -5471,6 +5472,7 @@ async fn a_permission_names_its_tool_call_and_its_fields_merge_into_that_item() 
     assert_eq!(
         item.kind,
         ItemKind::ToolCall {
+            sessions: Vec::new(),
             tool: ToolKind::SwitchMode,
             media: Vec::new(),
             locations: Vec::new(),
@@ -10163,3 +10165,6 @@ async fn queue_receipt_waits_for_the_host_end_effects_after_acp_success() {
     assert_eq!(*receipt.settled.borrow(), Some(StopReason::EndTurn));
     assert!(alive.upgrade().is_none());
 }
+
+#[path = "runtime_tests_delegation.rs"]
+mod delegation;

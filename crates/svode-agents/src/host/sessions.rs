@@ -1896,7 +1896,7 @@ async fn forward(subscription: SessionSubscription, mut send: impl FnMut(Activit
     loop {
         match deltas.recv().await {
             Ok(delta) => {
-                if !send(ActivityMessage::Delta(delta)) {
+                if !send(ActivityMessage::Delta(Box::new(delta))) {
                     return;
                 }
             }

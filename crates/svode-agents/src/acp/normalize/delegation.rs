@@ -82,6 +82,7 @@ pub(crate) enum Event {
     },
     Activity {
         change: Normalized,
+        tool_start: bool,
         /// Only a supplied tool content array replaces existing links.
         links: Option<Vec<String>>,
     },
@@ -160,8 +161,16 @@ pub(crate) fn decode(params: Value, agent: Option<AgentAdapterKind>) -> Option<(
                 }
                 _ => None,
             };
+            let tool_start = tag == Some("tool_call");
             let (owner, change) = session_update(params, agent)?;
-            return Some((owner, Event::Activity { change, links }));
+            return Some((
+                owner,
+                Event::Activity {
+                    change,
+                    links,
+                    tool_start,
+                },
+            ));
         }
     };
     Some((id(&params["sessionId"])?, event))

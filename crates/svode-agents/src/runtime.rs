@@ -742,6 +742,10 @@ enum ConnectionPurpose {
 struct Connection {
     steering_supported: AtomicBool,
     interactive: bool,
+    delegation: bool,
+    // Root admission races the notification dispatcher. Never hold the
+    // routes lock while acquiring a projection (prompt locks in reverse).
+    address_admission: Mutex<()>,
     runtime: Weak<Inner>,
     agent: String,
     acp_id_is_native: bool,
@@ -1022,6 +1026,9 @@ impl AgentRuntime {
             draft_session: launch.draft_session,
             taken: AtomicBool::new(false),
             interactive: purpose != ConnectionPurpose::Routine,
+            // DF-419E negotiates this on compatible interactive connections.
+            address_admission: Mutex::new(()),
+            delegation: cfg!(test) && process.is_none() && purpose != ConnectionPurpose::Routine,
             steering_supported: AtomicBool::new(false),
             exclusive: (purpose == ConnectionPurpose::Exclusive)
                 .then(|| AtomicU8::new(EXCLUSIVE_FRESH)),
@@ -2032,7 +2039,7 @@ impl AgentRuntime {
             Projection::live_history(),
             false,
             Some(claim),
-        );
+        )?;
         session.unprompted.store(true, Ordering::Relaxed);
         session.projection.lock().unwrap().set_settings(declared);
         self.inner.note_declared(&session);
@@ -2746,7 +2753,7 @@ impl AgentRuntime {
             history,
             method == acp::SESSION_LOAD,
             Some(claim),
-        );
+        )?;
         session.listed.store(true, Ordering::Relaxed);
         let result = connection
             .open_existing(method, &acp_id, directory, self.timeout())
@@ -2868,7 +2875,7 @@ impl AgentRuntime {
             },
             true,
             None,
-        );
+        )?;
         let result = connection
             .open_existing(acp::SESSION_LOAD, &acp_id, directory, self.timeout())
             .await;
@@ -2910,7 +2917,19 @@ impl AgentRuntime {
         history: HistoryState,
         replay: bool,
         claim: Option<WriterClaim>,
-    ) -> Arc<Session> {
+    ) -> Result<Arc<Session>, AgentRuntimeError> {
+        let _admission = connection
+            .delegation
+            .then(|| connection.address_admission.lock().unwrap());
+        if connection.delegation
+            && connection
+                .owner(acp_id)
+                .is_some_and(|session| session.acp_id != acp_id)
+        {
+            return Err(AgentRuntimeError::Protocol {
+                message: "Session id already belongs to a subagent".into(),
+            });
+        }
         let state = *connection.state.lock().unwrap();
         let writer = if claim.is_some() {
             WriterState::Acp
@@ -2962,7 +2981,7 @@ impl AgentRuntime {
             .lock()
             .unwrap()
             .insert(acp_id.to_string(), session.clone());
-        session
+        Ok(session)
     }
 
     fn next_open(&self) -> u64 {
@@ -3886,6 +3905,54 @@ impl AgentRuntime {
         })
     }
 
+    fn read_child<T>(
+        &self,
+        key: &SessionKey,
+        child: &str,
+        read: impl FnOnce(&Projection) -> T,
+    ) -> Result<T, AgentRuntimeError> {
+        let session = self.session(key)?;
+        let projection = session.projection.lock().unwrap();
+        projection
+            .child(child)
+            .map(read)
+            .ok_or(AgentRuntimeError::SessionNotFound)
+    }
+
+    /// The child is only an address inside this root, never a SessionKey.
+    pub fn subscribe_child(
+        &self,
+        key: &SessionKey,
+        child: &str,
+    ) -> Result<SessionSubscription, AgentRuntimeError> {
+        self.read_child(key, child, |feed| {
+            let subscription = feed.subscribe();
+            SessionSubscription {
+                snapshot: subscription.snapshot,
+                deltas: subscription.deltas,
+            }
+        })
+    }
+
+    pub fn child_detail(
+        &self,
+        key: &SessionKey,
+        child: &str,
+        item: &str,
+    ) -> Result<DetailOutcome, AgentRuntimeError> {
+        self.read_child(key, child, |feed| feed.detail(item))
+    }
+
+    pub fn child_media(
+        &self,
+        key: &SessionKey,
+        child: &str,
+        item: &str,
+        segment: &str,
+    ) -> Result<MediaOutcome, AgentRuntimeError> {
+        self.read_child(key, child, |feed| feed.media(item, segment))
+    }
+
     pub fn detail(&self, key: &SessionKey, item_id: &str) -> DetailOutcome {
         match self.session(key) {
             Ok(session) => session.projection.lock().unwrap().detail(item_id),
@@ -4659,6 +4726,14 @@ impl Connection {
         AgentAdapterKind::from_id(&self.agent)
     }
 
+    fn owner(&self, address: &str) -> Option<Arc<Session>> {
+        self.session(address).or_else(|| {
+            self.sessions()
+                .into_iter()
+                .find(|session| session.projection.lock().unwrap().child(address).is_some())
+        })
+    }
+
     fn session(&self, acp_id: &str) -> Option<Arc<Session>> {
         self.sessions.lock().unwrap().get(acp_id).cloned()
     }
@@ -4725,6 +4800,52 @@ async fn dispatch(
 
 fn handle(connection: &Connection, message: Incoming) {
     match message {
+        Incoming::Loaded(id) => {
+            if connection.delegation
+                && let Some(session) = connection.session(&id)
+            {
+                session.projection.lock().unwrap().end_replay();
+            }
+        }
+        Incoming::Notification { method, params }
+            if method == acp::SESSION_UPDATE && connection.delegation =>
+        {
+            use normalize::delegation::{Event, decode};
+            let Some((address, event)) = decode(params, connection.adapter()) else {
+                return;
+            };
+            let admission = matches!(&event, Event::Child(_))
+                .then(|| connection.address_admission.lock().unwrap());
+            let Some(session) = connection.owner(&address) else {
+                return;
+            };
+            if let Event::Child(child) = &event
+                && let Some(owner) = connection.owner(&child.id)
+                && (owner.acp_id == child.id || !Arc::ptr_eq(&session, &owner))
+            {
+                return;
+            }
+            let declares = address == session.acp_id
+                && matches!(
+                    event,
+                    Event::Activity {
+                        change: Normalized::ConfigChange(_) | Normalized::ModeChange(_),
+                        ..
+                    }
+                );
+            session
+                .projection
+                .lock()
+                .unwrap()
+                .delegated(&address, event);
+            drop(admission);
+            if let Some(runtime) = connection.runtime.upgrade() {
+                if declares {
+                    runtime.note_declared(&session);
+                }
+                runtime.enforce_detail_bound();
+            }
+        }
         Incoming::Notification { method, params } if method == acp::SESSION_UPDATE => {
             let Some((acp_id, normalized)) =
                 normalize::session_update(params, connection.adapter())
