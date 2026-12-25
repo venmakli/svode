@@ -269,6 +269,10 @@ impl Drop for ClientPlacement {
         self.placement
             .git_service()
             .release_client(&self.terminal_connection);
+        self.placement
+            .identity()
+            .queues()
+            .release_client(self.client);
         self.placement.agents().release_client(self.client);
         self.placement
             .terminals()
@@ -749,6 +753,54 @@ impl ClientPlacement {
 }
 
 impl AgentHost for ClientPlacement {
+    fn queue_caller(&self) -> agent_sessions::queue::QueueCaller {
+        agent_sessions::queue::QueueCaller {
+            identity: self.source_caller,
+            local: self.authority.is_local(),
+        }
+    }
+    fn queue_consumer(&self) -> &str {
+        &self.terminal_connection
+    }
+    fn queue_worker(&self, caller: agent_sessions::queue::QueueCaller) -> Option<Self> {
+        if caller.identity.participant_id != self.source_caller.participant_id {
+            return None;
+        }
+        Some(Self::new(
+            self.placement.clone(),
+            None,
+            self.lifecycle.clone(),
+            None,
+            if caller.local {
+                CallerAuthority::Local
+            } else {
+                CallerAuthority::OwnerDevice
+            },
+            caller.identity.device_id.to_string(),
+            caller.identity,
+        ))
+    }
+    fn queue_hold(&self, project: &Path) -> Option<TurnHold> {
+        self.placement.projects().hold_repository(project)
+    }
+    fn queue_version(&self) -> Option<svode_core::git::version_context::VersionWork> {
+        use svode_core::git::version_context::AuthorSource;
+        let host = self.identity_host();
+        let source = if self.authority.is_local() {
+            if self.source_caller != host.identity().owner() {
+                return None;
+            }
+            AuthorSource::GitConfig
+        } else {
+            AuthorSource::Participant(
+                host.identity()
+                    .read_owner_profile(host.config_dir(), self.source_caller)
+                    .ok()?,
+            )
+        };
+        Some(self.placement.git_runtime().version_work(source))
+    }
+
     fn identity_host(&self) -> &RuntimeHost {
         self.placement.identity()
     }
@@ -1030,7 +1082,7 @@ async fn authorize_session(
 impl ChannelStreamProvider for ProjectPlacement {
     fn open<'a>(
         &'a self,
-        _caller: &'a Connection,
+        caller: &'a Connection,
         target: &'a ResolvedAddress,
         capability: Capability,
         query: &'a StreamQuery,
@@ -1044,6 +1096,18 @@ impl ChannelStreamProvider for ProjectPlacement {
             else {
                 return Err(RuntimeError::CapabilityUnavailable);
             };
+            if let Some(object) = object.strip_prefix("queue:") {
+                let session: SessionKey =
+                    serde_json::from_str(object).map_err(|_| RuntimeError::AddressDenied)?;
+                authorize_session(self, &session, project).await?;
+                let project =
+                    svode_runtime::session_attachments::project_id(self.identity(), project)?;
+                return Ok(self.identity().queues().stream(
+                    caller.identity().participant_id,
+                    &project,
+                    &session,
+                ));
+            }
             let session: SessionKey =
                 serde_json::from_str(object).map_err(|_| RuntimeError::InvalidParameters {
                     message: "Invalid session stream identifier".into(),

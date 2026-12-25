@@ -48,7 +48,26 @@ pub struct ManagedTurnAdmission {
     pub claim: ProjectLease,
 }
 
-pub trait AgentHost: Sync {
+pub trait AgentHost: Sync + Send + Sized + 'static {
+    fn queue_caller(&self) -> super::queue::QueueCaller {
+        super::queue::QueueCaller {
+            identity: self.identity_host().identity().owner(),
+            local: true,
+        }
+    }
+    fn queue_consumer(&self) -> &str {
+        ""
+    }
+    fn queue_worker(&self, _caller: super::queue::QueueCaller) -> Option<Self> {
+        None
+    }
+    fn queue_hold(&self, _project: &Path) -> Option<TurnHold> {
+        None
+    }
+    fn queue_version(&self) -> Option<svode_core::git::version_context::VersionWork> {
+        None
+    }
+
     fn claim_managed_turn(
         &self,
         _cwd: &Path,
@@ -124,6 +143,36 @@ pub trait AgentHost: Sync {
 }
 
 pub(crate) async fn prompt_resolved(
+    host: &impl AgentHost,
+    session: &SessionKey,
+    project: Option<&Path>,
+    prompt: &[PromptPart],
+    mark: Option<TurnMark>,
+    admission: Option<&dyn PromptAdmission>,
+) -> Result<String, RuntimeError> {
+    let queue = project
+        .map(|path| super::queue::scope(host, path, session))
+        .transpose()?
+        .map(|(_, q)| q);
+    let _guard = if let Some(queue) = &queue {
+        let gate = queue.gate.lock().await;
+        if queue.running() {
+            return Err(RuntimeError::TransportBusy);
+        }
+        if let Some(mut current) = host.sessions().runtime().interactive_session(session)
+            && current.active.is_none()
+            && let Some(receipt) = current.latest.as_mut()
+        {
+            super::queue::settled(receipt).await;
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    prompt_admitted(host, session, project, prompt, mark, admission).await
+}
+
+pub(crate) async fn prompt_admitted(
     host: &impl AgentHost,
     session: &SessionKey,
     project: Option<&Path>,
@@ -953,6 +1002,28 @@ pub(crate) async fn start_resolved(
 }
 
 impl<T: AgentHost> AgentRuntimeOperations for T {
+    async fn agent_runtime_queue(
+        &self,
+        session: SessionKey,
+        request: super::queue::Request,
+        project_path: String,
+    ) -> Result<super::queue::Reply, RuntimeError> {
+        super::queue::change(self, project_path, session, request).await
+    }
+    async fn agent_runtime_queue_snapshot(
+        &self,
+        session: SessionKey,
+        project_path: String,
+    ) -> Result<super::queue::Snapshot, RuntimeError> {
+        self.authorize_session(&session, Some(&project_path))
+            .await?;
+        Ok(
+            super::queue::scope(self, Path::new(&project_path), &session)?
+                .1
+                .snapshot(),
+        )
+    }
+
     /// Opens a delivery of the session's snapshot and deltas; returns its id.
     async fn agent_runtime_subscribe(&self, session: SessionKey) -> Result<u64, RuntimeError> {
         let state = self.sessions();
@@ -1146,6 +1217,18 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         self.authorize_session(&session, project_path.as_deref())
             .await?;
         let state = self.sessions();
+        if let Some(project) = &project_path
+            && let Ok((_, queue)) = super::queue::scope(self, Path::new(project), &session)
+        {
+            let current = state.runtime().interactive_session(&session);
+            queue.stop();
+            if let Some(current) = current {
+                if let Some(turn) = current.active {
+                    state.runtime().cancel_current_turn(&turn);
+                }
+                return Ok(());
+            }
+        }
         Ok(state.runtime().cancel(&session)?)
     }
 
@@ -1265,6 +1348,13 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         self.authorize_session(&session, project_path.as_deref())
             .await?;
         let connections = self.sessions();
+        if let Some(project) = &project_path
+            && let Ok((_, queue)) = super::queue::scope(self, Path::new(project), &session)
+        {
+            queue.writer_lost();
+            let _guard = queue.gate.lock().await;
+            return Ok(connections.release_session(&session).await?);
+        }
         Ok(connections.release_session(&session).await?)
     }
 }

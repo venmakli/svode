@@ -1,6 +1,8 @@
 //! Session runtime: agent connections and their sessions, turns, cancel and
 //! pending interactions, independent of any mounted UI surface or window.
 
+mod completion;
+pub use completion::{InteractiveSession, TurnReceipt};
 mod fork;
 mod steering;
 pub use fork::ForkResult;
@@ -782,6 +784,7 @@ struct Connection {
 }
 
 struct Session {
+    latest: Mutex<Option<TurnReceipt>>,
     /// True during the provider prompt. An outstanding injection owns the
     /// lock until its reply or connection loss, even if its caller goes away.
     steering: Arc<tokio::sync::Mutex<bool>>,
@@ -2927,6 +2930,7 @@ impl AgentRuntime {
         let session = Arc::new(Session {
             fork_or_release: tokio::sync::Mutex::new(()),
             steering: Arc::default(),
+            latest: Mutex::default(),
             acp_id: acp_id.to_string(),
             connection: connection.clone(),
             cwd: cwd.to_path_buf(),
@@ -3462,6 +3466,8 @@ impl AgentRuntime {
         // The exclusive attempt was already spent by the exact selected
         // canonical writer above.
         let exclusive = session.connection.is_exclusive();
+        let mut settlement = None;
+        let mut hold = hold;
         let terminal = canonical
             .as_mut()
             .and_then(|request| request.terminal.take());
@@ -3580,6 +3586,22 @@ impl AgentRuntime {
                 }
                 projection.begin_turn(&turn_id, &text, segments);
             }
+            if session.connection.interactive && !exclusive {
+                let (settled, receipt) = tokio::sync::watch::channel(None);
+                *session.latest.lock().unwrap() = Some(TurnReceipt {
+                    id: turn_id.clone(),
+                    settled: receipt,
+                });
+                let held = Arc::new(completion::Settlement {
+                    hold: hold.take(),
+                    outcome: Mutex::new(StopReason::Interrupted),
+                    settled,
+                });
+                if held.hold.is_some() {
+                    hold = Some(held.clone());
+                }
+                settlement = Some(held);
+            }
         };
         session.first_prompt.lock().unwrap().get_or_insert(text);
         if session.unprompted.swap(false, Ordering::Relaxed)
@@ -3662,6 +3684,19 @@ impl AgentRuntime {
             {
                 let mut interactions = session.interactions.lock().unwrap();
                 let mut projection = session.projection.lock().unwrap();
+                if let Some(held) = &settlement {
+                    *held.outcome.lock().unwrap() = if !projection.is_active_turn(&turn) {
+                        StopReason::Interrupted
+                    } else if projection.cancel_requested() {
+                        StopReason::Cancelled
+                    } else if reason == StopReason::EndTurn
+                        && (error.is_some() || !definitive || projection.pending().is_some())
+                    {
+                        StopReason::Error
+                    } else {
+                        reason
+                    };
+                }
                 interactions.close(Projection::pending_outcome(reason));
                 projection.finish_turn(&turn, reason, error);
             }

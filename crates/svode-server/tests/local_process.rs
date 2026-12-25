@@ -8486,3 +8486,473 @@ async fn personal_session_file_sources_follow_exact_host_item_owner_and_generati
         drop(streams);pa.kill().await.unwrap();pb.kill().await.unwrap();
     }).await.expect("bounded personal session source fixture");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn queue_server_advances_one_work_at_a_time_without_clients() {
+    timeout(Duration::from_secs(60), exercise_queue())
+        .await
+        .expect("queue process budget");
+}
+
+async fn exercise_queue() {
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let project = root.join("project");
+    make_project(&project, "Queue", None);
+    let agent = acp::install(&installation.data, installation.config(), root, root);
+    svode_testkit::write_executable(
+        &root.join("test-acp"),
+        include_str!("fixtures/queue-agent.py"),
+    )
+    .unwrap();
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let address = register(&installation, &project, "queue", &host);
+    let scope = project_scope(&address);
+    let mut server = installation
+        .command(&[&project])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let first = connect(&installation, &mut server).await;
+    let second = connect(&installation, &mut server).await;
+    let started = first
+        .call_keyed(
+            space_scope(&address, None),
+            "agent_runtime_start_session",
+            object(
+                json!({"agent":agent,"settings":[],"prompt":[{"type":"text","text":"initial"}]}),
+            ),
+            first.operation_key(),
+        )
+        .await
+        .unwrap();
+    let key: SessionKey = serde_json::from_value(started["session"].clone()).unwrap();
+    let turn = started["turnId"].clone();
+    let release = |n, reason: &str| {
+        fs::write(root.join("release"), reason).unwrap();
+        fs::rename(root.join("release"), root.join(format!("release-{n}"))).unwrap();
+    };
+    let entered = |n| root.join(format!("turn-{n}"));
+    wait_for_file(&entered(1)).await;
+    let mut stream = first
+        .follow(
+            scope.clone(),
+            Capability::AgentSessions,
+            format!("queue:{}", key.origin_storage_key()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(stream.next().await.unwrap(),Some(PositionedItem::Snapshot{value,..}) if value["rows"]==json!([]))
+    );
+    let op = |action: Value| json!({"session":key,"request":{"operation":first.operation_key().key,"expectedTurn":turn,"action":action}});
+    let enqueue = |text: &str| {
+        op(json!({"kind":"enqueue","message":{"parts":[{"type":"text","text":text}]}}))
+    };
+    async fn send(
+        client: &ChannelClient,
+        scope: &RequestAddress,
+        payload: Value,
+    ) -> Result<Value, ChannelError> {
+        let mut operation = client.operation_key();
+        operation.key = serde_json::from_value(payload["request"]["operation"].clone()).unwrap();
+        client
+            .call_keyed(
+                scope.clone(),
+                "agent_runtime_queue",
+                object(payload),
+                operation,
+            )
+            .await
+    }
+    let a = enqueue("A");
+    let row = a["request"]["operation"].clone();
+    for (client, message) in [
+        (&first, a.clone()),
+        (&second, a),
+        (&second, enqueue("B")),
+        (&first, enqueue("C")),
+    ] {
+        let reply = send(client, &scope, message).await.unwrap();
+        assert_eq!(reply["applied"], true, "{reply:?}");
+    }
+    let edit = send(
+        &second,
+        &scope,
+        op(json!({"kind":"edit","row":row,"version":1})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edit["snapshot"]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(edit["snapshot"]["rows"][0]["editing"], true);
+    assert_eq!(
+        send(
+            &first,
+            &scope,
+            op(json!({"kind":"cancel_edit","row":row,"version":2}))
+        )
+        .await
+        .unwrap()["applied"],
+        false
+    );
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Some(PositionedItem::Delta { .. })
+    ));
+    drop(stream);
+    release(1, "end_turn");
+
+    async fn works(client: &ChannelClient) -> Vec<u64> {
+        let status: LifecycleStatus = serde_json::from_value(
+            call(client, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
+        )
+        .unwrap();
+        status
+            .work
+            .iter()
+            .filter(|w| matches!(w.work, Work::AgentTurn { .. }))
+            .map(|w| w.id)
+            .collect()
+    }
+    while !works(&second).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!entered(2).exists());
+    let save = json!({"session":key,"request":{"operation":second.operation_key().key,"expectedTurn":null,"action":{"kind":"save","row":row,"version":2,"message":{"parts":[{"type":"text","text":"edited A"}]}}}});
+    assert_eq!(send(&second, &scope, save).await.unwrap()["applied"], true);
+    drop(first);
+    drop(second);
+    let mut ids = std::collections::HashSet::new();
+    for (n, text) in [(2, "edited A"), (3, "B"), (4, "C")] {
+        wait_for_file(&entered(n)).await;
+        assert_eq!(fs::read_to_string(entered(n)).unwrap(), text);
+        let client = connect(&installation, &mut server).await;
+        let work = works(&client).await;
+        assert_eq!(work.len(), 1);
+        assert!(ids.insert(work[0]));
+        let snapshot = call(
+            &client,
+            scope.clone(),
+            "agent_runtime_queue_snapshot",
+            json!({"session":key}),
+        )
+        .await;
+        assert_eq!(snapshot["rows"].as_array().unwrap().len(), 4 - n);
+        drop(client);
+        release(n, "end_turn");
+    }
+    let client = connect(&installation, &mut server).await;
+    async fn idle(client: &ChannelClient) {
+        while !works(client).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let request = |turn: Value, action: Value| json!({"session":key,"request":{"operation":client.operation_key().key,"expectedTurn":turn,"action":action}});
+    let next = |turn: Value| {
+        request(
+            turn,
+            json!({"kind":"enqueue","message":{"parts":[{"type":"text","text":"waiting"}]}}),
+        )
+    };
+    let manual = || {
+        client.call_keyed(
+            scope.clone(),
+            "agent_runtime_prompt",
+            object(json!({"session":key,"prompt":[{"type":"text","text":"manual"}]})),
+            client.operation_key(),
+        )
+    };
+    let read = || {
+        call(
+            &client,
+            scope.clone(),
+            "agent_runtime_queue_snapshot",
+            json!({"session":key}),
+        )
+    };
+    idle(&client).await;
+    assert!(!entered(5).exists());
+    assert_eq!(
+        send(&client, &scope, next(turn.clone())).await.unwrap()["applied"],
+        false
+    );
+    let fifth = manual().await.unwrap();
+    wait_for_file(&entered(5)).await;
+    let editor = connect(&installation, &mut server).await;
+    let pending = next(fifth.clone());
+    let row = pending["request"]["operation"].clone();
+    assert_eq!(
+        send(&client, &scope, pending).await.unwrap()["applied"],
+        true
+    );
+    assert_eq!(
+        send(
+            &editor,
+            &scope,
+            request(fifth.clone(), json!({"kind":"edit","row":row,"version":1}))
+        )
+        .await
+        .unwrap()["applied"],
+        true
+    );
+    drop(editor);
+    while read().await["paused"]["kind"] != "editor_lost" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release(5, "end_turn");
+    idle(&client).await;
+    assert!(!entered(6).exists());
+    let sixth = manual().await.unwrap();
+    wait_for_file(&entered(6)).await;
+    let paused = read().await;
+    assert_eq!(paused["paused"]["kind"], "editor_lost");
+    let resume = |expected: Value, paused: &Value| {
+        request(
+            expected,
+            json!({"kind":"resume","revision":paused["revision"]}),
+        )
+    };
+    assert_eq!(
+        send(&client, &scope, resume(sixth.clone(), &paused))
+            .await
+            .unwrap()["applied"],
+        true
+    );
+    assert_eq!(
+        send(&client, &scope, request(fifth, json!({"kind":"stop"})))
+            .await
+            .unwrap()["applied"],
+        false
+    );
+    assert_eq!(
+        send(&client, &scope, request(sixth, json!({"kind":"stop"})))
+            .await
+            .unwrap()["applied"],
+        true
+    );
+    release(6, "end_turn");
+    idle(&client).await;
+    assert_eq!(read().await["paused"]["kind"], "stopped");
+    assert!(!entered(7).exists());
+    manual().await.unwrap();
+    wait_for_file(&entered(7)).await;
+    release(7, "end_turn");
+    idle(&client).await;
+    let paused = read().await;
+    assert_eq!(paused["paused"]["kind"], "stopped");
+    assert!(!entered(8).exists());
+    let resume = resume(Value::Null, &paused);
+    for _ in 0..2 {
+        assert_eq!(
+            send(&client, &scope, resume.clone()).await.unwrap()["applied"],
+            true
+        );
+    }
+    wait_for_file(&entered(8)).await;
+    assert_eq!(fs::read_to_string(entered(8)).unwrap(), "waiting");
+    release(8, "end_turn");
+    idle(&client).await;
+    assert_eq!(read().await["rows"], json!([]));
+    assert!(!entered(9).exists());
+    let ninth = manual().await.unwrap();
+    wait_for_file(&entered(9)).await;
+    assert_eq!(
+        send(&client, &scope, next(ninth.clone())).await.unwrap()["applied"],
+        true
+    );
+    let mut activity = client
+        .follow(
+            scope.clone(),
+            Capability::AgentSessions,
+            key.origin_storage_key(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut state = snapshot(activity.next().await.unwrap().unwrap());
+    release(9, "permission");
+    while state.pending.is_none() {
+        if let PositionedItem::Delta { value, .. } = activity.next().await.unwrap().unwrap() {
+            assert!(state.apply(&serde_json::from_value(value).unwrap()));
+        }
+    }
+    assert_eq!(
+        send(&client, &scope, next(ninth.clone())).await.unwrap()["applied"],
+        false
+    );
+    assert_eq!(read().await["waitingFor"], ninth);
+    assert!(!entered(10).exists());
+    let pending = state.pending.unwrap().id;
+    let answer = call(
+        &client,
+        scope.clone(),
+        "agent_runtime_answer",
+        json!({"session":key,"interaction":pending,"answer":{"type":"option","optionId":"allow"}}),
+    )
+    .await;
+    assert_eq!(answer["outcome"], "accepted");
+    drop(activity);
+    wait_for_file(&entered(10)).await;
+    let mut activity = client
+        .follow(
+            scope.clone(),
+            Capability::AgentSessions,
+            key.origin_storage_key(),
+            None,
+        )
+        .await
+        .unwrap();
+    let current = snapshot(activity.next().await.unwrap().unwrap());
+    drop(activity);
+    let tenth = json!(current.turn.turn_id.unwrap());
+    assert_eq!(
+        send(&client, &scope, next(tenth)).await.unwrap()["applied"],
+        true
+    );
+    release(10, "refusal");
+    idle(&client).await;
+    let paused = loop {
+        let q = read().await;
+        if !q["paused"].is_null() {
+            break q;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(paused["paused"]["reason"], "refusal");
+    assert_eq!(paused["rows"].as_array().unwrap().len(), 1);
+    let remove = |version| {
+        request(
+            Value::Null,
+            json!({"kind":"remove","row":paused["rows"][0]["id"],"version":version}),
+        )
+    };
+    assert_eq!(
+        send(&client, &scope, remove(2)).await.unwrap()["applied"],
+        false
+    );
+    assert_eq!(
+        send(&client, &scope, remove(1)).await.unwrap()["applied"],
+        true
+    );
+    assert_eq!(read().await["paused"], Value::Null);
+    assert!(!entered(11).exists());
+    let eleventh = manual().await.unwrap();
+    wait_for_file(&entered(11)).await;
+    let uploader = connect(&installation, &mut server).await;
+    let attempt = uploader.operation_key().key;
+    let text = "private queued file message";
+    let parts = json!([{"type":"text","text":text},{"type":"device","slot":0,"name":"lost.txt"}]);
+    let intent = json!({"target":{"kind":"existing","session":key},"parts":parts,"files":[{"name":"lost.txt","sizeBytes":3}],"settings":[]});
+    let prepared = call(
+        &uploader,
+        scope.clone(),
+        "session_attachments_prepare",
+        json!({"attempt":attempt,"intent":intent}),
+    )
+    .await;
+    uploader
+        .upload_bytes(
+            scope.clone(),
+            Capability::SessionAttachments,
+            prepared["uploadTokens"][0].as_str().unwrap().into(),
+            std::io::Cursor::new(b"abc"),
+            3,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    let staged = installation
+        .config()
+        .join("session-attachments")
+        .join(host.identity().machine.id.to_string())
+        .join(host.identity().owner().participant_id.to_string())
+        .join(attempt.to_string());
+    let file = staged.join("files/0/lost.txt");
+    let payload = request(
+        eleventh,
+        json!({"kind":"enqueue","message":{"attempt":attempt,"parts":parts}}),
+    );
+    assert_eq!(
+        send(&uploader, &scope, payload).await.unwrap()["applied"],
+        true
+    );
+    drop(uploader);
+    assert!(
+        !fs::read_to_string(staged.join("manifest.json"))
+            .unwrap()
+            .contains(text)
+    );
+    fs::remove_file(file).unwrap();
+    release(11, "end_turn");
+    let failed = loop {
+        let q = read().await;
+        if !q["paused"].is_null() {
+            break q;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(failed["paused"]["kind"], "send_failed");
+    assert_eq!(failed["rows"][0]["message"]["parts"], parts);
+    assert!(!entered(12).exists());
+    assert!(works(&client).await.is_empty());
+    call(
+        &client,
+        scope.clone(),
+        "agent_runtime_release_session",
+        json!({"session":key}),
+    )
+    .await;
+    let rejected = request(
+        Value::Null,
+        json!({"kind":"resume","revision":failed["revision"]}),
+    );
+    assert_eq!(
+        send(&client, &scope, rejected).await.unwrap()["applied"],
+        false
+    );
+    assert_eq!(read().await["rows"], failed["rows"]);
+    let instance = client.hello().instance_id;
+    stop_test_installation(client, &mut server).await;
+    assert!(!entered(12).exists());
+
+    // The provider deliberately reuses the native identifier. Neither the
+    // old queue nor its attachment ownership is restored from disk.
+    let mut restarted = installation
+        .command(&[&project])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = connect(&installation, &mut restarted).await;
+    assert_ne!(instance, client.hello().instance_id);
+    let reopened = client
+        .call_keyed(
+            space_scope(&address, None),
+            "agent_runtime_start_session",
+            object(json!({"agent":agent,"settings":[],"prompt":[{"type":"text","text":"fresh"}]})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened["session"], json!(key));
+    assert_eq!(
+        call(
+            &client,
+            scope.clone(),
+            "agent_runtime_queue_snapshot",
+            json!({"session":key})
+        )
+        .await["rows"],
+        json!([])
+    );
+    let checked = call(
+        &client,
+        scope,
+        "session_attachments_check",
+        json!({"attempt":attempt}),
+    )
+    .await;
+    assert_eq!(checked["status"], "not_sent");
+    stop_test_installation(client, &mut restarted).await;
+}

@@ -8,6 +8,7 @@ mod native_catalog;
 mod native_status;
 pub mod operations_host;
 mod origins;
+pub mod queue;
 mod read_model;
 mod reentry;
 mod reentry_types;
@@ -155,6 +156,12 @@ operations! {
           @channel ["projectPath" => project_path];
         ForkSession => agent_runtime_fork_session(project_path: String, session: SessionKey, item_id: String, seq: u64, fork_epoch: String)
           -> ForkedSession, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
+        Queue => agent_runtime_queue(session: SessionKey, request: queue::Request, project_path: String)
+          -> queue::Reply, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
+        QueueSnapshot => agent_runtime_queue_snapshot(session: SessionKey, project_path: String)
+          -> queue::Snapshot, RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
         Prompt => agent_runtime_prompt(session: SessionKey, prompt: Vec<PromptPart>, mark: Option<TurnMark>, project_path: Option<String>)
           -> String, RuntimeError; Project, Create; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);

@@ -543,6 +543,19 @@ impl Server<'_> {
                         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                         return Err(RuntimeError::ProjectionDenied);
                     }
+                    // Match retries to the runtime's existing per-participant,
+                    // in-memory outcome. A second key cannot replay a row.
+                    if group.capability == Capability::AgentSessions
+                        && operation == crate::agent_sessions::Operation::Queue.name()
+                        && params
+                            .get("request")
+                            .and_then(|request| request.get("operation"))
+                            .and_then(Value::as_str)
+                            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                            != Some(key.key)
+                    {
+                        return Err(RuntimeError::OperationKeyMismatch);
+                    }
                     // A session attachment attempt is the durable Send key,
                     // not an independently replayable staging token.
                     if group.capability == Capability::SessionAttachments

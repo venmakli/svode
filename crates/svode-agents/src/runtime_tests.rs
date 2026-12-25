@@ -10087,3 +10087,79 @@ async fn fork_live_before_first_user_and_after_reply_excludes_optimistic_prompt(
 
 #[path = "runtime_tests_steering.rs"]
 mod steering;
+
+#[tokio::test]
+async fn queue_receipts_follow_exact_interactive_turns_and_never_promote_late_success() {
+    let runtime = AgentRuntime::default();
+    let (_, key, mut agent) = session(&runtime).await;
+    for (wire, reason) in [
+        ("end_turn", StopReason::EndTurn),
+        ("max_tokens", StopReason::MaxTokens),
+        ("max_turn_requests", StopReason::MaxTurnRequests),
+        ("refusal", StopReason::Refusal),
+        ("cancelled", StopReason::Cancelled),
+        ("invalid", StopReason::Error),
+        ("end_turn", StopReason::Cancelled),
+    ] {
+        let turn = runtime
+            .prompt(&key, &[PromptPart::text("message")])
+            .unwrap();
+        let request = agent.expect("session/prompt").await;
+        let observed = runtime.interactive_session(&key).unwrap();
+        let mut receipt = observed.latest.unwrap();
+        assert_eq!(receipt.id, turn);
+        assert!(receipt.settled.borrow().is_none());
+        let witness = observed.active.unwrap();
+        if wire == "end_turn" && reason == StopReason::Cancelled {
+            assert!(runtime.cancel_current_turn(&witness));
+            agent.expect("session/cancel").await;
+        }
+        agent.reply(&request, json!({"stopReason":wire})).await;
+        tokio::time::timeout(Duration::from_secs(3), receipt.settled.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*receipt.settled.borrow(), Some(reason));
+        assert!(!runtime.cancel_current_turn(&witness));
+    }
+    runtime
+        .prompt(&key, &[PromptPart::text("disconnect")])
+        .unwrap();
+    agent.expect("session/prompt").await;
+    let mut receipt = runtime.interactive_session(&key).unwrap().latest.unwrap();
+    drop(agent);
+    tokio::time::timeout(Duration::from_secs(3), receipt.settled.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*receipt.settled.borrow(), Some(StopReason::Interrupted));
+}
+
+#[tokio::test]
+async fn queue_receipt_waits_for_the_host_end_effects_after_acp_success() {
+    let runtime = AgentRuntime::default();
+    let turns = observed(&runtime);
+    let (_, key, mut agent) = session(&runtime).await;
+    turns.release.add_permits(1);
+    let hold = Arc::new(());
+    let alive = Arc::downgrade(&hold);
+    runtime
+        .prompt_holding(&key, &[PromptPart::text("write")], None, Some(hold))
+        .unwrap();
+    let request = agent.expect("session/prompt").await;
+    let mut receipt = runtime.interactive_session(&key).unwrap().latest.unwrap();
+    agent
+        .reply(&request, json!({"stopReason":"end_turn"}))
+        .await;
+    turns.until(2).await;
+    assert!(runtime.interactive_session(&key).unwrap().active.is_none());
+    assert!(alive.upgrade().is_some());
+    assert!(receipt.settled.borrow().is_none());
+    drop(turns.ending_hold.lock().unwrap().take());
+    tokio::time::timeout(Duration::from_secs(3), receipt.settled.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*receipt.settled.borrow(), Some(StopReason::EndTurn));
+    assert!(alive.upgrade().is_none());
+}

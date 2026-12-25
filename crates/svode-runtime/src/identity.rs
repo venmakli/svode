@@ -54,6 +54,7 @@ pub struct RuntimeHost {
     config_dir: PathBuf,
     identity: RuntimeIdentity,
     pub(crate) outcomes: OperationOutcomes,
+    queues: std::sync::Arc<crate::agent_sessions::queue::Queues>,
     session_attachments: crate::session_attachments::SessionAttachments,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     local_interface_generation: std::sync::atomic::AtomicU64,
@@ -81,7 +82,10 @@ impl RuntimeHost {
     fn with_identity(config_dir: &Path, identity: RuntimeIdentity) -> Self {
         let session_attachments =
             crate::session_attachments::SessionAttachments::new(config_dir, &identity);
+        let queues = std::sync::Arc::default();
+        session_attachments.bind_queues(&queues);
         Self {
+            queues,
             config_dir: config_dir.to_path_buf(),
             identity,
             outcomes: OperationOutcomes::default(),
@@ -102,6 +106,9 @@ impl RuntimeHost {
             .map(|previous| previous + 1)
     }
 
+    pub fn queues(&self) -> &crate::agent_sessions::queue::Queues {
+        &self.queues
+    }
     pub fn session_attachments(&self) -> &crate::session_attachments::SessionAttachments {
         &self.session_attachments
     }

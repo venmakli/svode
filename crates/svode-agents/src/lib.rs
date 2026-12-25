@@ -31,7 +31,7 @@ pub use runtime::{
     AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, CanonicalPromptAcceptance,
     ConnectionId, ConnectionLease, ConnectionStatus, ExclusiveContinuedSelection,
     ExclusiveSourceStamp, ExistingSessionDirectory, ForkResult, IdleExclusiveWriter,
-    LaunchEnvironment, LaunchRefused, LaunchTerminal, LaunchValues, Retention, RuntimeConfig,
-    SessionFileProof, SessionSubscription, SessionTurnWitness, SessionWriterWitness, SettingValue,
-    SteerOutcome,
+    InteractiveSession, LaunchEnvironment, LaunchRefused, LaunchTerminal, LaunchValues, Retention,
+    RuntimeConfig, SessionFileProof, SessionSubscription, SessionTurnWitness, SessionWriterWitness,
+    SettingValue, SteerOutcome, TurnReceipt,
 };

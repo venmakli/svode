@@ -128,6 +128,7 @@ struct Record {
     phase: Phase,
 }
 struct Live {
+    parts: Vec<SendPart>,
     _lock: LockedFile,
     consumer: String,
     cancel: watch::Sender<bool>,
@@ -158,6 +159,7 @@ impl StageProof {
 #[derive(Clone)]
 pub struct SessionAttachments(Arc<Store>);
 struct Store {
+    queues: std::sync::OnceLock<std::sync::Weak<crate::agent_sessions::queue::Queues>>,
     config_dir: PathBuf,
     root: PathBuf,
     instance: Uuid,
@@ -179,6 +181,9 @@ fn safe_name(name: &str) -> bool {
 }
 
 impl SessionAttachments {
+    pub(crate) fn bind_queues(&self, queues: &Arc<crate::agent_sessions::queue::Queues>) {
+        let _ = self.0.queues.set(Arc::downgrade(queues));
+    }
     pub fn new(config: &Path, identity: &RuntimeIdentity) -> Self {
         let config_dir = config.canonicalize().unwrap_or_else(|_| config.to_owned());
         let root = config_dir
@@ -186,6 +191,7 @@ impl SessionAttachments {
             .join(identity.machine.id.to_string())
             .join(identity.owner().participant_id.to_string());
         let store = Self(Arc::new(Store {
+            queues: Default::default(),
             config_dir,
             root,
             instance: identity.instance_id,
@@ -391,6 +397,10 @@ impl SessionAttachments {
             return Err(RuntimeError::OperationKeyMismatch);
         }
         let uploads: Vec<_> = intent.files.iter().map(|_| Uuid::new_v4()).collect();
+        // Recovery never retries an interrupted staging operation. Its
+        // text and references belong only to the live sender or queue.
+        let mut intent = intent;
+        let parts = std::mem::take(&mut intent.parts);
         let record = Record {
             project_id,
             project_path,
@@ -406,6 +416,7 @@ impl SessionAttachments {
         active.insert(
             attempt,
             Live {
+                parts,
                 _lock: lock,
                 consumer: consumer.into(),
                 cancel: watch::channel(false).0,
@@ -570,6 +581,7 @@ impl SessionAttachments {
         self.files_current(attempt, &record, live)?;
         record.phase = Phase::Dispatching;
         self.write(attempt, &record)?;
+        record.intent.parts = live.parts.clone();
         Ok((
             record,
             Arc::new(Claim {
@@ -837,6 +849,9 @@ impl SessionAttachments {
     /// Only a conclusive hard-delete owner may use this; closing a view,
     /// connection or provider list is never proof of session deletion.
     pub fn delete_session(&self, project: &str, session: &SessionKey) -> Result<(), RuntimeError> {
+        if let Some(queues) = self.0.queues.get().and_then(std::sync::Weak::upgrade) {
+            queues.delete_session(project, session);
+        }
         let _active = self.0.active.lock().unwrap();
         let Ok(entries) = fs::read_dir(&self.0.root) else {
             return Ok(());
@@ -927,7 +942,107 @@ impl Drop for Receiving {
         self.owner.clean_files(self.attempt);
     }
 }
-struct Claim {
+/// A completed upload now belongs to a queue row, not a byte client.
+/// Refusals before ACP custody leave the same files available for repair.
+pub(crate) struct QueuedFiles {
+    claim: Arc<Claim>,
+    project: String,
+    consumer: String,
+    files: Vec<AttachmentFile>,
+}
+
+impl SessionAttachments {
+    pub(crate) fn retain_queue_files(
+        &self,
+        consumer: &str,
+        project: &str,
+        session: &SessionKey,
+        attempt: Uuid,
+    ) -> Result<QueuedFiles, RuntimeError> {
+        let mut active = self.0.active.lock().unwrap();
+        let live = active
+            .get_mut(&attempt)
+            .filter(|live| live.consumer == consumer)
+            .ok_or(RuntimeError::AddressDenied)?;
+        let mut record = self.read(attempt)?;
+        Self::exact(&record, project)?;
+        if !matches!(&record.intent.target, SendTarget::Existing{session:key} if key==session)
+            || !matches!(record.phase, Phase::Staging)
+            || record.instance != self.0.instance
+            || !record.received.iter().all(|v| *v)
+            || !live.receiving.is_empty()
+        {
+            return Err(failure("attachment_incomplete"));
+        }
+        self.scope_current(&record)?;
+        self.files_current(attempt, &record, live)?;
+        record.phase = Phase::Dispatching;
+        self.write(attempt, &record)?;
+        live.consumer = format!("queue:{}", Uuid::new_v4());
+        live.parts.clear();
+        Ok(QueuedFiles {
+            claim: Arc::new(Claim {
+                owner: self.clone(),
+                attempt,
+            }),
+            project: project.into(),
+            consumer: live.consumer.clone(),
+            files: record.intent.files,
+        })
+    }
+}
+
+impl QueuedFiles {
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+    pub(crate) fn attempt(&self) -> Uuid {
+        self.claim.attempt
+    }
+    pub(crate) fn admission(&self) -> &dyn PromptAdmission {
+        self.claim.as_ref()
+    }
+    pub(crate) fn part(&self, slot: usize, name: String) -> Result<PromptPart, RuntimeError> {
+        let file = self
+            .files
+            .get(slot)
+            .filter(|file| file.name == name)
+            .ok_or(failure("attachment_invalid"))?;
+        Ok(PromptPart::File {
+            path: self.claim.owner.file(self.claim.attempt, slot, &file.name),
+            name,
+        })
+    }
+    pub(crate) fn complete(&self, session: &SessionKey, turn: &str) {
+        let session_id = svode_core::agent_adapters::AgentId::parse(&session.agent)
+            .map(|id| catalog_session_id(&id, session))
+            .unwrap_or_default();
+        let _ = self.claim.owner.finish(
+            self.claim.attempt,
+            Ok(SendOutcome::Accepted {
+                session: session.clone(),
+                turn_id: turn.into(),
+                session_id,
+            }),
+        );
+    }
+    pub(crate) fn uncertain(&self) -> bool {
+        !self
+            .claim
+            .owner
+            .read(self.claim.attempt)
+            .is_ok_and(|record| matches!(record.phase, Phase::Dispatching))
+    }
+}
+impl Drop for QueuedFiles {
+    fn drop(&mut self) {
+        let owner = &self.claim.owner;
+        let _ = owner.cancel(&self.consumer, &self.project, self.claim.attempt);
+        owner.0.active.lock().unwrap().remove(&self.claim.attempt);
+    }
+}
+
+pub(crate) struct Claim {
     owner: SessionAttachments,
     attempt: Uuid,
 }
@@ -1301,6 +1416,7 @@ mod tests {
             registry::add(&config_dir, "project", project.to_str().unwrap()).unwrap();
         }
         SessionAttachments(Arc::new(Store {
+            queues: Default::default(),
             root: config_dir
                 .join("session-attachments")
                 .join("machine")
@@ -1369,6 +1485,51 @@ mod tests {
         let partial = path.with_extension("part");
         fs::write(&partial, payload).unwrap();
         slot.commit(&partial, &path).unwrap();
+    }
+
+    #[test]
+    fn queue_custody_is_live_only_and_refuses_a_lost_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = owner(tmp.path());
+        let attempt = Uuid::new_v4();
+        let staged = prepare(&storage, attempt);
+        assert!(
+            !fs::read_to_string(storage.record(attempt))
+                .unwrap()
+                .contains("Compare")
+        );
+        receive(&storage, &staged.upload_tokens[0], b"abc");
+        assert!(
+            storage
+                .retain_queue_files("consumer", "project", &session("s1"), attempt)
+                .is_err()
+        );
+        receive(&storage, &staged.upload_tokens[1], b"data");
+        assert!(
+            storage
+                .retain_queue_files("consumer", "project", &session("other"), attempt)
+                .is_err()
+        );
+        let files = storage
+            .retain_queue_files("consumer", "project", &session("s1"), attempt)
+            .unwrap();
+        storage.release_consumer("consumer");
+        assert!(storage.file(attempt, 0, "a.txt").exists());
+        assert!(files.part(0, "b.png".into()).is_err());
+        assert!(files.part(2, "a.txt".into()).is_err());
+        assert!(
+            !fs::read_to_string(storage.record(attempt))
+                .unwrap()
+                .contains("Compare")
+        );
+        fs::remove_file(storage.file(attempt, 1, "b.png")).unwrap();
+        assert!(files.admission().claim(&session("s1"), "turn").is_err());
+        drop(files);
+        assert!(!storage.file(attempt, 0, "a.txt").exists());
+        assert!(matches!(
+            storage.check("project", attempt).unwrap(),
+            SendOutcome::NotSent { .. }
+        ));
     }
 
     #[test]
