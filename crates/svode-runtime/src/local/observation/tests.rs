@@ -642,16 +642,34 @@ async fn passive_observation_never_executes_or_recovers_a_pending_update() {
     let writer = fs::File::open(&home).unwrap();
     writer.try_lock().unwrap();
     assert_eq!(observer.refresh().await, ServerState::Unknown);
+    writer.unlock().unwrap();
     drop(writer);
     assert_eq!(observer.inventory().await, ServerState::Unknown);
     drop(owner);
     assert_eq!(fs::read(&journal).unwrap(), waiting);
-    assert_eq!(
-        layout
-            .reserve_restart(|token| token == Some("accepted"), || false)
-            .unwrap(),
-        Some(id)
-    );
+    // A concurrent fork can retain a reader until exec. Like the server,
+    // retry a busy reservation only while the journal is still untouched.
+    let reserved = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(candidate) = layout
+                .reserve_restart(
+                    |token| {
+                        assert_eq!(token, Some("accepted"));
+                        true
+                    },
+                    || false,
+                )
+                .unwrap()
+            {
+                break candidate;
+            }
+            assert_eq!(fs::read(&journal).unwrap(), waiting);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("installation remained locked after observation");
+    assert_eq!(reserved, id);
     let retiring = fs::read(&journal).unwrap();
     assert_eq!(observer.refresh().await, ServerState::Switching);
     assert_eq!(fs::read(&journal).unwrap(), retiring);
