@@ -1,5 +1,6 @@
 //! Server-owned FIFO for one participant, project and canonical session.
 //! The queue never infers success from a projection, subscription or idle state.
+mod send;
 use super::operations_host::{AgentHost, prompt_admitted};
 use crate::{
     RuntimeError,
@@ -31,6 +32,25 @@ pub struct QueueCaller {
     pub local: bool,
 }
 
+impl QueueCaller {
+    /// Check the current device before cancellation or injection without
+    /// opening a version boundary. Ordinary prompt admission checks again.
+    pub fn author(
+        self,
+        host: &crate::identity::RuntimeHost,
+    ) -> Option<svode_core::git::version_context::AuthorSource> {
+        use svode_core::git::version_context::AuthorSource;
+        if self.local {
+            (self.identity == host.identity().owner()).then_some(AuthorSource::GitConfig)
+        } else {
+            host.identity()
+                .read_owner_profile(host.config_dir(), self.identity)
+                .ok()
+                .map(AuthorSource::Participant)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Message {
@@ -46,7 +66,38 @@ pub struct Message {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+pub enum Source {
+    Draft {
+        message: Message,
+    },
+    Row {
+        row: Uuid,
+        version: u64,
+        #[serde(default)]
+        confirm_duplicate: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Prompt,
+    Steer,
+    Replace,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Action {
+    Send {
+        source: Source,
+        mode: Mode,
+    },
     Enqueue {
         message: Message,
     },
@@ -89,6 +140,11 @@ enum Pause {
     AccessLost,
     SendFailed,
     Unconfirmed,
+    Stale,
+    Unsupported,
+    PromptRequired,
+    Refused,
+    CancelTimeout,
     Turn { reason: StopReason },
 }
 
@@ -121,12 +177,19 @@ pub struct Snapshot {
     rows: Vec<Item>,
     paused: Option<Pause>,
     waiting_for: Option<String>,
+    sending_operation: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) steer_turn: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Reply {
     applied: bool,
     snapshot: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Pause>,
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -135,6 +198,7 @@ struct State {
     revision: u64,
     pause: Option<Pause>,
     retired: bool,
+    reservation: Option<(Uuid, Option<String>)>,
     // Only this generation may spend a successful turn.
     generation: u64,
     waiting: Option<String>,
@@ -148,6 +212,8 @@ impl State {
             revision: self.revision,
             paused: self.pause,
             waiting_for: self.waiting.clone(),
+            sending_operation: self.reservation.as_ref().map(|r| r.0),
+            steer_turn: None,
             rows: self
                 .rows
                 .iter()
@@ -219,7 +285,7 @@ impl Queue {
     }
     fn pause(&self, reason: Pause) {
         let mut state = self.state.lock().unwrap();
-        if state.running() {
+        if state.running() || state.reservation.is_some() {
             state.pause(reason);
             self.publish(&mut state);
         }
@@ -370,6 +436,20 @@ pub(super) async fn change(
     request: Request,
 ) -> Result<Reply, RuntimeError> {
     let (id, queue) = scope(host, Path::new(&project), &key)?;
+    if let Action::Send { source, mode } = request.action {
+        return send::explicit(
+            host,
+            project,
+            id,
+            key,
+            queue,
+            request.operation,
+            request.expected_turn,
+            source,
+            mode,
+        )
+        .await;
+    }
     host.authorize_session(&key, Some(&project))
         .await
         .inspect_err(|_| queue.pause(Pause::AccessLost))?;
@@ -403,7 +483,13 @@ pub(super) async fn change(
     if stop && expected.is_some() {
         cancel = active.is_some_and(|turn| Some(turn.turn_id()) == expected)
             && !current.as_ref().unwrap().cancelling;
-        if cancel || s.waiting.as_deref() == expected || s.predecessor.as_deref() == expected {
+        if cancel
+            || s.waiting.as_deref() == expected
+            || s.predecessor.as_deref() == expected
+            || s.reservation
+                .as_ref()
+                .is_some_and(|r| r.1.as_deref() == expected)
+        {
             s.pause(Pause::Stopped);
             applied = true;
         }
@@ -505,6 +591,8 @@ pub(super) async fn change(
     }
     let mut reply = Reply {
         applied,
+        reason: None,
+        turn_id: None,
         snapshot: s.snapshot(),
     };
     drop(s);
@@ -537,6 +625,8 @@ struct Dispatch {
     files: Option<Arc<QueuedFiles>>,
     writer: SessionWriterWitness,
     runtime: svode_agents::AgentRuntime,
+    explicit: bool,
+    retry: bool,
 }
 impl PromptAdmission for Dispatch {
     fn claim(&self, session: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
@@ -544,13 +634,61 @@ impl PromptAdmission for Dispatch {
             return Err(AgentRuntimeError::WriterRequired);
         }
         let s = self.queue.state.lock().unwrap();
-        if self.generation != s.generation || !s.running() {
+        if self.generation != s.generation || s.retired || (!self.explicit && !s.running()) {
             return Err(AgentRuntimeError::WriterRequired);
         }
         if let Some(files) = &self.files {
-            files.admission().claim(session, turn)?;
+            files.claim(session, turn, self.retry)?;
         }
         Ok(())
+    }
+}
+
+impl Dispatch {
+    async fn send(
+        &self,
+        host: &impl AgentHost,
+        caller: QueueCaller,
+        project: &str,
+        id: &str,
+        key: &SessionKey,
+        current: &InteractiveSession,
+        message: Message,
+    ) -> Result<String, Pause> {
+        let path = Path::new(project);
+        let runtime = &self.runtime;
+        let worker = host.queue_worker(caller).ok_or(Pause::AccessLost)?;
+        let work = worker.queue_version().ok_or(Pause::AccessLost)?;
+        worker
+            .authorize_session(key, Some(project))
+            .await
+            .map_err(|_| Pause::AccessLost)?;
+        if project_id(worker.identity_host(), path).ok().as_deref() != Some(id) {
+            return Err(Pause::AccessLost);
+        }
+        let prompt = message
+            .resolve(&worker, path, self.files.as_deref())
+            .map_err(|_| Pause::SendFailed)?;
+        let fresh = runtime.interactive_session(key).ok_or(Pause::WriterLost)?;
+        if fresh.active.is_some()
+            || fresh.pending
+            || !runtime.same_session_writer(&self.writer)
+            || fresh.latest.as_ref().map(|t| &t.id) != current.latest.as_ref().map(|t| &t.id)
+        {
+            return Err(Pause::WriterLost);
+        }
+        let send = prompt_admitted(&worker, key, Some(path), &prompt, message.mark, Some(self));
+        svode_core::git::version_context::scope_project(path.to_owned(), work.scope(send))
+            .await
+            .map_err(|error| {
+                if matches!(error, RuntimeError::OperationOutcomeUnknown)
+                    || self.files.as_ref().is_some_and(|files| files.uncertain())
+                {
+                    Pause::Unconfirmed
+                } else {
+                    Pause::SendFailed
+                }
+            })
     }
 }
 
@@ -576,7 +714,6 @@ async fn drive(
 ) {
     let runtime = host.sessions().runtime();
     let mut changes = queue.changes.subscribe();
-    let path = Path::new(&project);
     loop {
         changes.borrow_and_update();
         let (waiting, held) = {
@@ -593,6 +730,8 @@ async fn drive(
             };
             if let Some(turn) = &waiting {
                 if receipt.id != *turn || reason != StopReason::EndTurn {
+                    // A replacement may already own the successor slot.
+                    let _gate = queue.gate.lock().await;
                     let mut s = queue.state.lock().unwrap();
                     if s.generation == generation {
                         s.pause(Pause::Turn { reason });
@@ -650,52 +789,12 @@ async fn drive(
             files,
             writer: current.writer.clone(),
             runtime: runtime.clone(),
+            explicit: false,
+            retry: false,
         };
-        let result = async {
-            let worker = host.queue_worker(caller).ok_or(Pause::AccessLost)?;
-            let work = worker.queue_version().ok_or(Pause::AccessLost)?;
-            worker
-                .authorize_session(&key, Some(&project))
-                .await
-                .map_err(|_| Pause::AccessLost)?;
-            if project_id(worker.identity_host(), path).ok().as_ref() != Some(&id) {
-                return Err(Pause::AccessLost);
-            }
-            let prompt = message
-                .resolve(&worker, path, dispatch.files.as_deref())
-                .map_err(|_| Pause::SendFailed)?;
-            let fresh = runtime.interactive_session(&key).ok_or(Pause::WriterLost)?;
-            if fresh.active.is_some()
-                || fresh.pending
-                || !runtime.same_session_writer(&current.writer)
-                || fresh.latest.as_ref().map(|t| &t.id) != current.latest.as_ref().map(|t| &t.id)
-            {
-                return Err(Pause::WriterLost);
-            }
-            let send = prompt_admitted(
-                &worker,
-                &key,
-                Some(path),
-                &prompt,
-                message.mark,
-                Some(&dispatch),
-            );
-            svode_core::git::version_context::scope_project(path.to_owned(), work.scope(send))
-                .await
-                .map_err(|error| {
-                    if matches!(error, RuntimeError::OperationOutcomeUnknown)
-                        || dispatch
-                            .files
-                            .as_ref()
-                            .is_some_and(|files| files.uncertain())
-                    {
-                        Pause::Unconfirmed
-                    } else {
-                        Pause::SendFailed
-                    }
-                })
-        }
-        .await;
+        let result = dispatch
+            .send(&host, caller, &project, &id, &key, &current, message)
+            .await;
         let next = runtime.interactive_session(&key);
         let mut s = queue.state.lock().unwrap();
         if s.retired {
@@ -736,6 +835,21 @@ async fn drive(
 mod tests {
     use super::*;
     use crate::identity::RuntimeHost;
+    #[test]
+    fn queue_author_rejects_an_unregistered_device_even_for_the_same_participant() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::open(temp.path()).unwrap();
+        let mut caller = QueueCaller {
+            identity: host.identity().owner(),
+            local: true,
+        };
+        assert!(caller.author(&host).is_some());
+        caller.identity.device_id = Uuid::new_v4();
+        assert!(caller.author(&host).is_none());
+        caller.local = false;
+        assert!(caller.author(&host).is_none());
+    }
+
     #[test]
     fn queue_owner_isolates_participant_project_and_session_and_retires_deletions() {
         let temp = tempfile::tempdir().unwrap();

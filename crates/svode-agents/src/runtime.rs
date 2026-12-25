@@ -3706,12 +3706,12 @@ impl AgentRuntime {
                 if let Some(held) = &settlement {
                     *held.outcome.lock().unwrap() = if !projection.is_active_turn(&turn) {
                         StopReason::Interrupted
-                    } else if projection.cancel_requested() {
-                        StopReason::Cancelled
-                    } else if reason == StopReason::EndTurn
+                    } else if matches!(reason, StopReason::EndTurn | StopReason::Cancelled)
                         && (error.is_some() || !definitive || projection.pending().is_some())
                     {
                         StopReason::Error
+                    } else if reason == StopReason::EndTurn && projection.cancel_requested() {
+                        StopReason::Cancelled
                     } else {
                         reason
                     };
@@ -3753,7 +3753,17 @@ impl AgentRuntime {
             .writer
             .session
             .upgrade()
-            .is_some_and(|session| session.cancel_expected(Some(witness.turn_id())))
+            .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), false))
+    }
+
+    /// Replacement cannot dismiss an interaction that opened during preflight.
+    pub fn cancel_for_replacement(&self, witness: &SessionTurnWitness) -> bool {
+        self.is_current_session_turn(witness)
+            && witness
+                .writer
+                .session
+                .upgrade()
+                .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), true))
     }
 
     /// Answers the pending interaction `interaction` once. Any other call —
@@ -4329,13 +4339,15 @@ impl Session {
     /// `cancelled` and keeps the turn `cancelling` until the agent answers
     /// the prompt or the connection drops. No-op without an active turn.
     fn cancel(&self) {
-        self.cancel_expected(None);
+        self.cancel_expected(None, false);
     }
 
-    fn cancel_expected(&self, expected: Option<&str>) -> bool {
+    fn cancel_expected(&self, expected: Option<&str>, replacing: bool) -> bool {
         let mut interactions = self.interactions.lock().unwrap();
         let mut projection = self.projection.lock().unwrap();
         if !projection.turn_active()
+            || projection.cancel_requested()
+            || (replacing && projection.pending().is_some())
             || expected.is_some_and(|turn_id| !projection.is_active_turn(turn_id))
         {
             return false;
@@ -4347,12 +4359,11 @@ impl Session {
                 .respond(open.rpc_id, acp::cancelled(open.kind));
             projection.resolve_pending(&open.interaction, InteractionState::Cancelled, None);
         }
-        drop(projection);
-        drop(interactions);
+        // Enqueue the notification before the prompt can settle and release
+        // this session to a different turn.
         self.connection
             .rpc
-            .notify(acp::SESSION_CANCEL, acp::cancel_notification(&self.acp_id));
-        true
+            .notify(acp::SESSION_CANCEL, acp::cancel_notification(&self.acp_id))
     }
 
     /// Resolves once no turn is active.

@@ -8551,22 +8551,7 @@ async fn exercise_queue() {
     let enqueue = |text: &str| {
         op(json!({"kind":"enqueue","message":{"parts":[{"type":"text","text":text}]}}))
     };
-    async fn send(
-        client: &ChannelClient,
-        scope: &RequestAddress,
-        payload: Value,
-    ) -> Result<Value, ChannelError> {
-        let mut operation = client.operation_key();
-        operation.key = serde_json::from_value(payload["request"]["operation"].clone()).unwrap();
-        client
-            .call_keyed(
-                scope.clone(),
-                "agent_runtime_queue",
-                object(payload),
-                operation,
-            )
-            .await
-    }
+    use self::send_queue as send;
     let a = enqueue("A");
     let row = a["request"]["operation"].clone();
     for (client, message) in [
@@ -8871,7 +8856,7 @@ async fn exercise_queue() {
         .join(attempt.to_string());
     let file = staged.join("files/0/lost.txt");
     let payload = request(
-        eleventh,
+        eleventh.clone(),
         json!({"kind":"enqueue","message":{"attempt":attempt,"parts":parts}}),
     );
     assert_eq!(
@@ -8885,7 +8870,18 @@ async fn exercise_queue() {
             .contains(text)
     );
     fs::remove_file(file).unwrap();
+    let lost = read().await;
+    let replacement = request(
+        eleventh,
+        json!({"kind":"send","mode":"replace","source":{"kind":"row","row":lost["rows"][0]["id"],"version":1}}),
+    );
+    assert_eq!(
+        send(&client, &scope, replacement).await.unwrap()["reason"]["kind"],
+        "send_failed"
+    );
     release(11, "end_turn");
+    idle(&client).await;
+    assert!(!root.join("cancel-11").exists());
     let failed = loop {
         let q = read().await;
         if !q["paused"].is_null() {
@@ -8955,4 +8951,300 @@ async fn exercise_queue() {
     .await;
     assert_eq!(checked["status"], "not_sent");
     stop_test_installation(client, &mut restarted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn queue_server_selects_one_message_and_fences_replacements() {
+    timeout(Duration::from_secs(60), exercise_selection())
+        .await
+        .expect("queue selection budget");
+}
+
+async fn exercise_selection() {
+    use svode_agents::{adapters::adapter_pin, host::AgentSetupHost};
+    use svode_core::agent_adapters::AgentAdapterKind;
+    use svode_runtime::channel::OperationOutcome;
+    use svode_testkit::write_executable;
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let project = root.join("project");
+    make_project(&project, "Selection", None);
+    let agent = AgentAdapterKind::Codex;
+    let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
+    for kind in AgentAdapterKind::ALL {
+        setup.set_choice(kind.as_str(), kind == agent).unwrap();
+    }
+    // Route the pinned adapter launch into an isolated scripted ACP peer.
+    let pin = adapter_pin(agent).unwrap();
+    let dir = installation
+        .data
+        .join("agent-adapters")
+        .join(agent.as_str())
+        .join(pin.version);
+    let entry = dir.join("node_modules").join(pin.package).join(pin.entry);
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&entry, include_str!("fixtures/queue-agent.py")).unwrap();
+    fs::write(
+        dir.join("svode-adapter.json"),
+        json!({"package":pin.package,"version":pin.version}).to_string(),
+    )
+    .unwrap();
+    write_executable(&root.join("codex"), "#!/bin/sh\necho codex-cli 0.166.0\n").unwrap();
+    write_executable(&root.join("node"),&format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo v{}.0.0; exit; fi\nexec python3 \"$1\" '{}' '{}' '{}'\n",pin.node_major, root.display(),pin.package,pin.version)).unwrap();
+    let shell = root.join("shell");
+    write_executable(&shell,"#!/bin/sh\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0 ;; *SVODE_PATH*) printf '\\0SVODE_PATH\\0%s\\0' \"$PATH\" ;; esac\n").unwrap();
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let address = register(&installation, &project, "selection", &host);
+    let scope = project_scope(&address);
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut server = installation
+        .command(&[&project])
+        .env("SHELL", shell)
+        .env("PATH", path)
+        .spawn()
+        .unwrap();
+    let first = connect(&installation, &mut server).await;
+    let second = connect(&installation, &mut server).await;
+    let started = first
+        .call_keyed(
+            space_scope(&address, None),
+            "agent_runtime_start_session",
+            object(
+                json!({"agent":"codex","settings":[],"prompt":[{"type":"text","text":"initial"}]}),
+            ),
+            first.operation_key(),
+        )
+        .await
+        .unwrap();
+    let session = &started["session"];
+    let turn = &started["turnId"];
+    assert!(turn.is_string(), "{started}");
+    let release = |n, reason: &str| {
+        fs::write(root.join("release"), reason).unwrap();
+        fs::rename(root.join("release"), root.join(format!("release-{n}"))).unwrap();
+    };
+    let entered = |n| root.join(format!("turn-{n}"));
+    wait_for_file(&entered(1)).await;
+    let read = || {
+        call(
+            &first,
+            scope.clone(),
+            "agent_runtime_queue_snapshot",
+            json!({"session":session}),
+        )
+    };
+    assert_eq!(read().await["steerTurn"], *turn);
+    let request = |turn: &Value, action: Value| json!({"session":session,"request":{"operation":first.operation_key().key,"expectedTurn":turn,"action":action}});
+    let message = |text: &str| json!({"parts":[{"type":"text","text":text}]});
+    let draft = |text: &str| json!({"kind":"draft","message":message(text)});
+    let row = |item: &Value| json!({"kind":"row","row":item["id"],"version":item["version"]});
+    let select = |turn: &Value, mode: &str, source: Value| {
+        request(turn, json!({"kind":"send","mode":mode,"source":source}))
+    };
+    let send = |data: Value| send_queue(&first, &scope, data);
+    let enqueue = |turn: &Value, text: &str| {
+        send(request(
+            turn,
+            json!({"kind":"enqueue","message":message(text)}),
+        ))
+    };
+    for text in ["A", "B", "C"] {
+        assert_eq!(enqueue(turn, text).await.unwrap()["applied"], true);
+    }
+    let rows = |s: &Value| {
+        s["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["message"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let b = row(&read().await["rows"][1]);
+    let injected = send(select(turn, "steer", b)).await.unwrap();
+    assert_eq!(injected["turnId"], *turn, "{injected}");
+    assert_eq!(rows(&injected["snapshot"]), ["A", "C"]);
+    let clarify = select(turn, "steer", draft("clarify"));
+    let mut key = first.operation_key();
+    key.key = serde_json::from_value(clarify["request"]["operation"].clone()).unwrap();
+    let answer = send(clarify.clone()).await.unwrap();
+    assert_eq!(answer["applied"], true);
+    assert_eq!(send_queue(&second, &scope, clarify).await.unwrap(), answer);
+    assert!(
+        matches!(second.operation_outcome(scope.clone(),"agent_runtime_queue",key).await.unwrap(),OperationOutcome::Completed{value} if value==answer)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("injections")).unwrap(),
+        "B\nclarify\n"
+    );
+    assert!(!root.join("cancels").exists());
+    // The automatic driver must wait for the replacement's own receipt.
+    let replace = select(turn, "replace", draft("replacement"));
+    let (result, ()) = tokio::join!(send(replace.clone()), async {
+        wait_for_file(&root.join("cancel-1")).await;
+        assert!(!entered(2).exists());
+        assert_eq!(
+            send_queue(&second, &scope, select(turn, "replace", draft("duplicate")))
+                .await
+                .unwrap()["applied"],
+            false
+        );
+        release(1, "end_turn");
+    });
+    let result = result.unwrap();
+    assert_eq!(result["applied"], true, "{result}");
+    assert_eq!(send(replace).await.unwrap(), result);
+    assert_eq!(result["snapshot"]["waitingFor"], result["turnId"]);
+    assert_eq!(rows(&result["snapshot"]), ["A", "C"]);
+    wait_for_file(&entered(2)).await;
+    assert_eq!(fs::read_to_string(entered(2)).unwrap(), "replacement");
+    let two = &result["turnId"];
+    enqueue(two, "ambiguous").await.unwrap();
+    let ambiguous = row(&read().await["rows"][2]);
+    let lost = send(select(two, "steer", ambiguous)).await.unwrap();
+    assert_eq!(lost["reason"]["kind"], "unconfirmed");
+    assert_eq!(lost["snapshot"]["rows"][2]["uncertain"], true);
+    let unsupported = send(select(two, "steer", draft("unsupported")))
+        .await
+        .unwrap();
+    assert_eq!(unsupported["reason"]["kind"], "unsupported");
+    release(2, "end_turn");
+    let idle = || async {
+        loop {
+            let state: LifecycleStatus = serde_json::from_value(
+                call(&first, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
+            )
+            .unwrap();
+            if !state
+                .work
+                .iter()
+                .any(|w| matches!(w.work, Work::AgentTurn { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    idle().await;
+    let snapshot = read().await;
+    let early = send(select(&Value::Null, "prompt", row(&snapshot["rows"][1])))
+        .await
+        .unwrap();
+    assert_eq!(rows(&early["snapshot"]), ["A", "ambiguous"]);
+    assert_eq!(early["snapshot"]["paused"], snapshot["paused"]);
+    wait_for_file(&entered(3)).await;
+    assert_eq!(fs::read_to_string(entered(3)).unwrap(), "C");
+    let three = &early["turnId"];
+    let selected = row(&early["snapshot"]["rows"][0]);
+    let (result, ()) = tokio::join!(send(select(three, "replace", selected)), async {
+        wait_for_file(&root.join("cancel-3")).await;
+        assert_eq!(
+            send_queue(&second, &scope, request(three, json!({"kind":"stop"})))
+                .await
+                .unwrap()["applied"],
+            true
+        );
+        release(3, "cancelled");
+    });
+    assert_eq!(result.unwrap()["applied"], false);
+    idle().await;
+    assert!(!entered(4).exists());
+    let fourth = send(select(
+        &Value::Null,
+        "prompt",
+        row(&read().await["rows"][0]),
+    ))
+    .await
+    .unwrap();
+    wait_for_file(&entered(4)).await;
+    let four = &fourth["turnId"];
+    let snapshot = &fourth["snapshot"];
+    assert_eq!(rows(snapshot), ["ambiguous"]);
+    assert_eq!(
+        send(request(
+            four,
+            json!({"kind":"resume","revision":snapshot["revision"]})
+        ))
+        .await
+        .unwrap()["applied"],
+        false
+    );
+    let mut retry = row(&snapshot["rows"][0]);
+    assert_eq!(
+        send(select(four, "replace", retry.clone())).await.unwrap()["applied"],
+        false
+    );
+    retry["confirmDuplicate"] = json!(true);
+    let (result, ()) = tokio::join!(send(select(four, "replace", retry)), async {
+        wait_for_file(&root.join("cancel-4")).await;
+        release(4, "refusal");
+    });
+    assert_eq!(result.unwrap()["reason"]["reason"], "refusal");
+    idle().await;
+    assert!(!entered(5).exists());
+    assert_eq!(
+        fs::read_to_string(root.join("cancels")).unwrap(),
+        "1\n3\n4\n"
+    );
+    assert_eq!(rows(&read().await), ["ambiguous"]);
+    let mut retry = row(&read().await["rows"][0]);
+    retry["confirmDuplicate"] = json!(true);
+    let fifth = send(select(&Value::Null, "prompt", retry)).await.unwrap();
+    let five = &fifth["turnId"];
+    wait_for_file(&entered(5)).await;
+    assert_eq!(fs::read_to_string(entered(5)).unwrap(), "ambiguous");
+    for text in ["A", "B", "C"] {
+        assert_eq!(enqueue(five, text).await.unwrap()["applied"], true);
+    }
+    let b = row(&read().await["rows"][1]);
+    assert_eq!(
+        send(select(four, "replace", b.clone())).await.unwrap()["applied"],
+        false
+    );
+    let (result, ()) = tokio::join!(send(select(five, "replace", b)), async {
+        wait_for_file(&root.join("cancel-5")).await;
+        assert!(!entered(6).exists());
+        release(5, "cancelled");
+    });
+    let result = result.unwrap();
+    assert_eq!(rows(&result["snapshot"]), ["A", "C"]);
+    for (n, text) in [(6, "B"), (7, "A"), (8, "C")] {
+        wait_for_file(&entered(n)).await;
+        assert_eq!(fs::read_to_string(entered(n)).unwrap(), text);
+        release(n, "end_turn");
+    }
+    idle().await;
+    assert!(rows(&read().await).is_empty());
+    assert_eq!(
+        fs::read_to_string(root.join("cancels")).unwrap(),
+        "1\n3\n4\n5\n"
+    );
+    drop(second);
+    stop_test_installation(first, &mut server).await;
+}
+
+async fn send_queue(
+    client: &ChannelClient,
+    scope: &RequestAddress,
+    payload: Value,
+) -> Result<Value, ChannelError> {
+    let mut operation = client.operation_key();
+    operation.key = serde_json::from_value(payload["request"]["operation"].clone()).unwrap();
+    client
+        .call_keyed(
+            scope.clone(),
+            "agent_runtime_queue",
+            object(payload),
+            operation,
+        )
+        .await
 }

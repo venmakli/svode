@@ -784,20 +784,7 @@ impl AgentHost for ClientPlacement {
         self.placement.projects().hold_repository(project)
     }
     fn queue_version(&self) -> Option<svode_core::git::version_context::VersionWork> {
-        use svode_core::git::version_context::AuthorSource;
-        let host = self.identity_host();
-        let source = if self.authority.is_local() {
-            if self.source_caller != host.identity().owner() {
-                return None;
-            }
-            AuthorSource::GitConfig
-        } else {
-            AuthorSource::Participant(
-                host.identity()
-                    .read_owner_profile(host.config_dir(), self.source_caller)
-                    .ok()?,
-            )
-        };
+        let source = self.queue_caller().author(self.identity_host())?;
         Some(self.placement.git_runtime().version_work(source))
     }
 

@@ -999,8 +999,42 @@ impl QueuedFiles {
     pub(crate) fn attempt(&self) -> Uuid {
         self.claim.attempt
     }
-    pub(crate) fn admission(&self) -> &dyn PromptAdmission {
-        self.claim.as_ref()
+    pub(crate) fn validate(&self) -> Result<(), RuntimeError> {
+        let owner = &self.claim.owner;
+        let active = owner.0.active.lock().unwrap();
+        let live = active
+            .get(&self.attempt())
+            .filter(|live| live.consumer == self.consumer)
+            .ok_or(RuntimeError::AddressDenied)?;
+        let record = owner.read(self.attempt())?;
+        owner.scope_current(&record)?;
+        owner.files_current(self.attempt(), &record, live)
+    }
+    // A definitive refusal of an injection returns custody to the row.
+    // Unknown delivery keeps the claim until an explicit retry or deletion.
+    pub(crate) fn release_injection(
+        &self,
+        session: &SessionKey,
+        turn: &str,
+    ) -> Result<(), RuntimeError> {
+        let owner = &self.claim.owner;
+        let _active = owner.0.active.lock().unwrap();
+        let mut record = owner.read(self.attempt())?;
+        if !matches!(&record.phase, Phase::Claimed{session:key,turn:id} if key==session && id==turn)
+        {
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
+        record.phase = Phase::Dispatching;
+        owner.write(self.attempt(), &record)
+    }
+    pub(crate) fn claim(
+        &self,
+        session: &SessionKey,
+        turn: &str,
+        retry: bool,
+    ) -> Result<(), svode_agents::AgentRuntimeError> {
+        self.claim
+            .admit(session, turn, retry.then_some(self.consumer.as_str()))
     }
     pub(crate) fn part(&self, slot: usize, name: String) -> Result<PromptPart, RuntimeError> {
         let file = self
@@ -1052,12 +1086,28 @@ impl PromptAdmission for Claim {
         session: &SessionKey,
         turn: &str,
     ) -> Result<(), svode_agents::AgentRuntimeError> {
+        self.admit(session, turn, None)
+    }
+}
+impl Claim {
+    fn admit(
+        &self,
+        session: &SessionKey,
+        turn: &str,
+        retry_consumer: Option<&str>,
+    ) -> Result<(), svode_agents::AgentRuntimeError> {
         let error = |_| svode_agents::AgentRuntimeError::SessionOrigin {
             message: "Cannot retain session attachment custody".into(),
         };
         let active = self.owner.0.active.lock().unwrap();
         let mut record = self.owner.read(self.attempt).map_err(error)?;
-        if !matches!(record.phase, Phase::Dispatching)
+        // An uncertain queue row can be explicitly retried with the
+        // original files. Only its live queue owner can make this claim.
+        let retry = matches!(&record.phase, Phase::Claimed{session:key,..} if key==session)
+            && active
+                .get(&self.attempt)
+                .is_some_and(|live| retry_consumer == Some(live.consumer.as_str()));
+        if (!matches!(record.phase, Phase::Dispatching) && !retry)
             || matches!(&record.intent.target, SendTarget::Existing { session: expected } if expected != session)
             || matches!(&record.intent.target, SendTarget::New { agent, .. } if *agent != session.agent)
         {
@@ -1488,6 +1538,33 @@ mod tests {
     }
 
     #[test]
+    fn queue_attachment_claim_requires_explicit_retry_after_unconfirmed_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = owner(tmp.path());
+        let attempt = Uuid::new_v4();
+        let staged = prepare(&storage, attempt);
+        receive(&storage, &staged.upload_tokens[0], b"abc");
+        receive(&storage, &staged.upload_tokens[1], b"data");
+        let key = session("s1");
+        let files = storage
+            .retain_queue_files("consumer", "project", &key, attempt)
+            .unwrap();
+        files.validate().unwrap();
+        files.claim(&key, "refused", false).unwrap();
+        files.release_injection(&key, "refused").unwrap();
+        files.validate().unwrap();
+        files.claim(&key, "unconfirmed", false).unwrap();
+        assert!(files.claim(&key, "duplicate", false).is_err());
+        assert!(files.claim(&session("s2"), "other", true).is_err());
+        files.claim(&key, "retry", true).unwrap();
+        files.complete(&key, "retry");
+        drop(files);
+        assert!(
+            matches!(storage.check("project",attempt).unwrap(),SendOutcome::Accepted{turn_id,..} if turn_id=="retry")
+        );
+    }
+
+    #[test]
     fn queue_custody_is_live_only_and_refuses_a_lost_file() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = owner(tmp.path());
@@ -1523,7 +1600,7 @@ mod tests {
                 .contains("Compare")
         );
         fs::remove_file(storage.file(attempt, 1, "b.png")).unwrap();
-        assert!(files.admission().claim(&session("s1"), "turn").is_err());
+        assert!(files.claim(&session("s1"), "turn", false).is_err());
         drop(files);
         assert!(!storage.file(attempt, 0, "a.txt").exists());
         assert!(matches!(

@@ -3,17 +3,24 @@
 import json
 import pathlib
 import sys
+import select
 import time
 
 root = pathlib.Path(sys.argv[1])
 turn = 0
 for line in sys.stdin:
     message = json.loads(line)
+    if message.get("method") == "session/cancel":
+        with (root / "cancels").open("a") as log:
+            log.write(f"{turn}\n")
     if "id" not in message:
         continue
     method = message.get("method")
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if len(sys.argv) > 2:
+            result["agentInfo"] = {"name":sys.argv[2], "version":sys.argv[3]}
+            result["_meta"] = {"steering":{"supported":True}}
     elif method == "session/new":
         result = {"sessionId": "fixture-session"}
     elif method == "session/prompt":
@@ -24,7 +31,21 @@ for line in sys.stdin:
         release = root / f"release-{turn}"
         deadline = time.monotonic() + 30
         while not release.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+            if not select.select([sys.stdin], [], [], 0.01)[0]:
+                continue
+            extra = json.loads(sys.stdin.readline())
+            if extra.get("method") == "session/cancel":
+                with (root / "cancels").open("a") as log:
+                    log.write(f"{turn}\n")
+                (root / f"cancel-{turn}").touch()
+                continue
+            assert extra["method"] == "_session/steering"
+            assert extra["params"]["_meta"]["steering"]["idleBehavior"] == "promptRequired"
+            text = extra["params"]["prompt"][0]["text"]
+            with (root / "injections").open("a") as log:
+                log.write(text + "\n")
+            outcome = "unknown" if text == "ambiguous" else "injected"
+            print(json.dumps({"jsonrpc":"2.0", "id":extra["id"], "result":{"outcome":outcome}}), flush=True)
         outcome = release.read_text()
         if outcome == "permission":
             print(json.dumps({

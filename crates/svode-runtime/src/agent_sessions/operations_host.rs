@@ -1017,11 +1017,17 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
     ) -> Result<super::queue::Snapshot, RuntimeError> {
         self.authorize_session(&session, Some(&project_path))
             .await?;
-        Ok(
-            super::queue::scope(self, Path::new(&project_path), &session)?
-                .1
-                .snapshot(),
-        )
+        let mut snapshot = super::queue::scope(self, Path::new(&project_path), &session)?
+            .1
+            .snapshot();
+        let runtime = self.sessions().runtime();
+        snapshot.steer_turn = runtime
+            .interactive_session(&session)
+            .filter(|s| !s.pending && !s.cancelling)
+            .and_then(|s| s.active)
+            .filter(|turn| runtime.supports_steering(turn))
+            .map(|turn| turn.turn_id().to_owned());
+        Ok(snapshot)
     }
 
     /// Opens a delivery of the session's snapshot and deltas; returns its id.

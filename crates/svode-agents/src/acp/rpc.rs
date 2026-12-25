@@ -229,9 +229,9 @@ impl RpcClient {
         (waiters.is_some() && !self.outgoing.is_closed()).then(inspect)
     }
 
-    pub(crate) fn notify(&self, method: &str, params: Value) {
+    pub(crate) fn notify(&self, method: &str, params: Value) -> bool {
         let line = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let _ = self.outgoing.send(line.to_string());
+        self.outgoing.send(line.to_string()).is_ok()
     }
 
     pub(crate) fn respond(&self, id: Value, result: Value) {
