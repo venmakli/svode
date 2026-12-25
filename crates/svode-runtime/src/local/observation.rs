@@ -165,6 +165,10 @@ pub enum ServerState {
 pub struct ServerObserver {
     control: LocalControl,
     stream: Option<Subscription>,
+    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    fixture: Option<Layout>,
+    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+    hold_reply: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 struct Subscription {
@@ -180,7 +184,28 @@ impl ServerObserver {
         Self {
             control: LocalControl::installed(config, build),
             stream: None,
+            #[cfg(all(feature = "test-support", target_os = "macos"))]
+            fixture: None,
+            #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+            hold_reply: None,
         }
+    }
+
+    /// Redirect only the passive read. LocalControl still requires the installed account.
+    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    pub fn for_test(config: PathBuf, layout: Layout) -> Self {
+        Self {
+            fixture: Some(layout),
+            ..Self::new(config, "observation-test")
+        }
+    }
+
+    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+    pub fn hold_next_reply_for_test(&mut self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (ready, received) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        self.hold_reply = Some((ready, wait));
+        (received, release)
     }
 
     /// Always request a new snapshot when reopening a menu or waking up.
@@ -219,7 +244,10 @@ impl ServerObserver {
 
     async fn sample(&mut self, inventory: bool) -> ServerState {
         let stream = self.stream.take();
-        let Ok(layout) = self.control.installed_layout() else {
+        let layout = self.control.installed_layout();
+        #[cfg(all(feature = "test-support", target_os = "macos"))]
+        let layout = self.fixture.clone().map_or(layout, Ok);
+        let Ok(layout) = layout else {
             return ServerState::Unknown;
         };
         let result = timeout(
@@ -274,6 +302,11 @@ impl ServerObserver {
         let snapshot = timeout(REQUEST_TIMEOUT, subscription.request(inventory))
             .await
             .ok()??;
+        #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+        if let Some((ready, wait)) = self.hold_reply.take() {
+            ready.send(()).ok()?;
+            wait.await.ok()?;
+        }
         if !verify_server_instance(&self.control.config, snapshot.instance_id)
             .await
             .ok()?

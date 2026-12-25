@@ -2,6 +2,9 @@
 
 #[path = "fixtures/acp.rs"]
 mod acp;
+#[cfg(target_os = "macos")]
+#[path = "fixtures/observation.rs"]
+mod observation;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -4402,6 +4405,12 @@ async fn exercise_installation_update(desktop: bool) {
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let menu = if desktop {
+        Some(observation::open(&installation, &layout, &first).await)
+    } else {
+        None
+    };
     phase("work accepted");
     assert!(install(&update, "1.1.0"));
     phase("updated image staged");
@@ -4478,7 +4487,14 @@ async fn exercise_installation_update(desktop: bool) {
             chosen.server_binary().canonicalize().unwrap()
         );
         phase("new exact instance/image verified");
+        #[cfg(target_os = "macos")]
+        let observer = menu
+            .unwrap()
+            .after_publication(&installation, &layout, &second)
+            .await;
         stop_test_installation(second, &mut process).await;
+        #[cfg(target_os = "macos")]
+        observation::stopped(observer, &layout, installation.config()).await;
         return;
     }
     wait_for_file(&release.with_extension("entered")).await;

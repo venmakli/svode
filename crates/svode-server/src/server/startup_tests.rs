@@ -75,8 +75,8 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
     use tokio::net::UnixStream;
     use tokio::time::{advance, pause, resume};
 
-    async fn read(io: &mut UnixStream) -> Observation {
-        io.write_u8(1).await.unwrap();
+    async fn read(io: &mut UnixStream, inventory: bool) -> Observation {
+        io.write_u8(if inventory { 2 } else { 1 }).await.unwrap();
         let size = io.read_u32().await.unwrap();
         assert!(size < 1024);
         let mut bytes = vec![0; size as usize];
@@ -131,7 +131,7 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
             let mut channel = UnixStream::connect(&socket).await.unwrap();
             let first = tokio::select! {
                 result = &mut server => panic!("server left: {result:?}"),
-                value = read(&mut channel) => value,
+                value = read(&mut channel, false) => value,
             };
             assert_eq!(first.instance_id, host.identity().instance_id);
             assert_eq!(first.clients, 1);
@@ -146,6 +146,21 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
         tokio::select! {
             result = &mut server => panic!("unexpected early return: {result:?}"),
             result = verify_projects(&client, &host, std::slice::from_ref(&project)) => result.unwrap(),
+        }
+        let (status, inventory) = tokio::select! {
+            result = &mut server => panic!("unexpected early return: {result:?}"),
+            result = async { tokio::join!(status(&client), async {
+                match active.as_mut() {
+                    Some(io) => Some(read(io, true).await),
+                    None => None,
+                }
+            }) } => result,
+        };
+        let status = status.unwrap();
+        assert!(status.work.is_empty());
+        if let Some(snapshot) = inventory {
+            assert_eq!(snapshot.clients, 1);
+            assert_eq!(snapshot.inventory.as_deref(), Some(&status));
         }
         // The real Interface disconnect starts the only idle deadline. Keep
         // yielding to serve and its socket tasks without advancing test time.
@@ -168,9 +183,11 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
             if let Some(io) = active.as_mut() {
                 let snapshot = tokio::select! {
                     result = &mut server => panic!("early exit: {result:?}"),
-                    value = read(io) => value,
+                    value = read(io, tick % 2 == 0) => value,
                 };
                 assert_eq!(snapshot.clients, 0);
+                assert_eq!(snapshot.counts.total(), 0);
+                assert_eq!(snapshot.inventory.is_some(), tick % 2 == 0);
                 assert!(!snapshot.stopping && !snapshot.recovery);
                 if tick == 15 {
                     drop(stalled.take());

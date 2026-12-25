@@ -460,14 +460,41 @@ async fn menu_stop_needs_fresh_consent_for_the_verified_instance_and_never_repla
     let mut child = start(&layout, &config).await;
     drop(dialog(&mut observer).await);
     assert!(!config.join("joins").exists());
+    let lock = fs::File::open(&home).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(observer.refresh().await, ServerState::Unknown);
+    assert!(!config.join("joins").exists());
+    drop(lock);
     let stale = dialog(&mut observer).await;
     let old = stale.status().instance_id;
-    child.kill().await.unwrap();
-    assert!(matches!(
-        stale.check(&observer.refresh().await),
-        Err(StopStep::Stopped)
-    ));
-    let mut replacement = start(&layout, &config).await;
+    let mut replacement = {
+        let (received, release) = observer.hold_next_reply_for_test();
+        let mut delayed = std::pin::pin!(observer.inventory());
+        tokio::select! {
+            result = &mut delayed => panic!("missing delayed reply: {result:?}"),
+            result = received => result.unwrap(),
+        }
+        let lock = fs::File::open(&home).unwrap();
+        lock.try_lock()
+            .expect("menu and pending reply must not retain installation lock");
+        drop(lock);
+        child.kill().await.unwrap();
+        let mut probe = ServerObserver::new(config.clone(), "probe");
+        probe.control.fixture_layout = Some(layout.clone());
+        assert!(matches!(
+            stale.check(&probe.refresh().await),
+            Err(StopStep::Stopped)
+        ));
+        let host = RuntimeHost::open(&config).unwrap();
+        let owner = super::super::LocalOwner::elect_for_test(&host).unwrap();
+        assert_eq!(probe.refresh().await, ServerState::Unknown);
+        assert!(!config.join("joins").exists());
+        drop(owner);
+        let replacement = start(&layout, &config).await;
+        release.send(()).unwrap();
+        assert_eq!(delayed.await, ServerState::Unknown);
+        replacement
+    };
     assert!(matches!(
         stale.confirm(&mut observer).await,
         StopStep::Replaced
@@ -476,6 +503,10 @@ async fn menu_stop_needs_fresh_consent_for_the_verified_instance_and_never_repla
     let empty = dialog(&mut observer).await;
     assert!(empty.status().work.is_empty());
     assert_ne!(empty.status().instance_id, old);
+    eprintln!(
+        "same generation {old} -> {}, delayed Unknown, old Stop joins 0",
+        empty.status().instance_id
+    );
 
     fs::write(config.join("lose"), "").unwrap();
     let result = empty.confirm(&mut observer).await;
@@ -544,4 +575,90 @@ async fn menu_stop_needs_fresh_consent_for_the_verified_instance_and_never_repla
     );
     assert!(protected.try_wait().unwrap().is_none());
     protected.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn passive_observation_never_executes_or_recovers_a_pending_update() {
+    use svode_install::{DesktopRuntime, ServingBundle, prepare_immutable_desktop_ownership};
+    let tmp = tempfile::Builder::new()
+        .prefix("sv-p-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let layout = Layout::at(home.join(".svode"));
+    let config = home.join("config");
+    let bin = home.join("bin");
+    let payload = home.join(svode_install::PAYLOAD);
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+    let marker = home.join("invoked");
+    for name in svode_install::RUNTIME_BINARIES {
+        svode_testkit::write_executable(
+            bin.join(name),
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .unwrap();
+    }
+    let publish = |version: &str| {
+        fs::write(payload.join(".claude-plugin/plugin.json"), version).unwrap();
+        let image = DesktopRuntime {
+            binaries: &bin,
+            payload: &payload,
+            version,
+        };
+        prepare_immutable_desktop_ownership(
+            &layout,
+            &image,
+            &image.immutable_image_sha256().unwrap(),
+        )
+        .unwrap()
+    };
+    publish("1.0.0");
+    let before = fs::read_link(layout.root().join("current")).unwrap();
+    let executable = layout
+        .active()
+        .unwrap()
+        .server_binary()
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("no serving lease")
+    };
+    assert!(matches!(
+        publish("1.1.0"),
+        svode_install::Ownership::Pending { .. }
+    ));
+    let id = layout.install_status().unwrap().pending.unwrap().id;
+    layout.confirm_update(&id, "accepted".into()).unwrap();
+    drop(lease);
+    fs::remove_file(&marker).unwrap();
+    let journal = layout.root().join("pending-install.json");
+    let waiting = fs::read(&journal).unwrap();
+    let mut observer = ServerObserver::new(config.clone(), "probe");
+    observer.control.fixture_layout = Some(layout.clone());
+    assert_eq!(observer.refresh().await, ServerState::Unknown);
+    let host = RuntimeHost::open(&config).unwrap();
+    let owner = super::super::LocalOwner::elect_for_test(&host).unwrap();
+    let writer = fs::File::open(&home).unwrap();
+    writer.try_lock().unwrap();
+    assert_eq!(observer.refresh().await, ServerState::Unknown);
+    drop(writer);
+    assert_eq!(observer.inventory().await, ServerState::Unknown);
+    drop(owner);
+    assert_eq!(fs::read(&journal).unwrap(), waiting);
+    assert_eq!(
+        layout
+            .reserve_restart(|token| token == Some("accepted"), || false)
+            .unwrap(),
+        Some(id)
+    );
+    let retiring = fs::read(&journal).unwrap();
+    assert_eq!(observer.refresh().await, ServerState::Switching);
+    assert_eq!(fs::read(&journal).unwrap(), retiring);
+    assert_eq!(
+        fs::read_link(layout.root().join("current")).unwrap(),
+        before
+    );
+    assert!(!server_lease_held(&config).await.unwrap());
+    assert!(!marker.exists());
 }
