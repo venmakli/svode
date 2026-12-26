@@ -160,6 +160,10 @@ impl RoutinePromptProducer {
         }
     }
 
+    pub(crate) fn interrupt_for_shutdown(&self) {
+        self.agents.interrupt_for_shutdown(&self.turn);
+    }
+
     pub(crate) fn cancel_original(&self) -> bool {
         self.agents.cancel_current_turn(&self.turn)
     }

@@ -9371,22 +9371,36 @@ async fn launch_receipt_follows_only_the_first_turn_after_client_detaches() {
 
 #[tokio::test]
 async fn launch_receipt_does_not_invent_a_prompt_if_cancelled_during_host_preparation() {
-    let runtime = AgentRuntime::default();
-    let turns = observed(&runtime);
-    let (id, key, mut agent) = session(&runtime).await;
-    let result = runtime
-        .prompt_launch_observed(id, &key, &[PromptPart::text("work")], Arc::new(()), |_| {
-            Ok(())
-        })
-        .unwrap();
-    turns.until(1).await;
-    runtime.cancel(&key).unwrap();
-    agent.expect("session/cancel").await;
-    turns.release.add_permits(1);
-    let result = result.await.unwrap();
-    assert_eq!(result.reason, StopReason::Cancelled);
-    assert_eq!(result.dispatched_at, None);
-    agent.silent().await;
+    for shutdown_first in [true, false] {
+        let runtime = AgentRuntime::default();
+        let turns = observed(&runtime);
+        let (id, key, mut agent) = session(&runtime).await;
+        let mut witness = None;
+        let result = runtime
+            .prompt_launch_observed(
+                id,
+                &key,
+                &[PromptPart::text("work")],
+                Arc::new(()),
+                |turn| {
+                    witness = Some(turn);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        turns.until(1).await;
+        if !shutdown_first {
+            runtime.cancel(&key).unwrap();
+        }
+        runtime.interrupt_for_shutdown(&witness.unwrap());
+        agent.expect("session/cancel").await;
+        turns.release.add_permits(1);
+        let result = result.await.unwrap();
+        assert_eq!(result.reason, StopReason::Cancelled);
+        assert_eq!(result.shutdown_requested, shutdown_first);
+        assert_eq!(result.dispatched_at, None);
+        agent.silent().await;
+    }
 }
 
 fn fork_message(role: &str, id: &str) -> Value {

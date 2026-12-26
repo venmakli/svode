@@ -846,7 +846,7 @@ async fn serve(
                 .await;
                 if let Err(error) = opened {
                     if restart.is_some() {
-                        placement.shutdown().await;
+                        placement.shutdown().await?;
                         return Err(error);
                     }
                     tracing::warn!(path = %path.display(), %error, "Service project could not be opened");
@@ -876,7 +876,7 @@ async fn serve(
     }
     #[cfg(unix)]
     if permanent && !service::Config::read(runtime.config_dir())?.enabled() {
-        placement.shutdown().await;
+        placement.shutdown().await?;
         return service::refuse_disabled_handoff(restart.is_some());
     }
     // The protected composition owns both native projections.
@@ -1169,7 +1169,7 @@ async fn serve(
         result = Err(error.into());
     }
     drop(scheduler);
-    placement.shutdown().await;
+    placement.shutdown().await?;
     result?;
     if let (Some(installed), Some(id)) = (installed, replacement) {
         #[cfg(windows)]

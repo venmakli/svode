@@ -707,15 +707,21 @@ impl ProjectPlacement {
             .follow_acp_changes(self.executor(), self.agents());
     }
 
-    pub(super) async fn shutdown(&self) {
+    pub(super) async fn shutdown(&self) -> Result<(), &'static str> {
         // Signal retained Apps at true runtime stop, before the waiting
         // steps. A client disconnect never calls this path.
         self.projects().apps().kill_all();
         let terminals = self.terminals().clone();
         let _ = tokio::task::spawn_blocking(move || terminals.kill_all()).await;
         self.agents().shutdown().await;
+        let settlement = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.0.lifecycle.drain_routine_turns(),
+        )
+        .await;
         self.0.git.close_on_quit().await;
         self.projects().close_all(self).await;
+        settlement.map_err(|_| "Could not verify Routine settlement during shutdown")
     }
 
     pub(super) fn app_process_notifier(

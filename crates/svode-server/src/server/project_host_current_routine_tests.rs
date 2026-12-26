@@ -101,6 +101,11 @@ while IFS= read -r line; do
             if [ -f "$0.next-session" ]; then session=$(cat "$0.next-session"); fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$session";;
         *'"method":"session/prompt"'*) if [ -f "$0.write-result" ]; then printf 'Routine result\n' > RoutineResult.md; fi; printf '%s\n' "$line" >> "$0.prompted"
+            if [ -f "$0.await-cancel" ]; then
+                IFS= read -r cancel || exit 0
+                case "$cancel" in *'"method":"session/cancel"'*) ;; *) exit 75;; esac
+                printf 'cancelled\n' >> "$0.cancelled"
+            fi
             # Only a test that needs a live publication at the actual
             # provider boundary creates this bounded fixture marker.
             i=0
@@ -3916,6 +3921,19 @@ async fn actual_prepared_server_current_prompt_manual_changed_selection_no_send(
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() {
+    check_publication_refusal(false).await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn confirmed_stop_fences_unpublished_turn_without_overwriting_dispatch_failure() {
+    check_publication_refusal(true).await;
+}
+
+async fn check_publication_refusal(stop: bool) {
     use svode_core::routines::{
         model::RoutineRunTerminalStatus,
         operational::{RoutineRunChangeResult, read_run_by_id},
@@ -3951,7 +3969,13 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
         .accept_prompt(|producer| {
             assert_eq!(producer.work_id(), work_id);
             callback = true;
-            Err(svode_agents::AgentRuntimeError::WriterRequired)
+            if stop {
+                let live = f.lifecycle.status();
+                assert!(f.lifecycle.stop_for_update(Some(&live.confirmation)));
+                Ok(())
+            } else {
+                Err(svode_agents::AgentRuntimeError::WriterRequired)
+            }
         })
         .await
     else {
@@ -3975,6 +3999,10 @@ async fn actual_prepared_server_current_prompt_manual_actual_callback_no_send() 
     assert_eq!(
         bound.source_session_id.as_deref(),
         Some("current-fixture-session")
+    );
+    assert_eq!(
+        bound.reason_code,
+        Some(svode_core::routines::model::RoutineRunReasonCode::DispatchFailed)
     );
     assert!(bound.first_prompt_at.is_none());
     assert!(!program.with_extension("prompted").exists());
@@ -8379,6 +8407,15 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
 
 #[tokio::test]
 async fn contextual_managed_ordinary_acp_pty_and_alias_space_run_routine() {
+    managed_run_routine_fixture(false).await;
+}
+
+#[tokio::test]
+async fn confirmed_stop_settles_managed_mcp_routine() {
+    managed_run_routine_fixture(true).await;
+}
+
+async fn managed_run_routine_fixture(stop_during_acp: bool) {
     use svode_agents::prompt::PromptPart;
     use svode_core::routines::model::RoutineRunTerminalStatus;
     use svode_core::routines::operational::read_run_by_id;
@@ -8443,6 +8480,14 @@ while IFS= read -r line; do
                     while [ -f "$0.hold-ordinary" ] && [ "$i" -lt 750 ]; do
                         sleep 0.02; i=$((i+1))
                     done;;
+                *)
+                    if [ -f "$0.stop-test" ]; then
+                        printf '%s\n' "$SVODE_MCP_MANAGED_AGENT_TOKEN" >> "$0.routine-tokens"
+                        IFS= read -r cancel || exit 0
+                        case "$cancel" in *'"method":"session/cancel"'*) ;; *) exit 75;; esac
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+                        continue
+                    fi;;
             esac
             i=0
             while [ -f "$0.hold-child" ] && [ "$i" -lt 750 ]; do
@@ -8533,6 +8578,9 @@ done
         .find(|tool| tool.definition["name"] == "run_routine")
         .unwrap();
     let root_fp = agent_routine_fingerprint(&acp_agent, "root", &routine_id).await;
+    if stop_during_acp {
+        fs::write(provider.with_extension("stop-test"), "").unwrap();
+    }
     let acp_started = acp_agent
         .call(
             acp_run.address.clone(),
@@ -8554,6 +8602,36 @@ done
         .as_str()
         .unwrap()
         .to_owned();
+    if stop_during_acp {
+        use svode_core::routines::{model::RoutineRunReasonCode, storage::open_pool};
+        let tokens = provider.with_extension("routine-tokens");
+        let token = wait_for_nonempty_lines(&tokens, 1).await.remove(0);
+        let agents = f.placement.agents().runtime();
+        assert!(agents.is_live_managed_token(&token));
+        let pool = open_pool(&database_path(&f.project), true)
+            .await
+            .unwrap()
+            .pool;
+        let original = read_run_by_id(&pool, &acp_run_id).await.unwrap().unwrap();
+        assert!(original.terminal_status.is_none());
+        let live = f.lifecycle.status();
+        assert!(f.lifecycle.stop_for_update(Some(&live.confirmation)));
+        fs::remove_file(&hold_ordinary).unwrap();
+        acp_agent.close().await.unwrap();
+        agent_server.abort();
+        f.placement.shutdown().await.unwrap();
+        let row = read_run_by_id(&pool, &acp_run_id).await.unwrap().unwrap();
+        assert_eq!(row.admission, original.admission);
+        assert_eq!(
+            row.terminal_status,
+            Some(RoutineRunTerminalStatus::Interrupted)
+        );
+        assert_eq!(row.reason_code, Some(RoutineRunReasonCode::RuntimeStopped));
+        assert_eq!(fs::read_to_string(tokens).unwrap().lines().count(), 1);
+        assert!(!agents.is_live_managed_token(&token));
+        assert_current_task_settled(&f, &row);
+        return;
+    }
     fs::remove_file(&hold_ordinary).unwrap();
     wait_for_work_empty(&f.lifecycle).await;
     acp_agent.close().await.unwrap();
@@ -9213,4 +9291,294 @@ async fn actual_prepared_mcp_stdio_run_routine_end_to_end() {
 
     agent_server.abort();
     f.placement.agents().shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn confirmed_update_stop_settles_original_before_project_close() {
+    use svode_core::{
+        git::versions::turns,
+        routines::{
+            model::{RoutineRunReasonCode as Reason, RoutineRunTerminalStatus as Status},
+            operational::read_run_by_id,
+            storage::{database_path, open_pool},
+        },
+    };
+    use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
+    let f = RecoveryClaimFixture::new().await;
+    let (_, provider, routine_id) = seed_current_fixture(&f).await;
+    open_clean_current_fixture(&f).await;
+    fs::write(provider.with_extension("hold-prompt"), "").unwrap();
+    let (_client, _server, caller) = accepted_manual_fixture_caller(&f).await;
+    let PreparedCurrentManualDispatch::ScopePrepared(handoff) =
+        actual_manual_dispatch(&f, &caller, manual_operation(&f), &routine_id, None)
+            .await
+            .unwrap()
+    else {
+        panic!("prepared")
+    };
+    let original = handoff.record().clone();
+    let CurrentRoutineTaskStart::Accepted {
+        git_key,
+        completion,
+        ..
+    } = f
+        .placement
+        .start_current_routine_task(handoff)
+        .await
+        .unwrap()
+    else {
+        panic!("accepted")
+    };
+    let prompted = provider.with_extension("prompted");
+    wait_for_nonempty_lines(&prompted, 1).await;
+    assert!(!f.lifecycle.stop_for_update(None));
+    let live = f.lifecycle.status();
+    assert!(f.lifecycle.stop_for_update(Some(&live.confirmation)));
+    f.placement.shutdown().await.unwrap();
+    let pool = open_pool(&database_path(&f.project), true)
+        .await
+        .unwrap()
+        .pool;
+    let row = read_run_by_id(&pool, &original.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.admission, original.admission);
+    assert_eq!(
+        (row.terminal_status, row.reason_code.clone()),
+        (Some(Status::Interrupted), Some(Reason::RuntimeStopped))
+    );
+    assert!(completion.is_finished());
+    completion.await.unwrap().unwrap();
+    assert_current_task_settled(&f, &row);
+    assert!(turns::work_for_turn(&git_key).is_none());
+    assert!(f.lifecycle.accepted_routine_prompts().is_empty());
+    assert_eq!(fs::read_to_string(prompted).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn confirmed_stop_and_owner_crash_recover_distinct_original_runs() {
+    use svode_core::routines::model::{
+        RoutineRunReasonCode as Reason, RoutineRunTerminalStatus as Status,
+    };
+    use svode_runtime::{
+        channel::OperationKey, lifecycle::StopOutcome, local::control::request_stop,
+        project_runtime::PreparedCurrentManualDispatch, routine_execution::Operation,
+    };
+    const CHILD: &str = "SVODE_STOP_OR_CRASH_CHILD";
+    if let Some(parent) = std::env::var_os(CHILD) {
+        let parent = PathBuf::from(parent);
+        let f = RecoveryClaimFixture::new_in(&parent).await;
+        let (_, provider, routine_id) = seed_current_fixture(&f).await;
+        fs::write(provider.with_extension("await-cancel"), "").unwrap();
+        fs::write(provider.with_extension("terminal-mode"), "cancelled").unwrap();
+        open_clean_current_fixture(&f).await;
+        let (client, _server) =
+            current_routine_r2(&f.config, &f.listener, &f.host, &f.placement, &f.lifecycle).await;
+        let before = f.lifecycle.status();
+        let key = client.operation_key();
+        let target = RequestAddress::Space {
+            project: f.host.local_project_address("unopened".into()),
+            space_id: None,
+        };
+        let params = object(json!({
+            "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+            "routineId": routine_id,
+        }));
+        let response = client
+            .call_keyed(target, Operation::DispatchManual.name(), params, key)
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "started");
+        wait_for_nonempty_lines(&provider.with_extension("prompted"), 1).await;
+        let live = f.lifecycle.status();
+        assert!(
+            matches!(request_stop(&client, Some(before.confirmation)).await.unwrap(),
+            StopOutcome::NeedsConfirmation{status} if status.work == live.work)
+        );
+        assert!(!provider.with_extension("cancelled").exists());
+        let accepted = json!({
+            "fixture": f._fixture.path(), "operation": key, "routine_id": routine_id,
+            "run": response["routineRunId"],
+        });
+        fs::write(
+            parent.join("accepted.json"),
+            serde_json::to_vec(&accepted).unwrap(),
+        )
+        .unwrap();
+        if parent.join("crash").exists() {
+            // Exit this test child without destructors or a shutdown receipt.
+            std::process::exit(0);
+        }
+        assert_eq!(
+            request_stop(&client, Some(live.confirmation))
+                .await
+                .unwrap(),
+            StopOutcome::Stopping
+        );
+        f.lifecycle.until_shutdown().await;
+        f.placement.shutdown().await.unwrap();
+        assert!(f.lifecycle.status().work.is_empty());
+        assert_eq!(
+            fs::read_to_string(provider.with_extension("cancelled")).unwrap(),
+            "cancelled\n"
+        );
+        let _ = f._fixture.keep();
+        return;
+    }
+    for crash in [false, true] {
+        let parent = tempfile::Builder::new()
+            .prefix("sv-stop-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        if crash {
+            fs::write(parent.path().join("crash"), "").unwrap();
+        }
+        let name = format!(
+            "{}::confirmed_stop_and_owner_crash_recover_distinct_original_runs",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--include-ignored", "--nocapture"])
+            .env(CHILD, parent.path())
+            .env("HOME", parent.path())
+            .env("CFFIXED_USER_HOME", parent.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let accepted: Value =
+            serde_json::from_slice(&fs::read(parent.path().join("accepted.json")).unwrap())
+                .unwrap();
+        let fixture = PathBuf::from(accepted["fixture"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            fixture.parent().unwrap(),
+            parent.path().canonicalize().unwrap()
+        );
+        let operation: OperationKey =
+            serde_json::from_value(accepted["operation"].clone()).unwrap();
+        let routine_id = accepted["routine_id"].as_str().unwrap();
+        let config = fixture.join("config");
+        let project = fixture.join("project");
+        let provider = config.join("routine-fixture-agent");
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        assert_ne!(host.identity().instance_id, operation.instance_id);
+        let LocalStart::Serve(listener) = local::start_or_connect(host.clone()).await.unwrap()
+        else {
+            panic!("replacement")
+        };
+        let (placement, lifecycle) = ProjectPlacement::prepared_startup_recovery(
+            &listener,
+            host.clone(),
+            &fixture.join("data"),
+            foreground_spec(vec![]).guarantees,
+        )
+        .unwrap();
+        assert_eq!(
+            placement.recover_prepared_startup().await.unwrap().state,
+            StartupRecoveryState::Clean
+        );
+        let claim = listener.owner().claim_project(&project).unwrap();
+        placement
+            .projects()
+            .open_claimed_project(&placement, &project, claim)
+            .await
+            .unwrap();
+        let address = host.local_project_address("unopened".into());
+        let _client = local::connect(&config).await.unwrap();
+        let (_server, caller) = listener.accept().await.unwrap();
+        let row = placement
+            .read_current_manual_run_by_key(
+                &caller,
+                operation,
+                &address,
+                &current_descriptor(),
+                routine_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.routine_run_id, accepted["run"]);
+        assert_eq!(
+            row.admission.as_ref().unwrap().runtime.instance_id,
+            operation.instance_id
+        );
+        assert_eq!(row.terminal_status, Some(Status::Interrupted));
+        assert_eq!(
+            row.reason_code,
+            Some(if crash {
+                Reason::OwnerLost
+            } else {
+                Reason::RuntimeStopped
+            })
+        );
+        let replay = placement
+            .prepare_current_manual_dispatch(
+                &caller,
+                operation,
+                &address,
+                &current_descriptor(),
+                routine_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(replay,PreparedCurrentManualDispatch::Existing(previous) if *previous == row)
+        );
+        let prompts = || {
+            fs::read_to_string(provider.with_extension("prompted"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(prompts(), 1);
+        fs::remove_file(provider.with_extension("await-cancel")).unwrap();
+        fs::remove_file(provider.with_extension("terminal-mode")).unwrap();
+        fs::write(provider.with_extension("next-session"), "different-session").unwrap();
+        let (client, _task) =
+            current_routine_r2(&config, &listener, &host, &placement, &lifecycle).await;
+        let target = RequestAddress::Space {
+            project: address,
+            space_id: None,
+        };
+        let params = object(json!({
+            "spaceId": "root", "ownerPath": ".", "ownerKind": "registered_space",
+            "routineId": routine_id, "supportsConfirmation": true,
+        }));
+        let next = client
+            .call_keyed(
+                target,
+                Operation::DispatchManual.name(),
+                params,
+                client.operation_key(),
+            )
+            .await
+            .unwrap();
+        if crash {
+            assert_eq!(next["code"], "confirmation_required", "{next}");
+            assert_eq!(next["previousRunId"], row.routine_run_id);
+            assert_eq!(prompts(), 1);
+        } else {
+            assert_eq!(next["status"], "started", "{next}");
+            assert_ne!(next["routineRunId"], row.routine_run_id);
+            wait_for_work_empty(&lifecycle).await;
+            assert_eq!(prompts(), 2);
+        }
+        placement.shutdown().await.unwrap();
+    }
 }

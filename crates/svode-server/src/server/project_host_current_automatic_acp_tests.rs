@@ -1701,3 +1701,83 @@ async fn prepared_scheduler_retires_only_invalid_pending_event_without_claim() {
         Some(skip)
     );
 }
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn confirmed_stop_drains_automatic_result_without_repeating_prompt() {
+    use svode_core::{
+        git::versions::turns,
+        routines::model::{RoutineRunReasonCode as Reason, RoutineRunTerminalStatus as Status},
+    };
+    for (mode, expected) in [
+        (
+            "cancelled",
+            (Status::Interrupted, Some(Reason::RuntimeStopped)),
+        ),
+        ("end", (Status::Done, None)),
+    ] {
+        let x = AutomaticRoutineFixture::new(false).await;
+        fs::write(x.program.with_extension("await-cancel"), "").unwrap();
+        fs::write(x.program.with_extension("terminal-mode"), mode).unwrap();
+        let Dispatch::ScopePrepared(handoff) = x.dispatch().await.unwrap() else {
+            panic!("automatic")
+        };
+        let original = handoff.record().clone();
+        let CurrentRoutineTaskStart::Accepted {
+            git_key,
+            completion,
+            ..
+        } =
+            x.f.placement
+                .start_current_routine_task(handoff)
+                .await
+                .unwrap()
+        else {
+            panic!("accepted")
+        };
+        let prompted = x.program.with_extension("prompted");
+        wait_for_nonempty_lines(&prompted, 1).await;
+        sqlx::query("CREATE TRIGGER delayed BEFORE UPDATE OF terminal_status ON routine_runs BEGIN SELECT RAISE(ABORT,'delay'); END").execute(&x.pool).await.unwrap();
+        let live = x.f.lifecycle.status();
+        assert!(x.f.lifecycle.stop_for_update(Some(&live.confirmation)));
+        wait_for_nonempty_lines(&x.program.with_extension("cancelled"), 1).await;
+        let mut shutdown = Box::pin(x.f.placement.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut shutdown)
+                .await
+                .is_err()
+        );
+        let row = read_run_by_id(&x.pool, &original.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.terminal_status.is_none());
+        assert!(!completion.is_finished());
+        assert!(turns::work_for_turn(&git_key).is_some());
+        sqlx::query("DROP TRIGGER delayed")
+            .execute(&x.pool)
+            .await
+            .unwrap();
+        shutdown.await.unwrap();
+        completion.await.unwrap().unwrap();
+        let pool = svode_core::routines::storage::open_pool(&database_path(&x.f.project), true)
+            .await
+            .unwrap()
+            .pool;
+        let row = read_run_by_id(&pool, &original.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.admission, original.admission);
+        assert_eq!(
+            (row.terminal_status.unwrap(), row.reason_code.clone()),
+            expected
+        );
+        assert_current_task_settled(&x.f, &row);
+        assert!(turns::work_for_turn(&git_key).is_none());
+        assert_eq!(fs::read_to_string(prompted).unwrap().lines().count(), 1);
+    }
+}

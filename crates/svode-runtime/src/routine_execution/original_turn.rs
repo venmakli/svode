@@ -38,6 +38,9 @@ struct Outcome {
 impl From<LaunchTerminal> for Outcome {
     fn from(result: LaunchTerminal) -> Self {
         let (status, reason) = match result.reason {
+            StopReason::Cancelled | StopReason::Interrupted if result.shutdown_requested => {
+                (Status::Interrupted, Some(Reason::RuntimeStopped))
+            }
             StopReason::Cancelled => (Status::Stopped, Some(Reason::Cancelled)),
             StopReason::Interrupted => (Status::Interrupted, Some(Reason::ConnectionLost)),
             StopReason::Error => (Status::Failed, Some(Reason::AgentError)),
@@ -356,6 +359,7 @@ impl OriginalWait {
     pub async fn observe(self) -> OriginalObservation {
         OriginalObservation(
             self.0.await.unwrap_or(LaunchTerminal {
+                shutdown_requested: false,
                 reason: StopReason::Interrupted,
                 dispatched_at: None,
                 observed_at: std::time::SystemTime::now(),

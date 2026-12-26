@@ -277,7 +277,7 @@ impl WindowsProtectedFixture {
             .routine_id
             .unwrap();
 
-        setup_placement.shutdown().await;
+        setup_placement.shutdown().await.unwrap();
         drop((setup_placement, setup_lifecycle));
 
         Self {
@@ -404,6 +404,7 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_settl
             json!({"enabled": true, "storageResetPending": false})
         );
 
+        let before = status(&client).await.unwrap();
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
         let mut params = object(json!({
@@ -425,12 +426,11 @@ async fn actual_windows_protected_serve_local_routine_r2_detach_rejoin_and_settl
             request_stop(&client, None).await.unwrap(),
             StopOutcome::NeedsConfirmation { .. }
         ));
-        // Live fenced Work refuses even confirmed Stop.
-        assert!(
-            request_stop(&client, Some(live.confirmation))
-                .await
-                .is_err()
-        );
+        // A confirmation captured before admission cannot interrupt the launch.
+        assert!(matches!(
+            request_stop(&client, Some(before.confirmation)).await.unwrap(),
+            StopOutcome::NeedsConfirmation { status } if status.work == live.work
+        ));
         // Client detach preserves the live server Work.
         client.close().await.unwrap();
 
@@ -587,7 +587,7 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
     assert_eq!(outcome.ordinary, Some(RoutineRunChangeResult::Applied));
     assert!(lifecycle.accepted_routine_prompts().is_empty());
     assert!(!lifecycle.has_pending_work());
-    placement.shutdown().await;
+    placement.shutdown().await.unwrap();
 }
 
 #[tokio::test]

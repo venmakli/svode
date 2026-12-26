@@ -548,6 +548,8 @@ impl CanonicalPromptMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchTerminal {
+    /// The host won the cancellation race on this exact launch turn.
+    pub shutdown_requested: bool,
     pub reason: StopReason,
     pub dispatched_at: Option<SystemTime>,
     pub observed_at: SystemTime,
@@ -834,8 +836,16 @@ struct Session {
     idle_since: Mutex<Option<Instant>>,
 }
 
+enum CancelCause {
+    Requested,
+    Replacement,
+    Shutdown,
+}
+
 #[derive(Default)]
 struct Interactions {
+    /// Set only by the first cancellation, under the turn projection lock.
+    shutdown_turn: Option<String>,
     open: Vec<OpenRequest>,
     /// Outcome of every resolved interaction of the session, so a repeated
     /// or stale answer learns it without a side effect.
@@ -3794,6 +3804,8 @@ impl AgentRuntime {
             } else {
                 (StopReason::Cancelled, None, true)
             };
+            let shutdown_requested = terminal.is_some()
+                && session.interactions.lock().unwrap().shutdown_turn.as_ref() == Some(&turn);
             let observed_at = terminal.as_ref().map(|_| SystemTime::now());
             // Updates the agent sent before its answer belong to this turn;
             // apply all of them before the turn ends.
@@ -3839,6 +3851,7 @@ impl AgentRuntime {
             drop(_ended);
             if let Some(terminal) = terminal {
                 let _ = terminal.send(LaunchTerminal {
+                    shutdown_requested,
                     reason,
                     dispatched_at: dispatched_at.filter(|_| definitive),
                     observed_at: observed_at.expect("launch completion time"),
@@ -3858,6 +3871,15 @@ impl AgentRuntime {
 
     /// Keep a late cancellation from reaching a subsequent chat turn.
     pub fn cancel_current_turn(&self, witness: &SessionTurnWitness) -> bool {
+        self.cancel_witness(witness, CancelCause::Requested)
+    }
+
+    /// Attribute shutdown only if this exact turn still accepts cancellation.
+    pub fn interrupt_for_shutdown(&self, witness: &SessionTurnWitness) {
+        self.cancel_witness(witness, CancelCause::Shutdown);
+    }
+
+    fn cancel_witness(&self, witness: &SessionTurnWitness, cause: CancelCause) -> bool {
         if !self.is_current_session_turn(witness) {
             return false;
         }
@@ -3865,17 +3887,12 @@ impl AgentRuntime {
             .writer
             .session
             .upgrade()
-            .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), false))
+            .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), cause))
     }
 
     /// Replacement cannot dismiss an interaction that opened during preflight.
     pub fn cancel_for_replacement(&self, witness: &SessionTurnWitness) -> bool {
-        self.is_current_session_turn(witness)
-            && witness
-                .writer
-                .session
-                .upgrade()
-                .is_some_and(|session| session.cancel_expected(Some(witness.turn_id()), true))
+        self.cancel_witness(witness, CancelCause::Replacement)
     }
 
     /// Recheck the root writer and its route at dispatch, while both the
@@ -4542,18 +4559,21 @@ impl Session {
     /// `cancelled` and keeps the turn `cancelling` until the agent answers
     /// the prompt or the connection drops. No-op without an active turn.
     fn cancel(&self) {
-        self.cancel_expected(None, false);
+        self.cancel_expected(None, CancelCause::Requested);
     }
 
-    fn cancel_expected(&self, expected: Option<&str>, replacing: bool) -> bool {
+    fn cancel_expected(&self, expected: Option<&str>, cause: CancelCause) -> bool {
         let mut interactions = self.interactions.lock().unwrap();
         let mut projection = self.projection.lock().unwrap();
         if !projection.turn_active()
             || projection.cancel_requested()
-            || (replacing && projection.pending().is_some())
+            || (matches!(cause, CancelCause::Replacement) && projection.pending().is_some())
             || expected.is_some_and(|turn_id| !projection.is_active_turn(turn_id))
         {
             return false;
+        }
+        if matches!(cause, CancelCause::Shutdown) {
+            interactions.shutdown_turn = expected.map(str::to_owned);
         }
         projection.cancelling();
         interactions.cancel(&mut projection, None, &self.connection.rpc);

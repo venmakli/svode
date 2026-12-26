@@ -480,6 +480,7 @@ struct Inner {
     state: Mutex<State>,
     shutdown: watch::Sender<bool>,
     observations_drained: watch::Sender<bool>,
+    routine_released: tokio::sync::Notify,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     startup: Option<Arc<crate::project_runtime::StartupGate>>,
 }
@@ -497,6 +498,7 @@ impl Lifecycle {
             state: Mutex::default(),
             shutdown: watch::Sender::new(false),
             observations_drained: watch::Sender::new(true),
+            routine_released: tokio::sync::Notify::new(),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             startup: None,
         }))
@@ -1675,6 +1677,19 @@ impl Lifecycle {
             .is_ok_and(|(_, receipt)| receipt.is_some())
     }
 
+    /// The single shutdown owner waits for checked settlement, including
+    /// any retry of a known result, before closing Git and project stores.
+    pub async fn drain_routine_turns(&self) {
+        while self.0.state.lock().unwrap().work.values().any(|entry| {
+            entry
+                .protection
+                .as_ref()
+                .is_some_and(|p| matches!(p.intent, RetainedRoutineIntent::Agent { .. }))
+        }) {
+            self.0.routine_released.notified().await;
+        }
+    }
+
     pub async fn until_shutdown(&self) {
         let _ = self.0.shutdown.subscribe().wait_for(|stop| *stop).await;
     }
@@ -1729,7 +1744,14 @@ impl Lifecycle {
             return Err(RuntimeError::operation(reason, self.snapshot(&state)));
         }
 
+        // Snapshot current publications before closing admission. Publication
+        // takes the writer lock first, so never cancel under the lifecycle lock.
+        let prompts = Self::routine_publications(&state);
         state.stopping = true;
+        drop(state);
+        for prompt in prompts {
+            prompt.interrupt_for_shutdown();
+        }
         Ok((
             StopOutcome::Stopping,
             Some(StopReceipt {
@@ -2025,6 +2047,12 @@ impl Drop for WorkLease {
                 return;
             }
             let removed = state.work.remove(&self.id);
+            if removed
+                .as_ref()
+                .is_some_and(|entry| entry.protection.is_some())
+            {
+                self.owner.0.routine_released.notify_one();
+            }
             if removed.is_some() {
                 state.work_projects.remove(&self.id);
                 state.work_revision += 1;
