@@ -24,10 +24,14 @@ import {
   CodeBlockTitle,
 } from "@/components/ui/code-block";
 import * as m from "@/paraglide/messages.js";
+import { baseLocale, type Locale } from "@/paraglide/runtime.js";
 
-// Streamdown memoizes completed blocks. Copy availability can change without
-// a single change to the Markdown, even in a previously finished block.
-export const CodeCopyContext = createContext(false);
+// Streamdown memoizes completed blocks, but their actions can change without
+// a change to the Markdown. Keep the mounted block and its wrap state.
+export const CodeActionsContext = createContext<{
+  canCopy: boolean;
+  locale: Locale;
+}>({ canCopy: false, locale: baseLocale });
 
 export function ReaderPre({ children }: { children?: ReactNode }) {
   if (
@@ -60,10 +64,10 @@ function ReaderCodeBlock({
   source: string;
   language: string;
 }) {
-  const canCopy = useContext(CodeCopyContext);
+  const { canCopy, locale } = useContext(CodeActionsContext);
   const [wrap, setWrap] = useState(false);
   const tokens = useTokens(source, language);
-  const wrapLabel = m.markdown_reader_wrap_lines();
+  const wrapLabel = m.markdown_reader_wrap_lines({}, { locale });
   return (
     <CodeBlock className="not-typeset">
       <CodeBlockHeader>
@@ -85,9 +89,9 @@ function ReaderCodeBlock({
               key={source}
               type="button"
               value={source}
-              copyLabel={m.markdown_reader_copy_code()}
-              copiedLabel={m.markdown_reader_copied()}
-              failedLabel={m.markdown_reader_copy_failed()}
+              copyLabel={m.markdown_reader_copy_code({}, { locale })}
+              copiedLabel={m.markdown_reader_copied({}, { locale })}
+              failedLabel={m.markdown_reader_copy_failed({}, { locale })}
             />
           )}
         </CodeBlockActions>

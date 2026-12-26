@@ -21,9 +21,10 @@ import {
 } from "streamdown";
 
 import * as m from "@/paraglide/messages.js";
+import { getLocale } from "@/paraglide/runtime.js";
 import { cn } from "@/shared/lib/utils";
 
-import { CodeCopyContext, ReaderPre } from "./markdown-reader-code";
+import { CodeActionsContext, ReaderPre } from "./markdown-reader-code";
 
 type RehypePlugin = NonNullable<StreamdownProps["rehypePlugins"]>[number];
 
@@ -173,6 +174,9 @@ export function MarkdownReader({
   const colorScheme = useDocumentColorScheme();
   const { renderLink, renderImages, renderInlineCode } = policy;
   const codeBlocks = Boolean(policy.codeBlocks);
+  const canCopy = policy.codeBlocks?.copy ?? false;
+  const locale = getLocale();
+  const codeActions = useMemo(() => ({ canCopy, locale }), [canCopy, locale]);
   const components = useMemo<StreamdownProps["components"]>(
     () => ({
       ...(typeset && typesetComponents),
@@ -290,9 +294,9 @@ export function MarkdownReader({
         className={cn("w-full min-w-0 max-w-full text-sm", className)}
         data-markdown-reader
       >
-        <CodeCopyContext.Provider value={policy.codeBlocks?.copy ?? false}>
+        <CodeActionsContext.Provider value={codeActions}>
           {body}
-        </CodeCopyContext.Provider>
+        </CodeActionsContext.Provider>
       </div>
     </MarkdownReaderBoundary>
   );

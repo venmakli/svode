@@ -604,6 +604,38 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
   const codeAnswer =
     "~~~js\n  const n = 1;\n\n  n++\n~~~\n\nAfter\n\n~~~custom-xyz\n  two\n~~~";
 
+  test("changing locale updates code action labels in place and preserves each block's wrap state", async () => {
+    try {
+      const idle = snapshot({ ...message(false), summary: codeAnswer }, false);
+      const view = await mount(idle);
+      const blocks = view.container.querySelectorAll(blockSelector);
+      expect(blocks).toHaveLength(2);
+      const actions = Array.from(blocks, (block) => ({
+        wrap: block.querySelector<HTMLButtonElement>("button[aria-pressed]")!,
+        copy: block.querySelector<HTMLButtonElement>(copySelector)!,
+      }));
+      await act(async () => actions[0].wrap.click());
+
+      for (const locale of ["en", "ru", "en"] as const) {
+        await setLocale(locale, { reload: false });
+        await view.update(idle);
+        const wrapLabel = locale === "ru" ? "Переносить строки" : "Wrap lines";
+        const copyLabel = locale === "ru" ? "Копировать код" : "Copy code";
+        for (const [index, { wrap, copy }] of actions.entries()) {
+          expect(wrap.isConnected && copy.isConnected).toBe(true);
+          expect(wrap.getAttribute("aria-pressed")).toBe(String(index === 0));
+          expect(wrap.title).toBe(wrapLabel);
+          expect(wrap.getAttribute("aria-label")).toBe(wrapLabel);
+          expect(copy.title).toBe(copyLabel);
+          expect(copy.getAttribute("aria-label")).toBe(copyLabel);
+        }
+      }
+    } finally {
+      await setLocale("en", { reload: false });
+      await unmountAll();
+    }
+  });
+
   test("code actions follow the whole answer across media and preserve independent wrap and exact copy after highlighting", async () => {
     const writes: string[] = [];
     let denied = true;
