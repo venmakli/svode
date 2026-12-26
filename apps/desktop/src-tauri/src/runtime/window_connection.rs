@@ -48,6 +48,10 @@ pub(crate) enum WindowConnectionRequest {
         delete_files: bool,
         check_only: bool,
     },
+    CheckProjectCreation {
+        operation: String,
+        key: Option<OperationKey>,
+    },
     CheckTerminalCreation {
         params: Value,
         key: OperationKey,
@@ -173,6 +177,14 @@ impl WindowConnectionRequest {
                         ),
                     );
                     Ok(Value::Null)
+                }
+                Self::CheckProjectCreation { operation, key } => {
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    if copy_session.is_none() {
+                        return routes.check_home_creation(&operation, key).await;
+                    }
+                    let _ = (operation, key);
+                    Err(RuntimeError::AddressDenied)
                 }
                 Self::CheckCollectionCreation {
                     operation,

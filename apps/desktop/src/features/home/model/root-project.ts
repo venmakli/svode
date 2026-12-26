@@ -11,9 +11,9 @@ export type CreateProjectSubmit = (
   icon: string,
   description: string | undefined,
   path: string,
-) => void | Promise<void>;
+) => void | Promise<boolean | void>;
 
 export type CloneProjectSubmit = (
   url: string,
   targetPath: string,
-) => void | Promise<void>;
+) => void | Promise<boolean | void>;

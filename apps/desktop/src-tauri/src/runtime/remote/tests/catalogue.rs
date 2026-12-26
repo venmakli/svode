@@ -381,6 +381,15 @@ async fn prepared_home_provisioning_keeps_clone_credential_workflow_on_one_admit
         // No network access: refuse only this synthetic URL until the host
         // saves a genuine Git credential, then clone the exact local source.
         svode_testkit::write_executable(&bin.join("git"), format!(r#"#!/bin/sh
+case "$PWD $*" in
+  *lost-create*" init --object-format="*|*" clone "*lost-clone)
+    echo "$*" >> "$HOME/effects"
+    for i in $(seq 1 500); do
+      if [ -f "$HOME/release" ]; then break; fi
+      sleep 0.02
+    done
+    ;;
+esac
 if [ "$3" = clone ] && [ "$6" = {url} ]; then
   if [ ! -s "$HOME/.git-credentials" ]; then echo 'Authentication failed for synthetic repository' >&2; exit 128; fi
   exec '{}' "$1" "$2" "$3" "$4" "$5" 'file://{}' "$7"
@@ -447,7 +456,7 @@ exec '{}' "$@"
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let progress = svode_runtime::stream::Stream::new(move |message| {
             let _ = send.send(serde_json::from_str::<Value>(&message).unwrap());
-            true
+            false // Only the progress consumer disappears. The original reply still wins.
         });
         let clone=routes.try_local_home_provisioning("project_clone", &clone_params, Some(&progress), None).await.unwrap().unwrap();
         assert_eq!(receive.try_recv().unwrap()["spacePath"],json!(target));
@@ -476,7 +485,196 @@ exec '{}' "$@"
         let registrations=observer.registered_projects().await.unwrap();
         assert_eq!(registrations.len(),1);
         assert_eq!(registrations[0].address,clone_address);
+        lost_home_responses(&routes,&observer,root,&home,url,&clone_address).await;
         assert!(!config.join(".rt/service.json").exists());
         server.kill().await.unwrap();
     }).await.expect("bounded retained Home provisioning fixture");
+}
+
+async fn lost_home_responses(
+    routes: &RemoteRoutes,
+    observer: &local::LocalHostRoute,
+    root: &Path,
+    home: &Path,
+    url: &str,
+    clone_address: &ProjectAddress,
+) {
+    assert!(matches!(
+        routes.check_home_creation("create_space", None).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    for (operation, after_registration) in [
+        ("create_project", false),
+        ("project_clone", false),
+        ("create_project", true),
+        ("project_clone", true),
+    ] {
+        let retained = routes
+            .retain_local_home(
+                local::LocalHostIntent::JoinOnly,
+                &crate::mcp::active::ActiveProjectState::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let creating = operation == "create_project";
+        let parent = root.join(if after_registration {
+            "after"
+        } else {
+            "before"
+        });
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join(if creating {
+            "lost-create"
+        } else {
+            "lost-clone"
+        });
+        let params = if creating {
+            json!({"name":"Clone source","icon":"","description":null,"path":path})
+        } else {
+            json!({"url":url,"targetPath":path,"progressId":null})
+        };
+        let effects = home.join("effects");
+        let release = home.join("release");
+        let entered = async {
+            while !effects.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let key = if after_registration {
+            // Stop polling the original reply at the Git gate. Drop it
+            // only once an independent observer sees the registration.
+            let client = routes.join_local_channel().await.unwrap().unwrap();
+            let key = client.operation_key();
+            let request = client.call_keyed(
+                RequestAddress::Host,
+                operation,
+                params.as_object().unwrap().clone(),
+                key,
+            );
+            tokio::pin!(request);
+            tokio::select! {
+                _ = entered => {},
+                result = &mut request => panic!("missing Git gate: {result:?}"),
+            }
+            fs::write(&release, []).unwrap();
+            loop {
+                let rows = observer.registered_projects().await.unwrap();
+                if path.exists()
+                    && rows.iter().any(|row| {
+                        Path::new(&row.path).canonicalize().unwrap() == path.canonicalize().unwrap()
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            client.disconnect();
+            key
+        } else {
+            let request = routes.try_local_home_provisioning(operation, &params, None, None);
+            tokio::pin!(request);
+            tokio::select! {
+                _ = entered => {},
+                result = &mut request => panic!("missing Git gate: {result:?}"),
+            }
+            retained.disconnect_for_test();
+            let Err(RuntimeError::CreationOutcomeUnknown { key }) = request.await else {
+                panic!("lost Home response did not retain the key")
+            };
+            assert_eq!(
+                routes
+                    .check_home_creation(operation, Some(key))
+                    .await
+                    .unwrap()["status"],
+                "running"
+            );
+            fs::write(&release, []).unwrap();
+            key
+        };
+        let read = || routes.check_home_creation(operation, Some(key));
+        let result = loop {
+            let result = read().await.unwrap();
+            if result["status"] != "running" {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(result["status"], "completed", "{result:?}");
+        let unauthorized = routes.join_local_channel().await.unwrap().unwrap();
+        assert!(matches!(
+            unauthorized
+                .operation_outcome(
+                    RequestAddress::Project {
+                        project: clone_address.clone()
+                    },
+                    operation,
+                    key
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        // A second read on another Home channel must be idempotent.
+        routes
+            .retained_local_home()
+            .await
+            .unwrap()
+            .disconnect_for_test();
+        assert_eq!(read().await.unwrap(), result);
+        assert_eq!(
+            routes.check_home_creation(operation, None).await.unwrap()["status"],
+            "unknown"
+        );
+        let mut other = key;
+        other.instance_id = uuid::Uuid::new_v4();
+        assert_eq!(
+            routes
+                .check_home_creation(operation, Some(other))
+                .await
+                .unwrap()["status"],
+            "unknown"
+        );
+        other = key;
+        other.key = uuid::Uuid::new_v4();
+        assert_eq!(
+            routes
+                .check_home_creation(operation, Some(other))
+                .await
+                .unwrap()["status"],
+            "unknown"
+        );
+        let wrong_operation = if creating {
+            "project_clone"
+        } else {
+            "create_project"
+        };
+        assert_eq!(
+            routes
+                .check_home_creation(wrong_operation, Some(key))
+                .await
+                .unwrap()["status"],
+            "unknown"
+        );
+        let rows = observer.registered_projects().await.unwrap();
+        let id = result["value"]["id"].as_str().unwrap();
+        let canonical = path.canonicalize().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| Path::new(&row.path).canonicalize().unwrap() == canonical)
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| row.address.project_id == id
+            && Path::new(&row.path).canonicalize().unwrap() == canonical));
+        assert_eq!(
+            Path::new(result["value"]["path"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            canonical
+        );
+        assert!(path.join(".svode/config.json").is_file());
+        assert_eq!(fs::read_to_string(&effects).unwrap().lines().count(), 1);
+        fs::remove_file(effects).unwrap();
+        fs::remove_file(release).unwrap();
+    }
 }

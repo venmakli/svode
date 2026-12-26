@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { useHomeProvisioning } from "./use-home-provisioning";
 import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
 import { useSpace, useSpaceActions } from "@/features/space";
@@ -13,18 +14,26 @@ interface UseCreateRootProjectInput {
 export function useCreateRootProject({
   openProject,
   setCreateDialogOpen,
-}: UseCreateRootProjectInput): CreateProjectSubmit {
+}: UseCreateRootProjectInput) {
+  const provision = useHomeProvisioning();
   const { openRootFolder } = useSpace();
   const { createRoot } = useSpaceActions();
 
   return useCallback<CreateProjectSubmit>(
     async (name, icon, description, path) => {
       try {
-        const project = await createRoot(name, icon, description, path);
-        setCreateDialogOpen(false);
-        await openProject(project.id);
+        return await provision({
+          kind: "create",
+          name,
+          path,
+          start: () => createRoot(name, icon, description, path),
+          open: (id) => {
+            setCreateDialogOpen(false);
+            return openProject(id);
+          },
+        });
       } catch (err) {
-        const errStr = String(err);
+        const errStr = getRootProjectErrorDescription(err) ?? String(err);
         if (errStr.includes("Project already exists")) {
           toast.info(m.home_project_already_exists());
           setCreateDialogOpen(false);
@@ -37,15 +46,16 @@ export function useCreateRootProject({
               description: getRootProjectErrorDescription(openErr),
             });
           }
-          return;
+          return true;
         }
 
         console.error("Failed to create project:", err);
         toast.error(m.toast_error(), {
           description: getRootProjectErrorDescription(err),
         });
+        return false;
       }
     },
-    [createRoot, openProject, openRootFolder, setCreateDialogOpen],
+    [createRoot, openProject, openRootFolder, setCreateDialogOpen, provision],
   );
 }

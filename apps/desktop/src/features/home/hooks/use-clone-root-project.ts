@@ -7,10 +7,8 @@ import {
   type GitAuthChallenge,
   type GitCredentialTarget,
 } from "@/features/git";
-import {
-  refreshRootCatalogueOnFailure,
-  registerRootSpace,
-} from "@/features/space";
+import { refreshRootCatalogueOnFailure } from "@/features/space";
+import { useHomeProvisioning } from "./use-home-provisioning";
 import { cloneRootProject } from "../api/root-project-actions";
 import { getRootProjectErrorDescription } from "../lib/root-project-errors";
 import { projectNameFromCloneUrl } from "@/features/project-provisioning";
@@ -30,6 +28,7 @@ export function useCloneRootProject({
   openProject,
   setCloneDialogOpen,
 }: UseCloneRootProjectInput) {
+  const provision = useHomeProvisioning();
   const [cloningProject, setCloningProject] = useState<CloningProject | null>(
     null,
   );
@@ -45,40 +44,44 @@ export function useCloneRootProject({
 
   const handleCloneProject = useCallback<CloneProjectSubmit>(
     async (url, targetPath) => {
-      setCloneDialogOpen(false);
-
-      setCloningProject({
-        name: projectNameFromCloneUrl(url),
-        path: targetPath,
-        phase: "Starting",
-        percent: 0,
-      });
-
-      try {
-        const project = await refreshRootCatalogueOnFailure(
-          () =>
-            cloneRootProject(url, targetPath, (progress) => {
-              setCloningProject((prev) =>
-                prev?.path === targetPath
-                  ? {
-                      ...prev,
-                      phase: progress.phase,
-                      percent: progress.percent,
-                    }
-                  : prev,
-              );
-            }),
-          (error) => !isGitAuthRequiredError(error),
-        );
-
+      const name = projectNameFromCloneUrl(url);
+      const clear = () =>
         setCloningProject((prev) => (prev?.path === targetPath ? null : prev));
-        registerRootSpace(project);
-        await openProject(project.id);
+      try {
+        return await provision({
+          kind: "clone",
+          name,
+          path: targetPath,
+          start: () => {
+            setCloneDialogOpen(false);
+            setCloningProject({
+              name,
+              path: targetPath,
+              phase: "Starting",
+              percent: 0,
+            });
+            return refreshRootCatalogueOnFailure(
+              () =>
+                cloneRootProject(url, targetPath, (progress) => {
+                  setCloningProject((prev) =>
+                    prev?.path === targetPath
+                      ? {
+                          ...prev,
+                          phase: progress.phase,
+                          percent: progress.percent,
+                        }
+                      : prev,
+                  );
+                }),
+              (error) => !isGitAuthRequiredError(error),
+            );
+          },
+          settled: clear,
+          open: openProject,
+        });
       } catch (err) {
         if (isGitAuthRequiredError(err)) {
-          setCloningProject((prev) =>
-            prev?.path === targetPath ? null : prev,
-          );
+          clear();
           setPendingClone({ url, targetPath });
           setAuthChallenge(
             gitAuthChallengeFromRemoteUrl({
@@ -92,7 +95,7 @@ export function useCloneRootProject({
           );
           setAuthError(null);
           setAuthOpen(true);
-          return;
+          return false;
         }
 
         console.error("project_clone failed:", err);
@@ -111,9 +114,10 @@ export function useCloneRootProject({
             prev?.path === targetPath && prev.error === message ? null : prev,
           );
         }, 6000);
+        return false;
       }
     },
-    [openProject, setCloneDialogOpen],
+    [openProject, setCloneDialogOpen, provision],
   );
 
   const setAuthDialogOpen = useCallback((open: boolean) => {

@@ -25,6 +25,7 @@ export type SpacePublicState = Pick<
   | "isLoadingRoots"
   | "explicitHome"
   | "loadRootSpaces"
+  | "refreshRootSpaces"
   | "openRoot"
   | "createRoot"
   | "openRootFolder"
@@ -71,6 +72,7 @@ function selectPublicState(state: SpaceState): SpacePublicState {
     isLoadingRoots: state.isLoadingRoots,
     explicitHome: state.explicitHome,
     loadRootSpaces: state.loadRootSpaces,
+    refreshRootSpaces: state.refreshRootSpaces,
     openRoot: state.openRoot,
     createRoot: state.createRoot,
     openRootFolder: state.openRootFolder,

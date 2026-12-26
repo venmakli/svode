@@ -12,6 +12,56 @@ import {
 export class RuntimeCapabilityUnavailableError extends Error {}
 export class RemoteRuntimeActionError extends Error {}
 export class RuntimeOutcomeUnknownError extends Error {}
+export class RuntimeCreationRunning extends Error {}
+
+type ProjectOutcome =
+  | { status: "running" | "unknown" }
+  | { status: "completed"; value: unknown }
+  | {
+      status: "failed";
+      error: { class: string; code?: string; evidence?: unknown };
+    };
+
+async function checkProjectCreation(operation: string, key: unknown) {
+  // Only a recorded failure can reject the original action. The read
+  // itself can fail with domain-shaped evidence (including a kind).
+  const outcome = await invokeRuntimeRequest<ProjectOutcome>({
+    type: "check_project_creation",
+    operation,
+    key: key ?? null,
+  }).catch((cause) => {
+    throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown(), {
+      cause,
+    });
+  });
+  if (outcome.status === "completed") return outcome.value;
+  if (outcome.status === "running") throw new RuntimeCreationRunning();
+  if (
+    outcome.status === "failed" &&
+    [
+      "capability_unavailable",
+      "address_denied",
+      "projection_denied",
+      "invalid_parameters",
+    ].includes(outcome.error.class)
+  ) {
+    throw {
+      kind: outcome.error.class,
+      message: m.runtime_error_capability_unavailable(),
+    };
+  }
+  if (outcome.status === "failed" && outcome.error.class === "operation") {
+    const { evidence, code } = outcome.error;
+    if (evidence && typeof evidence === "object" && "kind" in evidence)
+      throw evidence;
+    throw {
+      kind: code,
+      message: typeof evidence === "string" ? evidence : undefined,
+    };
+  }
+  throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown());
+}
+
 export class RuntimeCopySupersededError extends Error {}
 export { LocalHomeConnectionError } from "./local-home-error";
 
@@ -385,6 +435,24 @@ async function invokeRuntimeRequest<T>(
   } catch (error) {
     if (!preserveImportOutcome && !isCurrentCopySession(copySession)) {
       throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+    }
+    const operation = request.operation;
+    if (
+      request.type === "call" &&
+      (operation === "create_project" || operation === "project_clone") &&
+      (!(error && typeof error === "object" && "class" in error) ||
+        error.class === "creation_outcome_unknown" ||
+        error.class === "operation_outcome_unknown" ||
+        error.class === "response_encoding")
+    ) {
+      const key =
+        error && typeof error === "object" && "key" in error
+          ? error.key
+          : undefined;
+      throw new RuntimeCreationNeedsCheck(
+        () => checkProjectCreation(operation, key),
+        error,
+      );
     }
     if (error && typeof error === "object" && "class" in error) {
       switch (error.class) {

@@ -1,3 +1,4 @@
+import { leaveProjectCreation, useProjectCheck } from "./use-home-provisioning";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   pickRootProjectFolder,
@@ -65,22 +66,41 @@ export function useCloneProjectDialog({
     };
   }, [enabled, targetPath, urlValid]);
 
+  const pending = useProjectCheck(targetPath);
   const handleSubmit = useCallback(
     (event: FormEvent) => {
       event.preventDefault();
+      if (pending) {
+        void pending.check?.();
+        return;
+      }
       if (!urlValid || !targetFolder.trim()) return;
-      void onSubmit(trimmedUrl, targetPath);
-      resetForm();
+      void Promise.resolve(onSubmit(trimmedUrl, targetPath)).then(
+        (confirmed) => {
+          if (confirmed !== false) resetForm();
+        },
+      );
     },
-    [onSubmit, resetForm, targetFolder, targetPath, trimmedUrl, urlValid],
+    [
+      onSubmit,
+      pending,
+      resetForm,
+      targetFolder,
+      targetPath,
+      trimmedUrl,
+      urlValid,
+    ],
   );
 
   const handleOpenChange = useCallback(
     (value: boolean) => {
-      if (!value) resetForm();
+      if (!value) {
+        leaveProjectCreation();
+        if (!pending) resetForm();
+      }
       onOpenChange(value);
     },
-    [onOpenChange, resetForm],
+    [onOpenChange, pending, resetForm],
   );
 
   const handleBrowseFolder = useCallback(async () => {
@@ -94,6 +114,7 @@ export function useCloneProjectDialog({
     handleBrowseFolder,
     handleOpenChange,
     handleSubmit,
+    pending,
     isCheckingTarget,
     isValid:
       urlValid &&

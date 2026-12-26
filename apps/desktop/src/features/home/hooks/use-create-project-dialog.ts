@@ -1,3 +1,4 @@
+import { leaveProjectCreation, useProjectCheck } from "./use-home-provisioning";
 import { useCallback, useState, type FormEvent } from "react";
 import { pickRootProjectFolder } from "../api/root-project-actions";
 import type { CreateProjectSubmit } from "../model/root-project";
@@ -23,28 +24,39 @@ export function useCreateProjectDialog({
     setFolderPath("");
   }, []);
 
+  const pending = useProjectCheck(folderPath);
   const handleSubmit = useCallback(
     (event: FormEvent) => {
       event.preventDefault();
+      if (pending) {
+        void pending.check?.();
+        return;
+      }
       if (!name.trim() || !folderPath.trim()) return;
 
-      void onSubmit(
-        name.trim(),
-        icon,
-        description.trim() || undefined,
-        folderPath.trim(),
-      );
-      resetForm();
+      void Promise.resolve(
+        onSubmit(
+          name.trim(),
+          icon,
+          description.trim() || undefined,
+          folderPath.trim(),
+        ),
+      ).then((confirmed) => {
+        if (confirmed !== false) resetForm();
+      });
     },
-    [description, folderPath, icon, name, onSubmit, resetForm],
+    [description, folderPath, icon, name, onSubmit, pending, resetForm],
   );
 
   const handleOpenChange = useCallback(
     (value: boolean) => {
-      if (!value) resetForm();
+      if (!value) {
+        leaveProjectCreation();
+        if (!pending) resetForm();
+      }
       onOpenChange(value);
     },
-    [onOpenChange, resetForm],
+    [onOpenChange, pending, resetForm],
   );
 
   const handleBrowseFolder = useCallback(async () => {
@@ -60,6 +72,7 @@ export function useCreateProjectDialog({
     handleBrowseFolder,
     handleOpenChange,
     handleSubmit,
+    pending,
     icon,
     isValid: name.trim() !== "" && folderPath.trim() !== "",
     name,

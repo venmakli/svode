@@ -1,5 +1,9 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 import { FolderGit2, FolderOpen, FolderPlus } from "lucide-react";
+import {
+  useProjectCheck,
+  projectCheckLabel,
+} from "../hooks/use-home-provisioning";
 import { Progress } from "@/components/ui/progress";
 import {
   Sidebar,
@@ -191,11 +195,16 @@ export function HomeSidebar({
 
 /** A project being cloned: its progress until it becomes a project row. */
 function CloningProjectRow({ project }: { project: CloningProject }) {
+  const status = projectCheckLabel(useProjectCheck(project.path)?.status);
   return (
     <SidebarMenuItem>
       <div className="flex flex-col gap-1 rounded-md px-2 py-1.5 text-sm opacity-70">
         <span className="truncate">{project.name}</span>
-        {project.error ? (
+        {status ? (
+          <span role="status" className="text-xs text-muted-foreground">
+            {status}
+          </span>
+        ) : project.error ? (
           <span className="truncate text-xs text-destructive">
             {project.error}
           </span>

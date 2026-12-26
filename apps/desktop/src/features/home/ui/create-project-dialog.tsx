@@ -1,4 +1,8 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import {
+  leaveProjectCreation,
+  projectCheckLabel,
+} from "../hooks/use-home-provisioning";
 import {
   ProjectMachineSelect,
   RemoteProjectForm,
@@ -46,6 +50,7 @@ export function CreateProjectDialog({
     handleBrowseFolder,
     handleOpenChange,
     handleSubmit,
+    pending,
     icon,
     isValid,
     name,
@@ -56,6 +61,9 @@ export function CreateProjectDialog({
   } = useCreateProjectDialog({ onOpenChange, onSubmit });
 
   const [machineId, setMachineId] = useState("local");
+  useLayoutEffect(() => {
+    if (open) leaveProjectCreation();
+  }, [open, machineId, folderPath, name, icon, description]);
   const remote = machines.find((item) => item.machine.id === machineId);
   const where = (
     <ProjectMachineSelect
@@ -182,6 +190,11 @@ export function CreateProjectDialog({
             </div>
           </div>
 
+          {projectCheckLabel(pending?.status) && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {projectCheckLabel(pending?.status)}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"
@@ -190,8 +203,14 @@ export function CreateProjectDialog({
             >
               {m.project_cancel()}
             </Button>
-            <Button type="submit" disabled={!isValid || machineId !== "local"}>
-              {m.project_create()}
+            <Button
+              type="submit"
+              aria-disabled={pending && !pending.check}
+              disabled={(!pending && !isValid) || machineId !== "local"}
+            >
+              {pending && pending.status !== "sending"
+                ? m.page_save_check_outcome()
+                : m.project_create()}
             </Button>
           </DialogFooter>
         </form>

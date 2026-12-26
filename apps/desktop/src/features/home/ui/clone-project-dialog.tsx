@@ -1,4 +1,8 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import {
+  leaveProjectCreation,
+  projectCheckLabel,
+} from "../hooks/use-home-provisioning";
 import {
   ProjectMachineSelect,
   RemoteProjectForm,
@@ -43,6 +47,7 @@ export function CloneProjectDialog({
     handleBrowseFolder,
     handleOpenChange,
     handleSubmit,
+    pending,
     isValid,
     repoName,
     setTargetFolder,
@@ -59,6 +64,9 @@ export function CloneProjectDialog({
     enabled: open && machineId === "local",
   });
 
+  useLayoutEffect(() => {
+    if (open) leaveProjectCreation();
+  }, [open, machineId, url, targetFolder]);
   const remote = machines.find((item) => item.machine.id === machineId);
   const where = (
     <ProjectMachineSelect
@@ -170,7 +178,7 @@ export function CloneProjectDialog({
                   <FolderOpen className="h-4 w-4" />
                 </Button>
               </div>
-              {targetExists ? (
+              {pending ? null : targetExists ? (
                 <p className="text-xs text-destructive">
                   {m.git_clone_folder_exists({ slug: repoName })}
                 </p>
@@ -182,6 +190,11 @@ export function CloneProjectDialog({
             </div>
           </div>
 
+          {projectCheckLabel(pending?.status) && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {projectCheckLabel(pending?.status)}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"
@@ -190,8 +203,14 @@ export function CloneProjectDialog({
             >
               {m.home_clone_cancel()}
             </Button>
-            <Button type="submit" disabled={!isValid || machineId !== "local"}>
-              {m.home_clone_action()}
+            <Button
+              type="submit"
+              aria-disabled={pending && !pending.check}
+              disabled={(!pending && !isValid) || machineId !== "local"}
+            >
+              {pending && pending.status !== "sending"
+                ? m.page_save_check_outcome()
+                : m.home_clone_action()}
             </Button>
           </DialogFooter>
         </form>

@@ -17,7 +17,11 @@ use svode_runtime::{Capability, RuntimeError};
 use super::LocalHostRoute;
 use crate::runtime::{
     copy_address,
-    remote::{RemoteRoutes, channel_error, decode},
+    remote::{
+        RemoteRoutes, channel_error,
+        client::{OUTCOME_TIMEOUT, RECONNECT_INTERVAL},
+        decode,
+    },
 };
 
 #[allow(
@@ -224,6 +228,38 @@ impl LocalHostRoute {
 }
 
 impl RemoteRoutes {
+    /// Wait for the existing Home relay's join-only recovery. Do not select
+    /// a project, start the server or reuse a credential workflow.
+    pub(in crate::runtime) async fn check_home_creation(
+        &self,
+        operation: &str,
+        key: Option<OperationKey>,
+    ) -> Result<Value, RuntimeError> {
+        if !matches!(operation, "create_project" | "project_clone") {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let outcome = tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            let host = loop {
+                if let Some(host) = self.retained_local_home().await {
+                    break host;
+                }
+                tokio::time::sleep(RECONNECT_INTERVAL).await;
+            };
+            host.require(Capability::ProjectProvisioning)?;
+            let Some(key) = key.filter(|key| key.instance_id == host.native_instance()) else {
+                // A registration has no durable attempt ID. Even a matching
+                // path in the current catalogue cannot prove this attempt.
+                host.registered_projects().await?;
+                return Ok(OperationOutcome::Unknown);
+            };
+            host.check_local_provisioning(operation, key).await
+        })
+        .await
+        .map_err(|_| RuntimeError::OperationOutcomeUnknown)??;
+        // A refused read is not a recorded failure of the original write.
+        Ok(json!(outcome))
+    }
+
     /// The renderer's own-installation provisioning workflow uses the Home
     /// connection for clone, refusal receipt, credentials and progress. A
     /// missing or detached Home cannot be replaced by a fresh short join or
