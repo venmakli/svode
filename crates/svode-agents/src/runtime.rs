@@ -2980,6 +2980,9 @@ impl AgentRuntime {
                 )
                 .await;
         }
+        // A successful replay of a listed session can prove observed files
+        // even without a writer. Only writers appear in sessions().
+        session.listed.store(true, Ordering::Relaxed);
         self.inner.register(key.clone(), session);
         Ok(())
     }

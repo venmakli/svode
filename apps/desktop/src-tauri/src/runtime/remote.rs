@@ -474,6 +474,7 @@ pub(crate) struct RemoteProject {
     connection_state: Mutex<ConnectionState>,
     reconnect_wake: tokio::sync::Notify,
     content_sources: Mutex<HashMap<String, ContentBinding>>,
+    session_image_reads: AsyncMutex<()>,
     playback_reads: Arc<tokio::sync::Semaphore>,
     web_reads: Arc<tokio::sync::Semaphore>,
 }
@@ -499,6 +500,7 @@ impl RemoteProject {
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
+            session_image_reads: AsyncMutex::default(),
             playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             web_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
@@ -521,6 +523,7 @@ impl RemoteProject {
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
+            session_image_reads: AsyncMutex::default(),
             playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             web_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
@@ -814,26 +817,56 @@ impl RemoteProject {
                 None
             };
             let client = &binding.client;
-            let mut stream = if window.partial {
-                client
-                    .open_range_bytes(
-                        self.project_target(),
-                        Capability::ContentSource,
-                        token.into(),
-                        window.offset,
-                        window.length,
-                    )
+            let open = || async {
+                if window.partial {
+                    client
+                        .open_range_bytes(
+                            self.project_target(),
+                            Capability::ContentSource,
+                            token.into(),
+                            window.offset,
+                            window.length,
+                        )
+                        .await
+                } else {
+                    client
+                        .open_bytes(
+                            self.project_target(),
+                            Capability::ContentSource,
+                            token.into(),
+                        )
+                        .await
+                }
+                .map_err(channel_error)
+            };
+            // Git, activity and queue can leave only one stream free. Hold
+            // this turn through EOF, including when several tiles mount at once.
+            let _image_turn;
+            let mut stream = if session && binding.mime.starts_with("image/") {
+                use tokio::time::{Duration, Instant, sleep, timeout_at};
+                let deadline = Instant::now() + Duration::from_secs(8);
+                _image_turn = timeout_at(deadline, self.session_image_reads.lock())
                     .await
+                    .map_err(|_| RuntimeError::TransportBusy)?;
+                self.ensure_content_binding_current(token, client).await?;
+                let mut result = open().await;
+                // Peek can still occupy the last slot as the main view opens.
+                // Retry only admission on this exact channel and capability.
+                let mut delay = Duration::from_millis(50);
+                while matches!(result, Err(RuntimeError::TransportBusy)) {
+                    result = timeout_at(deadline, async {
+                        sleep(delay).await;
+                        self.ensure_content_binding_current(token, client).await?;
+                        open().await
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::TransportBusy)?;
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+                result?
             } else {
-                client
-                    .open_bytes(
-                        self.project_target(),
-                        Capability::ContentSource,
-                        token.into(),
-                    )
-                    .await
-            }
-            .map_err(channel_error)?;
+                open().await?
+            };
             if stream.length() != Some(window.length)
                 || window.length > svode_runtime::content_source::media::FULL_RESPONSE_LIMIT
             {

@@ -4303,6 +4303,52 @@ async fn reading_replays_the_history_then_closes_the_session_without_a_writer() 
 }
 
 #[tokio::test]
+async fn read_only_replay_proves_an_observed_image_until_the_projection_is_replaced() {
+    use crate::session_files::{FileSelector, ItemFile, TextReference};
+
+    let runtime = AgentRuntime::default();
+    let key = SessionKey::from_acp("scripted", "s7", false);
+    let (id, mut agent) = attached_with(&runtime, &reading(None));
+    agent_initialized(&runtime, id, &mut agent).await;
+    let replay = || {
+        vec![
+            user_chunk("Test"),
+            agent_chunk("```js\n1\n```\n\n![image](tile.png)\n\n```xyzqa\n2\n```"),
+        ]
+    };
+    read(&runtime, id, &mut agent, &key, replay(), true)
+        .await
+        .unwrap();
+    let observe = |literal: &str| {
+        let snapshot = runtime.subscribe(&key).unwrap().snapshot;
+        runtime.observe_session_file(
+            &key,
+            ItemFile {
+                assignment: None,
+                item_id: snapshot.items[1].id.clone(),
+                selector: FileSelector::Text {
+                    literal: literal.into(),
+                    syntax: TextReference::Image,
+                },
+            },
+        )
+    };
+    let proof = observe("tile.png").expect("an observed image in read-only history");
+    assert!(proof.current());
+    assert_eq!(proof.cwd(), Path::new("/project"));
+    assert!(observe("other.png").is_none());
+    assert!(runtime.sessions().is_empty());
+    assert_eq!(runtime.writers().writer(&key), None);
+
+    // Reopening the same history must require a fresh proof.
+    read(&runtime, id, &mut agent, &key, replay(), true)
+        .await
+        .unwrap();
+    assert!(!proof.current());
+    assert!(observe("tile.png").unwrap().current());
+}
+
+#[tokio::test]
 async fn an_agent_without_close_keeps_the_read_session_attached_and_idle() {
     let runtime = AgentRuntime::default();
     let key = SessionKey::from_acp("scripted", "s7", false);

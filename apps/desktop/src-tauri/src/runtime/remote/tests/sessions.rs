@@ -81,6 +81,88 @@ fn package() -> tauri::PackageInfo {
     }
 }
 
+// Keep one real subscription from the caller and vary the other three
+// slots on the same connection, as when Peek overlaps the main chat.
+async fn overlapping_session_images(
+    routes: Arc<RemoteRoutes>,
+    session: Value,
+    requests: [Value; 2],
+    pdf: String,
+) {
+    let route = routes.window("first").unwrap();
+    let issue = |request| async {
+        let value = route
+            .call("content_source_session_issue", request, None)
+            .await
+            .unwrap();
+        assert_eq!(value["mimeType"], "image/png");
+        value["capabilityToken"].as_str().unwrap().to_owned()
+    };
+    let revoked = issue(requests[0].clone()).await;
+    let [first, second] = requests;
+    let first = issue(first).await;
+    let second = issue(second).await;
+    let mut extra = Vec::new();
+    for _ in 0..3 {
+        extra.push(subscribe(&routes, "first", &session).await.unwrap());
+    }
+    // Non-images retain immediate backpressure. Images may wait for a
+    // slot, but releasing their exact token must interrupt that wait.
+    assert!(matches!(
+        route.read_session_content(&pdf, false, None).await,
+        Err(RuntimeError::TransportBusy)
+    ));
+    let pending = route.read_session_content(&revoked, false, None);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    route.release_content_token(&revoked);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap(),
+        Err(RuntimeError::AddressDenied)
+    ));
+    let images = async {
+        tokio::try_join!(
+            route.read_session_content(&first, false, None),
+            route.read_session_content(&second, false, None),
+        )
+    };
+    tokio::pin!(images);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut images)
+            .await
+            .is_err()
+    );
+    let unsubscribe = |id| {
+        routed(
+            &routes,
+            "first",
+            "agent_runtime_unsubscribe",
+            json!({"subscription": id}),
+        )
+    };
+    unsubscribe(extra.pop().unwrap().0).await.unwrap();
+    let (left, right) = images.await.unwrap();
+    assert_eq!(left.2, session_png(1));
+    assert_eq!(right.2, session_png(2));
+    for (id, _) in extra {
+        unsubscribe(id).await.unwrap();
+    }
+}
+
+fn session_png(width: u32) -> Vec<u8> {
+    let mut image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    image.extend_from_slice(&width.to_be_bytes());
+    image.extend_from_slice(&32u32.to_be_bytes());
+    image.extend_from_slice(&[8, 6, 0, 0, 0]);
+    image
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prepared_local_session_context_and_actor_routes_share_exact_host_owners() {
     let Some(binary) = binary() else { return };
@@ -155,6 +237,8 @@ async fn exercise(binary: PathBuf) {
     let personal = root.join("personal");
     fs::create_dir_all(&personal).unwrap();
     fs::write(personal.join("Report.pdf"), b"%PDF Personal session bytes").unwrap();
+    fs::write(personal.join("first.png"), session_png(1)).unwrap();
+    fs::write(personal.join("second.png"), session_png(2)).unwrap();
     fs::write(personal.join("view.html"), "<p>Personal session HTML</p>").unwrap();
     fs::write(personal.join("unsupported.dat"), b"No renderer preview").unwrap();
     fs::create_dir(personal.join("folder")).unwrap();
@@ -190,7 +274,7 @@ async fn exercise(binary: PathBuf) {
         project: actual.clone(),
     }
     .spawn();
-    let routes = RemoteRoutes::client_only(config);
+    let routes = Arc::new(RemoteRoutes::client_only(config));
     let host = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(host) = routes.local_host(JoinOnly).await {
@@ -459,6 +543,19 @@ async fn exercise(binary: PathBuf) {
         b"%PDF Personal session bytes"
     );
     assert!(first.read_content(token, false, None).await.is_err());
+    // Poll the additional route calls on their own task, outside the
+    // already deep stack of the process fixture.
+    tokio::spawn(overlapping_session_images(
+        routes.clone(),
+        session.clone(),
+        [
+            session_source(&personal.join("first.png"), &alias),
+            session_source(&personal.join("second.png"), &alias),
+        ],
+        token.to_owned(),
+    ))
+    .await
+    .unwrap();
     assert!(
         reader
             .read_session_content(token, false, None)
