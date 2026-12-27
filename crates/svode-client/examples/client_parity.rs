@@ -1,6 +1,7 @@
 //! Run the same byte transport natively and from JavaScript without a host runtime.
 use serde_json::{Value, json};
-use svode_client::flow::{Allowance, Read, Windows};
+use svode_client::flow::{Allowance, JsonBudget, Read, Windows};
+use svode_client::positioned::{Follow, Record, ResumePosition, Step};
 use svode_client::requests::{Delivery, Requests};
 use svode_client::transfers::{Offer, open_stream};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
@@ -9,7 +10,7 @@ use svode_protocol::{
     DeviceIdentity, GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, Reply,
     RequestAddress, SUPPORTED_GENERATIONS, ServerHello, ServerMessage, StreamQuery, Transfer,
     framing::{Decode, Frame, control_frame, decode_control, decode_frame, encode_frame},
-    stream::StreamEnd,
+    stream::{PositionedItem, StreamEnd, encode_record},
 };
 use uuid::Uuid;
 
@@ -71,14 +72,25 @@ fn requests(instance: Uuid) -> Value {
     calls.sent(first, None).unwrap();
     calls.sent(second, None).unwrap();
     assert!(matches!(
-        calls.reply(first, Uuid::nil(), Reply::Cancelled),
+        calls.receive(ServerMessage::Reply {
+            id: first,
+            instance_id: Uuid::nil(),
+            outcome: Reply::Cancelled
+        }),
         Ok(Delivery::Stale)
     ));
     let cancel = calls.cancel(first).unwrap();
     assert!(calls.cancel(first).is_none());
     let deliveries = [second, first].map(|id| {
         let reply = Reply::Ok { value: json!(id) };
-        let Delivery::Complete { waiter, reply } = calls.reply(id, instance, reply).unwrap() else {
+        let Delivery::Complete { waiter, reply } = calls
+            .receive(ServerMessage::Reply {
+                id,
+                instance_id: instance,
+                outcome: reply,
+            })
+            .unwrap()
+        else {
             panic!("missing reply");
         };
         json!({ "waiter": waiter, "reply": reply })
@@ -185,6 +197,88 @@ fn transfers(offset: u64, length: u64) -> Value {
         "upload": upload, "block": encoded, "bytes": result, "credit": credit, "cancel": cancel, "stop": stop })
 }
 
+fn positions(instance: Uuid, after: u64, chunk: usize) -> Value {
+    // One delta is continuous, the next skips a position. A late record in
+    // the same transport block must disappear with the original transfer.
+    let capability = Capability::AgentSessions;
+    let resume = ResumePosition::new(
+        instance,
+        RequestAddress::Host,
+        capability,
+        "activity".into(),
+        after,
+    );
+    let mut follow = Follow::new(
+        instance,
+        RequestAddress::Host,
+        capability,
+        "activity".into(),
+        Some(resume),
+    );
+    let delta = |position| PositionedItem::Delta {
+        position,
+        value: json!(position.to_string()),
+    };
+    let stream = |items: Vec<PositionedItem>| {
+        items
+            .into_iter()
+            .flat_map(|item| encode_record(&item).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = stream(vec![delta(after + 1), delta(after + 3), delta(after + 2)]);
+    let second = stream(vec![
+        PositionedItem::Snapshot {
+            position: after + 4,
+            value: json!("snapshot"),
+        },
+        delta(after + 5),
+    ]);
+    let mut sources = [first.as_slice(), second.as_slice()].into_iter();
+    let mut sent = Vec::new();
+    let mut delivered = Vec::new();
+    let budget = JsonBudget::default();
+    loop {
+        match follow.step() {
+            Step::Open(open) => {
+                let frame = open_stream(
+                    sent.len() as u64 + 1,
+                    open.address,
+                    open.capability,
+                    open.query,
+                )
+                .unwrap();
+                sent.push(encode_frame(&frame).unwrap());
+                follow.attach((sources.next().unwrap(), Record::default()));
+            }
+            Step::Read((bytes, record)) => {
+                let item = if bytes.is_empty() {
+                    record.finish().unwrap();
+                    None
+                } else {
+                    let size = chunk.min(bytes.len());
+                    let mut input = &bytes[..size];
+                    let item = record.receive(&mut input, &budget).unwrap();
+                    *bytes = &bytes[size - input.len()..];
+                    if item.is_none() {
+                        continue;
+                    }
+                    item
+                };
+                if let Some(item) = follow.receive(item).unwrap() {
+                    delivered.push(item);
+                }
+            }
+            Step::End => break,
+        }
+    }
+    assert_eq!(sent.len(), 2);
+    assert_eq!(delivered.len(), 3);
+    assert!(matches!(delivered[1], PositionedItem::Snapshot { .. }));
+    let resume = follow.resume_position().unwrap().position;
+    assert_eq!(resume, after + 5);
+    json!({ "sent": sent, "items": delivered, "after": resume.to_string() })
+}
+
 fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     let chunk = usize::try_from(fragment).unwrap_or(usize::MAX);
     let agent = AgentHelloContext {
@@ -248,7 +342,7 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let instance =
         serde_json::from_value(cases[0]["result"]["hello"]["instanceId"].clone()).unwrap();
-    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance), "transfers": transfers(offset, length) })
+    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
         .to_string()
 }
 

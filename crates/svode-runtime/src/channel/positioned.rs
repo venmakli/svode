@@ -1,20 +1,15 @@
-use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Cursor};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
-use svode_client::flow::Reservation;
+use svode_client::positioned::{Follow, Record, ResumePosition, Step};
 use svode_protocol::{
     StreamQuery,
-    framing::Decode,
-    stream::{
-        PositionedItem, RECORD_PREFIX_LEN, RecordError, StreamEnd, decode_record, encode_record,
-    },
+    stream::{PositionedItem, RecordError, StreamEnd, encode_record},
 };
 use tokio::io::{AsyncRead, ReadBuf};
-use uuid::Uuid;
 
 use crate::Connection;
 use svode_protocol::{Capability, RuntimeError};
@@ -116,23 +111,9 @@ impl AsyncRead for Records {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResumePosition {
-    pub instance_id: Uuid,
-    pub position: u64,
-    pub(super) address: RequestAddress,
-    pub(super) capability: Capability,
-    pub(super) object: String,
-}
-
 pub struct PositionedStream<'a> {
     client: &'a ChannelClient,
-    address: RequestAddress,
-    capability: Capability,
-    object: String,
-    source: Option<RecordReader>,
-    position: Option<u64>,
-    recovering: bool,
+    follow: Follow<RecordReader>,
 }
 
 impl<'a> PositionedStream<'a> {
@@ -143,92 +124,53 @@ impl<'a> PositionedStream<'a> {
         object: String,
         resume: Option<ResumePosition>,
     ) -> Result<Self, ChannelError> {
-        let position = resume
-            .filter(|resume| {
-                resume.instance_id == client.hello().instance_id
-                    && resume.address == address
-                    && resume.capability == capability
-                    && resume.object == object
-            })
-            .map(|resume| resume.position);
         let mut stream = Self {
             client,
-            address,
-            capability,
-            object,
-            source: None,
-            position,
-            recovering: false,
+            follow: Follow::new(
+                client.hello().instance_id,
+                address,
+                capability,
+                object,
+                resume,
+            ),
         };
-        stream.reopen(position).await?;
+        stream.ensure_open().await?;
         Ok(stream)
     }
 
     pub fn resume_position(&self) -> Option<ResumePosition> {
-        self.position.map(|position| ResumePosition {
-            instance_id: self.client.hello().instance_id,
-            position,
-            address: self.address.clone(),
-            capability: self.capability,
-            object: self.object.clone(),
-        })
+        self.follow.resume_position()
     }
 
-    async fn reopen(&mut self, after: Option<u64>) -> Result<(), ChannelError> {
-        self.source.take();
-        let bytes = self
-            .client
-            .open_stream(
-                self.address.clone(),
-                self.capability,
-                StreamQuery::Positioned {
-                    object: self.object.clone(),
-                    after,
-                },
-            )
-            .await?;
-        self.source = Some(RecordReader {
-            bytes,
-            chunk: VecDeque::new(),
-            record: Vec::new(),
-            budget: None,
-        });
+    async fn ensure_open(&mut self) -> Result<(), ChannelError> {
+        if let Step::Open(request) = self.follow.step() {
+            let bytes = self
+                .client
+                .open_stream(request.address, request.capability, request.query)
+                .await?;
+            self.follow.attach(RecordReader {
+                bytes,
+                chunk: Vec::new(),
+                offset: 0,
+                record: Record::default(),
+            });
+        }
         Ok(())
     }
 
-    /// After a gap, discard the old transfer and request a fresh snapshot.
     pub async fn next(&mut self) -> Result<Option<PositionedItem>, ChannelError> {
         loop {
-            if self.source.is_none() && self.recovering {
-                self.reopen(None).await?;
-            }
-            let item = match self.source.as_mut() {
-                Some(source) => source.read().await?,
-                None => return Ok(None),
+            self.ensure_open().await?;
+            let Step::Read(source) = self.follow.step() else {
+                return Ok(None);
             };
-            match item {
-                Some(item @ PositionedItem::Snapshot { position, .. }) => {
-                    self.position = Some(position);
-                    self.recovering = false;
-                    return Ok(Some(item));
-                }
-                Some(item @ PositionedItem::Delta { position, .. })
-                    if self.position.and_then(|last| last.checked_add(1)) == Some(position) =>
-                {
-                    self.position = Some(position);
-                    return Ok(Some(item));
-                }
-                Some(_) if !self.recovering => {
-                    self.position = None;
-                    self.recovering = true;
-                    self.source.take();
-                }
-                Some(_) | None if self.recovering => return Err(ChannelError::PositionGap),
-                None => {
-                    self.source.take();
-                    return Ok(None);
-                }
-                Some(_) => unreachable!(),
+            let item = source.read().await?;
+            if let Some(item) = self
+                .follow
+                .receive(item)
+                .map_err(|_| ChannelError::PositionGap)?
+            {
+                return Ok(Some(item));
             }
         }
     }
@@ -236,45 +178,26 @@ impl<'a> PositionedStream<'a> {
 
 struct RecordReader {
     bytes: ByteStream,
-    chunk: VecDeque<u8>,
-    record: Vec<u8>,
-    budget: Option<Reservation>,
+    chunk: Vec<u8>,
+    offset: usize,
+    record: Record,
 }
 
 impl RecordReader {
     async fn read(&mut self) -> Result<Option<PositionedItem>, ChannelError> {
         loop {
-            let needed = match decode_record(&self.record) {
-                Ok(Decode::Complete { value, .. }) => {
-                    self.record = Vec::new();
-                    self.budget.take();
-                    return Ok(Some(value));
-                }
-                Ok(Decode::Incomplete { needed }) => needed,
-                Err(RecordError::TooLarge) => return Err(ChannelError::TransferLimit),
-                Err(RecordError::Json(_)) => {
-                    self.record = Vec::new();
-                    self.budget.take();
-                    return Err(ChannelError::InvalidMessage);
-                }
+            let mut input = &self.chunk[self.offset..];
+            let item = self.record.receive(&mut input, self.bytes.json_budget());
+            self.offset = self.chunk.len() - input.len();
+            if let Some(item) = item? {
+                return Ok(Some(item));
+            }
+            let Some(bytes) = self.bytes.read().await? else {
+                self.record.finish()?;
+                return Ok(None);
             };
-            if needed > RECORD_PREFIX_LEN && self.budget.is_none() {
-                let length = needed - RECORD_PREFIX_LEN;
-                self.budget = Some(self.bytes.reserve_json(length as u64)?);
-                self.record.reserve_exact(length);
-            }
-            if self.chunk.is_empty() {
-                let Some(bytes) = self.bytes.read().await? else {
-                    return if self.record.is_empty() {
-                        Ok(None)
-                    } else {
-                        Err(ChannelError::InvalidFlow)
-                    };
-                };
-                self.chunk.extend(bytes);
-            }
-            let size = (needed - self.record.len()).min(self.chunk.len());
-            self.record.extend(self.chunk.drain(..size));
+            self.chunk = bytes;
+            self.offset = 0;
         }
     }
 }

@@ -35,7 +35,7 @@ pub use client::ChannelClient;
 pub use flow::{ByteConfirmation, ByteStream, TransferLifetime};
 use flow::{Link, Writer};
 pub use positioned::{
-    ChannelStreamProvider, ChannelUploadProvider, PositionedStream, ResumePosition, StreamSource,
+    ChannelStreamProvider, ChannelUploadProvider, PositionedStream, StreamSource,
 };
 pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};

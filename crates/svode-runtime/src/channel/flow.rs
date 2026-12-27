@@ -5,9 +5,7 @@ use std::{future::Future, pin::Pin};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use svode_client::flow::{
-    Allowance, Confirmation, Effect, FlowError, JsonBudget, Read, Reservation, Windows,
-};
+use svode_client::flow::{Allowance, Confirmation, Effect, FlowError, JsonBudget, Read, Windows};
 use svode_protocol::Transfer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -432,15 +430,15 @@ impl ByteStream {
         self.length
     }
 
-    pub(super) fn reserve_json(&self, length: u64) -> Result<Reservation, ChannelError> {
-        Ok(self.link.json_budget.reserve(length)?)
+    pub(super) fn json_budget(&self) -> &JsonBudget {
+        &self.link.json_budget
     }
 
     pub(super) async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
         &mut self,
     ) -> Result<T, ChannelError> {
         let length = self.length().ok_or(ChannelError::InvalidFlow)?;
-        let budget = self.reserve_json(length)?;
+        let budget = self.json_budget().reserve(length)?;
         let mut data = Vec::with_capacity(length as usize);
         while let Some(chunk) = self.read().await? {
             data.extend(chunk);

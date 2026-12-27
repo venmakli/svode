@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use svode_protocol::{ClientMessage, MAX_REQUESTS, Reply, Transfer};
+use svode_protocol::{
+    ClientMessage, MAX_REQUESTS, Rejection, Reply, ServerMessage, SignalNotification, Transfer,
+};
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,7 +19,9 @@ pub enum RequestError {
 #[derive(Debug)]
 pub enum Delivery<T> {
     Stale,
-    ReceiveBody(Transfer),
+    ReceiveBody { id: u64, transfer: Transfer },
+    Signal(SignalNotification),
+    Rejected { error: Rejection, waiters: Vec<T> },
     Complete { waiter: T, reply: Reply },
 }
 
@@ -112,7 +116,30 @@ impl<T> Requests<T> {
         Some(ClientMessage::Cancel { id })
     }
 
-    pub fn reply(
+    /// Route every post-handshake control message exactly once. Rejection
+    /// terminates the channel even when there are no outstanding calls.
+    pub fn receive(&mut self, message: ServerMessage) -> Result<Delivery<T>, RequestError> {
+        if self.closed {
+            return Err(RequestError::Closed);
+        }
+        match message {
+            ServerMessage::Reply {
+                id,
+                instance_id,
+                outcome,
+            } => self.reply(id, instance_id, outcome),
+            ServerMessage::Signal { event } => Ok(Delivery::Signal(event)),
+            ServerMessage::Rejected { error } => Ok(Delivery::Rejected {
+                error,
+                waiters: self.close().collect(),
+            }),
+            ServerMessage::Welcome(_) | ServerMessage::OwnerWelcome { .. } => {
+                Err(RequestError::UnexpectedReply)
+            }
+        }
+    }
+
+    fn reply(
         &mut self,
         id: u64,
         instance: Uuid,
@@ -130,7 +157,7 @@ impl<T> Requests<T> {
         }
         if let Reply::Body { transfer } = reply {
             call.phase = Phase::Receiving(transfer);
-            return Ok(Delivery::ReceiveBody(transfer));
+            return Ok(Delivery::ReceiveBody { id, transfer });
         }
         let waiter = self.calls.remove(&id).unwrap().waiter;
         Ok(Delivery::Complete { waiter, reply })
@@ -158,6 +185,35 @@ impl<T> Requests<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_rejection_terminates_waiters_once_even_after_refresh() {
+        let mut channel = Requests::new(Uuid::nil());
+        let id = channel.reserve("subscriber").unwrap();
+        channel.sent(id, None).unwrap();
+        let refresh = || ServerMessage::Signal {
+            event: SignalNotification::Refresh,
+        };
+        assert!(matches!(
+            channel.receive(refresh()),
+            Ok(Delivery::Signal(SignalNotification::Refresh))
+        ));
+        let Delivery::Rejected { error, waiters } = channel
+            .receive(ServerMessage::Rejected {
+                error: Rejection::InvalidMessage,
+            })
+            .unwrap()
+        else {
+            panic!("rejection expected")
+        };
+        assert_eq!(error, Rejection::InvalidMessage);
+        assert_eq!(waiters, ["subscriber"]);
+        assert_eq!(channel.close().count(), 0);
+        assert_eq!(
+            channel.receive(refresh()).unwrap_err(),
+            RequestError::Closed
+        );
+    }
 
     #[test]
     fn replies_are_bound_to_one_instance_and_one_waiter() {
@@ -241,7 +297,7 @@ mod tests {
         let reply = || Reply::Body { transfer };
         assert!(matches!(
             requests.reply(one, Uuid::nil(), reply()),
-            Ok(Delivery::ReceiveBody(_))
+            Ok(Delivery::ReceiveBody { .. })
         ));
         assert!(requests.reply(one, Uuid::nil(), reply()).is_err());
         assert!(requests.finish_body(one, 6).is_err());

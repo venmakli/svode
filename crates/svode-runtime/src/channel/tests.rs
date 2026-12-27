@@ -1229,13 +1229,7 @@ async fn resume_is_scoped_to_instance_and_a_position_gap_gets_a_snapshot() {
             .await
             .unwrap();
         let address = fixture.target("served");
-        let saved = ResumePosition {
-            instance_id: client.hello().instance_id,
-            position: 8,
-            address: address.clone(),
-            capability: ATTACHMENTS,
-            object: "resume".into(),
-        };
+        let saved = client.resume_at(address.clone(), ATTACHMENTS, "resume".into(), 8);
         let mut replay = client
             .follow(
                 address.clone(),
@@ -1270,10 +1264,7 @@ async fn resume_is_scoped_to_instance_and_a_position_gap_gets_a_snapshot() {
                 address.clone(),
                 ATTACHMENTS,
                 "gap".into(),
-                Some(ResumePosition {
-                    object: "gap".into(),
-                    ..saved.clone()
-                }),
+                Some(client.resume_at(address.clone(), ATTACHMENTS, "gap".into(), 8)),
             )
             .await
             .unwrap();
@@ -1286,10 +1277,8 @@ async fn resume_is_scoped_to_instance_and_a_position_gap_gets_a_snapshot() {
             Some(PositionedItem::Delta { position: 13, .. })
         ));
         drop(gap);
-        let obsolete = ResumePosition {
-            instance_id: Uuid::new_v4(),
-            ..saved
-        };
+        let mut obsolete = saved;
+        obsolete.instance_id = Uuid::new_v4();
         let mut restarted = client
             .follow(address, ATTACHMENTS, "resume".into(), Some(obsolete))
             .await

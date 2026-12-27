@@ -16,7 +16,9 @@ for (const expected of native) {
   const bytes = new Uint8Array(memory.buffer, offset, length);
   const actual = new globalThis.TextDecoder().decode(bytes);
   assert.equal(actual, expected);
-  const { transfers } = JSON.parse(actual);
+  const { transfers, positions } = JSON.parse(actual);
+  assert.equal(BigInt(positions.after), source + 5n);
+  assert.deepEqual(positions.items.map((item) => item.kind), ["delta", "snapshot", "delta"]);
   assert.equal(BigInt(transfers.offset), source);
   assert.equal(BigInt(transfers.length), total);
   assert.deepEqual(transfers.bytes, [0, 254, 31, 255]);

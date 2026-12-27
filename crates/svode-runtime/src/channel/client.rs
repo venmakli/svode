@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
+use svode_client::positioned::ResumePosition;
 use svode_client::requests::{Delivery, RequestError, Requests};
 use svode_client::transfers::{self, Call, Offer, PrepareError};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
@@ -13,8 +14,7 @@ use svode_core::runtime::identity::{
 };
 use svode_protocol::{
     AgentTool, Capability, ClientHello, ClientMessage, OperationKey, OperationOutcome, Reply,
-    RequestAddress, RuntimeError, ServerHello, ServerMessage, SignalNotification, StreamQuery,
-    Transfer,
+    RequestAddress, RuntimeError, ServerHello, SignalNotification, StreamQuery, Transfer,
     framing::{Frame, control_frame, decode_control as decode, fits_control},
     routing::names::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE},
 };
@@ -27,7 +27,7 @@ use crate::framing::FrameError;
 
 use super::events::SignalQueue;
 use super::flow::ByteStream;
-use super::{ChannelError, CloseLink, Link, PositionedStream, ResumePosition, run_link};
+use super::{ChannelError, CloseLink, Link, PositionedStream, run_link};
 
 enum Response {
     Value(Value),
@@ -503,13 +503,13 @@ impl ChannelClient {
         object: String,
         position: u64,
     ) -> ResumePosition {
-        ResumePosition {
-            instance_id: self.hello().instance_id,
+        ResumePosition::new(
+            self.hello().instance_id,
             address,
             capability,
             object,
             position,
-        }
+        )
     }
 
     pub async fn follow(
@@ -671,37 +671,30 @@ async fn client_dispatch(
             message = inbox.recv() => {
                 let Some(frame) = message else { return Ok(()) };
                 let Some(message) = link.receive(frame)? else { continue };
-                match decode::<ServerMessage>(message)? {
-                    ServerMessage::Reply { id, instance_id, outcome } => {
-                        let delivery = pending.lock().unwrap().reply(id, instance_id, outcome)?;
-                        match delivery {
-                            Delivery::Stale => continue,
-                            Delivery::ReceiveBody(transfer) => {
-                                let mut bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
-                                bodies.push(Box::pin(async move {
-                                    let result = bytes.read_json().await.and_then(operation_reply);
-                                    (id, transfer.stream_id, result)
-                                }));
-                            }
-                            Delivery::Complete { waiter: sender, reply } => {
-                                let result = match reply {
-                                    Reply::Stream { stream_id, length } => Ok(Response::Stream(link.begin_receive(stream_id, length)?)),
-                                    other => operation_reply(other),
-                                };
-                                let _ = sender.send(result);
-                            }
-                        }
+                let message = decode(message)?;
+                let delivery = pending.lock().unwrap().receive(message)?;
+                match delivery {
+                    Delivery::Stale => continue,
+                    Delivery::ReceiveBody { id, transfer } => {
+                        let mut bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
+                        bodies.push(Box::pin(async move {
+                            let result = bytes.read_json().await.and_then(operation_reply);
+                            (id, transfer.stream_id, result)
+                        }));
                     }
-                    ServerMessage::Signal { event } => events.push(event),
-                    ServerMessage::Rejected { error } => {
-                        let waiters = pending.lock().unwrap().close();
+                    Delivery::Complete { waiter: sender, reply } => {
+                        let result = match reply {
+                            Reply::Stream { stream_id, length } => Ok(Response::Stream(link.begin_receive(stream_id, length)?)),
+                            other => operation_reply(other),
+                        };
+                        let _ = sender.send(result);
+                    }
+                    Delivery::Signal(event) => events.push(event),
+                    Delivery::Rejected { error, waiters } => {
                         for sender in waiters {
                             let _ = sender.send(Err(ChannelError::Rejected(error.clone())));
                         }
                         return Ok(());
-                    }
-                    ServerMessage::Welcome(_) | ServerMessage::OwnerWelcome { .. } => {
-                        return Err(ChannelError::UnexpectedReply);
                     }
                 }
             }
