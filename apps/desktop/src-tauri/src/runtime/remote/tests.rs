@@ -24,6 +24,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Map;
+use svode_agents::identity::SessionKey;
 
 use svode_core::project::{registry, scaffold};
 use svode_runtime::identity::RuntimeHost;

@@ -337,19 +337,16 @@ impl RemoteProject {
                 json!({"kind":"new", "agent":agent, "spaceId":space_id})
             }
             DeviceTarget::Existing { mut session } => {
-                self.un_scope_session_key(&client, &mut session)?;
+                self.agent_addresses(&client)
+                    .projection()
+                    .session_key(&mut session)?;
                 json!({"kind":"existing","session":session})
             }
         };
         let hold = if let Some(id) = intent.hold {
             let state = self.state.lock().await;
             self.require_client(&state, &client)?;
-            Some(
-                *state
-                    .drafts
-                    .get(&id)
-                    .ok_or(RuntimeError::RuntimeUnavailable)?,
-            )
+            Some(state.session.agents.draft(id)?)
         } else {
             None
         };
@@ -496,7 +493,7 @@ impl RemoteProject {
             // Only a rejected operation may leave an unclaimed staging attempt.
             // Retained files have already changed consumer on the server.
             stage.armed = value["applied"] != true;
-            self.scope_queue(&mut value["snapshot"])?;
+            svode_client::project::Project(self).queue(&mut value["snapshot"])?;
             return Ok(value);
         }
         // From this boundary the host owns the accepted attempt. A lost
@@ -519,7 +516,9 @@ impl RemoteProject {
         match reply {
             Ok(mut value) => {
                 self.remember_attachment_session(&client, &value).await;
-                self.scope_attachment_outcome(&client, &mut value)?;
+                self.agent_addresses(&client)
+                    .projection()
+                    .scope_attachment_outcome(&mut value)?;
                 Ok(value)
             }
             Err(_) => Ok(unknown()),
@@ -529,10 +528,15 @@ impl RemoteProject {
         let mut state = self.state.lock().await;
         if self.require_client(&state, client).is_ok()
             && value["status"] == "accepted"
-            && let Ok(session) = serde_json::from_value(value["session"].clone())
+            && let Ok(session) = serde_json::from_value::<svode_agents::identity::SessionKey>(
+                value["session"].clone(),
+            )
             && let Some(id) = value["sessionId"].as_str()
         {
-            state.sessions.insert(session, id.to_owned());
+            state
+                .session
+                .agents
+                .remember(session.origin_storage_key(), id);
         }
     }
     pub(super) async fn check_chat_send(&self, attempt: Uuid) -> Result<Value, RuntimeError> {
@@ -553,7 +557,9 @@ impl RemoteProject {
             .await
             .map_err(channel_error)?;
         self.remember_attachment_session(&client, &value).await;
-        self.scope_attachment_outcome(&client, &mut value)?;
+        self.agent_addresses(&client)
+            .projection()
+            .scope_attachment_outcome(&mut value)?;
         Ok(value)
     }
 }

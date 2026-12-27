@@ -5,13 +5,11 @@ use serde_json::{Map, Value, json};
 use svode_protocol::{Capability, RequestAddress, RuntimeError, routing::OperationRouting};
 use uuid::Uuid;
 
-use crate::project::{Keys, Project};
+use crate::project::{AgentPaths, Project};
 
-pub trait Addresses: Keys {
+pub trait Addresses: AgentPaths {
     fn decode_related(&self, value: &mut Value, kind: &str) -> Result<(), RuntimeError>;
     fn repository(&self, value: &mut Value);
-    fn local_agent_path(&self, path: &str) -> String;
-    fn host_artifact(&self, root: &str, path: &str) -> Result<String, RuntimeError>;
     fn absolute(&self, path: &str) -> bool;
     fn catalogue_path<'a>(&self, path: &'a str) -> &'a str;
     fn admits_catalogue(&self, path: &str, standalone: Option<&str>) -> bool;

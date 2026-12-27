@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use svode_agents::identity::SessionKey;
 use svode_protocol::{
     Capability, ProjectAddress, RequestAddress, RuntimeError, routing::OperationRouting,
 };
@@ -435,13 +434,9 @@ struct Connected {
     metadata_only: bool,
     session: svode_client::session::Session,
     client: Option<Arc<ChannelClient>>,
-    catalogs: HashMap<u64, u64>,
-    drafts: HashMap<u64, u64>,
     activities: HashMap<u64, JoinHandle<()>>,
     git_transfers: HashMap<u64, JoinHandle<()>>,
     terminal_streams: HashMap<String, JoinHandle<()>>,
-    sessions: HashMap<SessionKey, String>,
-    agent_project_root: Option<String>,
 }
 
 impl Connected {

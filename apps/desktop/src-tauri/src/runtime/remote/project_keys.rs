@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::Path;
 use svode_client::{
     navigation::SessionKeys,
-    project::{Keys, Project, replaces_spaces},
+    project::{AgentPaths, Keys, Project, replaces_spaces},
 };
 use svode_protocol::{
     ProjectAddress, RuntimeError,
@@ -53,6 +53,12 @@ impl Keys for RemoteProject {
     }
     fn artifact(&self, path: &str) -> Result<String, RuntimeError> {
         self.artifact_key(path)
+    }
+}
+
+impl AgentPaths for RemoteProject {
+    fn host_artifact(&self, root: &str, path: &str) -> Result<String, RuntimeError> {
+        self.scope_host_artifact(root, path)
     }
 }
 

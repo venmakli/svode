@@ -21,6 +21,17 @@ pub trait Keys: ProjectCopy {
     fn artifact(&self, path: &str) -> Result<String, RuntimeError>;
 }
 
+/// Agent paths are host observations. Keep exact out-of-project evidence
+/// and use the selected local alias only for paths inside the admitted copy.
+pub trait AgentPaths: Keys {
+    fn host_artifact(&self, root: &str, path: &str) -> Result<String, RuntimeError>;
+    fn local_agent_path(&self, path: &str) -> String {
+        self.relative(path)
+            .and_then(|relative| self.artifact(&relative))
+            .unwrap_or_else(|_| path.to_owned())
+    }
+}
+
 #[derive(Default)]
 pub struct Spaces {
     pub keys: HashMap<String, String>,

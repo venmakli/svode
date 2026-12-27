@@ -71,6 +71,44 @@ async fn until(
     .expect("matching host activity/signal")
 }
 
+async fn reconnect_activity_and_queue(
+    route: &Arc<RemoteProject>,
+    project: &Path,
+    session: &Value,
+    messages: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+) {
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let interest = route
+        .call(
+            "agent_runtime_queue_snapshot",
+            json!({"projectPath":project,"session":session}),
+            Some(Stream::new(move |value| {
+                tx.send(serde_json::from_str(&value).unwrap()).is_ok()
+            })),
+        )
+        .await
+        .unwrap();
+    until(&mut changes, |v| v["type"] == "changed").await;
+    let previous = route.connect().await.unwrap();
+    previous.disconnect();
+    // This owner sends an atomic snapshot instead of replaying missed deltas.
+    let restored = until(messages, |v| v["type"] == "snapshot").await;
+    assert_eq!(restored["value"]["session"], *session);
+    assert!(restored.to_string().contains("Before disconnect."));
+    until(&mut changes, |v| v["type"] == "changed").await;
+    let current = route.connect().await.unwrap();
+    assert!(!Arc::ptr_eq(&previous, &current));
+    assert_eq!(previous.hello().instance_id, current.hello().instance_id);
+    route
+        .call(
+            "agent_runtime_unsubscribe",
+            json!({"subscription":interest}),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
 fn package() -> tauri::PackageInfo {
     tauri::PackageInfo {
         name: "prepared session fixture".into(),
@@ -419,6 +457,7 @@ async fn exercise(binary: PathBuf) {
     }
     assert_eq!(snapshot["value"]["writer"], "acp");
     assert_eq!(snapshot["value"]["session"], session);
+    reconnect_activity_and_queue(&reader, &actual, &session, &mut right.1).await;
     // Alias display paths cannot replace the exact recorded host source.
     let find_location = |event: &Value| -> Option<Value> {
         let mut items = event["value"]["items"]

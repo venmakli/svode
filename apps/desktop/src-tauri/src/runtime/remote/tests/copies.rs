@@ -2128,10 +2128,14 @@ async fn message_timestamp_survives_remote_activity_scoping() {
         "value":{"kind":"agent_message","media":[],"messageTimestampMs":1791434345405_u64,"forkAvailable":true}
     });
     remote
-        .scope_agent_activity(&client, &state, "host-session", true, &mut snapshot)
+        .agent_addresses(&client)
+        .projection()
+        .activity(&state.session.agents, "host-session", true, &mut snapshot)
         .unwrap();
     remote
-        .scope_agent_activity(&client, &state, "host-session", false, &mut delta)
+        .agent_addresses(&client)
+        .projection()
+        .activity(&state.session.agents, "host-session", false, &mut delta)
         .unwrap();
     assert_ne!(snapshot["session"]["sessionId"], "host-session");
     assert_eq!(
@@ -2141,11 +2145,16 @@ async fn message_timestamp_survives_remote_activity_scoping() {
     assert_eq!(snapshot["assignments"][1]["parent"], "kid");
     let mut row = json!({"change":"assignment","value":{"parent":"host-session","child":"kid"}});
     remote
-        .scope_agent_activity(&client, &state, "host-session", false, &mut row)
+        .agent_addresses(&client)
+        .projection()
+        .activity(&state.session.agents, "host-session", false, &mut row)
         .unwrap();
     assert_eq!(row["value"], snapshot["assignments"][0]);
     assert!(matches!(
-        remote.un_scope_agent_call(&client, "agent_runtime_child_cancel", &mut Map::new()),
+        remote
+            .agent_addresses(&client)
+            .projection()
+            .request("agent_runtime_child_cancel", &mut Map::new()),
         Err(RuntimeError::CapabilityUnavailable)
     ));
     assert_eq!(

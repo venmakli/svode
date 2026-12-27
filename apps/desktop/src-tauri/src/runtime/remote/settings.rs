@@ -3,7 +3,7 @@
 use super::RemoteProject;
 use serde_json::Value;
 use std::path::Path;
-use svode_client::settings::Addresses;
+use svode_client::{project::AgentPaths, settings::Addresses};
 use svode_protocol::RuntimeError;
 
 // The catalogue presents projectPath without the verbatim prefix,
@@ -25,12 +25,6 @@ impl Addresses for RemoteProject {
     fn repository(&self, value: &mut Value) {
         self.scope_repository(value)
     }
-    fn local_agent_path(&self, path: &str) -> String {
-        self.scope_local_agent_path(path)
-    }
-    fn host_artifact(&self, root: &str, path: &str) -> Result<String, RuntimeError> {
-        self.scope_host_artifact(root, path)
-    }
     fn absolute(&self, path: &str) -> bool {
         path.starts_with('/') || drive_absolute(path)
     }
@@ -40,7 +34,7 @@ impl Addresses for RemoteProject {
         let admitted = |path: &str| {
             standalone.map_or_else(
                 || self.is_root(Path::new(path)),
-                |space| self.scope_local_agent_path(path) == space,
+                |space| self.local_agent_path(path) == space,
             )
         };
         admitted(path) || drive_absolute(path) && admitted(&format!(r"\\?\{path}"))

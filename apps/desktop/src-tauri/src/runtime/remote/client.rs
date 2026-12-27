@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::project_keys::NavigationKeys;
 use serde_json::{Map, Value, json};
+use svode_client::agent_sessions::{self, Replay, Resource};
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
 use svode_client::project::Project;
 use svode_client::{management::Removal, session::Session};
@@ -239,42 +240,21 @@ impl RemoteProject {
             .apply_interests(&state.session.interests, &client, true)
             .await?;
 
-        // Streams open after session/new or load. Opt in before either
-        // can start an ACP process, including on an authenticated rejoin.
-        if hello.capabilities.contains(&Capability::AgentDelegation)
-            && hello
-                .capabilities
-                .contains(&Capability::AgentDelegationActivation)
-        {
-            client
-                .call(
-                    RequestAddress::Host,
-                    "agent_runtime_enable_delegation",
-                    Map::new(),
-                )
+        let mut replay = Replay::default();
+        for (id, operation) in state.session.agents.replay(&hello.capabilities) {
+            let result = client
+                .call(RequestAddress::Host, operation, Map::new())
                 .await
                 .map_err(channel_error)?;
-        }
-        if hello.capabilities.contains(&Capability::AgentSessions) {
-            for runtime_id in state.catalogs.values_mut() {
-                let replacement = client
-                    .call(
-                        RequestAddress::Host,
-                        "agent_sessions_hold_catalog",
-                        Map::new(),
-                    )
-                    .await
-                    .map_err(channel_error)?;
-                *runtime_id = decode(replacement)?;
-            }
+            replay.accept(id, result)?;
         }
         self.can_connect()?;
         if !state.session.current_access(&self.access.borrow()) {
             return Err(RuntimeError::RemoteConnectionUnavailable);
         }
-        state.drafts.clear();
         state.session.install(&self.address, hello)?;
         state.session.interests.commit(confirmed);
+        state.session.agents.commit(replay);
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
         let client = Arc::new(client);
         state.client = Some(client.clone());
@@ -533,9 +513,18 @@ impl RemoteProject {
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
         admitted_client: Option<&Arc<ChannelClient>>,
     ) -> Result<Value, RuntimeError> {
-        if declaration.channel_stream
-            || (operation == "agent_runtime_queue_snapshot" && stream.is_some())
-        {
+        let resource = Resource::classify(declaration, stream.is_some());
+        match resource {
+            Some(Resource::Unsubscribe) => return self.unsubscribe_activity(params).await,
+            Some(Resource::Subscribe) => return self.activity(operation, params, stream).await,
+            Some(release @ (Resource::ReleaseCatalog | Resource::ReleaseDraft)) => {
+                return self
+                    .release_agent_hold(release, operation, target, std::mem::take(params))
+                    .await;
+            }
+            _ => {}
+        }
+        if declaration.channel_stream {
             if declaration.capability == Capability::Git {
                 return self
                     .git_transfer_subscription(operation, target, params, stream)
@@ -546,17 +535,7 @@ impl RemoteProject {
                     .terminal_subscription(operation, target, params, stream)
                     .await;
             }
-            return self.activity(operation, params, stream).await;
-        }
-        // Releasing a connection-owned hold must work even if reconnect no
-        // longer advertises the capability. It does not require a new call.
-        if matches!(
-            operation,
-            "agent_sessions_release_catalog" | "agent_runtime_release_draft"
-        ) {
-            return self
-                .agent_hold(operation, target, std::mem::take(params))
-                .await;
+            return Err(RuntimeError::CapabilityUnavailable);
         }
         if matches!(
             operation,
@@ -641,7 +620,9 @@ impl RemoteProject {
                 )?);
         }
         if declaration.capability == Capability::AgentSessions {
-            self.un_scope_agent_call(&client, operation, params)?;
+            self.agent_addresses(&client)
+                .projection()
+                .request(operation, params)?;
         }
         if matches!(
             operation,
@@ -708,50 +689,22 @@ impl RemoteProject {
         });
         project.params(declaration, params)?;
         project.channel_params(declaration, params)?;
-        let prompt = if operation == "agent_runtime_queue" {
-            let action = &mut params
-                .get_mut("request")
-                .ok_or(RuntimeError::AddressDenied)?["action"];
-            let container = if action["kind"] == "send" {
-                &mut action["source"]
-            } else {
-                action
-            };
-            container.pointer_mut("/message/parts")
-        } else {
-            params.get_mut("prompt")
-        };
-        if let Some(parts) = prompt.and_then(Value::as_array_mut) {
-            for part in parts {
-                if part["kind"] == "file" || part["type"] == "file" {
-                    part["path"] = json!(self.relative_prompt_file(
-                        part["path"].as_str().ok_or(RuntimeError::AddressDenied)?
-                    )?);
-                }
-            }
+        agent_sessions::prompt_files(operation, params, |path| self.relative_prompt_file(path))?;
+        if operation == "watch_space" {
+            return self.watch_space(target, std::mem::take(params)).await;
         }
-        match operation {
-            "watch_space" => return self.watch_space(target, std::mem::take(params)).await,
-            "agent_sessions_hold_catalog" | "agent_runtime_hold_draft" => {
+        match resource {
+            Some(hold @ (Resource::HoldCatalog | Resource::HoldDraft)) => {
                 return self
-                    .agent_hold(operation, target, std::mem::take(params))
+                    .agent_hold(&client, hold, operation, target, std::mem::take(params))
                     .await;
             }
-            _ => {}
-        }
-
-        if operation == "agent_runtime_start_session" {
-            let state = self.state.lock().await;
-            self.require_client(&state, &client)?;
-            if let Some(hold) = params.get_mut("hold")
-                && !hold.is_null()
-            {
-                let wire = hold
-                    .as_u64()
-                    .and_then(|id| state.drafts.get(&id))
-                    .ok_or(RuntimeError::RuntimeUnavailable)?;
-                *hold = json!(wire);
+            Some(Resource::Start) => {
+                let state = self.state.lock().await;
+                self.require_client(&state, &client)?;
+                state.session.agents.start(params)?;
             }
+            _ => {}
         }
 
         let mut progress = if stream.is_some() && progress_path.is_some() {
@@ -839,9 +792,8 @@ impl RemoteProject {
                     control.present_mcp_status(&mut value);
                 }
                 if declaration.capability == Capability::AgentSessions {
-                    self.scope_agent_result(
-                        &client,
-                        &mut state,
+                    self.agent_addresses(&client).projection().result(
+                        &mut state.session.agents,
                         operation,
                         &mut value,
                         opened_id.as_deref(),
@@ -1032,9 +984,8 @@ impl RemoteProject {
                             if client.hello().instance_id != key.instance_id {
                                 return Err(RuntimeError::OperationOutcomeUnknown);
                             }
-                            self.scope_agent_result(
-                                &client,
-                                &mut state,
+                            self.agent_addresses(&client).projection().result(
+                                &mut state.session.agents,
                                 operation,
                                 &mut result,
                                 opened_id.as_deref(),

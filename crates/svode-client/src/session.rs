@@ -20,6 +20,7 @@ pub struct Session {
     access: Access,
     pub recovery: Recovery,
     pub interests: crate::interests::Interests,
+    pub agents: crate::agent_sessions::Agents,
     published: Option<(Uuid, u64)>,
 }
 
@@ -137,6 +138,7 @@ impl Session {
     /// and generation for reconnect.
     pub fn retire(&mut self) {
         self.interests.retire();
+        self.agents.retire();
         self.retired = true;
     }
 
@@ -175,6 +177,7 @@ impl Session {
                 .contains(&operations::read_page.capability),
         }));
         self.interests.retire();
+        self.agents.retire();
         self.retired = false;
         self.recovery = Recovery::default();
         Ok(())
