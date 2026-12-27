@@ -5182,6 +5182,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "svode-client"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "svode-protocol",
+ "uuid",
+]
+
+[[package]]
 name = "svode-connect"
 version = "0.0.1"
 dependencies = [
@@ -5258,6 +5267,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "svode-agents",
+ "svode-client",
  "svode-core",
  "svode-install",
  "svode-protocol",
@@ -5369,6 +5379,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "svode-agents",
+ "svode-client",
  "svode-connect",
  "svode-core",
  "svode-install",

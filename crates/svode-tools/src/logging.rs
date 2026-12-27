@@ -14,10 +14,11 @@ use tracing_subscriber::EnvFilter;
 /// dependencies, the binaries' own lib targets included. They log at the
 /// level of their process; a target the process does not link stays silent.
 /// A test keeps the list in step with the manifests.
-const WORKSPACE_TARGETS: [&str; 9] = [
+const WORKSPACE_TARGETS: [&str; 10] = [
     "svode_agents",
     "svode_cli",
     "svode_connect",
+    "svode_client",
     "svode_core",
     "svode_install",
     "svode_mcp",

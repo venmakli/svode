@@ -299,14 +299,14 @@ async fn connect_agent_inner(
         client_class: ClientClass::AgentBridge,
         build: build.to_owned(),
     };
-    let client = match context {
-        Some(context) => ChannelClient::connect_agent(stream, hello, context).await?,
-        None => ChannelClient::connect(stream, hello).await?,
-    };
-    if client.hello().projection != Projection::Agent {
-        return Err(AgentConnectError::WrongProjection);
+    match ChannelClient::connect_endpoint(stream, hello, svode_client::Endpoint::Agent(context))
+        .await
+    {
+        Err(ChannelError::Operation(svode_protocol::RuntimeError::ProjectionDenied)) => {
+            Err(AgentConnectError::WrongProjection)
+        }
+        result => Ok(result?),
     }
-    Ok(client)
 }
 
 #[cfg(test)]
@@ -494,9 +494,13 @@ mod tests {
         let (client, served) = tokio::join!(
             async {
                 let stream = platform::connect_agent(&config, placement).await.unwrap();
-                ChannelClient::connect(stream, desktop_hello())
-                    .await
-                    .unwrap()
+                ChannelClient::connect_endpoint(
+                    stream,
+                    desktop_hello(),
+                    svode_client::Endpoint::Agent(None),
+                )
+                .await
+                .unwrap()
             },
             accept_one(&mut listener)
         );

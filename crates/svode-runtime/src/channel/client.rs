@@ -6,18 +6,19 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
+use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_core::runtime::identity::{
     DeviceIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
 };
 use svode_protocol::{
-    AgentHelloContext, AgentTool, Capability, ClientHello, ClientMessage, GENERATION, MAX_REQUESTS,
-    OperationKey, OperationOutcome, Rejection, Reply, RequestAddress, RuntimeError, ServerHello,
-    ServerMessage, SignalNotification, StreamQuery,
+    AgentTool, Capability, ClientHello, ClientMessage, MAX_REQUESTS, OperationKey,
+    OperationOutcome, Reply, RequestAddress, RuntimeError, ServerHello, ServerMessage,
+    SignalNotification, StreamQuery,
     framing::{Frame, MAX_PAYLOAD_LEN, control_frame, decode_control as decode, fits_control},
     routing::names::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE},
     stream::MAX_JSON_BYTES,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -26,10 +27,7 @@ use crate::framing::FrameError;
 
 use super::events::SignalQueue;
 use super::flow::ByteStream;
-use super::{
-    ChannelError, CloseLink, Link, PositionedStream, ResumePosition, read_control, run_link,
-    write_control,
-};
+use super::{ChannelError, CloseLink, Link, PositionedStream, ResumePosition, run_link};
 
 enum Response {
     Value(Value),
@@ -57,99 +55,76 @@ pub struct ChannelClient {
     driver: JoinHandle<()>,
 }
 
+impl From<HandshakeError> for ChannelError {
+    fn from(error: HandshakeError) -> Self {
+        match error {
+            HandshakeError::Frame(error) => Self::Frame(error.into()),
+            HandshakeError::InvalidMessage => Self::InvalidMessage,
+            HandshakeError::WrongProjection => Self::Operation(RuntimeError::ProjectionDenied),
+            HandshakeError::Rejected(error) => Self::Rejected(error),
+            HandshakeError::Closed => Self::Closed,
+            HandshakeError::Truncated => Self::Frame(FrameError::Truncated),
+        }
+    }
+}
+
 impl ChannelClient {
     pub async fn connect(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         hello: ClientHello,
     ) -> Result<Self, ChannelError> {
-        let generations = hello.generations;
-        Self::connect_hello(io, ClientMessage::Hello(hello), generations).await
-    }
-
-    pub(crate) async fn connect_agent(
-        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        hello: ClientHello,
-        context: AgentHelloContext,
-    ) -> Result<Self, ChannelError> {
-        let generations = hello.generations;
-        Self::connect_hello(
-            io,
-            ClientMessage::AgentHello { hello, context },
-            generations,
-        )
-        .await
-    }
-
-    async fn connect_hello(
-        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        message: ClientMessage,
-        generations: svode_protocol::Generations,
-    ) -> Result<Self, ChannelError> {
-        write_control(&mut io, &message).await?;
-        let hello = match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
-            ServerMessage::Welcome(hello)
-                if hello.generation == GENERATION && generations.includes(hello.generation) =>
-            {
-                hello
-            }
-            ServerMessage::Rejected { error } => return Err(ChannelError::Rejected(error)),
-            _ => return Err(ChannelError::InvalidMessage),
-        };
-        Ok(Self::start(io, hello, None))
+        Self::connect_endpoint(io, hello, Endpoint::Interface).await
     }
 
     /// Authenticate an owner device over a channel already protected by the
     /// host OS account. A saved machine must match before the channel is exposed.
     pub async fn connect_owner(
-        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         hello: ClientHello,
         device: DeviceIdentity,
         expected_machine_id: Option<Uuid>,
     ) -> Result<Self, ChannelError> {
-        let generations = hello.generations;
-        let device_id = device.id;
-        write_control(
-            &mut io,
-            &ClientMessage::OwnerHello {
-                hello,
+        Self::connect_endpoint(
+            io,
+            hello,
+            Endpoint::Owner {
                 device: super::identity::device(device),
                 expected_machine_id,
             },
         )
-        .await?;
-        let (hello, profile) = match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
-            ServerMessage::OwnerWelcome { hello, profile }
-                if hello.generation == GENERATION
-                    && generations.includes(hello.generation)
-                    && hello.projection == svode_protocol::Projection::Interface
-                    && hello.caller.device_id == device_id
-                    && hello.capabilities.contains(&Capability::OwnerIdentity) =>
-            {
-                (hello, profile)
+        .await
+    }
+
+    pub(crate) async fn connect_endpoint(
+        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        hello: ClientHello,
+        endpoint: Endpoint,
+    ) -> Result<Self, ChannelError> {
+        let (mut handshake, greeting) = Handshake::open(hello, endpoint)?;
+        io.write_all(&greeting).await.map_err(FrameError::Io)?;
+        drop(greeting);
+        io.flush().await.map_err(FrameError::Io)?;
+        let mut buffer = [0; 4096];
+        loop {
+            let limit = handshake.read_limit().min(buffer.len());
+            let count = io
+                .read(&mut buffer[..limit])
+                .await
+                .map_err(FrameError::Io)?;
+            if count == 0 {
+                return Err(handshake.closed().into());
             }
-            ServerMessage::Rejected {
-                error: Rejection::InvalidMessage,
-            } => {
-                // Generation 1 runtimes predating this capability reject the
-                // new message explicitly. Never fall back to their local device.
-                return Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable));
+            match handshake.receive(&mut &buffer[..count])? {
+                Progress::Waiting(next) => handshake = next,
+                Progress::Connected { hello, profile } => {
+                    return Ok(Self::start(
+                        io,
+                        hello,
+                        profile.map(super::identity::native_profile),
+                    ));
+                }
             }
-            ServerMessage::Rejected { error } => return Err(ChannelError::Rejected(error)),
-            _ => return Err(ChannelError::InvalidMessage),
-        };
-        if let Some(expected) = expected_machine_id
-            && expected != hello.machine.id
-        {
-            return Err(ChannelError::Rejected(Rejection::MachineChanged {
-                expected,
-                actual: hello.machine.id,
-            }));
         }
-        Ok(Self::start(
-            io,
-            hello,
-            profile.map(super::identity::native_profile),
-        ))
     }
 
     fn start(

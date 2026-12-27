@@ -266,12 +266,13 @@ async fn prepared_agent_r2_calls_cannot_cross_projection_or_acquire_ui_controls(
                 },
             ),
             async {
-                let client = ChannelClient::connect(
+                let client = ChannelClient::connect_endpoint(
                     client,
                     ClientHello {
                         client_class: class,
                         ..hello(SUPPORTED_GENERATIONS)
                     },
+                    svode_client::Endpoint::Agent(None),
                 )
                 .await
                 .unwrap();

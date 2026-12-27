@@ -607,9 +607,13 @@ async fn hello_class_cannot_acquire_another_projection_or_participant() {
     let connection = Connection::authenticated(Projection::Agent, caller);
     let (server, client) = duplex(128);
     let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
-        let client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
-            .await
-            .unwrap();
+        let client = ChannelClient::connect_endpoint(
+            client,
+            hello(SUPPORTED_GENERATIONS),
+            svode_client::Endpoint::Agent(None),
+        )
+        .await
+        .unwrap();
         assert_eq!(client.hello().projection, Projection::Agent);
         assert_eq!(client.caller_identity(), caller);
         assert!(client.hello().capabilities.is_empty());

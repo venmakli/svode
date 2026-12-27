@@ -140,9 +140,17 @@ impl Mutations {
             )
             .await
         });
-        let client = ChannelClient::connect(BufStream::new(client), hello(SUPPORTED_GENERATIONS))
-            .await
-            .unwrap();
+        let endpoint = match projection {
+            Projection::Agent => svode_client::Endpoint::Agent(None),
+            Projection::Interface => svode_client::Endpoint::Interface,
+        };
+        let client = ChannelClient::connect_endpoint(
+            BufStream::new(client),
+            hello(SUPPORTED_GENERATIONS),
+            endpoint,
+        )
+        .await
+        .unwrap();
         (client, server)
     }
 
