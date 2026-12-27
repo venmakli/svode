@@ -10,6 +10,7 @@ use svode_runtime::channel::ChannelClient;
 use super::{RemoteProject, decode};
 use crate::runtime::copy_address::{related_key, un_related_key};
 use svode_client::agent_sessions::{Addresses, Projection};
+use svode_client::terminal::Terminals;
 
 impl RemoteProject {
     fn session_id_kind(owner: CatalogOwner, kind: &str) -> String {
@@ -115,13 +116,12 @@ impl Addresses for AgentAddresses<'_> {
             .un_scope_agent_id(self.project.agent_owner(self.client), kind, value)
     }
     fn encode_pty(&self, id: &str) -> String {
-        self.project.scope_terminal_id(self.client, id)
+        Terminals(self.project, self.client.hello().instance_id).encode(id)
     }
     fn decode_pty(&self, id: &str) -> Result<String, RuntimeError> {
-        self.project.un_scope_terminal_id(self.client, id)
+        Terminals(self.project, self.client.hello().instance_id).decode(id)
     }
     fn pending_terminals(&self, pending: &mut Value) -> Result<(), RuntimeError> {
-        self.project
-            .scope_terminal_result(self.client, "terminal_list", pending)
+        Terminals(self.project, self.client.hello().instance_id).list(pending)
     }
 }

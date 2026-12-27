@@ -40,6 +40,7 @@ import {
   type LinkedSessionSourceView,
   listAgentSessions,
   type RoutineCatalogTarget,
+  type TerminalAttempt,
   raiseAgentSessionCatalog,
   reenterAgentSession,
   refreshAgentSessions,
@@ -67,12 +68,13 @@ async function readCatalog(
   force = false,
   activateLinked = false,
   routineTarget?: RoutineCatalogTarget,
+  terminalAttempt?: TerminalAttempt,
 ): Promise<AgentSessionsListResult> {
   if (routineTarget) return refreshAgentSessions(projectPath, routineTarget);
   const owner = linkedGroup;
   const base = force
-    ? refreshAgentSessions(projectPath)
-    : listAgentSessions(projectPath);
+    ? refreshAgentSessions(projectPath, undefined, terminalAttempt)
+    : listAgentSessions(projectPath, terminalAttempt);
   if (!owner || owner.projectPath !== projectPath) return base;
   return mergeLinkedCatalog(
     base.catch(() => readOwnLinkedSnapshot(owner.group, projectPath)),
@@ -147,9 +149,10 @@ function reenterSource(projectPath: string, id: string, row: AgentSession) {
 }
 
 const agentSessionCatalog = createAgentSessionCatalogStore({
-  list: readCatalog,
-  refresh: (projectPath, activateLinked, routineTarget) =>
-    readCatalog(projectPath, true, activateLinked, routineTarget),
+  list: (projectPath, attempt) =>
+    readCatalog(projectPath, false, false, undefined, attempt),
+  refresh: (projectPath, activateLinked, routineTarget, attempt) =>
+    readCatalog(projectPath, true, activateLinked, routineTarget, attempt),
   raiseCatalog: async () => {
     await Promise.allSettled([
       raiseAgentSessionCatalog(),

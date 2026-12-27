@@ -9,6 +9,7 @@ import type {
   AgentSessionsHotStatusResult,
   AgentSessionsListResult,
   RoutineCatalogTarget,
+  TerminalAttempt,
 } from "../api";
 import {
   buildPendingAgentSession,
@@ -45,11 +46,12 @@ export interface AgentSessionTerminalRegistration {
 
 /** Backend and terminal effects the project session catalog depends on. */
 export interface AgentSessionCatalogApi {
-  list: (projectPath: string) => Promise<AgentSessionsListResult>;
+  list: (projectPath: string, terminalAttempt?: TerminalAttempt) => Promise<AgentSessionsListResult>;
   refresh: (
     projectPath: string,
     activateLinked?: boolean,
     routineTarget?: RoutineCatalogTarget,
+    terminalAttempt?: TerminalAttempt,
   ) => Promise<AgentSessionsListResult>;
   /** Starts the catalogue connections an open collection needs. */
   raiseCatalog: () => Promise<void>;
@@ -500,17 +502,17 @@ export function createAgentSessionCatalogStore(
     const load = async ({
       force = false,
       activateLinked = false,
-    }: AgentSessionCatalogLoadOptions = {}) => {
+    }: AgentSessionCatalogLoadOptions = {}, terminalAttempt?: TerminalAttempt) => {
       const projectPath = get().projectPath;
       if (!projectPath) return;
       if (listInFlight?.generation === generation) {
-        if (!activateLinked || listInFlight.activateLinked) return listInFlight.promise;
+        if (!terminalAttempt && (!activateLinked || listInFlight.activateLinked)) return listInFlight.promise;
         // A pending poll must not swallow an explicit retry, and the queued
         // request may not activate a different copy after retargeting.
         const token = generation;
         await listInFlight.promise;
         if (!isCurrentProject(token, projectPath)) return;
-        return load({ force: true, activateLinked: true });
+        return load({ force: true, activateLinked }, terminalAttempt);
       }
 
       const token = generation;
@@ -526,8 +528,8 @@ export function createAgentSessionCatalogStore(
       const promise = (async () => {
         try {
           let next = force
-            ? await api.refresh(projectPath, activateLinked)
-            : await api.list(projectPath);
+            ? await api.refresh(projectPath, activateLinked, undefined, terminalAttempt)
+            : await api.list(projectPath, terminalAttempt);
           if (!isCurrentProject(token, projectPath)) return;
           let pending = pendingFromList(
             next,
@@ -544,7 +546,7 @@ export function createAgentSessionCatalogStore(
             )
           ) {
             if (!isCurrentProject(token, projectPath)) return;
-            next = await api.list(projectPath);
+            next = await api.list(projectPath, terminalAttempt);
             if (!isCurrentProject(token, projectPath)) return;
             pending = pendingFromList(
               next,
@@ -847,26 +849,22 @@ export function createAgentSessionCatalogStore(
             // Do not use a list admitted before this outcome read.
             await listInFlight?.promise;
             if (!isCurrentProject(token, projectPath)) return null;
-            await load({ force: true });
+            await load({ force: true }, {
+              id: previous.id,
+              instanceId: previous.instanceId,
+              confirmed: Boolean(confirmed),
+            });
             if (!isCurrentProject(token, projectPath)) return null;
-            const terminal = get().result?.pendingTerminals?.find(
-              (item) => item.attemptId === previous.id,
-            );
-            if (get().error) throw previous.uncertain;
-            const instance = get().result?.terminalInstanceId;
-            // A fresh instance cannot own PTYs from the previous instance.
-            const restarted =
-              previous.instanceId &&
-              instance &&
-              previous.instanceId !== instance;
-            if (!terminal && !confirmed && !restarted) throw previous.uncertain;
+            const resolution = get().result?.terminalResolution;
+            if (get().error || resolution?.id !== previous.id)
+              throw previous.uncertain;
             pendingSpawns.delete(attemptScope);
-            if (!terminal?.live) return null;
-            const id = pendingSessionId(terminal.ptyId);
+            if (!resolution.ptyId) return null;
+            const id = pendingSessionId(resolution.ptyId);
             return (
               get().pendingHandoffs[id] ??
               get().sessions.find(
-                (row) => row.runtime?.ptyId === terminal.ptyId,
+                (row) => row.runtime?.ptyId === resolution.ptyId,
               )?.id ??
               (get().pendingTerminals.some((pending) => pending.id === id)
                 ? id
@@ -941,7 +939,7 @@ export function createAgentSessionCatalogStore(
               original.uncertain = error;
               if (
                 error instanceof RuntimeCreationNeedsCheck &&
-                !original.instanceId
+                error.runtimeInstanceId
               )
                 original.instanceId = error.runtimeInstanceId;
             } else pendingSpawns.delete(attemptScope);

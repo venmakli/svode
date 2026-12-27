@@ -15,9 +15,9 @@ import {
   type ExternalAppDto,
 } from "@/platform/project-openers";
 
-import type { RoutineCatalogTarget } from "@/platform/agent-sessions/agent-sessions-api";
+import type { RoutineCatalogTarget, TerminalAttempt } from "@/platform/agent-sessions/agent-sessions-api";
 
-export type { RoutineCatalogScope, RoutineCatalogTarget } from "@/platform/agent-sessions/agent-sessions-api";
+export type { RoutineCatalogScope, RoutineCatalogTarget, TerminalAttempt } from "@/platform/agent-sessions/agent-sessions-api";
 
 export type {
   AgentResumeCommand,
@@ -38,8 +38,8 @@ export type {
 
 export { getLinkedSessionSource };
 
-export function listAgentSessions(projectPath: string) {
-  return listAgentSessionsCommand(projectPath);
+export function listAgentSessions(projectPath: string, terminalAttempt?: TerminalAttempt) {
+  return listAgentSessionsCommand(projectPath, terminalAttempt);
 }
 
 export function listSavedAgentSessions(projectPath: string) {
@@ -49,8 +49,9 @@ export function listSavedAgentSessions(projectPath: string) {
 export function refreshAgentSessions(
   projectPath: string,
   routineTarget?: RoutineCatalogTarget,
+  terminalAttempt?: TerminalAttempt,
 ) {
-  return refreshAgentSessionsCommand(projectPath, routineTarget);
+  return refreshAgentSessionsCommand(projectPath, routineTarget, terminalAttempt);
 }
 
 export function raiseAgentSessionCatalog(lease?: string) {

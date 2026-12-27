@@ -18,6 +18,7 @@ pub mod session;
 pub mod settings;
 pub mod signals;
 pub mod targets;
+pub mod terminal;
 pub mod transfers;
 
 use svode_protocol::{

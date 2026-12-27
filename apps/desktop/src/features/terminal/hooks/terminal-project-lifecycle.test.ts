@@ -250,6 +250,17 @@ if (process.env.SVODE_TERMINAL_PROJECT_TEST !== "1") {
           expect(panelConnection(first)?.writable).toBe(true);
           await writeTerminal(first, "allowed");
           expect(operations.at(-1)?.params.grant).toBe(first + "-takeover");
+          // Adjacent positions beyond the JS safe-integer range must
+          // not collapse into one output or compare as decimal text.
+          for (const [position, data] of [
+            ["9999999999999999", "x"],
+            ["10000000000000000", "y"],
+            ["10000000000000001", "z"],
+            ["10000000000000001", "duplicate"],
+          ]) {
+            stream.deliver({ kind: "delta", position, value: { type: "output", data } });
+          }
+          expect(text.endsWith("xyz")).toBe(true);
           attachment.detach();
 
           await state().closeTab(state().tabs[0].id);

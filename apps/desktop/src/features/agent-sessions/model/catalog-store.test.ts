@@ -696,16 +696,27 @@ test("unknown pending spawn checks the original host attempt and never spawns tw
     };
     throw new RuntimeOutcomeUnknownError("unknown");
   };
-  api.refresh = async () => ({
-    ...listResult([]),
-    pendingTerminals: accepted ? [accepted] : [],
-  });
-  api.list = api.refresh;
+  let admitted = false;
+  api.refresh = async (_project, _activate, _routine, attempt) => {
+    if (accepted) expect(attempt?.id).toBe(accepted.attemptId);
+    return {
+      ...listResult([]),
+      pendingTerminals: accepted ? [accepted] : [],
+      terminalResolution: admitted && attempt && accepted
+        ? { id: attempt.id, ptyId: accepted.ptyId }
+        : undefined,
+    };
+  };
   const store = createAgentSessionCatalogStore(api);
   store.getState().setProject("/project");
   await expect(
     store.getState().openNewSessionTerminal(rootScope, "New session"),
   ).rejects.toThrow("unknown");
+  // Seeing a row in an aggregated list is not proof from the original owner.
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown");
+  admitted = true;
   expect(
     await store.getState().openNewSessionTerminal(rootScope, "New session"),
   ).toBe("new-session:lost-reply");
@@ -721,11 +732,18 @@ test("a changed runtime instance resolves an unknown old spawn without replay", 
     await import("@/platform/runtime/client");
   const api = fakeCatalogApi();
   let instance = "original";
-  api.list = api.refresh = async () => ({
-    ...listResult([]),
-    terminalInstanceId: instance,
-    pendingTerminals: [],
-  });
+  api.list = async () => ({ ...listResult([]), terminalInstanceId: instance });
+  api.refresh = async (_project, _activate, _routine, attempt) => {
+    expect(attempt?.instanceId).toBe("original");
+    return {
+      ...listResult([]),
+      terminalInstanceId: instance,
+      pendingTerminals: [],
+      terminalResolution: attempt && instance === "restarted"
+        ? { id: attempt.id, ptyId: null }
+        : undefined,
+    };
+  };
   let spawns = 0;
   api.spawnTerminal = async () => {
     spawns++;

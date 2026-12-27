@@ -34,6 +34,16 @@ pub(crate) async fn runtime_request(
     if let Some(recipient) = recipient {
         request.admit_recipient(recipient)?;
     }
+    let mut request = request;
+    if let DesktopRequest::Runtime(Request::Call { operation, params })
+    | DesktopRequest::LinkedSession(remote::linked_sessions::LinkedSessionRequest::Call {
+        operation,
+        params,
+        ..
+    }) = &mut request
+    {
+        svode_client::terminal::decode_position(operation, params)?;
+    }
     let app = webview.app_handle();
     let label = webview.label();
     let window = webview.window();
@@ -144,7 +154,10 @@ pub(crate) async fn runtime_request(
         }
     }
     let body = match request {
-        Request::Call { operation, params } => {
+        Request::Call {
+            operation,
+            mut params,
+        } => {
             let saved = svode_client::targets::saved_metadata(
                 &operation,
                 copy_session,
@@ -220,6 +233,11 @@ pub(crate) async fn runtime_request(
                     && params
                         .get("routineTarget")
                         .is_none_or(serde_json::Value::is_null));
+            let terminal_attempt = if full_session_catalog {
+                svode_client::terminal::Attempt::take(&mut params)?
+            } else {
+                None
+            };
             if operation == "open_project"
                 && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)
@@ -447,16 +465,24 @@ pub(crate) async fn runtime_request(
             {
                 return Err(RuntimeError::RuntimeRestarted);
             }
-            if full_session_catalog && let Ok(value) = &result {
+            let mut value = result?;
+            if full_session_catalog {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("terminalResolution");
+                }
                 remote::linked_sessions::capture_active_snapshot(
                     app,
                     window_label,
                     snapshot_proof.as_ref(),
-                    value,
+                    &value,
                 )
                 .await;
+                if !routes.current(window_label, &remote) {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
+                svode_client::terminal::Attempt::reconcile(terminal_attempt, &mut value);
             }
-            result?.to_string()
+            value.to_string()
         }
         Request::SetSignalInterest { scope, enabled } => {
             let subscriber = connection_id

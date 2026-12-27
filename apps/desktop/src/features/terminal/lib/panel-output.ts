@@ -28,7 +28,7 @@ export interface PanelConnection {
 
 interface PanelReceiver {
   state: PanelConnection;
-  position: number;
+  position: number | string;
   channelBacked: boolean;
   privateHost: boolean;
   onExit: () => void;
@@ -99,7 +99,7 @@ function receive(
     // A snapshot includes only output beyond the last forwarded position.
     // Suppress ghost replies while parsing the replay, even in a live view.
     const chunks = message.value.chunks.filter(
-      (chunk) => chunk.position > receiver.position,
+      (chunk) => BigInt(chunk.position) > BigInt(receiver.position),
     );
     publishTerminalReplay(
       id,
@@ -120,7 +120,7 @@ function receive(
     return;
   }
   if (message.kind === "delta") {
-    if (message.position <= receiver.position) return;
+    if (BigInt(message.position) <= BigInt(receiver.position)) return;
     receiver.position = message.position;
     switch (message.value.type) {
       case "output":

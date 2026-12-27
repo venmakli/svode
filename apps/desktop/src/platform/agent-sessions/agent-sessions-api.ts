@@ -163,6 +163,12 @@ export type AgentSessionSourceReportStatus =
   | "stale";
 export type AgentSessionDiagnosticSeverity = "info" | "warning";
 
+export interface TerminalAttempt {
+  id: string;
+  instanceId?: string;
+  confirmed: boolean;
+}
+
 export interface AgentSessionsListResult {
   owner?: AgentSessionOwner;
   status: AgentSessionsListStatus;
@@ -179,6 +185,7 @@ export interface AgentSessionsListResult {
   agentTerminalsWithoutSession?: string[];
   pendingTerminals?: (PanelTerminal & { linked?: LinkedSessionSourceView })[];
   terminalInstanceId?: string;
+  terminalResolution?: { id: string; ptyId: string | null };
   linkedSources?: LinkedSessionSourceView[];
   /** Complete or partial exact-source results, never an aggregate absence proof. */
   sourceLists?: AgentSessionsListResult[];
@@ -271,9 +278,11 @@ function bindSessionTerminals<
 
 export function listAgentSessions(
   projectPath: string,
+  terminalAttempt?: TerminalAttempt,
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_list", {
     projectPath,
+    ...(terminalAttempt && { terminalAttempt }),
   }).then((result) => bindSessionTerminals(result, projectPath));
 }
 
@@ -305,9 +314,11 @@ export interface RoutineCatalogTarget extends RoutineCatalogScope {
 export function refreshAgentSessions(
   projectPath: string,
   routineTarget?: RoutineCatalogTarget,
+  terminalAttempt?: TerminalAttempt,
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_refresh", {
     projectPath,
+    ...(terminalAttempt && { terminalAttempt }),
     ...(routineTarget && { routineTarget }),
   }).then((result) => bindSessionTerminals(result, projectPath));
 }

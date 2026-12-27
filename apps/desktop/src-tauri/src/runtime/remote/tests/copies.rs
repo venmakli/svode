@@ -38,6 +38,7 @@ struct ServedCopy {
     routine_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     pending_terminal_created: Mutex<Option<(Value, Value)>>,
+    terminal_writes: AtomicU64,
     file: Mutex<(String, usize)>,
     tree: &'static str,
     reading: Notify,
@@ -82,6 +83,7 @@ impl ServedCopy {
             routine_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             pending_terminal_created: Mutex::new(None),
+            terminal_writes: AtomicU64::new(0),
             file: Mutex::new((body.into(), 1)),
             tree,
             reading: Notify::new(),
@@ -458,6 +460,15 @@ impl ServedCopy {
                     request["key"].clone(),
                     json!({"mode":"focused-managed-pty","sessionId":"fixture:acp:same","ptyId":"same-pty"}),
                 ));
+                return;
+            }
+            if operation == "terminal_write" {
+                assert_eq!(request["type"], "request");
+                assert_eq!(params["ptyId"], "same-pty");
+                assert_eq!(params["data"], "once");
+                assert!(request.get("key").is_none());
+                self.terminal_writes.fetch_add(1, Ordering::SeqCst);
+                // Accept the input, then drop the transport before the acknowledgement.
                 return;
             }
             if operation == "terminal_spawn_session" && request["type"] == "request" {
@@ -3191,12 +3202,22 @@ async fn managed_terminal_copy_projection_and_lost_resume_outcome_are_exact() {
             .await,
         Err(RuntimeError::AddressDenied)
     ));
+    assert!(matches!(
+        left_route.call(
+            "terminal_write",
+            json!({"projectPath":left_key,"ptyId":l_pty,"grant":uuid::Uuid::new_v4(),"data":"once"}),
+            None,
+        ).await,
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
     call(
         &left_route,
         "terminal_kill",
         json!({"projectPath":left_key,"ptyId":l_pty}),
     )
     .await;
+    assert_eq!(left.terminal_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(right.terminal_writes.load(Ordering::SeqCst), 0);
     left_route.close();
     right_route.close();
 }

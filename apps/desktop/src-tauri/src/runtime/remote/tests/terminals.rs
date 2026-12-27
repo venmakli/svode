@@ -429,6 +429,16 @@ printf 'MANAGED_DONE\n'
     drop(b);
     let grant = a.writer().await["grant"].clone();
     assert!(!grant.is_null() && grant != old && grant != current);
+    // Restore only the output subscription after a real channel loss. A
+    // grant is connection-scoped even while the process remains the same.
+    first.connect().await.unwrap().disconnect();
+    while a.next().await["kind"] != "reconnecting" {}
+    let after_loss = a.snapshot().await;
+    assert_eq!(after_loss["gap"], false);
+    let next = &after_loss["writer"]["grant"];
+    assert!(!next.is_null() && *next != grant);
+    call("terminal_write",json!({"projectPath":alias,"ptyId":id,"grant":next,"data":"printf 'REJOINED:%s\\n' \"$$\"\r"})).await.unwrap();
+    a.output_until(&format!("REJOINED:{pid}")).await;
     call(
         "terminal_unsubscribe",
         json!({"projectPath":alias,"subscription":a.subscription}),
@@ -440,8 +450,8 @@ printf 'MANAGED_DONE\n'
     // produces more than its entire detached tail. The active local stream
     // must retain every output byte, not switch to the bounded replay path.
     let channel = first.connect().await.unwrap();
-    let raw = first
-        .un_scope_terminal_id(&channel, id.as_str().unwrap())
+    let raw = svode_client::terminal::Terminals(first.as_ref(), channel.hello().instance_id)
+        .decode(id.as_str().unwrap())
         .unwrap();
     // Same project and raw PTY are insufficient: a previous instance's
     // opaque handle cannot subscribe to or control this live process.

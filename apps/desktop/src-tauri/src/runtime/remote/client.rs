@@ -10,6 +10,7 @@ use svode_client::agent_sessions::{self, Replay, Resource};
 use svode_client::git::progress::CloneProgress;
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
 use svode_client::project::Project;
+use svode_client::terminal::{self, Terminals};
 use svode_client::{management::Removal, session::Session};
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
@@ -591,15 +592,8 @@ impl RemoteProject {
             return Ok(value);
         }
 
-        if declaration.capability == Capability::Terminals
-            && let Some(pty) = params.get_mut("ptyId")
-        {
-            *pty =
-                json!(self.un_scope_terminal_id(
-                    &client,
-                    pty.as_str().ok_or(RuntimeError::AddressDenied)?
-                )?);
-        }
+        let terminals = Terminals(self.as_ref(), client.hello().instance_id);
+        terminals.request(declaration, params)?;
         if declaration.capability == Capability::AgentSessions {
             self.agent_addresses(&client)
                 .projection()
@@ -732,7 +726,7 @@ impl RemoteProject {
                 if outcomes::original_handle(operation) {
                     let key = key.ok_or(RuntimeError::OperationOutcomeUnknown)?;
                     outcomes::require_attempt(operation, &value, key)?;
-                    self.scope_terminal_result(&client, operation, &mut value)?;
+                    terminals.result(operation, &mut value)?;
                     return Ok(value);
                 }
                 let mut state = self.state.lock().await;
@@ -752,7 +746,7 @@ impl RemoteProject {
                         opened_id.as_deref(),
                     )?;
                 }
-                self.scope_terminal_result(&client, operation, &mut value)?;
+                terminals.result(operation, &mut value)?;
                 self.project_result(declaration, &mut value)?;
                 project.settings_result(
                     operation,
@@ -894,35 +888,18 @@ impl RemoteProject {
                     self.uses_connection_recovery(),
                 )? {
                     ReadBack::Key(key) => {
-                        let mut result =
-                            match self.recover_key(target.clone(), operation, key).await {
-                                Err(
-                                    RuntimeError::OperationOutcomeUnknown
-                                    | RuntimeError::RuntimeUnavailable,
-                                ) if outcomes::original_handle(operation)
-                                    && self.uses_connection_recovery() =>
-                                {
-                                    return Err(RuntimeError::CreationOutcomeUnknown { key });
-                                }
-                                result => result?,
-                            };
-                        if declaration.capability == Capability::Terminals {
-                            if outcomes::original_handle(operation) {
-                                // recover_key proved the original instance; no
-                                // second current-route connection is required.
-                                self.scope_terminal_result(&client, operation, &mut result)?;
-                            } else {
-                                let recovered_client = self.connect().await?;
-                                if recovered_client.hello().instance_id != key.instance_id {
-                                    return Err(RuntimeError::OperationOutcomeUnknown);
-                                }
-                                self.scope_terminal_result(
-                                    &recovered_client,
-                                    operation,
-                                    &mut result,
-                                )?;
-                            }
+                        let mut result = self
+                            .recover_key(target.clone(), operation, key)
+                            .await
+                            .map_err(|error| terminal::readback_error(operation, key, error))?;
+                        if terminal::panel_readback(declaration) {
+                            outcomes::admit_key(
+                                operation,
+                                key,
+                                self.connect().await?.hello().instance_id,
+                            )?;
                         }
+                        terminals.result(operation, &mut result)?;
                         self.project_result(declaration, &mut result)?;
                         if declaration.capability == Capability::AgentSessions {
                             let client = self.connect().await?;
@@ -1033,7 +1010,7 @@ impl RemoteProject {
                         .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                     let client = self.connect().await?;
                     outcomes::admit_key(operation, key, client.hello().instance_id)?;
-                    self.scope_terminal_result(&client, operation, value)?;
+                    Terminals(self, key.instance_id).result(operation, value)?;
                 }
                 Check::Collection => {
                     self.project_result(route, value)?;

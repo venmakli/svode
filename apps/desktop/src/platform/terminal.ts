@@ -37,14 +37,17 @@ export interface TerminalWriter {
   grant: string | null;
 }
 
+// Project streams use decimal strings beyond the exact range of Number.
+type TerminalPosition = number | string;
+
 export type TerminalAttachmentMessage =
   | {
       kind: "snapshot";
-      position: number;
+      position: TerminalPosition;
       value: {
         attachmentId: string;
         writer: TerminalWriter | null;
-        chunks: { position: number; data: string }[];
+        chunks: { position: TerminalPosition; data: string }[];
         gap: boolean;
         live: boolean;
         /** A settled private attempt's sanitized command failure. */
@@ -54,7 +57,7 @@ export type TerminalAttachmentMessage =
     }
   | {
       kind: "delta";
-      position: number;
+      position: TerminalPosition;
       value:
         | { type: "output"; data: string }
         | { type: "writer"; writer: TerminalWriter | null }
@@ -114,7 +117,7 @@ function releasePanelSubscription(
 
 export async function openTerminalAttachment(
   ptyId: string,
-  after: number,
+  after: TerminalPosition,
   onMessage: (message: TerminalAttachmentMessage) => void,
 ): Promise<void> {
   const projectPath = panelProjects.get(ptyId);

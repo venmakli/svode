@@ -435,7 +435,7 @@ struct Connected {
     client: Option<Arc<ChannelClient>>,
     activities: HashMap<u64, JoinHandle<()>>,
     git_transfers: HashMap<u64, JoinHandle<()>>,
-    terminal_streams: HashMap<String, JoinHandle<()>>,
+    terminals: svode_client::terminal::Subscriptions<JoinHandle<()>>,
 }
 
 impl Connected {
