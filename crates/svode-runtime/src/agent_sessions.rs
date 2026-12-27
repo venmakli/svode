@@ -49,9 +49,9 @@ use svode_agents::prompt::PromptPart;
 use svode_agents::turns::TurnMark;
 use svode_agents::{AgentCheck, SettingValue};
 
+use crate::RuntimeError;
 use crate::error::AppError;
 use crate::registry::operations;
-use crate::{Address, RuntimeError};
 use catalog::{AgentSessionsHotStatusResult, AgentSessionsListResult};
 
 /// A history link explicitly opened from a Routine. All identities are
@@ -164,107 +164,76 @@ impl ActivityTarget {
 }
 
 operations! {
-    capability AgentSessions;
+    routes svode_protocol::routing::operations;
 
     trait AgentRuntimeOperations {
         EnableDelegation => agent_runtime_enable_delegation()
-          -> (), AppError; Host, Subscription; |_p| Address::Host;
-          @channel [];
+          -> (), AppError;
         Subscribe => agent_runtime_subscribe(session: SessionKey)
-          -> u64, RuntimeError; Host, Subscription; |_p| Address::Host;
-          @stream positioned;
+          -> u64, RuntimeError;
         Unsubscribe => agent_runtime_unsubscribe(subscription: u64)
-          -> (), AppError; Host, Subscription; |_p| Address::Host;
-          @stream positioned;
+          -> (), AppError;
         Detail => agent_runtime_detail(session: SessionKey, item_id: String, project_path: Option<String>)
-          -> DetailOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> DetailOutcome, AppError;
         Media => agent_runtime_media(session: SessionKey, item_id: String, segment_id: String, project_path: Option<String>)
-          -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> MediaOutcome, AppError;
         ChildDetail => agent_runtime_child_detail(session: SessionKey, assignment: String, item_id: String, project_path: Option<String>)
-          -> DetailOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> DetailOutcome, AppError;
         ChildMedia => agent_runtime_child_media(session: SessionKey, assignment: String, item_id: String, segment_id: String, project_path: Option<String>)
-          -> MediaOutcome, AppError; Project, Read; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> MediaOutcome, AppError;
         ChildCancel => agent_runtime_child_cancel(session: SessionKey, assignment: String, child: String, project_path: Option<String>)
-          -> bool, AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> bool, AppError;
         ForkSession => agent_runtime_fork_session(project_path: String, session: SessionKey, item_id: String, seq: u64, fork_epoch: String)
-          -> ForkedSession, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> ForkedSession, RuntimeError;
         Queue => agent_runtime_queue(session: SessionKey, request: queue::Request, project_path: String)
-          -> queue::Reply, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> queue::Reply, RuntimeError;
         QueueSnapshot => agent_runtime_queue_snapshot(session: SessionKey, project_path: String)
-          -> queue::Snapshot, RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> queue::Snapshot, RuntimeError;
         Prompt => agent_runtime_prompt(session: SessionKey, prompt: Vec<PromptPart>, mark: Option<TurnMark>, project_path: Option<String>)
-          -> String, RuntimeError; Project, Create; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> String, RuntimeError;
         SetSetting => agent_runtime_set_setting(session: SessionKey, value: SettingValue, project_path: Option<String>)
-          -> (), AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         Cancel => agent_runtime_cancel(session: SessionKey, project_path: Option<String>)
-          -> (), AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         Answer => agent_runtime_answer(session: SessionKey, interaction: String, answer: InteractionAnswer, project_path: Option<String>)
-          -> AnswerOutcome, AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> AnswerOutcome, AppError;
         Check => agent_runtime_check(agent: String)
-          -> AgentCheck, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> AgentCheck, AppError;
         HoldDraft => agent_runtime_hold_draft(agent: String, cwd: PathBuf, project_path: Option<String>)
-          -> DraftAgent, AppError; Space, Subscription; |p| Address::AgentWorkdir(&p.cwd);
-          @channel ["cwd" => space_path, "projectPath" => project_path];
+          -> DraftAgent, AppError;
         LastDeclarations => agent_runtime_last_declarations(agent: String)
-          -> Vec<AgentDeclaration>, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> Vec<AgentDeclaration>, AppError;
         ReleaseDraft => agent_runtime_release_draft(hold: u64)
-          -> (), AppError; Host, Subscription; |_p| Address::Host;
-          @channel [];
+          -> (), AppError;
         StartSession => agent_runtime_start_session(agent: String, cwd: PathBuf, settings: Vec<SettingValue>,
           prompt: Vec<PromptPart>, hold: Option<u64>, mark: Option<TurnMark>, project_path: Option<String>)
-          -> StartedSession, RuntimeError; Space, Create; |p| Address::AgentWorkdir(&p.cwd);
-          @channel ["cwd" => space_path, "projectPath" => project_path];
+          -> StartedSession, RuntimeError;
         OpenSession => agent_runtime_open_session(project_path: String, session_id: String,
           intent: OpenIntent, settings: Vec<SettingValue>)
-          -> SessionOpening, AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> SessionOpening, AppError;
         ReleaseSession => agent_runtime_release_session(session: SessionKey, project_path: Option<String>)
-          -> (), AppError; Project, Change; |p| p.project_path.as_deref().map_or(Address::Host, Address::Project);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
     }
 
     trait AgentSessionsOperations {
         Reenter => agent_sessions_reenter(project_path: String, session_id: String)
-          -> AgentSessionReentryResult, AppError; Project, Create; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AgentSessionReentryResult, AppError;
         RegisterTerminal => terminal_register_agent_session(project_path: String, pty_id: String, agent_session_id: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         List => agent_sessions_list(project_path: String)
-          -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AgentSessionsListResult, AppError;
         ListSaved => agent_sessions_list_saved(project_path: String)
-          -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AgentSessionsListResult, AppError;
         Refresh => agent_sessions_refresh(project_path: String, routine_target: Option<RoutineCatalogTarget>)
-          -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AgentSessionsListResult, AppError;
           @call_context context;
         HoldCatalog => agent_sessions_hold_catalog()
-          -> u64, AppError; Host, Subscription; |_p| Address::Host;
-          @channel [];
+          -> u64, AppError;
         RaiseCatalog => agent_sessions_raise_catalog()
-          -> (), AppError; Host, Subscription; |_p| Address::Host;
-          @channel [];
+          -> (), AppError;
         ReleaseCatalog => agent_sessions_release_catalog(hold: u64)
-          -> (), AppError; Host, Subscription; |_p| Address::Host;
-          @channel [];
+          -> (), AppError;
         HotStatus => agent_sessions_hot_status(project_path: String, session_ids: Vec<String>)
-          -> AgentSessionsHotStatusResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AgentSessionsHotStatusResult, AppError;
     }
 }

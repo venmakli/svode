@@ -3,8 +3,6 @@ use svode_core::index::resolver::SpaceStatus;
 use svode_core::space_config::{SpaceConfig, Unreadable};
 use svode_core::storage::lfs::LfsState;
 
-use crate::{Address, error::AppError, registry::operations};
-
 /// The window either serves the project now, or the project has another
 /// window, which came forward and took the action.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -95,18 +93,4 @@ pub struct CloneProgress {
     pub space_path: String,
     pub phase: String,
     pub percent: u32,
-}
-
-operations! {
-    capability Projects;
-    trait ProjectOperations {
-        ListProjects => list_projects()
-          -> Vec<SpaceInfo>, AppError; Host, Read; |_p| Address::Host;
-        OpenProjectFolder => open_project_folder(path: String)
-          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-        OpenProject => open_project(id: String)
-          -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
-        ActivateHomeProject => activate_home_project(id: String, request: ProjectWindowRequest<serde_json::Value>)
-          -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
-    }
 }

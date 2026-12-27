@@ -42,9 +42,9 @@ pub use svode_protocol::{
 #[cfg(test)]
 use svode_protocol::{ClientMessage, Reply};
 
-const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
-const READ_OWNER_PROFILE: &str = "read_owner_profile";
-const UPDATE_OWNER_PROFILE: &str = "update_owner_profile";
+const CONFIRM_OWNER_PROFILE: &str = svode_protocol::routing::operations::confirm_owner_profile.name;
+const READ_OWNER_PROFILE: &str = svode_protocol::routing::operations::read_owner_profile.name;
+const UPDATE_OWNER_PROFILE: &str = svode_protocol::routing::operations::update_owner_profile.name;
 
 use svode_protocol::framing::{
     ControlError, control_frame, decode_control as decode, fits_control,

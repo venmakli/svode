@@ -10,10 +10,12 @@ use crate::channel::ResolvedAddress;
 use crate::identity::RuntimeHost;
 use crate::project_open::KnownProject;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
+use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
 
-pub const SET_LOCAL_AUTOMATION_HOLD: &str = "runtime_local_automation_hold";
-pub const LOCAL_AUTOMATION_CONTEXT: &str = "runtime_local_automation_context";
+pub const SET_LOCAL_AUTOMATION_HOLD: &str =
+    svode_protocol::routing::operations::runtime_local_automation_hold.name;
+pub const LOCAL_AUTOMATION_CONTEXT: &str =
+    svode_protocol::routing::operations::runtime_local_automation_context.name;
 
 /// The scheduler's *candidate registrations*, not evidence that a project is
 /// ready, claimed, has its automation enabled or can dispatch. The normal
@@ -114,12 +116,8 @@ impl ChannelRegistry {
             .expect("local automation requires the runtime lifecycle");
         let held = Arc::new(Mutex::new(None::<LocalAutomationLease>));
         self.push(ChannelCapability {
-            capability: Capability::LocalAutomationHold,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                SET_LOCAL_AUTOMATION_HOLD => Some((Scope::Host, Kind::Subscription)),
-                LOCAL_AUTOMATION_CONTEXT => Some((Scope::Host, Kind::Read)),
-                _ => None,
-            }),
+            capability: crate::registry::manual::LOCAL_AUTOMATION_HOLD.capability,
+            select: crate::registry::manual::LOCAL_AUTOMATION_HOLD.membership(),
             dispatch: Box::new(move |name, invocation| {
                 let read_context = name == LOCAL_AUTOMATION_CONTEXT;
                 let lifecycle = lifecycle.clone();

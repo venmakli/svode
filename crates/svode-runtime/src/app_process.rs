@@ -21,40 +21,28 @@ use crate::project_runtime::ProjectRuntime;
 use crate::signals::VariablesChange;
 use crate::variables::catalog::AppEnvironment;
 use crate::variables::host::VariableHost;
-use crate::{Address, RuntimeError, registry::operations};
+use crate::{RuntimeError, registry::operations};
 
 operations! {
-    capability AppProcess;
+    routes svode_protocol::routing::operations;
     trait AppProcessOperations {
         // Actual same-device App opening, not a passive status/readback. The
         // process-only response still cannot grant a viewport or endpoint.
         Open => app_process_open_host(project_path: String, space_id: Option<String>, owner_path: String)
-            -> ProcessReadback, RuntimeError; Project, Create;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> ProcessReadback, RuntimeError;
         Status => app_process_status(project_path: String, space_id: Option<String>, owner_path: String)
-            -> ProcessReadback, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> ProcessReadback, RuntimeError;
         // Same-machine presentation only. A paired client never receives
         // a local declaration URL or native directory through these calls.
         LocalPrepare => app_local_view_prepare(project_path: String, space_id: Option<String>, owner_path: String, opening: bool)
-            -> crate::apps::AppManifestInspection, RuntimeError; Project, Create;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> crate::apps::AppManifestInspection, RuntimeError;
         LocalStatus => app_local_view_status(project_path: String, space_id: Option<String>, owner_path: String)
-            -> crate::apps::AppManifestInspection, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> crate::apps::AppManifestInspection, RuntimeError;
         LocalControl => app_local_view_control(project_path: String, space_id: Option<String>, owner_path: String, action: ProcessControlAction)
-            -> crate::apps::AppManifestInspection, RuntimeError; Project, Create;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> crate::apps::AppManifestInspection, RuntimeError;
         Control => app_process_control_host(project_path: String, space_id: Option<String>,
             owner_path: String, action: ProcessControlAction)
-            -> ProcessReadback, RuntimeError; Project, Create;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> ProcessReadback, RuntimeError;
     }
 }
 

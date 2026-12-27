@@ -25,11 +25,10 @@ impl RemoteRoutes {
         if !Operation::ALL.iter().any(|op| op.name() == operation) {
             return Ok(None);
         }
-        let (host, kind) =
-            svode_runtime::inspect_operation(operation, params, |address, route| {
-                debug_assert_eq!(route.capability, Capability::Variables);
-                (matches!(address, Address::Host), route.kind)
-            })?;
+        let (host, kind) = svode_runtime::route_operation(operation, params, |address, route| {
+            debug_assert_eq!(route.capability, Capability::Variables);
+            (matches!(address, Address::Host), route.kind)
+        })?;
         if !host {
             return Ok(None);
         }

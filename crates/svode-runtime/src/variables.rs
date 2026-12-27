@@ -33,42 +33,26 @@ use serde::{Deserialize, Serialize};
 use svode_core::git::autocommit::ExactPathPersistenceOutcome;
 use svode_core::variables::{self as core, Context, SourceOwner, SourceReference};
 
-use crate::Address;
 use crate::error::{AppError, VariablesProblem};
 use crate::registry::operations;
 
 operations! {
-    capability Variables;
+    routes svode_protocol::routing::operations;
     trait VariableOperations {
         GetAppVariables => get_app_variables(context: Option<AppVariableContextInput>,
           scope: Option<VariableScope>, include_global: Option<bool>)
-          -> AppVariablesCatalog, AppError; HostOrProject, Read; |p| variable_address(
-            p.context.as_ref().map(|context| context.project_path.as_str())
-                .or_else(|| p.scope.as_ref().map(|scope| scope.project_path.as_str())));
-          @channel ["context.projectPath" => project_path, "scope.projectPath" => project_path];
+          -> AppVariablesCatalog, AppError;
         GetSecretStore => get_secret_store()
-          -> SecretStoreLocation, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> SecretStoreLocation, AppError;
         UpsertAppVariable => upsert_app_variable(input: UpsertAppVariableInput)
-          -> VariableMutationResult, AppError; HostOrProject, Change; |p| variable_address(
-            p.input.scope.as_ref().map(|scope| scope.project_path.as_str()));
-          @channel ["input.scope.projectPath" => project_path];
+          -> VariableMutationResult, AppError;
         RemoveAppVariable => remove_app_variable(input: RemoveAppVariableInput)
-          -> VariableMutationResult, AppError; HostOrProject, Change; |p| variable_address(
-            p.input.scope.as_ref().map(|scope| scope.project_path.as_str()));
-          @channel ["input.scope.projectPath" => project_path];
+          -> VariableMutationResult, AppError;
         RecoverAppVariables => recover_app_variables(scope: Option<VariableScope>, source: SourceOwner)
-          -> VariableRecoveryResult, AppError; HostOrProject, Change; |p| variable_address(
-            p.scope.as_ref().map(|scope| scope.project_path.as_str()));
-          @channel ["scope.projectPath" => project_path];
+          -> VariableRecoveryResult, AppError;
         SetAppVariableBinding => set_app_variable_binding(input: AppVariableBindingInput)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.input.context.project_path);
-          @channel ["input.context.projectPath" => project_path];
+          -> (), AppError;
     }
-}
-
-fn variable_address(project: Option<&str>) -> Address<'_> {
-    project.map_or(Address::Host, Address::Project)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

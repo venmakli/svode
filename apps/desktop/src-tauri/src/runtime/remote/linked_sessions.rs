@@ -737,7 +737,7 @@ async fn dispatch_call(
         }
     }
     let route = &lease.route;
-    let allowed = svode_runtime::inspect_operation(operation, &params, |address, routing| {
+    let allowed = svode_runtime::route_operation(operation, &params, |address, routing| {
         route.matches(&address, routing)
     })?;
     // Positioned terminal subscriptions have explicit PTY addresses

@@ -17,147 +17,116 @@ use svode_core::index::backlinks::{BacklinkInfo, LinkValidation};
 use svode_core::page::store::{Page, PageDetailState, WriteResult};
 use svode_core::structure::{ConvertToCollectionOutcome, MovePageOutcome};
 
+use crate::RuntimeError;
 use crate::error::AppError;
-use crate::registry::{operations, space_address};
-use crate::{Address, RuntimeError};
+use crate::registry::operations;
 
 operations! {
-    capability Pages;
+    routes svode_protocol::routing::operations;
     trait PageOperations {
         ListContentTree => list_content_tree(space: String)
-          -> Vec<TreeNode>, AppError; Space, Read; |p| space_address!(p);
-          @channel ["space" => space_path];
+          -> Vec<TreeNode>, AppError;
         ListTreeChildren => list_tree_children(space: String, parent_path: Option<String>)
-          -> Vec<TreeChildNode>, TreeLoadError; Space, Read; |p| space_address!(p);
+          -> Vec<TreeChildNode>, TreeLoadError;
           @contained ["parentPath"];
-          @channel ["space" => space_path];
         GetScopeOwnerFacts => get_scope_owner_facts(space: String, path: String)
-          -> ScopeOwnerFacts, AppError; Space, Read; |p| space_address!(p);
+          -> ScopeOwnerFacts, AppError;
           @contained ["path"];
-          @channel ["space" => space_path];
         GetPageDetailState => get_page_detail_state(space: String, path: String)
-          -> PageDetailState, AppError; Space, Read; |p| space_address!(p);
+          -> PageDetailState, AppError;
           @contained ["path"];
-          @channel ["space" => space_path];
         CreatePage => create_page(space: String, parent_path: Option<String>, title: String,
           contextual_defaults: Option<IndexMap<String, Value>>, allocate_unique_title: Option<bool>,
           as_readme: Option<bool>, project_path: Option<String>)
-          -> Page, AppError; Space, Create; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["parentPath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         CreateCollection => create_collection(space: String, parent_path: Option<String>,
           title: String, project_path: Option<String>)
-          -> Page, AppError; Space, Create; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["parentPath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         CreateFolder => create_folder(space: String, parent_path: Option<String>, name: String,
           project_path: Option<String>)
-          -> String, AppError; Space, Create; |p| space_address!(p, project);
+          -> String, AppError;
           @contained ["parentPath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         ReadPage => read_page(space: String, path: String)
-          -> PageRead, AppError; Space, Read; |p| space_address!(p);
+          -> PageRead, AppError;
           @contained ["path"];
-          @channel ["space" => space_path];
         GetPageSchema => get_page_schema(space: String, file_path: String)
-          -> Option<PageSchemaRead>, AppError; Space, Read; |p| space_address!(p);
+          -> Option<PageSchemaRead>, AppError;
           @contained ["filePath"];
-          @channel ["space" => space_path];
         UpdatePageField => update_page_field(space: String, file_path: String, field: String,
           value: Value, project_path: Option<String>)
-          -> Page, AppError; Space, Change; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["filePath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         WritePageBody => write_page_body(space: String, path: String, content: String,
           project_path: Option<String>, source_version: Option<String>)
-          -> WriteResult, AppError; Space, Change; |p| space_address!(p, project);
+          -> WriteResult, AppError;
           @version "sourceVersion";
           @contained ["path"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         RestorePageFile => restore_page_file(space: String, path: String, content: Option<String>,
           page: Option<RestorePageInput>, project_path: Option<String>)
-          -> WriteResult, AppError; Space, Create; |p| space_address!(p, project);
+          -> WriteResult, AppError;
           @contained ["path"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         DeleteContent => delete_content(space: String, path: String, project_path: Option<String>)
-          -> (), AppError; Space, Change; |p| space_address!(p, project);
+          -> (), AppError;
           @contained ["path"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         RenameContent => rename_content(space: String, from: String, to: String,
           project_path: Option<String>)
-          -> Vec<String>, AppError; Space, Change; |p| space_address!(p, project);
+          -> Vec<String>, AppError;
           @contained ["from", "to"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         MoveContent => move_content(space: String, from: String, to_parent: String,
           project_path: Option<String>)
-          -> MovePageOutcome, AppError; Space, Change; |p| space_address!(p, project);
+          -> MovePageOutcome, AppError;
           @contained ["from", "toParent"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         GetBacklinks => get_backlinks(space: String, target_path: String, project_path: Option<String>)
-          -> Vec<BacklinkInfo>, AppError; Space, Read; |p| space_address!(p, project);
+          -> Vec<BacklinkInfo>, AppError;
           @contained ["targetPath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         RebuildBacklinks => rebuild_backlinks(space: String)
-          -> (), AppError; Space, Change; |p| space_address!(p);
-          @channel ["space" => space_path];
+          -> (), AppError;
         ValidateLinks => validate_links(space: String, path: String, project_path: Option<String>)
-          -> Vec<LinkValidation>, AppError; Space, Read; |p| space_address!(p, project);
+          -> Vec<LinkValidation>, AppError;
           @contained ["path"];
-          @channel ["space" => space_path, "projectPath" => project_path];
     }
     trait StructureOperations {
         ConvertPageToFolder => convert_page_to_folder(space: String, file_path: String,
           project_path: Option<String>)
-          -> Page, AppError; Space, Change; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["filePath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         ConvertToCollection => convert_to_collection(space: String, path: String,
           project_path: Option<String>)
-          -> ConvertToCollectionOutcome, AppError; Space, Change; |p| space_address!(p, project);
+          -> ConvertToCollectionOutcome, AppError;
           @contained ["path"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         ConvertPageToLeaf => convert_page_to_leaf(space: String, file_path: String,
           project_path: Option<String>)
-          -> Page, AppError; Space, Change; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["filePath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         ConvertBareFolderToCollection => convert_bare_folder_to_collection(space: String,
           folder_path: String, project_path: Option<String>)
-          -> Page, AppError; Space, Change; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["folderPath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
         DuplicatePage => duplicate_page(space: String, file_path: String,
           project_path: Option<String>)
-          -> Page, AppError; Space, Create; |p| space_address!(p, project);
+          -> Page, AppError;
           @contained ["filePath"];
-          @channel ["space" => space_path, "projectPath" => project_path];
     }
     trait LinkOperations {
         SaveTreeOrder => save_tree_order(space: String, order: BTreeMap<String, Vec<String>>,
           project_path: Option<String>)
-          -> (), AppError; Space, Change; |p| space_address!(p, project);
-          @channel ["space" => space_path, "projectPath" => project_path];
+          -> (), AppError;
         ResolveDocLink => resolve_doc_link(project_path: String, source_space_id: Option<String>,
           source_path: String, url: String)
-          -> ResolvedDocLink, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> ResolvedDocLink, AppError;
         MakeRelativeLink => make_relative_link(source_doc_path: String, target_doc_path: String)
-          -> String, AppError; Project, Read;
-          |p| Address::DocumentPair { source: &p.source_doc_path, target: &p.target_doc_path };
-          @relative ["sourceDocPath", "targetDocPath"];
-          @channel [];
+          -> String, AppError;
         SuggestLinkFix => suggest_link_fix(project_path: String, target_space_id: Option<String>,
           broken_path: String)
-          -> Vec<LinkFixSuggestion>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> Vec<LinkFixSuggestion>, AppError;
     }
     trait WatchOperations {
         WatchSpace => watch_space(space: String, watch_files: Option<bool>)
-          -> (), AppError; Space, Subscription; |p| space_address!(p);
-          @channel ["space" => space_path];
+          -> (), AppError;
         UnwatchSpace => unwatch_space(space: String)
-          -> (), AppError; Space, Subscription; |p| Address::ReleaseSpace(Some(&p.space));
-          @channel ["space" => space_path];
+          -> (), AppError;
     }
 }
 

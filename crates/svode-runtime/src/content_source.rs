@@ -16,7 +16,7 @@ use crate::agent_context::{
 use crate::attachments::source::resolve_registered_owner;
 use crate::channel::StreamEnd;
 use crate::index::IndexHost;
-use crate::{Address, RuntimeError, registry::operations};
+use crate::{RuntimeError, registry::operations};
 use document::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_document_source,
     inspect_local_document_source,
@@ -40,52 +40,30 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::watch;
 
 operations! {
-    capability ContentSource;
+    routes svode_protocol::routing::operations;
     trait ContentSourceOperations {
         NativePath => content_source_native_path(project_path: String, source: native::NativeSource)
-            -> native::NativePathProof, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> native::NativePathProof, RuntimeError;
         Issue => content_source_issue(project_path: String, space_id: Option<String>, target_path: String, kind: SourceKind, item_id: Option<String>, document_path: Option<String>)
-            -> SourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SourceDescriptor, RuntimeError;
         SessionIssue => content_source_session_issue(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
-            -> SourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SourceDescriptor, RuntimeError;
         SessionHtmlPreview => content_source_session_html_preview(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
-            -> bool, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> bool, RuntimeError;
         SessionWebIssue => content_source_session_web_issue(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
-            -> web::WebSourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> web::WebSourceDescriptor, RuntimeError;
         SessionWebRaw => content_source_session_web_raw(project_path: String, capability_token: String)
-            -> SourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SourceDescriptor, RuntimeError;
         WebIssue => content_source_web_issue(project_path: String, space_id: Option<String>, target_path: String, kind: web::WebSourceKind, item_id: Option<String>)
-            -> web::WebSourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> web::WebSourceDescriptor, RuntimeError;
         WebResource => content_source_web_resource(project_path: String, capability_token: String, relative: String, theme: web::Theme, head: bool)
-            -> web::WebResourceDescriptor, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> web::WebResourceDescriptor, RuntimeError;
         HtmlAppDirectory => content_source_html_app_directory(project_path: String, space_id: Option<String>, target_path: String)
-            -> Option<String>, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> Option<String>, RuntimeError;
         Validate => content_source_validate(project_path: String, capability_token: String)
-            -> (), RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), RuntimeError;
         Revoke => content_source_revoke(project_path: String, capability_token: String)
-            -> (), RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), RuntimeError;
     }
 }
 

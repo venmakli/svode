@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Address, error::AppError, git::service::GitService, projects::SpaceInfo, registry::operations,
+    error::AppError, git::service::GitService, projects::SpaceInfo, registry::operations,
     stream::Stream,
 };
 use svode_core::git::path::{RootMode, normalize_repo_relative};
@@ -25,26 +25,20 @@ use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
 
 operations! {
-    capability ProjectProvisioning;
+    routes svode_protocol::routing::operations;
     trait ProjectProvisioningOperations {
         CreateProject => create_project(name: String, icon: String, description: Option<String>, path: String)
-          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-          @channel [];
+          -> SpaceInfo, AppError;
         ProjectClone => project_clone(url: String, target_path: String, progress_id: Option<String>)
-          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-          @channel [];
+          -> SpaceInfo, AppError;
         ProjectTargetExists => project_target_exists(path: String)
-          -> bool, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> bool, AppError;
         GitCredentialPlanClone => git_credential_plan_clone(target_path: String, remote_url: String)
-          -> crate::git::credentials::Plan, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> crate::git::credentials::Plan, AppError;
         GitCredentialSaveClone => git_credential_save_clone(target_path: String, remote_url: String, plan_id: String, username: String, password: String)
-          -> (), AppError; Host, Change; |_p| Address::Host;
-          @channel [];
+          -> (), AppError;
         GitCredentialCheckClone => git_credential_check_clone(target_path: String, remote_url: String, plan_id: String)
-          -> crate::git::credentials::SaveOutcome, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> crate::git::credentials::SaveOutcome, AppError;
     }
 }
 

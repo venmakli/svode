@@ -1,10 +1,6 @@
 //! The saved query overlay belongs to the authenticated participant of the
 //! separately served project, not to its Git schema or to a client window.
-use crate::{
-    error::AppError,
-    identity::RuntimeHost,
-    registry::{operations, space_address},
-};
+use crate::{error::AppError, identity::RuntimeHost, registry::operations};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -16,16 +12,14 @@ use std::{
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 
 operations! {
-    capability PersonalViewQuery;
+    routes svode_protocol::routing::operations;
     trait PersonalViewOperations {
         Read => personal_view_read(space: String, collection_path: String, view_name: String, project_path: Option<String>)
-            -> PersonalViewState, AppError; Space, Read; |p| space_address!(p, project);
+            -> PersonalViewState, AppError;
             @contained ["collectionPath"];
-            @channel ["space" => space_path, "projectPath" => project_path];
         Write => personal_view_write(space: String, collection_path: String, view_name: String, state: Option<Value>, project_path: Option<String>)
-            -> PersonalViewState, AppError; Space, Change; |p| space_address!(p, project);
+            -> PersonalViewState, AppError;
             @contained ["collectionPath"];
-            @channel ["space" => space_path, "projectPath" => project_path];
     }
 }
 

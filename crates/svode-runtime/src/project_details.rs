@@ -5,17 +5,15 @@ use svode_core::space_config::SpaceConfig;
 use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
 
-use crate::{Address, AddressResolver, error::AppError, projects::SpaceInfo, registry::operations};
+use crate::{AddressResolver, error::AppError, projects::SpaceInfo, registry::operations};
 
 operations! {
-    capability ProjectDetails;
+    routes svode_protocol::routing::operations;
     trait ProjectDetailsOperations {
         ListSpaces => list_spaces(space_path: String)
-          -> Vec<SpaceInfo>, AppError; Project, Read; |p| Address::Project(&p.space_path);
-          @channel ["spacePath" => project_path];
+          -> Vec<SpaceInfo>, AppError;
         GetSpaceConfig => get_space_config(space_path: String)
-          -> SpaceConfig, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> SpaceConfig, AppError;
     }
 }
 

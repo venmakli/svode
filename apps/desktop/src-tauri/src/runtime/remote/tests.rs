@@ -283,7 +283,7 @@ async fn exercise_routes(binary: PathBuf) {
     }
     let read_params = json!({ "space": child, "path": "note.md" });
     let route = |window, name, params: &Value| {
-        svode_runtime::inspect_operation(name, params, |target, metadata| {
+        svode_runtime::route_operation(name, params, |target, metadata| {
             routes.for_call(window, &target, metadata)
         })
         .unwrap()

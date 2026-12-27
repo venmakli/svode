@@ -2,6 +2,7 @@
 
 pub mod framing;
 mod messages;
+pub mod routing;
 pub mod stream;
 pub use messages::{
     AgentTool, ClientMessage, MAX_REQUESTS, OperationKey, OperationOutcome, REPLY_OK_PREFIX,
@@ -24,7 +25,7 @@ pub enum Projection {
     Agent,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     Pages,

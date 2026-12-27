@@ -23,9 +23,9 @@ use svode_core::git::transfer::TransferProgress;
 use svode_core::git::{conflict_file, conflict_kind, flow, page_merge, sync, versions};
 use svode_core::storage::config::SpaceGitType;
 
+use crate::RuntimeError;
 use crate::error::AppError;
 use crate::registry::{OperationError, operations};
-use crate::{Address, RuntimeError};
 
 impl OperationError for SharedError {
     fn into_runtime_error(self) -> RuntimeError {
@@ -292,182 +292,125 @@ pub enum GitTransferFrame {
 }
 
 operations! {
-    capability Git;
+    routes svode_protocol::routing::operations;
     trait GitTransferOperations {
         SubscribeGitTransfer => subscribe_git_transfer(project_path: String)
-          -> u64, AppError; Project, Subscription; |p| Address::Project(&p.project_path);
-          @stream positioned;
+          -> u64, AppError;
         UnsubscribeGitTransfer => unsubscribe_git_transfer(subscription_id: u64, project_path: Option<String>)
-          -> (), AppError; Project, Subscription; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-          @stream positioned;
+          -> (), AppError;
     }
     trait GitOperations {
         GitCheckAvailability => git_check_availability()
-          -> GitAvailability, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> GitAvailability, AppError;
         GitInitSpace => git_init_space(space_path: String)
-          -> (), AppError; Space, Create; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> (), AppError;
         GitGetRemote => git_get_remote(space_path: String)
-          -> Option<String>, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Option<String>, AppError;
         GitSetRemote => git_set_remote(space_path: String, url: String, project_path: Option<String>, space_id: Option<String>)
-          -> GitSetRemoteResult, AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> GitSetRemoteResult, AppError;
         GitPush => git_push(space_path: String)
-          -> GitStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, SharedError;
         GitStatus => git_status(space_path: String, remote_counts: Option<bool>)
-          -> GitStatus, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, AppError;
         GitSyncPreflight => git_sync_preflight(space_path: String)
-          -> Option<sync::SyncResult>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Option<sync::SyncResult>, AppError;
         GitFetchStatus => git_fetch_status(space_path: String)
-          -> GitStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, SharedError;
         GitCommitFile => git_commit_file(project_path: Option<String>, space_path: String, file_path: String)
-          -> flow::SaveReport, AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> flow::SaveReport, AppError;
         GitCommitAll => git_commit_all(project_path: Option<String>, space_path: String)
-          -> flow::SaveReport, AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> flow::SaveReport, AppError;
         GitCommitPaths => git_commit_paths(project_path: Option<String>, space_path: String, file_paths: Vec<String>)
-          -> flow::SaveReport, AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> flow::SaveReport, AppError;
         GitSync => git_sync(space_path: String, background: Option<bool>)
-          -> flow::SyncReport, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> flow::SyncReport, SharedError;
         GitSyncTrigger => git_sync_trigger(space_path: String, trigger: String)
-          -> Option<GitStatus>, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Option<GitStatus>, SharedError;
         GitLastSynced => git_last_synced(space_path: String)
-          -> Option<u64>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Option<u64>, AppError;
         GitUncommittedGroups => git_uncommitted_groups(space_path: String, paths: Vec<String>)
-          -> versions::UncommittedGroups, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> versions::UncommittedGroups, AppError;
         GitAgentRules => git_agent_rules()
-          -> &'static str, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> &'static str, AppError;
         GitCloseVersionGroups => git_close_version_groups(space_paths: Vec<String>, left: Option<String>)
-          -> (), AppError; Space, Change; |p| Address::SpaceSet(&p.space_paths);
-          @channel ["spacePaths" => space_set];
+          -> (), AppError;
         GitPublishSpaces => git_publish_spaces(project_path: String, spaces: Vec<String>)
-          -> flow::SpacesPublication, SharedError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> flow::SpacesPublication, SharedError;
         GitCredentialPlanRepository => git_credential_plan_repository(space_path: String, remote_url: String)
-          -> credentials::Plan, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> credentials::Plan, AppError;
         GitCredentialSaveRepository => git_credential_save_repository(space_path: String, remote_url: String, plan_id: String, username: String, password: String)
-          -> (), AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> (), AppError;
         GitCredentialPlanChild => git_credential_plan_child(project_path: String, target_path: String, git_type: String, remote_url: String)
-          -> credentials::Plan, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @relative ["targetPath"];
-          @channel ["projectPath" => project_path];
+          -> credentials::Plan, AppError;
         GitCredentialSaveChild => git_credential_save_child(project_path: String, target_path: String, git_type: String, remote_url: String, plan_id: String, username: String, password: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @relative ["targetPath"];
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         GitCredentialCheckRepository => git_credential_check_repository(space_path: String, remote_url: String, plan_id: String)
-          -> credentials::SaveOutcome, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> credentials::SaveOutcome, AppError;
         GitCredentialCheckChild => git_credential_check_child(project_path: String, target_path: String, git_type: String, remote_url: String, plan_id: String)
-          -> credentials::SaveOutcome, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @relative ["targetPath"];
-          @channel ["projectPath" => project_path];
+          -> credentials::SaveOutcome, AppError;
         GitConflictFiles => git_conflict_files(space_path: String)
-          -> Vec<String>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Vec<String>, AppError;
         GitConflictMarkerSize => git_conflict_marker_size(space_path: String, path: String)
-          -> usize, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> usize, AppError;
         GitResolveContinue => git_resolve_continue(space_path: String, paths: Vec<String>)
-          -> flow::SyncReport, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> flow::SyncReport, SharedError;
         GitConflictKinds => git_conflict_kinds(space_path: String)
-          -> Vec<conflict_kind::PathConflict>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Vec<conflict_kind::PathConflict>, AppError;
         GitConflictFile => git_conflict_file(space_path: String, path: String)
-          -> conflict_file::ConflictFile, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> conflict_file::ConflictFile, AppError;
         GitPageMerge => git_page_merge(space_path: String, path: String)
-          -> page_merge::PageMerge, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> page_merge::PageMerge, AppError;
         GitComposePageMerge => git_compose_page_merge(space_path: String, path: String, decisions: BTreeMap<String, page_merge::PropertyDecision>, body: String)
-          -> page_merge::PageMergeResult, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> page_merge::PageMergeResult, AppError;
         GitPageConflictBases => git_page_conflict_bases(space_path: String, path: String, content: String, marker_size: usize)
-          -> Vec<Option<String>>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Vec<Option<String>>, AppError;
         GitResolveConflictFile => git_resolve_conflict_file(space_path: String, path: String, resolution: conflict_file::FileResolution)
-          -> flow::SyncReport, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> flow::SyncReport, SharedError;
         GitMergeServiceFiles => git_merge_service_files(space_path: String, paths: Option<Vec<String>>)
-          -> flow::SyncReport, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> flow::SyncReport, SharedError;
         GitMergeAbort => git_merge_abort(space_path: String)
-          -> GitStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, SharedError;
         GitOperationAbort => git_operation_abort(space_path: String, expected_head: Option<String>)
-          -> GitStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, SharedError;
         GetSpaceGitType => get_space_git_type(project_path: String, space_path: String)
-          -> SpaceGitType, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: Some(&p.project_path) };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> SpaceGitType, AppError;
         GitGetSubmoduleUrl => git_get_submodule_url(project_path: String, space_folder: String)
-          -> Option<String>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> Option<String>, AppError;
         GitUnpushedCommits => git_unpushed_commits(space_path: String)
-          -> Vec<UnpushedCommit>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Vec<UnpushedCommit>, AppError;
         GitPublish => git_publish(space_path: String)
-          -> GitStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> GitStatus, SharedError;
         GitGetUserPolicy => git_get_user_policy(space_path: String, project_path: Option<String>)
-          -> GitUserPolicy, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> GitUserPolicy, AppError;
         GitSetUserPolicy => git_set_user_policy(space_path: String, project_path: Option<String>, policy: GitUserPolicy)
-          -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> (), AppError;
         GitPublicationStatus => git_publication_status(space_path: String)
-          -> Option<flow::PublicationStatus>, SharedError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> Option<flow::PublicationStatus>, SharedError;
         GitRetryParent => git_retry_parent(space_path: String, expected_head: String, expected_parent: String, expected_target: String)
-          -> flow::PublicationStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path, "expectedParent" => project_path];
+          -> flow::PublicationStatus, SharedError;
     }
 
     trait GitWorkingTreeOperations {
         GitWorkingTreeItem => git_working_tree_item(space_path: String, path: String, generation: String, scope: Option<InspectionScope>)
-          -> WorkingTreeItem, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> WorkingTreeItem, AppError;
     }
     trait GitInspectionStatsOperations {
         GitInspectionStats => git_inspection_stats(space_path: String, paths: Vec<String>, generation: String, scope: InspectionScope)
-          -> InspectionStats, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> InspectionStats, AppError;
     }
     trait GitIdentityOperations {
         GetGitIdentity => get_git_identity()
-          -> GlobalIdentityResult, AppError; Host, Read; |_p| Address::Host;
-          @channel [];
+          -> GlobalIdentityResult, AppError;
         SetGitIdentity => set_git_identity(name: String, email: String, expected_fingerprint: String)
-          -> GlobalIdentityMutationResult, AppError; Host, Change; |_p| Address::Host;
-          @channel [];
+          -> GlobalIdentityMutationResult, AppError;
         GetRepoIdentity => get_repo_identity(repo_path: String)
-          -> RepoIdentityResult, AppError; Space, Read; |p| Address::Space { space: &p.repo_path, project: None };
-          @channel ["repoPath" => space_path];
+          -> RepoIdentityResult, AppError;
         SetRepoIdentity => set_repo_identity(repo_path: String, name: Option<String>, email: Option<String>)
-          -> (), AppError; Space, Change; |p| Address::Space { space: &p.repo_path, project: None };
-          @channel ["repoPath" => space_path];
+          -> (), AppError;
         GetProjectFanoutPreview => get_project_fanout_preview(root_path: String)
-          -> Vec<FanoutPreviewEntry>, AppError; Project, Read; |p| Address::Project(&p.root_path);
-          @channel ["rootPath" => project_path];
+          -> Vec<FanoutPreviewEntry>, AppError;
         SetProjectIdentity => set_project_identity(root_path: String, name: Option<String>, email: Option<String>, target_spaces: Vec<String>)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.root_path);
-          @channel ["rootPath" => project_path];
+          -> (), AppError;
     }
 }
 

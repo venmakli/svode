@@ -201,7 +201,7 @@ impl RemoteRoutes {
         operation: &str,
         params: &Value,
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
-        svode_runtime::inspect_operation(operation, params, |address, routing| {
+        svode_runtime::route_operation(operation, params, |address, routing| {
             // These host-addressed wire calls are connection-owned window
             // resources, not independent installation-level actions. Their
             // exact route owns the catalogue/draft/stream or issued Skill
@@ -247,7 +247,7 @@ impl RemoteRoutes {
         {
             return Ok(None);
         }
-        svode_runtime::inspect_operation(operation, params, |address, routing| {
+        svode_runtime::route_operation(operation, params, |address, routing| {
             let Address::Project(path) = address else {
                 return Err(RuntimeError::AddressDenied);
             };

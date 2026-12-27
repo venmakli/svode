@@ -12,7 +12,6 @@ use svode_core::space_config::{self, SpaceConfig, Unreadable};
 use svode_core::storage::{config::SpaceGitType, lfs::LfsState};
 use svode_core::system_path;
 
-use crate::Address;
 use crate::error::AppError;
 use crate::pages::operations_host::PageHost;
 use crate::project_runtime::ProjectHost;
@@ -22,44 +21,30 @@ use crate::stream::Stream;
 use crate::watcher::WatchHost;
 
 operations! {
-    capability Spaces;
+    routes svode_protocol::routing::operations;
     trait SpaceOperations {
         ReorderSpaces => reorder_spaces(project_path: String, ordered_space_ids: Vec<String>)
-          -> Vec<SpaceInfo>, AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> Vec<SpaceInfo>, AppError;
         CreateSpace => create_space(parent_path: String, name: String, icon: String, folder_name: String, git_type: SpaceGitType)
-          -> SpaceInfo, AppError; Project, Create; |p| Address::Project(&p.parent_path);
-          @channel ["parentPath" => project_path];
+          -> SpaceInfo, AppError;
         DeleteSpace => delete_space(parent_path: String, space_id: String, delete_files: Option<bool>)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.parent_path);
-          @channel ["parentPath" => project_path];
+          -> (), AppError;
         RegisterClonedSpace => register_cloned_space(parent_path: String, folder_name: String, fallback_name: String, fallback_icon: String, url: String, git_type: String)
-          -> SpaceInfo, AppError; Project, Create; |p| Address::Project(&p.parent_path);
-          @channel ["parentPath" => project_path];
+          -> SpaceInfo, AppError;
         EnsureSpaceScaffold => ensure_space_scaffold(project_path: String, space_path: String)
-          -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: Some(&p.project_path) };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> (), AppError;
         SaveSpaceConfig => save_space_config(space_path: String, config_data: SpaceConfig, project_path: Option<String>)
-          -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: p.project_path.as_deref() };
-          @channel ["spacePath" => space_path, "projectPath" => project_path];
+          -> (), AppError;
         CloneMissingSpace => clone_missing_space(project_path: String, space_id: String, progress_id: Option<String>)
-          -> (), AppError; Project, Create; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         RemoveMissingSpace => remove_missing_space(project_path: String, space_id: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         ProjectPathExists => project_path_exists(project_path: String, path: String)
-          -> bool, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @relative ["path"];
-          @channel ["projectPath" => project_path];
+          -> bool, AppError;
         ProjectPathKind => project_path_kind(project_path: String, path: String)
-          -> Option<LocalPath>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @relative ["path"];
-          @channel ["projectPath" => project_path];
+          -> Option<LocalPath>, AppError;
         GitCloneSpace => git_clone_space(url: String, target_path: String, project_path: String, git_type: String, progress_id: Option<String>)
-          -> (), AppError; Project, Create; |p| Address::Project(&p.project_path);
-          @relative ["targetPath"];
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         }
 }
 

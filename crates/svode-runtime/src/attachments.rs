@@ -4,17 +4,15 @@ use serde::Serialize;
 use svode_core::attachments::format::AttachmentAvailability;
 use svode_core::page::identity::SourceShape;
 
-use crate::Address;
 use crate::error::AppError;
 use crate::registry::operations;
 
 operations! {
-    capability Attachments;
+    routes svode_protocol::routing::operations;
     trait AttachmentOperations {
         List => attachments_list(project_path: String, space_id: Option<String>,
           owner_path: Option<String>, branch_path: Option<String>)
-          -> AttachmentsSnapshot, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AttachmentsSnapshot, AppError;
     }
 }
 

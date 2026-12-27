@@ -1,16 +1,15 @@
 //! Read-only App manifest inspection; launching and byte delivery are separate.
 use crate::apps::AppManifestInspection;
 use crate::error::AppError;
-use crate::{Address, registry::operations};
+use crate::registry::operations;
 use std::path::Path;
 use svode_core::apps::manifest::{read_and_validate_manifest, resolve_app_owner};
 
 operations! {
-    capability AppManifest;
+    routes svode_protocol::routing::operations;
     trait AppManifestOperations {
         Inspect => app_manifest_metadata(project_path: String, space_id: Option<String>, owner_path: String)
-          -> AppManifestInspection, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> AppManifestInspection, AppError;
     }
 }
 

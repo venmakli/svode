@@ -12,24 +12,34 @@ use crate::error::AppError;
 use crate::identity::{ProjectAddress, RuntimeHost};
 use crate::lifecycle::Lifecycle;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
+use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
 use svode_core::project::registry::{ProjectRegistry, RegistryEntry};
 
-pub const OPEN_OPERATION: &str = "local_project_open";
-pub const OPEN_FOLDER_OPERATION: &str = "open_project_folder";
-pub const LOCAL_LAST_VIEW_OPERATION: &str = "local_last_view";
-pub const LOCAL_SET_LAST_VIEW_OPERATION: &str = "local_set_last_view";
-pub const LOCAL_SELECT_OPERATION: &str = "local_project_select";
-pub const LOCAL_RECHECK_OPERATION: &str = "local_recheck_projects";
-pub const LOCAL_CONFIG_REPAIR_READ: &str = "local_config_repair_read";
-pub const LOCAL_CONFIG_REPAIR_RESOLVE: &str = "local_config_repair_resolve";
-pub const LOCAL_NATIVE_PROJECT_PATH: &str = "local_native_project_path";
-pub const LIST_OPERATION: &str = "list_host_projects";
+pub const OPEN_OPERATION: &str = svode_protocol::routing::operations::local_project_open.name;
+pub const OPEN_FOLDER_OPERATION: &str =
+    svode_protocol::routing::operations::open_project_folder.name;
+pub const LOCAL_LAST_VIEW_OPERATION: &str =
+    svode_protocol::routing::operations::local_last_view.name;
+pub const LOCAL_SET_LAST_VIEW_OPERATION: &str =
+    svode_protocol::routing::operations::local_set_last_view.name;
+pub const LOCAL_SELECT_OPERATION: &str =
+    svode_protocol::routing::operations::local_project_select.name;
+pub const LOCAL_RECHECK_OPERATION: &str =
+    svode_protocol::routing::operations::local_recheck_projects.name;
+pub const LOCAL_CONFIG_REPAIR_READ: &str =
+    svode_protocol::routing::operations::local_config_repair_read.name;
+pub const LOCAL_CONFIG_REPAIR_RESOLVE: &str =
+    svode_protocol::routing::operations::local_config_repair_resolve.name;
+pub const LOCAL_NATIVE_PROJECT_PATH: &str =
+    svode_protocol::routing::operations::local_native_project_path.name;
+pub const LIST_OPERATION: &str = svode_protocol::routing::operations::list_host_projects.name;
 /// Full Home projection from one registry snapshot.
-pub const LIST_LOCAL_PROJECTS_OPERATION: &str = "list_projects";
+pub const LIST_LOCAL_PROJECTS_OPERATION: &str =
+    svode_protocol::routing::operations::list_projects.name;
 /// Passive metadata for one registered copy. Unlike selection this never opens or repairs it.
-pub const SNAPSHOT_OPERATION: &str = "read_host_project_snapshot";
-pub const SELECT_OPERATION: &str = "select_host_project";
+pub const SNAPSHOT_OPERATION: &str =
+    svode_protocol::routing::operations::read_host_project_snapshot.name;
+pub const SELECT_OPERATION: &str = svode_protocol::routing::operations::select_host_project.name;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,19 +144,8 @@ where
     let repair = Arc::new(repair);
     let recheck = Arc::new(recheck);
     ChannelCapability {
-        capability: Capability::LocalProjectOpen,
-        select: crate::registry::OperationMembership::Interface(|name| match name {
-            LOCAL_LAST_VIEW_OPERATION | LOCAL_NATIVE_PROJECT_PATH | LOCAL_CONFIG_REPAIR_READ => {
-                Some((Scope::Host, Kind::Read))
-            }
-            LOCAL_SET_LAST_VIEW_OPERATION
-            | LOCAL_CONFIG_REPAIR_RESOLVE
-            | LOCAL_RECHECK_OPERATION => Some((Scope::Host, Kind::Change)),
-            OPEN_OPERATION | OPEN_FOLDER_OPERATION | LOCAL_SELECT_OPERATION => {
-                Some((Scope::Host, Kind::Create))
-            }
-            _ => None,
-        }),
+        capability: crate::registry::manual::LOCAL_PROJECT_OPEN.capability,
+        select: crate::registry::manual::LOCAL_PROJECT_OPEN.membership(),
         dispatch: Box::new(move |name, invocation| {
             let runtime = runtime.clone();
             let lifecycle = lifecycle.clone();
@@ -341,13 +340,8 @@ impl ChannelRegistry {
     pub fn with_project_catalogue(mut self, runtime: Arc<RuntimeHost>) -> Self {
         let lifecycle = self.lifecycle.clone();
         self.push(ChannelCapability {
-            capability: Capability::ProjectCatalogue,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                LIST_LOCAL_PROJECTS_OPERATION | LIST_OPERATION | SNAPSHOT_OPERATION => {
-                    Some((Scope::Host, Kind::Read))
-                }
-                _ => None,
-            }),
+            capability: crate::registry::manual::PROJECT_CATALOGUE.capability,
+            select: crate::registry::manual::PROJECT_CATALOGUE.membership(),
             dispatch: Box::new(move |name, invocation| {
                 let runtime = runtime.clone();
                 let lifecycle = lifecycle.clone();
@@ -374,12 +368,8 @@ impl ChannelRegistry {
         let open = Arc::new(open);
         let lifecycle = self.lifecycle.clone();
         self.push(ChannelCapability {
-            capability: Capability::ProjectSelection,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                LIST_OPERATION | SNAPSHOT_OPERATION => Some((Scope::Host, Kind::Read)),
-                SELECT_OPERATION => Some((Scope::Host, Kind::Create)),
-                _ => None,
-            }),
+            capability: crate::registry::manual::PROJECT_SELECTION.capability,
+            select: crate::registry::manual::PROJECT_SELECTION.membership(),
             dispatch: Box::new(move |name, invocation| {
                 let catalogue = CatalogueOperation::lookup(name);
                 let runtime = runtime.clone();

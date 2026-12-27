@@ -23,7 +23,7 @@ impl RemoteRoutes {
         ) {
             return Ok(None);
         }
-        let kind = svode_runtime::inspect_operation(operation, params, |address, route| {
+        let kind = svode_runtime::route_operation(operation, params, |address, route| {
             debug_assert_eq!(route.capability, Capability::Git);
             debug_assert!(matches!(address, Address::Host));
             route.kind

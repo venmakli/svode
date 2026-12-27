@@ -1225,7 +1225,7 @@ impl RemoteProject {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let (declaration, _) =
-                svode_runtime::inspect_operation(operation, &params, |_, routing| (routing, ()))?;
+                svode_runtime::route_operation(operation, &params, |_, routing| (routing, ()))?;
             let Value::Object(original) = params else {
                 return Err(RuntimeError::AddressDenied);
             };
@@ -1249,7 +1249,7 @@ impl RemoteProject {
             return self.unwatch_space(Path::new(space)).await;
         }
         let (declaration, target) =
-            svode_runtime::inspect_operation(operation, &params, |address, declaration| {
+            svode_runtime::route_operation(operation, &params, |address, declaration| {
                 let target = if declaration.channel_fields.is_none() && !declaration.channel_stream
                 {
                     Err(RuntimeError::CapabilityUnavailable)
@@ -1300,7 +1300,7 @@ impl RemoteProject {
         }
         let operation = "content_source_web_issue";
         let (declaration, target) =
-            svode_runtime::inspect_operation(operation, &params, |address, declaration| {
+            svode_runtime::route_operation(operation, &params, |address, declaration| {
                 (declaration, self.target(address, declaration.scope))
             })?;
         let Value::Object(mut params) = params else {
@@ -1646,7 +1646,7 @@ impl RemoteProject {
                 .unwrap_or(false))
         .then(|| self.space_path(&target))
         .flatten();
-        for field in declaration.channel_fields.unwrap_or_default() {
+        for (field, _) in declaration.channel_fields.unwrap_or_default() {
             let mut owner = &mut *params;
             let mut pieces = field.split('.').peekable();
             while let Some(piece) = pieces.next() {
@@ -2102,7 +2102,7 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let operation = "terminal_spawn_session";
-        let target = svode_runtime::inspect_operation(operation, &params, |address, routing| {
+        let target = svode_runtime::route_operation(operation, &params, |address, routing| {
             self.target(address, routing.scope)
         })??;
         let mut result = self.recover_key(target, operation, key).await?;
@@ -2123,7 +2123,7 @@ impl RemoteProject {
         key: OperationKey,
     ) -> Result<Value, RuntimeError> {
         let target =
-            svode_runtime::inspect_operation("create_page", &params, |address, routing| {
+            svode_runtime::route_operation("create_page", &params, |address, routing| {
                 self.target(address, routing.scope)
             })??;
         self.recover_key(target, "create_page", key).await
@@ -2136,7 +2136,7 @@ impl RemoteProject {
         key: OperationKey,
     ) -> Result<Value, RuntimeError> {
         let (target, routing) =
-            svode_runtime::inspect_operation(operation, &params, |address, routing| {
+            svode_runtime::route_operation(operation, &params, |address, routing| {
                 (self.target(address, routing.scope), routing)
             })?;
         if !matches!(

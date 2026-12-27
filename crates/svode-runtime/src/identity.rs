@@ -166,7 +166,7 @@ impl RuntimeHost {
         if !VERSION_AUTHORITY_ACTIVE {
             return Ok(None);
         }
-        let kind = crate::inspect_operation(operation, params, |_, routing| routing.kind)?;
+        let kind = crate::route_operation(operation, params, |_, routing| routing.kind)?;
         self.request_version_work(git, connection, kind)
     }
 

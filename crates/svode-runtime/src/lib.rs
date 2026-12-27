@@ -207,22 +207,7 @@ impl Connection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Space,
-    Project,
-    Host,
-    /// One operation with a host-global or project-scoped owner.
-    HostOrProject,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Read,
-    Change,
-    Create,
-    Subscription,
-}
+pub use svode_protocol::routing::{Kind, OperationRouting, Scope};
 
 /// Embedded addresses are the local handles already issued to the Desktop
 /// platform layer. The host resolves them against its served projects.
@@ -246,7 +231,25 @@ pub enum Address<'a> {
     },
 }
 
-pub use registry::OperationRouting;
+fn native_address(address: &svode_protocol::routing::TargetAddress) -> Address<'_> {
+    use svode_protocol::routing::TargetAddress as A;
+    match address {
+        A::Host => Address::Host,
+        A::Project(path) => Address::Project(path),
+        A::Space { space, project } => Address::Space {
+            space,
+            project: project.as_deref(),
+        },
+        A::SpaceConfig { space, project } => Address::SpaceConfig {
+            space,
+            project: project.as_deref(),
+        },
+        A::SpaceSet(paths) => Address::SpaceSet(paths),
+        A::ReleaseSpace(space) => Address::ReleaseSpace(Some(space)),
+        A::AgentWorkdir(path) => Address::AgentWorkdir(std::path::Path::new(path)),
+        A::DocumentPair { source, target } => Address::DocumentPair { source, target },
+    }
+}
 
 pub trait AddressResolver {
     fn admit(
@@ -299,7 +302,6 @@ register_operations! {
     routines: [RoutineOperations],
     routine_execution: [RoutineExecutionOperations],
     project_details: [ProjectDetailsOperations],
-    projects: [ProjectOperations],
     project_removal: [ProjectRemovalOperations],
     project_provisioning: [ProjectProvisioningOperations],
     spaces: [SpaceOperations],

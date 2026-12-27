@@ -19,7 +19,7 @@ use tokio::{io::AsyncWriteExt, sync::watch};
 use uuid::Uuid;
 
 use crate::{
-    Address, RuntimeError,
+    RuntimeError,
     agent_sessions::{
         StartedSession, catalog_session_id,
         operations_host::{AgentHost, prompt_resolved, start_resolved},
@@ -1137,23 +1137,18 @@ impl Claim {
 }
 
 operations! {
-    capability SessionAttachments;
+    routes svode_protocol::routing::operations;
     trait SessionAttachmentOperations {
         Prepare => session_attachments_prepare(project_path: String, attempt: Uuid, intent: SendIntent)
-            -> PreparedSend, RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> PreparedSend, RuntimeError;
         Send => session_attachments_send(project_path: String, attempt: Uuid)
-            -> SendOutcome, RuntimeError; Project, Create; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SendOutcome, RuntimeError;
         Cancel => session_attachments_cancel(project_path: String, attempt: Uuid)
-            -> (), RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), RuntimeError;
         Check => session_attachments_check(project_path: String, attempt: Uuid)
-            -> SendOutcome, RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SendOutcome, RuntimeError;
         Describe => session_attachments_describe(project_path: String, session: SessionKey, reference: String)
-            -> SessionAttachmentDescriptor, RuntimeError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> SessionAttachmentDescriptor, RuntimeError;
     }
 }
 pub trait SessionAttachmentHost: AgentHost {

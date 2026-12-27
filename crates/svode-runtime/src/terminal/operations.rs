@@ -1,57 +1,35 @@
 //! Generic terminal operations use the same registry in both placements.
 
 use super::{PanelSubscription, PanelTerminal, TerminalClient, TerminalProject};
-use crate::{Address, error::AppError, registry::operations};
+use crate::{error::AppError, registry::operations};
 use uuid::Uuid;
 
 operations! {
-    capability Terminals;
+    routes svode_protocol::routing::operations;
     trait TerminalOperations {
         Spawn => terminal_spawn(project_path: String, space_path: String, cols: u16, rows: u16)
-            -> PanelTerminal, AppError; Space, Create;
-            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> PanelTerminal, AppError;
         SpawnSession => terminal_spawn_session(project_path: String, space_path: String, title: String, attempt_id: Uuid, cols: u16, rows: u16)
-            -> PanelTerminal, AppError; Space, Create;
-            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> PanelTerminal, AppError;
         List => terminal_list(project_path: String)
-            -> Vec<PanelTerminal>, AppError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> Vec<PanelTerminal>, AppError;
         Subscribe => terminal_subscribe(project_path: String, pty_id: String, after: u64)
-            -> Uuid, AppError; Project, Subscription;
-            |p| Address::Project(&p.project_path);
-            @stream positioned;
+            -> Uuid, AppError;
         Unsubscribe => terminal_unsubscribe(project_path: String, subscription: Uuid)
-            -> (), AppError; Project, Subscription;
-            |p| Address::Project(&p.project_path);
-            @stream positioned;
+            -> (), AppError;
         Takeover => terminal_takeover(project_path: String, pty_id: String, attachment: Uuid)
-            -> (), AppError; Project, Change;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), AppError;
         Write => terminal_write(project_path: String, pty_id: String, grant: Uuid, data: String)
-            -> (), AppError; Project, Change;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), AppError;
         Resize => terminal_resize(project_path: String, pty_id: String, grant: Uuid, cols: u16, rows: u16)
-            -> (), AppError; Project, Change;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), AppError;
         Kill => terminal_kill(project_path: String, pty_id: String)
-            -> (), AppError; Project, Change;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), AppError;
         Paths => terminal_prepare_paths(project_path: String, pty_id: String, paths: Vec<String>)
-            -> String, AppError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> String, AppError;
         Resource => terminal_prepare_resource_paths(project_path: String, space_path: String,
             pty_id: String, version: u8, resource_kind: String, relative_path: String)
-            -> String, AppError; Space, Read;
-            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> String, AppError;
     }
 }
 

@@ -12,83 +12,50 @@ use svode_core::agent_actors::{AgentActor, AgentActorCatalogDiagnostic};
 use svode_core::git::autocommit::ExactPathPersistenceOutcome;
 
 use crate::device_agents::AgentLabel;
-use crate::{Address, error::AppError, registry::operations};
-
-macro_rules! actor_space {
-    ($args:ident) => {
-        Address::SpaceConfig {
-            space: &$args.space_path,
-            project: None,
-        }
-    };
-    ($args:ident, $field:ident) => {
-        Address::SpaceConfig {
-            space: &$args.$field,
-            project: Some(&$args.project_path),
-        }
-    };
-}
+use crate::{error::AppError, registry::operations};
 
 operations! {
-    capability Actors;
+    routes svode_protocol::routing::operations;
     trait ActorOperations {
         GetCatalog => actors_get_catalog(space_path: String)
-            -> ActorCatalog, AppError; Space, Read; |p| actor_space!(p);
-            @channel ["spacePath" => space_path];
+            -> ActorCatalog, AppError;
         RefreshCatalog => actors_refresh_catalog(space_path: String)
-            -> ActorCatalog, AppError; Space, Read; |p| actor_space!(p);
-            @channel ["spacePath" => space_path];
+            -> ActorCatalog, AppError;
         GetActivity => actors_get_activity(space_path: String, canonical_email: String,
             selected_year: Option<i32>, selected_day: Option<String>, cursor: Option<String>)
-            -> ActorActivity, AppError; Space, Read; |p| actor_space!(p);
-            @channel ["spacePath" => space_path];
+            -> ActorActivity, AppError;
         PreviewMutation => actors_preview_mutation(project_path: String, space_path: String,
             action: ActorMutationAction)
-            -> ActorMutationPreviewResult, AppError; Space, Read; |p| actor_space!(p, space_path);
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> ActorMutationPreviewResult, AppError;
         ApplyMutation => actors_apply_mutation(project_path: String, space_path: String,
             review: ActorMutationReview)
-            -> ActorMutationApplyResult, AppError; Space, Change; |p| actor_space!(p, space_path);
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> ActorMutationApplyResult, AppError;
         GetMailmapSaveReview => actors_get_mailmap_save_review(project_path: String, space_path: String)
-            -> ActorMailmapSaveReviewResult, AppError; Space, Read; |p| actor_space!(p, space_path);
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> ActorMailmapSaveReviewResult, AppError;
         SaveMailmap => actors_save_mailmap(project_path: String, space_path: String,
             review: ActorMailmapSaveReview)
-            -> ActorMailmapSaveResult, AppError; Space, Change; |p| actor_space!(p, space_path);
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
+            -> ActorMailmapSaveResult, AppError;
     }
     trait ActorCandidateOperations {
         ListActors => list_actors(space_path: String, all_time: Option<bool>)
-            -> Vec<ActorCandidate>, AppError; Space, Read; |p| actor_space!(p);
-            @channel ["spacePath" => space_path];
+            -> Vec<ActorCandidate>, AppError;
         RefreshActors => refresh_actors(space_path: String)
-            -> Vec<ActorCandidate>, AppError; Space, Read; |p| actor_space!(p);
-            @channel ["spacePath" => space_path];
+            -> Vec<ActorCandidate>, AppError;
     }
     trait AgentActorOperations {
         GetAgentActors => agent_actors_get(project_path: Option<String>, space_path: String, standalone: Option<bool>)
-            -> AgentActorsReadResult, AppError; Space, Read;
-            |p| Address::SpaceConfig {
-                space: &p.space_path,
-                project: p.project_path.as_deref().filter(|_| !p.standalone.unwrap_or(false)),
-            };
-            @channel ["projectPath" => project_path, "spacePath" => space_path];
-        GenerateId => agent_actors_generate_id() -> String, AppError; Host, Read; |_p| Address::Host; @channel [];
+            -> AgentActorsReadResult, AppError;
+        GenerateId => agent_actors_generate_id() -> String, AppError;
         PreviewDeleteReferences => agent_actors_preview_delete_references(project_path: String,
             owner_path: String, actor_id: String)
-            -> AgentActorDeleteReferencePreview, AppError; Space, Read; |p| actor_space!(p, owner_path);
-            @channel ["projectPath" => project_path, "ownerPath" => space_path];
+            -> AgentActorDeleteReferencePreview, AppError;
         GetAgentActorSaveReview => agent_actors_get_catalog_save_review(project_path: String, owner_path: String)
-            -> AgentActorCatalogSaveReviewResult, AppError; Space, Read; |p| actor_space!(p, owner_path);
-            @channel ["projectPath" => project_path, "ownerPath" => space_path];
+            -> AgentActorCatalogSaveReviewResult, AppError;
         SaveAgentActors => agent_actors_save_catalog(project_path: String, owner_path: String, review: AgentActorCatalogSaveReview)
-            -> AgentActorCatalogSaveResult, AppError; Space, Change; |p| actor_space!(p, owner_path);
-            @channel ["projectPath" => project_path, "ownerPath" => space_path];
+            -> AgentActorCatalogSaveResult, AppError;
         MutateAgentActors => agent_actors_mutate(project_path: String, owner_path: String,
             expected_version: Option<String>, mutation: AgentActorMutationInput)
-            -> AgentActorMutationResult, AppError; Space, Change; |p| actor_space!(p, owner_path);
-            @channel ["projectPath" => project_path, "ownerPath" => space_path];
+            -> AgentActorMutationResult, AppError;
     }
 }
 

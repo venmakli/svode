@@ -5,26 +5,21 @@ pub mod host;
 use serde::Serialize;
 use svode_connect::{DoctorReport, Status};
 
-use crate::{Address, error::AppError, registry::operations};
+use crate::{error::AppError, registry::operations};
 
 operations! {
-    capability Mcp;
+    routes svode_protocol::routing::operations;
     trait McpOperations {
         // Status also repairs persisted integration artifacts. An accepted
         // reconcile must finish under the host work lease on disconnect.
-        GetStatus => mcp_get_status(project_path: Option<String>) -> ConnectionsStatus, AppError; HostOrProject, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-            @channel ["projectPath" => optional_project_path];
+        GetStatus => mcp_get_status(project_path: Option<String>) -> ConnectionsStatus, AppError;
         InstallClient => mcp_install_client(client: String, project_path: Option<String>)
-            -> ConnectionsStatus, AppError; HostOrProject, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-            @channel ["projectPath" => optional_project_path];
+            -> ConnectionsStatus, AppError;
         RemoveClient => mcp_remove_client(client: String, project_path: Option<String>)
-            -> ConnectionsStatus, AppError; HostOrProject, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-            @channel ["projectPath" => optional_project_path];
+            -> ConnectionsStatus, AppError;
         RemoveSharedSkill => mcp_remove_shared_skill(project_path: Option<String>)
-            -> ConnectionsStatus, AppError; HostOrProject, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-            @channel ["projectPath" => optional_project_path];
-        RunDoctor => mcp_run_doctor(project_path: Option<String>) -> DoctorReport, AppError; HostOrProject, Read; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
-            @channel ["projectPath" => optional_project_path];
+            -> ConnectionsStatus, AppError;
+        RunDoctor => mcp_run_doctor(project_path: Option<String>) -> DoctorReport, AppError;
     }
 }
 

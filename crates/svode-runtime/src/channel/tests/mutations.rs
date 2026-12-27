@@ -26,22 +26,43 @@ const READ: &str = "fixture_read_page";
 const WRITE: &str = "fixture_write_body";
 const PAGE: &str = "Page.md";
 
+#[allow(non_upper_case_globals)]
+mod fixtures {
+    use svode_protocol::{
+        Capability,
+        routing::{Binding, Kind, OperationRouting, Scope, Target},
+    };
+    const fn fixture(name: &'static str, kind: Kind) -> OperationRouting {
+        OperationRouting {
+            name,
+            capability: Capability::Pages,
+            alternative: None,
+            kind,
+            scope: Scope::Project,
+            target: Target::Project("project"),
+            channel_fields: Some(&[("project", Binding::ProjectPath)]),
+            relative_fields: &[],
+            channel_stream: false,
+        }
+    }
+    pub const fixture_create: OperationRouting = fixture(super::CREATE, Kind::Create);
+    pub const fixture_patch: OperationRouting = fixture(super::PATCH, Kind::Change);
+    pub const fixture_read_page: OperationRouting = fixture(super::READ, Kind::Read);
+    pub const fixture_write_body: OperationRouting = fixture(super::WRITE, Kind::Change);
+}
+
 operations! {
-    capability Pages;
+    routes fixtures;
     trait MutationOperations {
         Create => fixture_create(project: String, content: String)
-          -> String, AppError; Project, Create; |p| Address::Project(&p.project);
-          @channel ["project" => project_path];
+          -> String, AppError;
         Patch => fixture_patch(project: String, description: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project);
-          @channel ["project" => project_path];
+          -> (), AppError;
         Read => fixture_read_page(project: String)
-          -> PageRead, AppError; Project, Read; |p| Address::Project(&p.project);
-          @channel ["project" => project_path];
+          -> PageRead, AppError;
         Write => fixture_write_body(project: String, content: String, source_version: Option<String>)
-          -> WriteResult, AppError; Project, Change; |p| Address::Project(&p.project);
+          -> WriteResult, AppError;
           @version "sourceVersion";
-          @channel ["project" => project_path];
     }
 }
 

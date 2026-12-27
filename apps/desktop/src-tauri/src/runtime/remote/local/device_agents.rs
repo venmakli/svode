@@ -30,7 +30,7 @@ impl RemoteRoutes {
             return Ok(None);
         }
         let (host, kind, capability) =
-            svode_runtime::inspect_operation(operation, params, |address, route| {
+            svode_runtime::route_operation(operation, params, |address, route| {
                 (
                     matches!(address, Address::Host),
                     route.kind,

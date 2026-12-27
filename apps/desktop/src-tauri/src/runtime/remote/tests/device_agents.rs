@@ -271,7 +271,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         let mut server=Command::new(&binary).arg("--serve-on-demand").env("HOME",&home).env("XDG_CONFIG_HOME",home.join("config")).env("XDG_DATA_HOME",home.join("data")).env("SVODE_PRODUCT_IDENTIFIER","svode-test").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).env("GIT_CONFIG_NOSYSTEM","1").env("PATH",&path).env("SHELL",&shell).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let observer=tokio::time::timeout(Duration::from_secs(10),async { loop { if let Ok(host)=routes.local_host(local::LocalHostIntent::JoinOnly).await { break host; } assert!(server.try_wait().unwrap().is_none()); tokio::time::sleep(Duration::from_millis(25)).await; } }).await.unwrap();
         assert!(matches!(routes.try_prepared_host_device_agents("home","agent_default_set",&json!({"defaultAgent":null}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
-        assert_eq!(svode_runtime::inspect_operation("mcp_get_status", &json!({}), |_, route|route.kind).unwrap(),svode_runtime::Kind::Change);
+        assert_eq!(svode_runtime::route_operation("mcp_get_status", &json!({}), |_, route|route.kind).unwrap(),svode_runtime::Kind::Change);
         // Passive JoinOnly status retains actual reconcile work but does
         // not acquire a Home automation hold or start any provider.
         assert!(host_call(&routes,"mcp_get_status",json!({})).await["clients"].is_array());

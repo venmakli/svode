@@ -7,7 +7,7 @@ use svode_protocol::ParticipantProfile;
 
 use crate::identity::RuntimeHost;
 use crate::registry::{ChannelReply, Invocation, decode_parameters};
-use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
+use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
 
 use super::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, ResolvedAddress, UPDATE_OWNER_PROFILE};
 
@@ -32,12 +32,8 @@ impl ChannelRegistry {
     /// Bind only for a connection whose owner device was registered at handshake.
     pub fn with_owner_profile(mut self, runtime: Arc<RuntimeHost>, caller: CallerIdentity) -> Self {
         self.push(ChannelCapability {
-            capability: Capability::OwnerIdentity,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                CONFIRM_OWNER_PROFILE | UPDATE_OWNER_PROFILE => Some((Scope::Host, Kind::Change)),
-                READ_OWNER_PROFILE => Some((Scope::Host, Kind::Read)),
-                _ => None,
-            }),
+            capability: crate::registry::manual::OWNER_IDENTITY.capability,
+            select: crate::registry::manual::OWNER_IDENTITY.membership(),
             dispatch: Box::new(move |name, invocation| {
                 let name = name.to_owned();
                 let runtime = runtime.clone();

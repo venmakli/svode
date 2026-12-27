@@ -34,12 +34,13 @@ use crate::registry::{
     ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
 };
 use crate::routine_execution::attempt::RoutinePromptProducer;
-use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
+use crate::{ChannelCapability, RuntimeError};
 
 pub mod local_automation;
 
-pub const STATUS_OPERATION: &str = "runtime_lifecycle_status";
-pub const STOP_OPERATION: &str = "runtime_lifecycle_stop";
+pub const STATUS_OPERATION: &str =
+    svode_protocol::routing::operations::runtime_lifecycle_status.name;
+pub const STOP_OPERATION: &str = svode_protocol::routing::operations::runtime_lifecycle_stop.name;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const LOCAL_MCP_WORK_OPERATION: &str = "local_mcp_request";
 
@@ -1763,12 +1764,8 @@ impl Lifecycle {
     pub(crate) fn bind_channel(&self) -> ChannelCapability {
         let lifecycle = self.clone();
         ChannelCapability {
-            capability: Capability::Lifecycle,
-            select: crate::registry::OperationMembership::Interface(|name| match name {
-                STATUS_OPERATION => Some((Scope::Host, Kind::Read)),
-                STOP_OPERATION => Some((Scope::Host, Kind::Change)),
-                _ => None,
-            }),
+            capability: crate::registry::manual::LIFECYCLE.capability,
+            select: crate::registry::manual::LIFECYCLE.membership(),
             dispatch: Box::new(move |name, invocation| {
                 let lifecycle = lifecycle.clone();
                 let status = name == STATUS_OPERATION;

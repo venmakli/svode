@@ -722,23 +722,22 @@ impl LocalHostRoute {
     /// projection-specific streams/holds and other consumers migrate in their
     /// own slices.
     pub(crate) async fn call(&self, operation: &str, params: Value) -> Result<Value, RuntimeError> {
-        let declaration =
-            svode_runtime::inspect_operation(operation, &params, |address, route| {
-                (matches!(address, Address::Host)
-                    && matches!(route.scope, Scope::Host | Scope::HostOrProject)
-                    && route.kind != Kind::Subscription
-                    && (route.channel_fields == Some(&[])
+        let declaration = svode_runtime::route_operation(operation, &params, |address, route| {
+            (matches!(address, Address::Host)
+                && matches!(route.scope, Scope::Host | Scope::HostOrProject)
+                && route.kind != Kind::Subscription
+                && (route.channel_fields == Some(&[])
                         // A Global Variables call has no project scope/context.
                         // The registry's nested projectPath fields are optional
                         // in this Host address form; nothing is stripped here.
                         || (matches!(route.capability, Capability::Variables | Capability::Mcp)
                             && route.scope == Scope::HostOrProject
                             && route.channel_fields.is_some()))
-                    && route.relative_fields.is_empty()
-                    && !route.channel_stream)
-                    .then_some(route)
-            })?
-            .ok_or(RuntimeError::AddressDenied)?;
+                && route.relative_fields.is_empty()
+                && !route.channel_stream)
+                .then_some(route)
+        })?
+        .ok_or(RuntimeError::AddressDenied)?;
         if !self
             .channel
             .hello()

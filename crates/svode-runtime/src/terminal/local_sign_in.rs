@@ -8,24 +8,20 @@ use crate::lifecycle::{Lifecycle, Work};
 use crate::registry::{
     ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
 };
-use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
+use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
 use serde_json::Value;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_core::agent_adapters::resolve_space_executable;
 
-pub const START: &str = "local_agent_sign_in_start";
-pub const WRITE: &str = "local_agent_sign_in_write";
-pub const RESIZE: &str = "local_agent_sign_in_resize";
-pub const CLOSE: &str = "local_agent_sign_in_close";
-pub const PATHS: &str = "local_agent_sign_in_paths";
-pub const RESOURCES: &str = "local_agent_sign_in_resources";
+pub const START: &str = svode_protocol::routing::operations::local_agent_sign_in_start.name;
+pub const WRITE: &str = svode_protocol::routing::operations::local_agent_sign_in_write.name;
+pub const RESIZE: &str = svode_protocol::routing::operations::local_agent_sign_in_resize.name;
+pub const CLOSE: &str = svode_protocol::routing::operations::local_agent_sign_in_close.name;
+pub const PATHS: &str = svode_protocol::routing::operations::local_agent_sign_in_paths.name;
+pub const RESOURCES: &str = svode_protocol::routing::operations::local_agent_sign_in_resources.name;
 
-const OPERATIONS: OperationMembership = OperationMembership::Interface(|name| match name {
-    START | WRITE | RESIZE | CLOSE => Some((Scope::Host, Kind::Change)),
-    PATHS | RESOURCES => Some((Scope::Host, Kind::Read)),
-    _ => None,
-});
+const OPERATIONS: OperationMembership = crate::registry::manual::LOCAL_AGENT_SIGN_IN.membership();
 
 /// Both the compatibility Desktop and the prepared host use these exact
 /// local arguments and executable resolution. No remote provider guesses.
@@ -283,7 +279,7 @@ impl ChannelRegistry {
             .expect("local sign-in needs lifecycle");
         let owner = runtime.identity().owner().device_id;
         self.push(ChannelCapability {
-            capability: Capability::LocalAgentSignIn,
+            capability: crate::registry::manual::LOCAL_AGENT_SIGN_IN.capability,
             select: OPERATIONS,
             dispatch: Box::new(move |name, invocation| {
                 let (setup, manager, runtime, connection, lifecycle) = (

@@ -22,6 +22,7 @@ use svode_core::page::PageError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
+use crate::RuntimeError;
 use crate::channel::{ByteStream, TransferLifetime};
 use crate::error::AppError;
 use crate::pages::operations_host::{PageHost, PagePathChange};
@@ -30,23 +31,16 @@ use crate::signals::{
     AttachmentChange, AttachmentInvalidationKind, AttachmentsInvalidation,
     AttachmentsInvalidationPayload, Signal,
 };
-use crate::{Address, RuntimeError};
 
 operations! {
-    capability AttachmentImport;
+    routes svode_protocol::routing::operations;
     trait AttachmentImportOperations {
         Prepare => attachments_import_prepare(project_path: String, space_id: Option<String>, content_path: String, file_name: String, size_bytes: u64)
-            -> PreparedImport, RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> PreparedImport, RuntimeError;
         Publish => attachments_import_file(project_path: String, space_id: Option<String>, content_path: String, upload_token: String)
-            -> ManagedImportResult, RuntimeError; Project, Create;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> ManagedImportResult, RuntimeError;
         Cancel => attachments_import_cancel(project_path: String, upload_token: String)
-            -> (), RuntimeError; Project, Read;
-            |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> (), RuntimeError;
     }
 }
 

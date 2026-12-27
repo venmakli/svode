@@ -6,20 +6,17 @@ use svode_core::git::access::{
 };
 use svode_core::git::cli::GitCli;
 
-use crate::{Address, error::AppError, registry::operations};
+use crate::{error::AppError, registry::operations};
 
 operations! {
-    capability RepositoryAccess;
+    routes svode_protocol::routing::operations;
     trait RepositoryAccessOperations {
         RepositoryAccessGet => repository_access_get(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> RepositoryAccessSnapshot, AppError;
         RepositoryAccessVerify => repository_access_verify(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> RepositoryAccessSnapshot, AppError;
         RepositoryAccessActivate => repository_access_activate(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-          @channel ["spacePath" => space_path];
+          -> RepositoryAccessSnapshot, AppError;
     }
 }
 

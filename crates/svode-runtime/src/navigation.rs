@@ -3,35 +3,27 @@ pub mod state;
 use serde::{Deserialize, Serialize};
 use svode_core::routines::model::RoutineOwnerKind;
 
-use crate::{Address, error::AppError, registry::operations};
+use crate::{error::AppError, registry::operations};
 
 operations! {
-    capability Navigation;
+    routes svode_protocol::routing::operations;
     trait NavigationOperations {
         Read => navigation_read(project_path: String)
-            -> NavigationState, AppError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Pin => navigation_pin(project_path: String, item: NavigationItem)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Keep => navigation_keep(project_path: String, item: NavigationItem, before: Option<NavigationKey>)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Unpin => navigation_unpin(project_path: String, keys: Vec<NavigationKey>)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Unkeep => navigation_unkeep(project_path: String, keys: Vec<NavigationKey>)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Forget => navigation_forget(project_path: String, keys: Vec<NavigationKey>)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Retitle => navigation_retitle(project_path: String, item: NavigationItem)
-            -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> NavigationState, AppError;
         Describe => navigation_describe(project_path: String, item: NavigationItem)
-            -> Option<ResolvedItem>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
+            -> Option<ResolvedItem>, AppError;
     }
 }
 

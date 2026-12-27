@@ -12,58 +12,45 @@ use svode_core::storage::policy::{EffectiveBinaryRouting, LfsPolicyDiagnostic};
 use svode_core::storage::s3::SecretBindings;
 use svode_core::storage::strategy::ApplyStrategyResult;
 
-use crate::Address;
 use crate::error::AppError;
 use crate::registry::operations;
 
 operations! {
-    capability Storage;
+    routes svode_protocol::routing::operations;
     trait StorageOperations {
         ListAssets => list_assets(project_path: String, space_id: Option<String>)
-          -> Vec<Asset>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> Vec<Asset>, AppError;
         GetAssetsConfig => get_assets_config(project_path: String, space_id: Option<String>)
-          -> EffectiveAssetsConfig, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> EffectiveAssetsConfig, AppError;
         SetAssetsStrategy => set_assets_strategy(project_path: String, space_id: Option<String>,
           strategy: AssetsStrategy, binary_routing: BinaryRoutingConfig, s3_config: Option<AssetsS3Config>,
           s3_bindings: Option<SecretBindings>)
-          -> ApplyStrategyResult, AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> ApplyStrategyResult, AppError;
         CountLocalFiles => count_local_files(project_path: String, space_id: Option<String>)
-          -> usize, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> usize, AppError;
         HasS3Credentials => has_s3_credentials(project_path: String, space_id: Option<String>)
-          -> bool, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> bool, AppError;
     }
     trait S3BindingOperations {
         GetS3Bindings => get_s3_bindings(project_path: String, space_id: Option<String>)
-          -> S3BindingState, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> S3BindingState, AppError;
         CheckS3Bindings => check_s3_bindings(project_path: String, space_id: Option<String>,
           target: AssetsS3Config, bindings: SecretBindings)
-          -> bool, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> bool, AppError;
     }
     trait LfsOperations {
         DiagnoseLfsRemote => diagnose_lfs_remote(project_path: String, space_id: Option<String>)
-          -> LfsRemoteDiagnostic, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> LfsRemoteDiagnostic, AppError;
         GetLfsStatus => get_lfs_status(project_path: String, space_id: Option<String>)
-          -> LfsStatusSnapshot, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> LfsStatusSnapshot, AppError;
         RefreshLfsUnsent => refresh_lfs_unsent(project_path: String)
-          -> (), AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> (), AppError;
         RepairLfs => repair_lfs(project_path: String, space_id: Option<String>)
-          -> LfsState, AppError; Project, Change; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> LfsState, AppError;
     }
     trait LfsPolicyOperations {
         DiagnoseLfsPolicy => diagnose_lfs_policy(project_path: String, space_id: Option<String>)
-          -> LfsPolicyDiagnostic, AppError; Project, Read; |p| Address::Project(&p.project_path);
-          @channel ["projectPath" => project_path];
+          -> LfsPolicyDiagnostic, AppError;
     }
 }
 
