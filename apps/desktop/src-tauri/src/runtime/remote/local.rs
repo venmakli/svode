@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use svode_install::host_inspection::HostInstallation;
+use svode_protocol::routing::TargetAddress;
 use svode_protocol::{Capability, ProjectAddress, RequestAddress, RuntimeError};
-use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::{ControlError, LocalControl};
 use svode_runtime::project_open::LocalSelectionOutcome;
@@ -113,25 +113,13 @@ impl DegradedSelection {
 
     pub(super) fn data_error(
         &self,
-        target: &svode_runtime::Address<'_>,
+        target: &TargetAddress,
         capability: Capability,
     ) -> Option<RuntimeError> {
         use svode_core::space_config::SpaceConfigError;
-        use svode_runtime::Address;
-        if !svode_client::repair::exposes_root_error(capability) {
-            return None;
-        }
-        // Nothing beneath an unreadable root has an issued Space identity.
-        // Preserve the exact existing config error for this root alone.
-        let is_root = |path: &str| Path::new(path) == Path::new(&self.project.path);
-        let matches = match target {
-            Address::Project(project) => is_root(project),
-            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-                is_root(space) && project.is_none_or(is_root)
-            }
-            _ => false,
-        };
-        if !matches {
+        if !svode_client::repair::exposes_root_error(capability, target, |path| {
+            Path::new(path) == Path::new(&self.project.path)
+        }) {
             return None;
         }
         self.project.config_unreadable.clone().map(|reason| {
@@ -691,14 +679,11 @@ impl LocalHostRoute {
         self.channel.disconnect();
     }
 
-    /// Explicit own-installation host actions are independent of the active
-    /// project window. Accept only direct host-scoped registry declarations;
-    /// projection-specific streams/holds and other consumers migrate in their
-    /// own slices.
+    /// Own-installation actions are independent of the selected project.
     pub(crate) async fn call(&self, operation: &str, params: Value) -> Result<Value, RuntimeError> {
-        let declaration = svode_runtime::route_operation(operation, &params, |address, route| {
-            svode_client::host::direct(route, matches!(address, Address::Host))
-        })??;
+        let (route, address) = svode_runtime::route_target(operation, &params)?;
+        let declaration =
+            svode_client::host::direct(route, matches!(address, TargetAddress::Host))?;
         if !self
             .channel
             .hello()

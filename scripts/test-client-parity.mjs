@@ -2,6 +2,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
+const trace = JSON.parse(readFileSync(
+  new URL("../crates/svode-client/examples/client_parity/trace.json", import.meta.url),
+  "utf8",
+));
 const native = readFileSync(0, "utf8").trim().split("\n");
 assert.equal(native.length, 3);
 const { instance } = await globalThis.WebAssembly.instantiate(readFileSync(process.argv[2]));
@@ -16,7 +20,20 @@ for (const expected of native) {
   const bytes = new Uint8Array(memory.buffer, offset, length);
   const actual = new globalThis.TextDecoder().decode(bytes);
   assert.equal(actual, expected);
-  const { transfers, positions, pages, cases, recovery, lost } = JSON.parse(actual);
+  const { transfers, positions, pages, cases, recovery, lost, workspace } = JSON.parse(actual);
+  const copy = { machineId: cases[0].result.hello.machine.id, projectId: "same/record" };
+  assert.deepEqual(workspace.sent.map(({ id, address: { project, ...address }, ...request }) => {
+    assert.ok(id > 0);
+    assert.deepEqual(project, copy);
+    return { ...request, address };
+  }), trace);
+  assert.deepEqual(workspace.saved, {
+    source_version: "2", new_path: null, modified_sources: [], modified_files: [], write_nonce: "",
+  });
+  assert.deepEqual(workspace.event, {
+    kind: "changed", name: "file:changed", evidence: { path: "Plan.md" },
+    address: { scope: "space", project: copy, spaceId: "same/child:space" },
+  });
   assert.deepEqual(recovery, [["connected", false], ["connected", true], ["restarted", true], 3]);
   const { plan, restored, delivered, lag } = JSON.parse(actual).interests;
   const project = { machineId: cases[0].result.hello.machine.id, projectId: "A" };

@@ -372,10 +372,10 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_machine_status_profile_and_stop_target_the_same_installation_and_instance() {
-    use crate::runtime::remote::status::ConnectionPhase;
     use crate::ssh::machines::{
         ensure_client_device, prepared_local_status, prepared_local_stop, read_client_device,
     };
+    use svode_client::recovery::ConnectionPhase;
     use svode_runtime::lifecycle::StopOutcome;
     let Some(binary) = binary() else { return };
     tokio::time::timeout(Duration::from_secs(45), async {

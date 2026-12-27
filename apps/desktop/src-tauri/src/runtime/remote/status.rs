@@ -2,13 +2,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
 use svode_protocol::{Rejection, RuntimeError};
 use svode_runtime::channel::ChannelError;
 use tokio::time::Instant;
 
 use super::RemoteProject;
-
-pub(crate) use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
 
 /// Native monotonic time only. The session owns all retry deadlines.
 pub(super) fn elapsed() -> Duration {

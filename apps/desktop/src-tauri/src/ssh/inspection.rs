@@ -778,7 +778,7 @@ async fn machine_flow(
     actions: &mut mpsc::Receiver<Action>,
 ) -> Result<(), SshError> {
     use super::machines::{self, MachineControlResult, MachineIntent, MachineReport, ModeOutcome};
-    use crate::runtime::remote::status::{ConnectionFailure, ConnectionPhase};
+    use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
     use svode_runtime::lifecycle::{RuntimeMode, StopOutcome};
     let device = machines::device(session.app).await?;
     loop {

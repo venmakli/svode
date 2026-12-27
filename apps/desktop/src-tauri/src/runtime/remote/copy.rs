@@ -18,7 +18,8 @@ use tauri::{AppHandle, Manager};
 use crate::app_windows::{self, WindowBinding, WindowView};
 use crate::runtime::copy_address::project_key;
 
-use super::{RemoteProject, RemoteRoutes, status::ConnectionFailure};
+use super::{RemoteProject, RemoteRoutes};
+use svode_client::recovery::ConnectionFailure;
 
 pub(crate) type CopyConnector = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<ChannelClient, ConnectionFailure>> + Send>>

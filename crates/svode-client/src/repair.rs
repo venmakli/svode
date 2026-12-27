@@ -1,10 +1,18 @@
 //! A degraded selection never becomes a project session. It can only
 //! expose an existing root error and a separately verified repair opening.
 use serde_json::Value;
-use svode_protocol::{Capability, RuntimeError, routing::names};
+use svode_protocol::{
+    Capability, RuntimeError,
+    routing::{TargetAddress, names},
+};
 use uuid::Uuid;
 
-pub fn exposes_root_error(capability: Capability) -> bool {
+/// Nothing beneath an unreadable root has an issued Space identity.
+pub fn exposes_root_error(
+    capability: Capability,
+    target: &TargetAddress,
+    is_root: impl Fn(&str) -> bool,
+) -> bool {
     matches!(
         capability,
         Capability::Pages
@@ -13,7 +21,13 @@ pub fn exposes_root_error(capability: Capability) -> bool {
             | Capability::Index
             | Capability::ProjectDetails
             | Capability::RoutineDefinitions
-    )
+    ) && match target {
+        TargetAddress::Project(project) => is_root(project),
+        TargetAddress::Space { space, project } | TargetAddress::SpaceConfig { space, project } => {
+            is_root(space) && project.as_deref().is_none_or(is_root)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

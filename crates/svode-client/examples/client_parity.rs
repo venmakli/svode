@@ -1,4 +1,7 @@
 //! Run the same byte transport natively and from JavaScript without a host runtime.
+#[path = "client_parity/workspace.rs"]
+mod workspace;
+
 use serde_json::{Value, json};
 use svode_client::flow::{Allowance, JsonBudget, Read, Windows};
 use svode_client::positioned::{Follow, Record, ResumePosition, Step};
@@ -96,7 +99,7 @@ fn interests(hello: &ServerHello) -> Value {
     assert_eq!(plan.last(), Some(&Change::Snapshot(root.clone())));
     let mut confirmed = Confirmed::default();
     for change in plan.iter().cloned() {
-        confirmed.acknowledge(change);
+        confirmed.observe(true, change, Ok(())).unwrap();
     }
     interests.commit(confirmed);
     assert!(
@@ -686,8 +689,19 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let hello: ServerHello = serde_json::from_value(cases[0]["result"]["hello"].clone()).unwrap();
     let instance = hello.instance_id;
-    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "lost": lost_creation(&hello), "recovery": recovery(), "interests": interests(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
-        .to_string()
+    json!({
+        "fragment": fragment.to_string(),
+        "cases": cases,
+        "pages": pages(&hello),
+        "lost": lost_creation(&hello),
+        "recovery": recovery(),
+        "interests": interests(&hello),
+        "workspace": workspace::exercise(hello,chunk),
+        "requests": requests(instance),
+        "transfers": transfers(offset, length),
+        "positions": positions(instance, offset, chunk)
+    })
+    .to_string()
 }
 
 fn main() {

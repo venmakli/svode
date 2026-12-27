@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
 use svode_core::{process::ProcessTree, runtime::identity::DeviceIdentity};
 use svode_protocol::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
 use svode_runtime::channel::{ChannelClient, ChannelError};
@@ -19,10 +20,7 @@ use uuid::Uuid;
 
 use super::client::{Client, valid_address};
 use super::inspection::SshError;
-use crate::runtime::remote::{
-    copy::CopyConnector,
-    status::{ConnectionFailure, ConnectionPhase},
-};
+use crate::runtime::remote::copy::CopyConnector;
 
 pub(super) fn command(join_only: bool) -> String {
     super::server_command(

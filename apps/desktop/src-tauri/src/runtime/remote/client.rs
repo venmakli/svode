@@ -10,13 +10,14 @@ use svode_client::agent_sessions::{self, Replay, Resource};
 use svode_client::content;
 use svode_client::git::progress::CloneProgress;
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
-use svode_client::project::Project;
+use svode_client::project::{Plan, Project};
+use svode_client::recovery::ConnectionFailure;
 use svode_client::terminal::{self, Terminals};
 use svode_client::{management::Removal, session::Session};
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
-    routing::{OperationRouting, TargetAddress, operations},
+    routing::{OperationRouting, operations},
 };
 use svode_runtime::channel::{ChannelClient, ChannelError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -27,7 +28,7 @@ use crate::AppError;
 
 use super::{
     Connected, ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error,
-    status::{ConnectionFailure, elapsed},
+    status::elapsed,
 };
 use crate::runtime::copy_address::un_related_key;
 
@@ -347,52 +348,44 @@ impl RemoteProject {
         {
             return Err(RuntimeError::AddressDenied);
         }
-        if operation == svode_protocol::routing::operations::read_page.name {
-            let (_, RequestAddress::Space { space_id, .. }) =
-                self.routed_target(operation, &params)?
-            else {
-                return Err(RuntimeError::AddressDenied);
-            };
-            let path = params["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
-            let mut stop = self.stopped.subscribe();
-            return tokio::select! {
-                biased;
-                _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-                result = async {
-                    let client = self.connect().await?;
-                    self.read_page_on(&client, space_id, path).await
-                } => result,
-            };
-        }
-        svode_client::apps::admit_call(operation, self.is_external())?;
-        if operation == operations::git_close_version_groups.name {
-            let (declaration, address) = svode_runtime::route_target(operation, &params)?;
-            let targets = Project(self.as_ref()).version_groups(address)?;
-            let Value::Object(original) = params else {
-                return Err(RuntimeError::AddressDenied);
-            };
-            let mut stop = self.stopped.subscribe();
-            return tokio::select! {
-                biased;
-                _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-                result = async {
-                    for target in targets {
-                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None, None)
-                            .await
-                            .map_err(|error| Project(self.as_ref()).git_error(declaration.capability, error))?;
-                    }
-                    Ok(Value::Null)
-                } => result,
-            };
-        }
-        if operation == "unwatch_space" {
-            let space = params
-                .get("space")
-                .and_then(Value::as_str)
-                .ok_or(RuntimeError::AddressDenied)?;
-            return self.unwatch_space(Path::new(space)).await;
-        }
-        let (declaration, target) = self.routed_target(operation, &params)?;
+        let project = Project(self.as_ref());
+        let (declaration, target) = match project.plan(
+            operation,
+            &params,
+            svode_runtime::route_target,
+        )? {
+            Plan::ReleaseWatch(space) => return self.unwatch_space(Path::new(space)).await,
+            Plan::ReadPage(space_id, path) => {
+                let mut stop = self.stopped.subscribe();
+                return tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+                    result = async {
+                        let client = self.connect().await?;
+                        self.read_page_on(&client, space_id, path).await
+                    } => result,
+                };
+            }
+            Plan::VersionGroups(declaration, targets) => {
+                let Value::Object(original) = params else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                let mut stop = self.stopped.subscribe();
+                return tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+                    result = async {
+                        for target in targets {
+                            self.dispatch(declaration, target, &mut original.clone(), None, None, None)
+                                .await
+                                .map_err(|error| project.git_error(declaration.capability, error))?;
+                        }
+                        Ok(Value::Null)
+                    } => result,
+                };
+            }
+            Plan::Call(declaration, target) => (declaration, target),
+        };
         let Value::Object(mut params) = params else {
             return Err(RuntimeError::AddressDenied);
         };
@@ -400,7 +393,7 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation, declaration, target, &mut params, stream, navigation, None) => result.map_err(|mut error| {
+            result = self.dispatch(declaration, target, &mut params, stream, navigation, None) => result.map_err(|mut error| {
                 Project(self.as_ref()).settings_error(&mut error);
                 Project(self.as_ref()).git_error(declaration.capability,error)
             }),
@@ -427,13 +420,12 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation,declaration,target,&mut params,None,None,Some(client)) => result,
+            result = self.dispatch(declaration,target,&mut params,None,None,Some(client)) => result,
         }
     }
 
     async fn dispatch(
         self: &Arc<Self>,
-        operation: &str,
         declaration: OperationRouting,
         target: RequestAddress,
         params: &mut Map<String, Value>,
@@ -441,6 +433,7 @@ impl RemoteProject {
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
         admitted_client: Option<&Arc<ChannelClient>>,
     ) -> Result<Value, RuntimeError> {
+        let operation = declaration.name;
         let resource = Resource::classify(declaration, stream.is_some());
         match resource {
             Some(Resource::Unsubscribe) => return self.unsubscribe_activity(params).await,
@@ -555,8 +548,8 @@ impl RemoteProject {
         project.params(declaration, params)?;
         project.channel_params(declaration, params)?;
         agent_sessions::prompt_files(operation, params, |path| self.relative_prompt_file(path))?;
-        if operation == "watch_space" {
-            return self.watch_space(target, std::mem::take(params)).await;
+        if let Some((space, files)) = project.tree_watch(declaration, &target, params)? {
+            return self.watch_space(space, target, files).await;
         }
         match resource {
             Some(hold @ (Resource::HoldCatalog | Resource::HoldDraft)) => {
@@ -588,7 +581,10 @@ impl RemoteProject {
         } else {
             None
         };
-        let key = outcomes::key_for(declaration, params, || client.operation_key())?;
+        let mut submission =
+            outcomes::Submission::capture(declaration, params, || client.operation_key())?;
+        let key = submission.key;
+        let opened_id = submission.opened_id.take();
         let request = std::mem::take(params);
         let issue = if declaration.capability == Capability::ContentSource {
             self.content_sources
@@ -599,12 +595,6 @@ impl RemoteProject {
             None
         };
         let attachments = svode_client::attachments::Listing::capture(declaration, &request);
-        // Only a CAS write needs its input after an interrupted delivery.
-        let recovery = Body::capture(operation, &request);
-        let opened_id = request
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let request_call = async {
             match key {
                 Some(key) => {
@@ -731,12 +721,7 @@ impl RemoteProject {
                 return Err(error);
             }
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
-                match outcomes::interrupted(
-                    declaration,
-                    key,
-                    recovery,
-                    self.uses_connection_recovery(),
-                )? {
+                match submission.interrupted(self.uses_connection_recovery())? {
                     ReadBack::Key(key) => {
                         let mut result = self
                             .recover_key(target.clone(), operation, key)
@@ -755,9 +740,7 @@ impl RemoteProject {
                             let client = self.connect().await?;
                             let mut state = self.state.lock().await;
                             self.require_client(&state, &client)?;
-                            if client.hello().instance_id != key.instance_id {
-                                return Err(RuntimeError::OperationOutcomeUnknown);
-                            }
+                            outcomes::admit_key(operation, key, client.hello().instance_id)?;
                             self.agent_addresses(&client).projection().result(
                                 &mut state.session.agents,
                                 operation,
@@ -826,23 +809,7 @@ impl RemoteProject {
         params: Value,
         key: OperationKey,
     ) -> Result<Value, RuntimeError> {
-        let check = Check::explicit(operation)?;
-        if matches!(check, Check::Body | Check::Home) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        if check == Check::Terminal {
-            outcomes::attempt(&params, key)?;
-        }
-        // A check carries only the original address fields. Never ask
-        // the renderer to retain or resubmit a clone URL or write payload.
-        let route = operations::lookup(operation).ok_or(RuntimeError::AddressDenied)?;
-        let address = route.address(&params)?;
-        if !matches!(
-            address,
-            TargetAddress::Project(_) | TargetAddress::Space { .. }
-        ) {
-            return Err(RuntimeError::AddressDenied);
-        }
+        let (check, route, address) = Check::creation(operation, &params, key)?;
         let target = Project(self).target(route, address)?;
         let mut outcome = self
             .read_key(target, operation, key, Mode::Explicit)
@@ -1009,6 +976,34 @@ mod actor_projection_tests {
             "ownerFingerprints": {(owner): "version"},
             "bindableAgents": []
         })
+    }
+
+    #[test]
+    fn settings_signals_reject_foreign_owner_paths_and_preserve_the_selected_alias() {
+        use svode_client::signals::Route;
+        let copy = route();
+        let project = Project(&copy);
+        for (route, field) in [
+            (Route::Context, "spacePath"),
+            (Route::AgentActors, "ownerPath"),
+        ] {
+            let evidence = json!({"projectPath": OWNER, field: OWNER});
+            let signal = project
+                .signal(route, &copy.project_target(), "changed", evidence)
+                .unwrap();
+            assert_eq!(signal["payload"][field], ROOT);
+            assert_eq!(signal["payload"]["projectPath"], ROOT);
+        }
+        assert!(
+            project
+                .signal(
+                    Route::Context,
+                    &copy.project_target(),
+                    "routines:invalidated",
+                    json!({"projectPath":OWNER,"spacePath":r"C:\other"})
+                )
+                .is_none()
+        );
     }
 
     #[test]

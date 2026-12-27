@@ -283,12 +283,7 @@ async fn exercise_routes(binary: PathBuf) {
         assert!(catalog["routines"].as_array().unwrap().is_empty());
     }
     let read_params = json!({ "space": child, "path": "note.md" });
-    let route = |window, name, params: &Value| {
-        svode_runtime::route_operation(name, params, |target, metadata| {
-            routes.for_call(window, &target, metadata)
-        })
-        .unwrap()
-    };
+    let route = |window, name, params: &Value| routes.route_call(window, name, params);
     assert!(route("main", "read_page", &read_params).unwrap().is_some());
     assert!(matches!(
         route("other", "read_page", &read_params),

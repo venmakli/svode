@@ -4,17 +4,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use svode_client::interests::{Change, Confirmed, Interests, Scope};
+use svode_client::interests::{Change, Confirmed, Effect, Interests, Scope};
 use svode_client::project::Project;
 use svode_protocol::{RequestAddress, RuntimeError, SignalNotification};
 use svode_runtime::channel::ChannelClient;
 use svode_runtime::signals::SignalScope;
 use tauri::{AppHandle, Manager};
 
-use super::status::{ConnectionFailure, ConnectionPhase, elapsed};
+use super::status::elapsed;
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::runtime::RuntimeSignals;
-use svode_client::recovery::Wait;
+use svode_client::recovery::{ConnectionFailure, ConnectionPhase, Wait};
 use svode_client::signals::{Route, route};
 
 impl RemoteProject {
@@ -34,61 +34,30 @@ impl RemoteProject {
         client: &ChannelClient,
         joining: bool,
     ) -> Result<Confirmed, RuntimeError> {
-        let mut confirmed = if joining {
-            Confirmed::default()
-        } else {
-            interests.confirmed().clone()
-        };
+        let mut confirmed = interests.candidate(joining);
         for change in interests.changes(
             joining,
             self.project_target(),
             &client.hello().capabilities,
             self.is_prepared_local(),
         ) {
-            let (target, result) = match &change {
-                Change::Snapshot(target) => {
-                    // Notifications remain buffered until this admission is installed.
-                    let mut spaces = client
-                        .call(target.clone(), "list_spaces", Map::new())
-                        .await
-                        .map_err(channel_error)?;
-                    self.install_spaces(&mut spaces)?;
-                    continue;
-                }
-                Change::Subscribe(target, capability, enabled) => (
-                    target,
+            let result = match change.effect() {
+                Effect::Interest(target, capability, enabled) => {
                     client
-                        .set_signal_interest(target.clone(), *capability, *enabled)
-                        .await,
-                ),
-                Change::Watch(target, files) => {
-                    let (operation, params) = match files {
-                        Some(files) => (
-                            "watch_space",
-                            Map::from_iter([("watchFiles".into(), json!(files))]),
-                        ),
-                        None => ("unwatch_space", Map::new()),
-                    };
-                    (
-                        target,
-                        client
-                            .call(target.clone(), operation, params)
-                            .await
-                            .map(|_| ()),
-                    )
+                        .set_signal_interest(target, capability, enabled)
+                        .await
+                }
+                Effect::Call(target, operation, params) => {
+                    let result = client.call(target, operation, params).await;
+                    if matches!(change, Change::Snapshot(_)) {
+                        // Notifications remain buffered until this admission is installed.
+                        self.install_spaces(&mut result.map_err(channel_error)?)?;
+                        continue;
+                    }
+                    result.map(|_| ())
                 }
             };
-            match result.map_err(channel_error) {
-                Ok(()) => confirmed.acknowledge(change),
-                // A Space may have disappeared while disconnected. Never
-                // acknowledge a declaration that the new owner rejected.
-                Err(RuntimeError::AddressDenied)
-                    if joining && matches!(target, RequestAddress::Space { .. }) =>
-                {
-                    confirmed.unavailable(target)
-                }
-                Err(error) => return Err(error),
-            }
+            confirmed.observe(joining, change, result.map_err(channel_error))?;
         }
         Ok(confirmed)
     }
@@ -150,16 +119,10 @@ impl RemoteProject {
 
     pub(super) async fn watch_space(
         &self,
+        space: String,
         target: RequestAddress,
-        params: Map<String, Value>,
+        watch_files: bool,
     ) -> Result<Value, RuntimeError> {
-        let space = Project(self)
-            .space_path(&target)
-            .ok_or(RuntimeError::AddressDenied)?;
-        let watch_files = params
-            .get("watchFiles")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         self.update_interests(true, |interests| {
             interests.watch(space, Some((target, watch_files)))
         })
@@ -337,7 +300,7 @@ impl RemoteProject {
         let SignalNotification::Changed {
             address,
             name,
-            mut evidence,
+            evidence,
         } = signal
         else {
             {
@@ -365,43 +328,10 @@ impl RemoteProject {
             }
             return Some(json!({"name":name,"payload":evidence}));
         }
-        if route == Route::Host {
-            return Some(json!({ "name": name, "payload": null }));
+        if route == Route::Membership {
+            self.reload_spaces(client).await?;
         }
-        if matches!(route, Route::Actors | Route::AgentActors | Route::Context) {
-            let host_project = evidence["projectPath"].as_str()?.to_owned();
-            if route == Route::Actors {
-                Project(self).repository(&mut evidence);
-            } else if route == Route::AgentActors {
-                let key = self
-                    .scope_host_artifact(&host_project, evidence["ownerPath"].as_str()?)
-                    .ok()?;
-                evidence["ownerPath"] = json!(key);
-            } else {
-                let key = self
-                    .scope_host_artifact(&host_project, evidence["spacePath"].as_str()?)
-                    .ok()?;
-                evidence["spacePath"] = json!(key);
-            }
-            evidence["projectPath"] = json!(self.root);
-            return Some(json!({ "name": name, "payload": evidence }));
-        }
-        if matches!(
-            route,
-            Route::Project | Route::Space | Route::Membership | Route::Process | Route::Attachments
-        ) {
-            if route == Route::Membership {
-                self.reload_spaces(client).await?;
-            }
-            return Project(self).signal(route, &address, &name, evidence);
-        }
-        if matches!(
-            route,
-            Route::Git | Route::Repository | Route::Assets | Route::Lfs
-        ) {
-            return Project(self).git_signal(route, &address, &name, evidence);
-        }
-        None
+        Project(self).signal(route, &address, &name, evidence)
     }
 
     async fn reload_spaces(&self, client: &ChannelClient) -> Option<()> {

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
 use svode_client::{management::Owner, targets::MachineRead};
 use svode_core::process::ProcessTree;
 use svode_core::runtime::identity::{
@@ -27,10 +28,7 @@ use super::bridge;
 use super::catalog::{MachineCatalog, SavedMachine};
 use super::client::Client;
 use super::inspection::{SshError, collect_command};
-use crate::runtime::remote::{
-    RemoteRoutes,
-    status::{ConnectionFailure, ConnectionPhase},
-};
+use crate::runtime::remote::RemoteRoutes;
 
 const REPORT_MARKER: &[u8] = b"SVODE-MACHINE-SERVICE-1\n";
 mod local_update;

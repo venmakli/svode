@@ -40,6 +40,14 @@ pub struct Spaces {
     pub folders: HashMap<String, String>,
 }
 
+/// Select the effect before the adapter starts any transport work.
+pub enum Plan<'a> {
+    ReleaseWatch(&'a str),
+    ReadPage(Option<String>, &'a str),
+    VersionGroups(OperationRouting, Vec<RequestAddress>),
+    Call(OperationRouting, RequestAddress),
+}
+
 pub struct Project<'a, K>(pub &'a K);
 
 impl<K: Keys> Project<'_, K> {
@@ -66,9 +74,31 @@ impl<K: Keys> Project<'_, K> {
         address: &RequestAddress,
         name: &str,
         mut evidence: Value,
-    ) -> Option<Value> {
+    ) -> Option<Value>
+    where
+        K: AgentPaths,
+    {
         use crate::signals::Route;
         match route {
+            Route::Host => evidence = Value::Null,
+            Route::Actors | Route::AgentActors | Route::Context => {
+                let root = evidence["projectPath"].as_str()?;
+                if route == Route::Actors {
+                    self.repository(&mut evidence);
+                } else {
+                    let field = if route == Route::AgentActors {
+                        "ownerPath"
+                    } else {
+                        "spacePath"
+                    };
+                    evidence[field] =
+                        json!(self.0.host_artifact(root, evidence[field].as_str()?).ok()?);
+                }
+                evidence["projectPath"] = json!(self.0.root());
+            }
+            Route::Git | Route::Repository | Route::Assets | Route::Lfs => {
+                return self.git_signal(route, address, name, evidence);
+            }
             Route::Attachments => {
                 evidence["spacePath"] = json!(self.space_path(address)?);
                 evidence["projectPath"] = json!(self.0.root());
@@ -91,6 +121,74 @@ impl<K: Keys> Project<'_, K> {
             _ => return None,
         }
         Some(json!({"name":name,"payload":evidence}))
+    }
+
+    /// Choose a candidate copy. This does not grant access: target() checks
+    /// the complete address and the device still verifies local paths.
+    pub fn matches(
+        &self,
+        target: &TargetAddress,
+        route: OperationRouting,
+        contains: impl Fn(&str) -> bool,
+        external_key: impl Fn(&str) -> bool,
+    ) -> bool {
+        use TargetAddress as A;
+        match target {
+            A::Host => matches!(
+                route.capability,
+                Capability::AgentSessions
+                    | Capability::DeviceAgents
+                    | Capability::AgentContext
+                    | Capability::Actors
+                    | Capability::Mcp
+                    | Capability::Variables
+                    | Capability::Git
+            ),
+            A::Project(path) | A::AgentWorkdir(path) => contains(path),
+            A::Space { space, project } | A::SpaceConfig { space, project } => {
+                contains(space) || project.as_deref().is_some_and(contains)
+            }
+            A::DocumentPair { source, target } => {
+                self.0.relative(source).is_ok() || self.0.relative(target).is_ok()
+            }
+            A::SpaceSet(keys) => keys.iter().any(|key| contains(key)),
+            A::ReleaseSpace(path) if self.is_external() => external_key(path),
+            A::ReleaseSpace(path) => contains(path),
+        }
+    }
+
+    /// The native preflight also validates typed parameters. Releases must
+    /// work for an issued Space key even if the Space has since disappeared.
+    pub fn plan<'a>(
+        &self,
+        operation: &str,
+        params: &'a Value,
+        preflight: impl FnOnce(&str, &Value) -> Result<(OperationRouting, TargetAddress), RuntimeError>,
+    ) -> Result<Plan<'a>, RuntimeError> {
+        use svode_protocol::routing::operations;
+        crate::apps::admit_call(operation, self.is_external())?;
+        if operation == operations::unwatch_space.name {
+            return Ok(Plan::ReleaseWatch(
+                params["space"]
+                    .as_str()
+                    .ok_or(RuntimeError::AddressDenied)?,
+            ));
+        }
+        let (route, address) = preflight(operation, params)?;
+        if route.name == operations::git_close_version_groups.name {
+            return Ok(Plan::VersionGroups(route, self.version_groups(address)?));
+        }
+        let target = self.target(route, address)?;
+        if route.name == operations::read_page.name {
+            let RequestAddress::Space { space_id, .. } = target else {
+                return Err(RuntimeError::AddressDenied);
+            };
+            return Ok(Plan::ReadPage(
+                space_id,
+                params["path"].as_str().ok_or(RuntimeError::AddressDenied)?,
+            ));
+        }
+        Ok(Plan::Call(route, target))
     }
 
     pub fn target(

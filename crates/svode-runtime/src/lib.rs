@@ -207,7 +207,7 @@ impl Connection {
     }
 }
 
-/// Native addresses for typed preflight and admission against served projects.
+/// Native addresses for admission against served projects.
 pub enum Address<'a> {
     Space {
         space: &'a str,

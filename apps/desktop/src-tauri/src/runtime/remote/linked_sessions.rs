@@ -620,12 +620,10 @@ async fn dispatch_call(
     lease
         .binding
         .prepare(&route.address, &lease.root(), operation, &mut params)?;
-    let allowed = svode_runtime::route_operation(operation, &params, |address, routing| {
-        route.matches(&address, routing)
-    })?;
+    let (routing, address) = svode_runtime::route_target(operation, &params)?;
     // Positioned terminal subscriptions have explicit PTY addresses
     // decoded by their existing owner; never use a host fallback.
-    if !allowed {
+    if !route.matches(&address, routing) {
         return Err(RuntimeError::AddressDenied);
     }
     route.call(operation, params, stream).await

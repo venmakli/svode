@@ -2,7 +2,10 @@
 //! belong to exactly one admission. Space keys are opaque renderer references.
 use std::collections::{BTreeMap, VecDeque};
 
-use svode_protocol::{Capability, RequestAddress, SignalNotification};
+use serde_json::{Map, Value};
+use svode_protocol::{
+    Capability, RequestAddress, RuntimeError, SignalNotification, routing::operations,
+};
 
 #[derive(Default)]
 pub struct Interests {
@@ -33,7 +36,60 @@ pub enum Change {
     Snapshot(RequestAddress),
 }
 
+pub enum Effect {
+    Interest(RequestAddress, Capability, bool),
+    Call(RequestAddress, &'static str, Map<String, Value>),
+}
+
+impl Change {
+    pub fn effect(&self) -> Effect {
+        match self {
+            Self::Subscribe(target, capability, enabled) => {
+                Effect::Interest(target.clone(), *capability, *enabled)
+            }
+            Self::Snapshot(target) => {
+                Effect::Call(target.clone(), operations::list_spaces.name, Map::new())
+            }
+            Self::Watch(target, Some(files)) => Effect::Call(
+                target.clone(),
+                operations::watch_space.name,
+                Map::from_iter([("watchFiles".into(), Value::Bool(*files))]),
+            ),
+            Self::Watch(target, None) => {
+                Effect::Call(target.clone(), operations::unwatch_space.name, Map::new())
+            }
+        }
+    }
+}
+
+impl<K: crate::project::Keys> crate::project::Project<'_, K> {
+    pub fn tree_watch(
+        &self,
+        route: svode_protocol::routing::OperationRouting,
+        target: &RequestAddress,
+        params: &Map<String, Value>,
+    ) -> Result<Option<(String, bool)>, RuntimeError> {
+        if route.name != operations::watch_space.name {
+            return Ok(None);
+        }
+        let space = self.space_path(target).ok_or(RuntimeError::AddressDenied)?;
+        let files = params
+            .get("watchFiles")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Ok(Some((space, files)))
+    }
+}
+
 impl Interests {
+    pub fn candidate(&self, joining: bool) -> Confirmed {
+        if joining {
+            Confirmed::default()
+        } else {
+            self.confirmed.clone()
+        }
+    }
+
     pub fn declare(&mut self, scope: Scope, target: Option<RequestAddress>) {
         if let Some(target) = target {
             self.confirmed.unavailable.retain(|other| other != &target);
@@ -168,6 +224,26 @@ impl Interests {
 }
 
 impl Confirmed {
+    /// A vanished Space at rejoin does not invalidate the other declarations.
+    /// No other failure can be committed as a successful subscription.
+    pub fn observe(
+        &mut self,
+        joining: bool,
+        change: Change,
+        result: Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        match (result, change) {
+            (Ok(()), change) => self.acknowledge(change),
+            (
+                Err(RuntimeError::AddressDenied),
+                Change::Watch(target @ RequestAddress::Space { .. }, _)
+                | Change::Subscribe(target @ RequestAddress::Space { .. }, _, _),
+            ) if joining => self.unavailable(&target),
+            (Err(error), _) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub fn contains(&self, target: &RequestAddress, capability: Capability) -> bool {
         self.signals
             .iter()
@@ -176,13 +252,13 @@ impl Confirmed {
 
     /// A vanished Space must not break subsequent declarations for another
     /// Space. Retry it on a fresh declaration or on the next channel.
-    pub fn unavailable(&mut self, target: &RequestAddress) {
+    fn unavailable(&mut self, target: &RequestAddress) {
         if !self.unavailable.contains(target) {
             self.unavailable.push(target.clone());
         }
     }
 
-    pub fn acknowledge(&mut self, change: Change) {
+    fn acknowledge(&mut self, change: Change) {
         match change {
             Change::Snapshot(_) => {}
             Change::Subscribe(target, capability, enabled) => {

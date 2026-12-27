@@ -40,6 +40,7 @@ struct ServedCopy {
     pending_terminal_created: Mutex<Option<(Value, Value)>>,
     terminal_writes: AtomicU64,
     file: Mutex<(String, usize)>,
+    parity_trace: Mutex<Option<Vec<Value>>>,
     tree: &'static str,
     reading: Notify,
     invalidate_snapshot: AtomicBool,
@@ -60,6 +61,7 @@ struct ServedCopy {
 impl ServedCopy {
     fn new(root: &Path, tree: &'static str, body: &str) -> Arc<Self> {
         Arc::new(Self {
+            parity_trace: Mutex::default(),
             address: serde_json::from_value(json!({
                 "machineId": test_id(),
                 "projectId": "same/record"
@@ -395,6 +397,17 @@ impl ServedCopy {
                 assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"ok","value":null}})).await);
                 continue;
             }
+            if let Some(trace) = self.parity_trace.lock().unwrap().as_mut() {
+                let mut observed = request.clone();
+                assert!(observed.remove("id").unwrap().as_u64().unwrap() > 0);
+                let mut address = observed.remove("address").unwrap();
+                assert_eq!(
+                    address.as_object_mut().unwrap().remove("project").unwrap(),
+                    json!(self.address)
+                );
+                observed.insert("address".into(), address);
+                trace.push(Value::Object(observed));
+            }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
             if operation == "watch_space" {
@@ -565,7 +578,7 @@ impl ServedCopy {
                     assert_eq!(&request["key"], key);
                     json!({ "status": "completed", "value": value })
                 }
-                "interest" | "watch_space" => Value::Null,
+                "interest" | "watch_space" | "unwatch_space" => Value::Null,
                 "navigation_read" | "navigation_pin" | "navigation_keep" | "navigation_retitle"
                 | "navigation_unpin" | "navigation_unkeep" | "navigation_forget" => {
                     assert!(params.get("projectPath").is_none());
@@ -1024,6 +1037,10 @@ impl ServedCopy {
                     assert_eq!(params["sourceVersion"], file.1.to_string());
                     file.0 = params["content"].as_str().unwrap().to_owned();
                     file.1 += 1;
+                    if self.parity_trace.lock().unwrap().is_some() {
+                        // Lose the accepted CAS reply at the transport, below ChannelClient.
+                        return;
+                    }
                     json!({
                         "source_version": file.1.to_string(),
                         "modified_sources": [{"spaceId": "same/child:space", "path": "Changed.md"}]
@@ -1106,7 +1123,10 @@ async fn machine_disconnect_keeps_copy_identity_and_fences_passive_join_until_re
     // A terminal connection failure before local disconnect must not survive
     // an explicitly authenticated resume.
     route_a.state.lock().await.session.recovery.failed(
-        status::ConnectionFailure::transport(ConnectionPhase::NeedsLogin, "fixture".into()),
+        svode_client::recovery::ConnectionFailure::transport(
+            ConnectionPhase::NeedsLogin,
+            "fixture".into(),
+        ),
         status::elapsed(),
     );
     routes.suspend_machine(a.address.machine_id, ConnectionPhase::Disconnected);
@@ -1315,6 +1335,75 @@ async fn exercise_two_copies() {
 }
 
 #[tokio::test]
+async fn desktop_matches_the_portable_watch_write_and_recovery_trace() {
+    tokio::time::timeout(Duration::from_secs(8), exercise_portable_trace())
+        .await
+        .unwrap();
+}
+
+async fn exercise_portable_trace() {
+    let local = tempfile::tempdir().unwrap();
+    let owner = ServedCopy::new(local.path(), "Plan A", "Source A");
+    let routes = test_routes();
+    let key = routes.prepare_copy(owner.address.clone(), owner.connector());
+    let route = choose(&routes, &key).await;
+    let space = child_key(&routes, &key).await;
+    let first = route.connect().await.unwrap();
+    *owner.parity_trace.lock().unwrap() = Some(Vec::new());
+    project_call(
+        &routes,
+        "watch_space",
+        json!({"space":space,"watchFiles":true}),
+    )
+    .await;
+    let snapshot = project_call(
+        &routes,
+        "read_page",
+        json!({"space":space,"path":"Plan.md"}),
+    )
+    .await;
+    let saved = project_call(
+        &routes,
+        "write_page_body",
+        json!({
+            "space": space, "projectPath":key,"path":"Plan.md", "content":"Saved A",
+            "sourceVersion":snapshot["source_version"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        saved,
+        json!({
+            "source_version":"2","new_path":null,"modified_files":[],"modified_sources":[],"write_nonce":""
+        })
+    );
+    assert_eq!(owner.file.lock().unwrap().1, 2);
+    assert!(first.is_closed());
+    let current = route.connect().await.unwrap();
+    let signal = route
+        .translate(&current, current.next_signal().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        signal,
+        json!({"name":"file:changed","payload":{"path":"Plan.md","space":space}})
+    );
+    project_call(&routes, "unwatch_space", json!({"space":space})).await;
+    routes.detach_window("window");
+    assert!(!routes.current("window", &route));
+    assert!(current.is_closed());
+    let expected: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../crates/svode-client/examples/client_parity/trace.json"
+    )))
+    .unwrap();
+    assert_eq!(
+        json!(owner.parity_trace.lock().unwrap().take().unwrap()),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn external_window_checks_an_accepted_create_after_a_lost_reply() {
     tokio::time::timeout(Duration::from_secs(5), exercise_lost_creation())
         .await
@@ -1408,7 +1497,7 @@ async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_un
 #[tokio::test]
 async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_channel() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        use super::super::status::{ConnectionFailure, ConnectionPhase};
+        use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
 
         let fixture = tempfile::tempdir().unwrap();
         let copy = ServedCopy::new(fixture.path(), "remote", "body");
@@ -1571,7 +1660,7 @@ async fn explicit_same_copy_handoff_fences_old_instance_and_foreign_participant(
 #[tokio::test]
 async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the_same_copy() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        use super::super::status::{ConnectionFailure, ConnectionPhase};
+        use svode_client::recovery::{ConnectionFailure, ConnectionPhase};
         let local = tempfile::tempdir().unwrap();
         let copy = ServedCopy::new(local.path(), "Plan", "Source");
         let first = (copy.connector())().await.unwrap();

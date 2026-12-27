@@ -10,7 +10,7 @@ use svode_protocol::{
 };
 
 impl<K: Keys> Project<'_, K> {
-    pub fn version_groups(
+    pub(crate) fn version_groups(
         &self,
         address: TargetAddress,
     ) -> Result<Vec<RequestAddress>, RuntimeError> {
@@ -180,7 +180,7 @@ impl<K: Keys> Project<'_, K> {
         Ok(())
     }
 
-    pub fn git_signal(
+    pub(crate) fn git_signal(
         &self,
         route: crate::signals::Route,
         address: &RequestAddress,

@@ -2,7 +2,7 @@
 use serde_json::{Map, Value, json};
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, ProjectAddress, RequestAddress, RuntimeError,
-    routing::{Kind, OperationRouting, operations},
+    routing::{Kind, OperationRouting, TargetAddress, operations},
 };
 use uuid::Uuid;
 
@@ -18,6 +18,30 @@ pub enum Check {
 }
 
 impl Check {
+    /// Explicit readback accepts only address evidence and the issued key.
+    /// No clone URL or mutation payload is needed by the renderer.
+    pub fn creation(
+        operation: &str,
+        params: &Value,
+        key: OperationKey,
+    ) -> Result<(Self, OperationRouting, TargetAddress), RuntimeError> {
+        let check = Self::explicit(operation)?;
+        match check {
+            Self::Home | Self::Body => return Err(RuntimeError::AddressDenied),
+            Self::Terminal => attempt(params, key)?,
+            _ => {}
+        }
+        let route = operations::lookup(operation).ok_or(RuntimeError::AddressDenied)?;
+        let address = route.address(params)?;
+        if !matches!(
+            address,
+            TargetAddress::Project(_) | TargetAddress::Space { .. }
+        ) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok((check, route, address))
+    }
+
     pub fn explicit(operation: &str) -> Result<Self, RuntimeError> {
         let route = operations::lookup(operation).ok_or(RuntimeError::AddressDenied)?;
         match operation {
@@ -93,6 +117,41 @@ pub fn key_for(
             .ok_or(RuntimeError::AddressDenied)?;
     }
     Ok(Some(key))
+}
+
+/// Only retain fields needed after the native transport takes the request.
+pub struct Submission {
+    pub key: Option<OperationKey>,
+    pub opened_id: Option<String>,
+    route: OperationRouting,
+    body: Option<Body>,
+}
+
+impl Submission {
+    pub fn capture(
+        route: OperationRouting,
+        params: &Map<String, Value>,
+        allocate: impl FnOnce() -> OperationKey,
+    ) -> Result<Self, RuntimeError> {
+        let opened_id = if route.capability == Capability::AgentSessions {
+            params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(Self {
+            key: key_for(route, params, allocate)?,
+            opened_id,
+            route,
+            body: Body::capture(route.name, params),
+        })
+    }
+
+    pub fn interrupted(self, interactive: bool) -> Result<ReadBack, RuntimeError> {
+        interrupted(self.route, self.key, self.body, interactive)
+    }
 }
 
 pub enum ReadBack {

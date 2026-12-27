@@ -1,0 +1,13 @@
+[
+  {"type":"interest", "address":{"scope":"space","spaceId":"same/child:space"}, "capability":"pages","enabled":true},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"watch_space","params":{"watchFiles":true}},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"read_page","params":{"path":"Plan.md"}},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"write_page_body","params":{"path":"Plan.md","sourceVersion":"1","content":"Saved A"}},
+  {"type":"interest", "address":{"scope":"project"}, "capability":"project_details","enabled":true},
+  {"type":"interest", "address":{"scope":"space","spaceId":"same/child:space"}, "capability":"pages","enabled":true},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"watch_space","params":{"watchFiles":true}},
+  {"type":"request","address":{"scope":"project"},"operation":"list_spaces","params":{}},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"read_page","params":{"path":"Plan.md"}},
+  {"type":"request","address":{"scope":"space","spaceId":"same/child:space"},"operation":"unwatch_space","params":{}},
+  {"type":"interest", "address":{"scope":"space","spaceId":"same/child:space"}, "capability":"pages","enabled":false}
+]

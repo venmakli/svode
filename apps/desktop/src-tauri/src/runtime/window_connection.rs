@@ -170,7 +170,7 @@ impl WindowConnectionRequest {
                         .ok_or(RuntimeError::AddressDenied)?;
                     routes.suspend_machine(
                         route.machine_id(),
-                        super::remote::status::ConnectionPhase::Disconnected,
+                        svode_client::recovery::ConnectionPhase::Disconnected,
                     );
                     Ok(Value::Null)
                 }

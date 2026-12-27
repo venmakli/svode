@@ -55,9 +55,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo check --locked -p svode-protocol
-      - run: cargo check --locked -p svode-protocol --target wasm32-unknown-unknown
+      - run: cargo build --locked -p svode-protocol --target wasm32-unknown-unknown
       - run: cargo build --locked -p svode-client --target wasm32-unknown-unknown --example client_parity
-      - name: Compare native and WebAssembly client transcripts
+      - name: Compare native and WebAssembly client subscriptions, writes and recovery
         run: |
           cargo run --locked -p svode-client --example client_parity |
             node scripts/test-client-parity.mjs target/wasm32-unknown-unknown/debug/examples/client_parity.wasm

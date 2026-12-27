@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use svode_client::content::{self, ExactBytes};
+use svode_protocol::routing::TargetAddress;
 use svode_protocol::{
     Capability, ProjectAddress, RequestAddress, RuntimeError, routing::OperationRouting,
 };
-use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::LocalControl;
 #[cfg(test)]
@@ -50,8 +50,8 @@ mod signals;
 pub(crate) mod status;
 mod terminal;
 
-use status::{ConnectionPhase, ConnectionState};
-use svode_client::recovery::Access;
+use status::ConnectionState;
+use svode_client::recovery::{Access, ConnectionPhase};
 use svode_client::targets::{Machines, Openings, ProjectCopy, Recipients};
 
 impl ProjectCopy for RemoteProject {
@@ -248,9 +248,28 @@ impl RemoteRoutes {
         operation: &str,
         params: &Value,
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
-        svode_runtime::route_operation(operation, params, |address, routing| {
-            self.for_call(window, &address, routing)
-        })?
+        let (operation, address) = svode_runtime::route_target(operation, params)?;
+        let routes = self.windows.lock().unwrap();
+        let bound = routes.get(window);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if bound.is_none()
+            && let Some(error) = self
+                .local_degraded
+                .lock()
+                .unwrap()
+                .get(window)
+                .and_then(|source| source.data_error(&address, operation.capability))
+        {
+            return Err(error);
+        }
+        routes
+            .active(
+                window,
+                operation,
+                matches!(address, TargetAddress::Host),
+                |remote| remote.matches(&address, operation),
+            )
+            .map(Some)
     }
 
     /// Home Search may read a different registered local project without
@@ -268,61 +287,31 @@ impl RemoteRoutes {
         if !svode_runtime::project_open::registered_search_operation(operation) {
             return Ok(None);
         }
-        svode_runtime::route_operation(operation, params, |address, routing| {
-            let Address::Project(path) = address else {
-                return Err(RuntimeError::AddressDenied);
-            };
-            if is_remote_key(path)
-                || !self
-                    .windows
-                    .lock()
-                    .unwrap()
-                    .saved_search(window, copy_session, |route| {
-                        route.matches(&address, routing)
-                    })
-            {
-                return Ok(None);
-            }
-            if let Some(error) = self
-                .local_degraded
+        let (routing, address) = svode_runtime::route_target(operation, params)?;
+        let TargetAddress::Project(path) = &address else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        if is_remote_key(path)
+            || !self
+                .windows
                 .lock()
                 .unwrap()
-                .get(window)
-                .and_then(|source| source.data_error(&address, routing.capability))
-            {
-                return Err(error);
-            }
-            Ok(Some(path.to_owned()))
-        })?
-    }
-
-    pub(super) fn for_call(
-        &self,
-        window: &str,
-        address: &Address<'_>,
-        operation: OperationRouting,
-    ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
-        let routes = self.windows.lock().unwrap();
-        let bound = routes.get(window);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if bound.is_none()
-            && let Some(error) = self
-                .local_degraded
-                .lock()
-                .unwrap()
-                .get(window)
-                .and_then(|source| source.data_error(address, operation.capability))
+                .saved_search(window, copy_session, |route| {
+                    route.matches(&address, routing)
+                })
+        {
+            return Ok(None);
+        }
+        if let Some(error) = self
+            .local_degraded
+            .lock()
+            .unwrap()
+            .get(window)
+            .and_then(|source| source.data_error(&address, routing.capability))
         {
             return Err(error);
         }
-        routes
-            .active(
-                window,
-                operation,
-                matches!(address, Address::Host),
-                |remote| remote.matches(address, operation),
-            )
-            .map(Some)
+        Ok(Some(path.to_owned()))
     }
 
     pub(crate) fn current(&self, label: &str, remote: &RemoteProject) -> bool {
@@ -1223,36 +1212,13 @@ impl RemoteProject {
         self.artifact_key(relative)
     }
 
-    pub(super) fn matches(&self, target: &Address<'_>, operation: OperationRouting) -> bool {
-        match target {
-            Address::Host => matches!(
-                operation.capability,
-                Capability::AgentSessions
-                    | Capability::DeviceAgents
-                    | Capability::AgentContext
-                    | Capability::Actors
-                    | Capability::Mcp
-                    | Capability::Variables
-                    | Capability::Git
-            ),
-            Address::Project(project) => self.contains(Path::new(project)),
-            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-                self.contains(Path::new(space))
-                    || project.is_some_and(|path| self.contains(Path::new(path)))
-            }
-            Address::AgentWorkdir(path) => self.contains(path),
-            Address::DocumentPair { source, target } => {
-                self.relative_wire(source).is_ok() || self.relative_wire(target).is_ok()
-            }
-            Address::SpaceSet(spaces) => spaces.iter().any(|path| self.contains(Path::new(path))),
-            Address::ReleaseSpace(space) => space.is_some_and(|path| {
-                if self.is_external() {
-                    is_remote_key(path)
-                } else {
-                    self.contains(Path::new(path))
-                }
-            }),
-        }
+    pub(super) fn matches(&self, target: &TargetAddress, operation: OperationRouting) -> bool {
+        svode_client::project::Project(self).matches(
+            target,
+            operation,
+            |path| self.contains(Path::new(path)),
+            is_remote_key,
+        )
     }
 
     fn require_client(

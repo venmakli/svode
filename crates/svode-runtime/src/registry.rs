@@ -770,16 +770,6 @@ macro_rules! register_operations {
     ($($group:ident),+ $(,)?) => {
         /// Preserve typed preflight failures before any native side effects.
         /// Manual channel operations are not ordinary Desktop IPC commands.
-        pub fn route_operation<T>(
-            operation: &str,
-            params: &Value,
-            inspect: impl FnOnce(Address<'_>, OperationRouting) -> T,
-        ) -> Result<T, RuntimeError> {
-            let (route, target) = route_target(operation, params)?;
-            Ok(inspect(native_address(&target), route))
-        }
-
-        /// Typed preflight for clients that consume the portable address directly.
         pub fn route_target(
             operation: &str,
             params: &Value,
@@ -829,32 +819,25 @@ pub(crate) use {operations, register_operations};
 
 #[cfg(test)]
 mod tests {
-    use crate::{Address, route_operation};
+    use crate::route_target;
     use serde_json::json;
-    use svode_protocol::RuntimeError;
+    use svode_protocol::{RuntimeError, routing::TargetAddress};
 
     #[test]
-    fn invalid_typed_parameters_fail_before_the_delivery_callback() {
-        let result = route_operation("read_page", &json!({"space":"opaque","path":42}), |_, _| {
-            panic!("must not send a request")
-        });
+    fn typed_preflight_validates_non_address_fields_before_returning_a_target() {
         assert!(matches!(
-            result,
+            route_target("read_page", &json!({"space":"opaque","path":42})),
             Err(RuntimeError::InvalidParameters { .. })
         ));
-        route_operation(
-            "read_page",
-            &json!({"space":"opaque","path":"Page.md"}),
-            |address, _| {
-                assert!(matches!(
-                    address,
-                    Address::Space {
-                        space: "opaque",
-                        project: None
-                    }
-                ));
-            },
-        )
-        .unwrap();
+        let (route, address) =
+            route_target("read_page", &json!({"space":"opaque","path":"Page.md"})).unwrap();
+        assert_eq!(route.name, "read_page");
+        assert_eq!(
+            address,
+            TargetAddress::Space {
+                space: "opaque".into(),
+                project: None
+            }
+        );
     }
 }

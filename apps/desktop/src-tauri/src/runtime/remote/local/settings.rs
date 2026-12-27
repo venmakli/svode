@@ -4,11 +4,12 @@
 use serde_json::Value;
 use svode_client::host;
 use svode_core::runtime::identity::ParticipantProfile;
+use svode_protocol::routing::TargetAddress;
 use svode_protocol::{
     Capability, RuntimeError,
     routing::{OperationRouting, operations},
 };
-use svode_runtime::{Address, git::GitIdentity};
+use svode_runtime::git::GitIdentity;
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;
@@ -25,10 +26,7 @@ impl RemoteRoutes {
         if !host::setting(operation) {
             return Ok(None);
         }
-        let Some(route) = svode_runtime::route_operation(operation, params, |address, route| {
-            matches!(address, Address::Host).then_some(route)
-        })?
-        else {
+        let (route, TargetAddress::Host) = svode_runtime::route_target(operation, params)? else {
             return Ok(None);
         };
         if let Some(remote) = self.host_target(window, copy_session)? {
