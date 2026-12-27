@@ -6,6 +6,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
 use svode_client::requests::{Delivery, RequestError, Requests};
+use svode_client::transfers::{self, Call, Offer, PrepareError};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_core::runtime::identity::{
     DeviceIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
@@ -14,9 +15,8 @@ use svode_protocol::{
     AgentTool, Capability, ClientHello, ClientMessage, OperationKey, OperationOutcome, Reply,
     RequestAddress, RuntimeError, ServerHello, ServerMessage, SignalNotification, StreamQuery,
     Transfer,
-    framing::{Frame, MAX_PAYLOAD_LEN, control_frame, decode_control as decode, fits_control},
+    framing::{Frame, control_frame, decode_control as decode, fits_control},
     routing::names::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE},
-    stream::MAX_JSON_BYTES,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -38,6 +38,15 @@ type Outcome = Result<Response, ChannelError>;
 type ReplySender = oneshot::Sender<Outcome>;
 
 type Pending = Requests<ReplySender>;
+
+impl From<PrepareError> for ChannelError {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Control(error) => error.into(),
+            PrepareError::Limit => Self::TransferLimit,
+        }
+    }
+}
 
 impl From<RequestError> for ChannelError {
     fn from(error: RequestError) -> Self {
@@ -359,51 +368,27 @@ impl ChannelClient {
         cancel: impl Future<Output = ()>,
     ) -> Result<Value, ChannelError> {
         let request = self.request()?;
-        let encoded = serde_json::to_vec(&params).map_err(FrameError::Json)?;
-        let inline = if encoded.len() <= MAX_PAYLOAD_LEN {
-            Some(control_frame(&ClientMessage::Request {
-                id: request.id,
-                address: address.clone(),
-                operation: operation.clone(),
-                params,
-                key,
-            })?)
-        } else {
-            None
-        };
         tokio::pin!(cancel);
-        if let Some(frame) = inline.filter(|frame| fits_control(frame).unwrap_or(false)) {
-            tokio::select! {
-                biased;
-                () = &mut cancel => return Err(ChannelError::Cancelled),
-                sent = request.send(frame) => sent?,
+        match transfers::prepare_call(request.id, address, operation, params, key)? {
+            Call::Inline(frame) => {
+                tokio::select! {
+                    biased;
+                    () = &mut cancel => return Err(ChannelError::Cancelled),
+                    sent = request.send(frame) => sent?,
+                }
+                value(request.wait(ready(()), cancel).await?)
             }
-            return value(request.wait(ready(()), cancel).await?);
-        }
-
-        if encoded.len() > MAX_JSON_BYTES {
-            return Err(ChannelError::TransferLimit);
-        }
-        let length = encoded.len();
-        let transfer = request
-            .offer(length as u64, &mut cancel, |transfer| {
-                Ok(control_frame(&ClientMessage::StreamedRequest {
-                    id: request.id,
-                    address,
-                    operation,
-                    transfer,
-                    key,
-                })?)
-            })
-            .await?;
-        value(
-            request
-                .wait(
-                    transfer.transmit(Cursor::new(encoded), Some(length as u64)),
-                    cancel,
+            Call::Streamed { offer, bytes } => {
+                let transfer = request
+                    .offer(bytes.len() as u64, &mut cancel, offer)
+                    .await?;
+                value(
+                    request
+                        .wait(transfer.transmit(Cursor::new(bytes)), cancel)
+                        .await?,
                 )
-                .await?,
-        )
+            }
+        }
     }
 
     /// Deliver native bytes with receiver-granted credit. The object was
@@ -420,21 +405,17 @@ impl ChannelClient {
         let request = self.request()?;
         tokio::pin!(cancel);
         let transfer = request
-            .offer(length, &mut cancel, |transfer| {
-                Ok(control_frame(&ClientMessage::Upload {
-                    id: request.id,
+            .offer(
+                length,
+                &mut cancel,
+                Offer::Upload {
                     address,
                     capability,
                     object,
-                    transfer,
-                })?)
-            })
+                },
+            )
             .await?;
-        value(
-            request
-                .wait(transfer.transmit(reader, Some(length)), cancel)
-                .await?,
-        )?;
+        value(request.wait(transfer.transmit(reader), cancel).await?)?;
         Ok(())
     }
 
@@ -549,12 +530,9 @@ impl ChannelClient {
     ) -> Result<ByteStream, ChannelError> {
         let request = self.request()?;
         request
-            .send(control_frame(&ClientMessage::OpenStream {
-                id: request.id,
-                address,
-                capability,
-                query,
-            })?)
+            .send(transfers::open_stream(
+                request.id, address, capability, query,
+            )?)
             .await?;
         match request.wait(ready(()), pending()).await? {
             Response::Stream(bytes) => Ok(bytes),
@@ -627,14 +605,14 @@ impl Request<'_> {
         &self,
         length: u64,
         cancel: impl Future<Output = ()>,
-        announcement: impl FnOnce(Transfer) -> Result<Frame, ChannelError>,
+        offer: Offer,
     ) -> Result<super::flow::Outgoing, ChannelError> {
         tokio::select! {
             biased;
             () = cancel => Err(ChannelError::Cancelled),
-            result = self.client.link.offer(|stream| {
+            result = self.client.link.offer(Some(length), |stream| {
                 let transfer = stream.byte_transfer(length);
-                self.commit(announcement(transfer)?, Some(transfer))
+                self.commit(offer.announce(self.id, transfer)?, Some(transfer))
             }) => result,
         }
     }

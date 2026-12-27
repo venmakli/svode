@@ -918,7 +918,7 @@ impl Replies<'_> {
         }
         let offered = self
             .link
-            .offer(|transfer| {
+            .offer(Some(length as u64), |transfer| {
                 self.frame(
                     id,
                     Reply::Body {
@@ -934,7 +934,7 @@ impl Replies<'_> {
             }
             Err(error) => return Err(error),
         };
-        transfer.transmit(reader, Some(length as u64)).await;
+        transfer.transmit(reader).await;
         Ok(())
     }
 
@@ -947,7 +947,7 @@ impl Replies<'_> {
     async fn stream(self, id: u64, source: StreamSource) -> Result<(), ChannelError> {
         let offered = self
             .link
-            .offer(|transfer| {
+            .offer(source.length, |transfer| {
                 self.frame(
                     id,
                     Reply::Stream {
@@ -965,7 +965,7 @@ impl Replies<'_> {
             Err(error) => return Err(error),
         };
         transfer
-            .transmit_cancellable(source.reader, source.length, source.cancellation)
+            .transmit_cancellable(source.reader, source.cancellation)
             .await;
         Ok(())
     }

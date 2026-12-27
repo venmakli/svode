@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
+use svode_client::flow::Reservation;
 use svode_protocol::{
     StreamQuery,
     framing::Decode,
@@ -13,7 +14,6 @@ use svode_protocol::{
     },
 };
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::Connection;
@@ -238,7 +238,7 @@ struct RecordReader {
     bytes: ByteStream,
     chunk: VecDeque<u8>,
     record: Vec<u8>,
-    budget: Option<OwnedSemaphorePermit>,
+    budget: Option<Reservation>,
 }
 
 impl RecordReader {

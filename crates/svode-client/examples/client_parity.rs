@@ -1,12 +1,15 @@
 //! Run the same byte transport natively and from JavaScript without a host runtime.
 use serde_json::{Value, json};
+use svode_client::flow::{Allowance, Read, Windows};
 use svode_client::requests::{Delivery, Requests};
+use svode_client::transfers::{Offer, open_stream};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_protocol::{
-    AgentHelloContext, CallerIdentity, Capability, ClientClass, ClientHello, DeviceIdentity,
-    GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, Reply,
-    SUPPORTED_GENERATIONS, ServerHello, ServerMessage,
-    framing::{control_frame, encode_frame},
+    AgentHelloContext, CallerIdentity, Capability, ClientClass, ClientHello, ClientMessage,
+    DeviceIdentity, GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, Reply,
+    RequestAddress, SUPPORTED_GENERATIONS, ServerHello, ServerMessage, StreamQuery, Transfer,
+    framing::{Decode, Frame, control_frame, decode_control, decode_frame, encode_frame},
+    stream::StreamEnd,
 };
 use uuid::Uuid;
 
@@ -89,7 +92,100 @@ fn requests(instance: Uuid) -> Value {
     json!({ "cancel": encode_frame(&control_frame(&cancel).unwrap()).unwrap(), "deliveries": deliveries, "closed": closed })
 }
 
-fn transcript(fragment: u64) -> String {
+fn transfers(offset: u64, length: u64) -> Value {
+    // The source offset and total upload length are wide even though the
+    // requested range and the first uploaded block both fit in one frame.
+    let bytes = vec![0, 254, 31, 255];
+    let request = open_stream(
+        2,
+        RequestAddress::Host,
+        Capability::ContentSource,
+        StreamQuery::ByteRange {
+            object: "source".into(),
+            offset,
+            length: bytes.len() as u64,
+        },
+    )
+    .unwrap();
+    let range = encode_frame(&request).unwrap();
+    let Decode::Complete {
+        value: Frame::Json(message),
+        ..
+    } = decode_frame(&range).unwrap()
+    else {
+        panic!()
+    };
+    let ClientMessage::OpenStream {
+        query:
+            StreamQuery::ByteRange {
+                offset: at,
+                length: count,
+                ..
+            },
+        ..
+    } = decode_control(message).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(at, offset);
+
+    let mut windows = Windows::default();
+    let stream_id = windows.offer(Some(length), ()).unwrap();
+    let upload = Offer::Upload {
+        address: RequestAddress::Host,
+        capability: Capability::Attachments,
+        object: "upload".into(),
+    }
+    .announce(3, Transfer { stream_id, length })
+    .unwrap();
+    let upload = encode_frame(&upload).unwrap();
+    let Decode::Complete {
+        value: Frame::Json(message),
+        ..
+    } = decode_frame(&upload).unwrap()
+    else {
+        panic!()
+    };
+    let ClientMessage::Upload { transfer, .. } = decode_control(message).unwrap() else {
+        panic!()
+    };
+    assert_eq!(transfer.length, length);
+
+    // Independent directions may use the same stream number.
+    windows.accept(stream_id, Some(count), ()).unwrap();
+    assert!(matches!(windows.read(stream_id), Ok(Read::Grant)));
+    assert_eq!(windows.allowance(stream_id), Ok(Allowance::Wait));
+    let credit = windows.next_credit().unwrap();
+    windows.control(credit).unwrap();
+    let block = windows.block(stream_id, bytes.clone()).unwrap().unwrap();
+    let encoded = encode_frame(&block).unwrap();
+    let Decode::Complete {
+        value:
+            Frame::Binary {
+                stream_id,
+                offset: relative,
+                payload,
+            },
+        ..
+    } = decode_frame(&encoded).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(relative, 0);
+    windows.push(stream_id, relative, payload).unwrap();
+    let Read::Data(result, confirmation) = windows.read(stream_id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(result, bytes);
+    assert!(windows.confirm(confirmation));
+    let credit = windows.next_credit().unwrap();
+    let cancel = windows.finish(stream_id, StreamEnd::Cancelled).unwrap();
+    let stop = windows.stop(stream_id).unwrap();
+    json!({ "offset": at.to_string(), "length": transfer.length.to_string(), "range": range,
+        "upload": upload, "block": encoded, "bytes": result, "credit": credit, "cancel": cancel, "stop": stop })
+}
+
+fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     let chunk = usize::try_from(fragment).unwrap_or(usize::MAX);
     let agent = AgentHelloContext {
         caller_cwd: Some("project".into()),
@@ -152,13 +248,13 @@ fn transcript(fragment: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let instance =
         serde_json::from_value(cases[0]["result"]["hello"]["instanceId"].clone()).unwrap();
-    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance) })
+    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance), "transfers": transfers(offset, length) })
         .to_string()
 }
 
 fn main() {
     for chunk in [1, 13, u64::MAX] {
-        println!("{}", transcript(chunk));
+        println!("{}", transcript(chunk, (1 << 53) + 1, (1 << 53) + 7));
     }
 }
 
@@ -166,11 +262,11 @@ fn main() {
 // caller passes i64 as BigInt and reads the returned UTF-8 bytes directly.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn replay(fragment: u64) -> u64 {
+pub extern "C" fn replay(fragment: u64, offset: u64, length: u64) -> u64 {
     use std::cell::RefCell;
     thread_local! { static OUTPUT: RefCell<String> = const { RefCell::new(String::new()) }; }
     OUTPUT.with_borrow_mut(|text| {
-        *text = transcript(fragment);
+        *text = transcript(fragment, offset, length);
         ((text.len() as u64) << 32) | text.as_ptr() as u64
     })
 }

@@ -1,19 +1,21 @@
 //! Receiver-granted byte windows shared by both directions of a connection.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::{future::Future, pin::Pin};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
+use svode_client::flow::{
+    Allowance, Confirmation, Effect, FlowError, JsonBudget, Read, Reservation, Windows,
+};
 use svode_protocol::Transfer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::framing::write_frame;
 use svode_protocol::{
-    framing::{Frame, MAX_PAYLOAD_LEN, decode_control},
-    stream::{FlowMessage, MAX_JSON_BYTES, MAX_STREAMS_PER_DIRECTION, StreamEnd, WINDOW},
+    framing::Frame,
+    stream::{FlowMessage, StreamEnd},
 };
 
 use super::ChannelError;
@@ -21,35 +23,30 @@ use svode_protocol::framing::control_frame;
 
 const CONTROL_QUEUE: usize = 64;
 
-#[derive(Default)]
-struct Sending {
-    sent: u64,
-    consumed: Option<u64>,
-    stopped: bool,
-    ended: bool,
+impl From<FlowError> for ChannelError {
+    fn from(error: FlowError) -> Self {
+        match error {
+            FlowError::InvalidMessage => Self::InvalidMessage,
+            FlowError::Invalid => Self::InvalidFlow,
+            FlowError::Limit => Self::TransferLimit,
+            FlowError::Closed => Self::Closed,
+            FlowError::End(reason) => Self::StreamClosed(reason),
+        }
+    }
 }
 
-struct SendSlot {
-    state: Mutex<Sending>,
+struct Wake {
     changed: Notify,
+    failed: watch::Sender<bool>,
 }
 
-#[derive(Default)]
-struct Receiving {
-    received: u64,
-    consumed: u64,
-    limit: u64,
-    granted: Option<u64>,
-    data: VecDeque<u8>,
-    stopped: bool,
-    end: Option<StreamEnd>,
-}
-
-struct ReceiveSlot {
-    length: Option<u64>,
-    state: Mutex<Receiving>,
-    changed: Notify,
-    terminal: Notify,
+impl Wake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            changed: Notify::new(),
+            failed: watch::channel(false).0,
+        })
+    }
 }
 
 struct Block {
@@ -58,23 +55,14 @@ struct Block {
     written: oneshot::Sender<()>,
 }
 
-#[derive(Default)]
-struct Slots {
-    next_id: u32,
-    last_received_id: u32,
-    outgoing: HashMap<u32, Arc<SendSlot>>,
-    incoming: HashMap<u32, Arc<ReceiveSlot>>,
-}
-
 pub(super) struct Link {
-    slots: Mutex<Slots>,
+    windows: Mutex<Windows<Arc<Wake>>>,
     control: mpsc::Sender<Control>,
     offers: tokio::sync::Mutex<()>,
     blocks: mpsc::Sender<Block>,
-    credit: Mutex<BTreeMap<u32, u64>>,
     credit_changed: Notify,
     closed: watch::Sender<bool>,
-    pub(super) json_budget: Arc<Semaphore>,
+    json_budget: JsonBudget,
 }
 
 enum Control {
@@ -96,14 +84,13 @@ impl Link {
         let (blocks, blocks_rx) = mpsc::channel(1);
         let (closed, _) = watch::channel(false);
         let link = Arc::new(Self {
-            slots: Mutex::default(),
+            windows: Mutex::default(),
             control,
             offers: tokio::sync::Mutex::new(()),
             blocks,
-            credit: Mutex::default(),
             credit_changed: Notify::new(),
             closed,
-            json_budget: Arc::new(Semaphore::new(MAX_JSON_BYTES)),
+            json_budget: JsonBudget::default(),
         });
         (
             link,
@@ -125,9 +112,7 @@ impl Link {
 
     pub(super) fn close(&self) {
         self.closed.send_replace(true);
-        self.slots.lock().unwrap().incoming.clear();
-        self.slots.lock().unwrap().outgoing.clear();
-        self.credit.lock().unwrap().clear();
+        self.windows.lock().unwrap().close();
     }
 
     pub(super) async fn send(&self, frame: Frame) -> Result<(), ChannelError> {
@@ -178,55 +163,37 @@ impl Link {
 
     pub(super) async fn offer(
         self: &Arc<Self>,
+        length: Option<u64>,
         announcement: impl FnOnce(&Outgoing) -> Result<Frame, ChannelError>,
     ) -> Result<Outgoing, ChannelError> {
         // Allocation and enqueue are ordered. No data transfer holds this lock.
         let _ordered = self.offers.lock().await;
-        let mut transfer = self.begin_send()?;
+        let slot = Wake::new();
+        let id = self.windows.lock().unwrap().offer(length, slot.clone())?;
+        let mut transfer = Outgoing {
+            link: self.clone(),
+            id,
+            slot,
+            offered: false,
+        };
         self.send_prepared(|| announcement(&transfer)).await?;
         transfer.offered = true;
         Ok(transfer)
     }
 
     pub(super) fn try_send(&self, message: &impl Serialize) {
-        if !self.is_closed()
-            && control_frame(message)
-                .map_err(ChannelError::from)
-                .and_then(|frame| {
-                    self.control
-                        .try_send(Control::Frame {
-                            frame,
-                            flushed: None,
-                        })
-                        .map_err(|_| ChannelError::Closed)
-                })
-                .is_err()
-        {
+        if !self.is_closed() && self.enqueue(message).is_err() {
             self.close();
         }
     }
 
-    fn begin_send(self: &Arc<Self>) -> Result<Outgoing, ChannelError> {
-        let mut slots = self.slots.lock().unwrap();
-        if slots.outgoing.len() >= MAX_STREAMS_PER_DIRECTION {
-            return Err(ChannelError::TransferLimit);
-        }
-        let id = slots
-            .next_id
-            .checked_add(1)
-            .ok_or(ChannelError::TransferLimit)?;
-        slots.next_id = id;
-        let slot = Arc::new(SendSlot {
-            state: Mutex::default(),
-            changed: Notify::new(),
-        });
-        slots.outgoing.insert(id, slot.clone());
-        Ok(Outgoing {
-            link: self.clone(),
-            id,
-            slot,
-            offered: false,
-        })
+    fn enqueue(&self, message: &impl Serialize) -> Result<(), ChannelError> {
+        self.control
+            .try_send(Control::Frame {
+                frame: control_frame(message)?,
+                flushed: None,
+            })
+            .map_err(|_| ChannelError::Closed)
     }
 
     pub(super) fn begin_receive(
@@ -234,156 +201,39 @@ impl Link {
         stream_id: u32,
         length: Option<u64>,
     ) -> Result<ByteStream, ChannelError> {
-        let mut slots = self.slots.lock().unwrap();
-        if slots.incoming.len() >= MAX_STREAMS_PER_DIRECTION {
-            return Err(ChannelError::TransferLimit);
-        }
-        if stream_id <= slots.last_received_id {
-            return Err(ChannelError::InvalidFlow);
-        }
-        let slot = Arc::new(ReceiveSlot {
-            state: Mutex::default(),
-            length,
-            changed: Notify::new(),
-            terminal: Notify::new(),
-        });
-        slots.incoming.insert(stream_id, slot.clone());
-        slots.last_received_id = stream_id;
+        let slot = Wake::new();
+        self.windows
+            .lock()
+            .unwrap()
+            .accept(stream_id, length, slot.clone())?;
         Ok(ByteStream {
             link: self.clone(),
             id: stream_id,
             slot,
-            accepted: false,
+            length,
         })
     }
 
-    fn credit(&self, id: u32, offset: u64) {
-        let mut pending = self.credit.lock().unwrap();
-        let previous = pending.entry(id).or_insert(0);
-        *previous = (*previous).max(offset);
-        self.credit_changed.notify_one();
-    }
-
-    fn receiving(&self, id: u32) -> Result<Arc<ReceiveSlot>, ChannelError> {
-        self.slots
-            .lock()
-            .unwrap()
-            .incoming
-            .get(&id)
-            .cloned()
-            .ok_or(ChannelError::InvalidFlow)
-    }
-
-    fn sending(&self, id: u32) -> Result<Arc<SendSlot>, ChannelError> {
-        self.slots
-            .lock()
-            .unwrap()
-            .outgoing
-            .get(&id)
-            .cloned()
-            .ok_or(ChannelError::InvalidFlow)
-    }
-
-    /// Consume a stream frame and return ordinary control messages unchanged.
+    /// Keep the native event loop and writer shared by the two peers. Each
+    /// endpoint has independent windows and its own control queue.
     pub(super) fn receive(&self, frame: Frame) -> Result<Option<Map<String, Value>>, ChannelError> {
-        match frame {
-            Frame::Binary {
-                stream_id,
-                offset,
-                payload,
-            } => {
-                let slot = self.receiving(stream_id)?;
-                let mut state = slot.state.lock().unwrap();
-                let end = offset
-                    .checked_add(payload.len() as u64)
-                    .ok_or(ChannelError::InvalidFlow)?;
-                if state.end.is_some() || offset != state.received || end > state.limit {
-                    return Err(ChannelError::InvalidFlow);
-                }
-                state.received = end;
-                if !state.stopped {
-                    state.data.extend(payload);
-                    slot.changed.notify_one();
-                }
-                Ok(None)
-            }
-            Frame::Json(value) if FlowMessage::recognizes(&value) => {
-                self.receive_control(decode_control(value)?)?;
-                Ok(None)
-            }
-            Frame::Json(value) => Ok(Some(value)),
-        }
-    }
-
-    fn receive_control(&self, message: FlowMessage) -> Result<(), ChannelError> {
-        match message {
-            FlowMessage::Credit {
-                stream_id,
-                consumed,
-            } => {
-                let slot = self.sending(stream_id)?;
-                let mut state = slot.state.lock().unwrap();
-                if consumed > state.sent || consumed.checked_add(WINDOW).is_none() {
-                    return Err(ChannelError::InvalidFlow);
-                }
-                if state.consumed.is_none_or(|previous| consumed > previous) {
-                    state.consumed = Some(consumed);
-                    slot.changed.notify_one();
-                }
-            }
-            FlowMessage::End {
-                stream_id,
-                offset,
-                reason,
-            } => {
-                let slot = self.receiving(stream_id)?;
-                let mut state = slot.state.lock().unwrap();
-                if state.end.is_some()
-                    || state.received != offset
-                    || (reason == StreamEnd::Complete
-                        && slot.length.is_some_and(|len| len != offset))
-                {
-                    return Err(ChannelError::InvalidFlow);
-                }
-                state.end = Some(reason);
-                slot.terminal.notify_waiters();
-                if state.stopped {
-                    drop(state);
-                    self.release(stream_id);
-                } else {
-                    slot.changed.notify_one();
-                }
-            }
-            FlowMessage::Stop { stream_id } => {
-                let slot = self.sending(stream_id)?;
-                let mut state = slot.state.lock().unwrap();
-                state.stopped = true;
+        let effect = self.windows.lock().unwrap().receive(frame)?;
+        match effect {
+            Effect::Control(value) => return Ok(Some(value)),
+            Effect::None => {}
+            Effect::Wake(slot) => slot.changed.notify_one(),
+            Effect::Failed(slot) => {
+                slot.failed.send_replace(true);
                 slot.changed.notify_one();
             }
-            FlowMessage::Released { stream_id } => {
-                let mut slots = self.slots.lock().unwrap();
-                if !slots
-                    .outgoing
-                    .get(&stream_id)
-                    .is_some_and(|slot| slot.state.lock().unwrap().ended)
-                {
-                    return Err(ChannelError::InvalidFlow);
-                }
-                slots.outgoing.remove(&stream_id);
-            }
+            Effect::Send(message) => self.try_send(&message),
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn release(&self, id: u32) {
-        self.slots.lock().unwrap().incoming.remove(&id);
-        self.credit.lock().unwrap().remove(&id);
-        self.try_send(&FlowMessage::Released { stream_id: id });
-    }
-
-    async fn next_credit(&self) -> (u32, u64) {
+    async fn next_credit(&self) -> FlowMessage {
         loop {
-            if let Some(credit) = self.credit.lock().unwrap().pop_first() {
+            if let Some(credit) = self.windows.lock().unwrap().next_credit() {
                 return credit;
             }
             self.credit_changed.notified().await;
@@ -421,20 +271,8 @@ impl Writer {
                         None => return Ok(()),
                     }
                 }
-                (stream_id, consumed) = link.next_credit() => {
-                    let Ok(slot) = link.receiving(stream_id) else { continue };
-                    {
-                        let mut state = slot.state.lock().unwrap();
-                        if state.stopped || state.end.is_some()
-                            || state.granted.is_some_and(|granted| consumed <= granted)
-                        {
-                            continue;
-                        }
-                        state.granted = Some(consumed);
-                        let limit = consumed.saturating_add(WINDOW);
-                        state.limit = slot.length.map_or(limit, |length| limit.min(length));
-                    }
-                    let frame = control_frame(&FlowMessage::Credit { stream_id, consumed })?;
+                credit = link.next_credit() => {
+                    let frame = control_frame(&credit)?;
                     write_frame(&mut io, &frame).await?;
                 }
                 event = signals.next() => {
@@ -443,19 +281,9 @@ impl Writer {
                 }
                 block = self.blocks.recv() => {
                     let Some(block) = block else { return Ok(()) };
-                    let Ok(slot) = link.sending(block.id) else { continue };
-                    let offset = {
-                        let mut state = slot.state.lock().unwrap();
-                        if state.ended || state.stopped { continue }
-                        let offset = state.sent;
-                        state.sent += block.data.len() as u64;
-                        offset
-                    };
-                    write_frame(&mut io, &Frame::Binary {
-                        stream_id: block.id,
-                        offset,
-                        payload: block.data,
-                    }).await?;
+                    let frame = link.windows.lock().unwrap().block(block.id, block.data)?;
+                    let Some(frame) = frame else { continue };
+                    write_frame(&mut io, &frame).await?;
                     let _ = block.written.send(());
                 }
             }
@@ -467,7 +295,7 @@ impl Writer {
 pub(super) struct Outgoing {
     link: Arc<Link>,
     id: u32,
-    slot: Arc<SendSlot>,
+    slot: Arc<Wake>,
     offered: bool,
 }
 
@@ -487,19 +315,18 @@ impl Outgoing {
         }
     }
 
-    pub(super) async fn transmit(self, reader: impl AsyncRead + Unpin, length: Option<u64>) {
-        self.transmit_cancellable(reader, length, None).await
+    pub(super) async fn transmit(self, reader: impl AsyncRead + Unpin) {
+        self.transmit_cancellable(reader, None).await
     }
     pub(super) async fn transmit_cancellable(
         mut self,
         reader: impl AsyncRead + Unpin,
-        length: Option<u64>,
         cancellation: Option<Pin<Box<dyn Future<Output = StreamEnd> + Send>>>,
     ) {
         let end = tokio::select! {
             biased;
             reason=async{match cancellation{Some(cancel)=>cancel.await,None=>std::future::pending().await}}=>reason,
-            result=self.copy(reader,length)=>match result{
+            result=self.copy(reader)=>match result{
                 Ok(())=>StreamEnd::Complete,
                 Err(ChannelError::StreamClosed(StreamEnd::Cancelled)|ChannelError::Closed)=>StreamEnd::Cancelled,
                 Err(error)=>{tracing::debug!(%error,"runtime stream source failed");StreamEnd::SourceFailed}
@@ -508,24 +335,12 @@ impl Outgoing {
         self.finish(end);
     }
 
-    async fn ready(&self, length: Option<u64>) -> Result<usize, ChannelError> {
+    async fn ready(&self) -> Result<usize, ChannelError> {
         loop {
-            {
-                let state = self.slot.state.lock().unwrap();
-                if state.stopped {
-                    return Err(ChannelError::StreamClosed(StreamEnd::Cancelled));
-                }
-                let remaining = length.map_or(u64::MAX, |end| end - state.sent);
-                if remaining == 0 {
-                    return Ok(0);
-                }
-                if let Some(consumed) = state.consumed {
-                    let available = consumed + WINDOW - state.sent;
-                    let size = available.min(remaining).min(MAX_PAYLOAD_LEN as u64) as usize;
-                    if size > 0 {
-                        return Ok(size);
-                    }
-                }
+            match self.link.windows.lock().unwrap().allowance(self.id)? {
+                Allowance::Complete => return Ok(0),
+                Allowance::Read(size) => return Ok(size),
+                Allowance::Wait => {}
             }
             tokio::select! {
                 () = self.link.until_closed() => return Err(ChannelError::Closed),
@@ -534,13 +349,9 @@ impl Outgoing {
         }
     }
 
-    async fn copy(
-        &self,
-        mut reader: impl AsyncRead + Unpin,
-        length: Option<u64>,
-    ) -> Result<(), ChannelError> {
+    async fn copy(&self, mut reader: impl AsyncRead + Unpin) -> Result<(), ChannelError> {
         loop {
-            let size = self.ready(length).await?;
+            let size = self.ready().await?;
             if size == 0 {
                 return Ok(());
             }
@@ -549,19 +360,14 @@ impl Outgoing {
                 tokio::select! {
                     () = self.link.until_closed() => return Err(ChannelError::Closed),
                     () = self.slot.changed.notified() => {
-                        if self.slot.state.lock().unwrap().stopped {
-                            return Err(ChannelError::StreamClosed(StreamEnd::Cancelled));
-                        }
+                        self.link.windows.lock().unwrap().allowance(self.id)?;
                     }
                     read = reader.read(&mut data) => break read.map_err(crate::framing::FrameError::Io)?,
                 }
             };
             if read == 0 {
-                return if length.is_some() {
-                    Err(ChannelError::InvalidFlow)
-                } else {
-                    Ok(())
-                };
+                // The window turns premature EOF into a failed terminal.
+                return Ok(());
             }
             data.truncate(read);
             let (written, receipt) = oneshot::channel();
@@ -579,27 +385,17 @@ impl Outgoing {
     }
 
     fn finish(&mut self, reason: StreamEnd) {
-        if !self.offered {
-            self.link.slots.lock().unwrap().outgoing.remove(&self.id);
-            return;
-        }
-        let mut state = self.slot.state.lock().unwrap();
-        if state.ended {
-            return;
-        }
-        state.ended = true;
-        let offset = state.sent;
-        let reason = if state.stopped {
-            StreamEnd::Cancelled
-        } else {
-            reason
+        let end = {
+            let mut windows = self.link.windows.lock().unwrap();
+            if !self.offered {
+                windows.withdraw(self.id);
+                return;
+            }
+            windows.finish(self.id, reason)
         };
-        drop(state);
-        self.link.try_send(&FlowMessage::End {
-            stream_id: self.id,
-            offset,
-            reason,
-        });
+        if let Some(end) = end {
+            self.link.try_send(&end);
+        }
     }
 }
 
@@ -613,8 +409,8 @@ impl Drop for Outgoing {
 pub struct ByteStream {
     link: Arc<Link>,
     id: u32,
-    slot: Arc<ReceiveSlot>,
-    accepted: bool,
+    slot: Arc<Wake>,
+    length: Option<u64>,
 }
 
 /// A staged upload can be consumed by accepted work while the request
@@ -633,16 +429,11 @@ impl ByteStream {
     }
 
     pub fn length(&self) -> Option<u64> {
-        self.slot.length
+        self.length
     }
 
-    pub(super) fn reserve_json(&self, length: u64) -> Result<OwnedSemaphorePermit, ChannelError> {
-        let amount = u32::try_from(length).map_err(|_| ChannelError::TransferLimit)?;
-        self.link
-            .json_budget
-            .clone()
-            .try_acquire_many_owned(amount)
-            .map_err(|_| ChannelError::TransferLimit)
+    pub(super) fn reserve_json(&self, length: u64) -> Result<Reservation, ChannelError> {
+        Ok(self.link.json_budget.reserve(length)?)
     }
 
     pub(super) async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -670,20 +461,10 @@ impl ByteStream {
         let slot = self.slot.clone();
         let link = self.link.clone();
         async move {
-            loop {
-                let notified = slot.terminal.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if slot
-                    .state
-                    .lock()
-                    .unwrap()
-                    .end
-                    .is_some_and(|end| end != StreamEnd::Complete)
-                {
-                    return;
-                }
-                tokio::select! { ()=link.until_closed()=>return, _=&mut notified=>{} }
+            let mut failed = slot.failed.subscribe();
+            tokio::select! {
+                () = link.until_closed() => {}
+                _ = failed.wait_for(|failed| *failed) => {}
             }
         }
     }
@@ -701,33 +482,20 @@ impl ByteStream {
     pub async fn read_unconfirmed(
         &mut self,
     ) -> Result<Option<(Vec<u8>, ByteConfirmation)>, ChannelError> {
-        if self.link.is_closed() {
-            return Err(ChannelError::Closed);
-        }
-        if !self.accepted {
-            self.accepted = true;
-            self.link.credit(self.id, 0);
-        }
         loop {
-            {
-                let mut state = self.slot.state.lock().unwrap();
-                if !state.data.is_empty() {
-                    let count = state.data.len().min(MAX_PAYLOAD_LEN);
-                    let data = state.data.drain(..count).collect();
-                    state.consumed += count as u64;
-                    let confirmation = ByteConfirmation {
-                        link: Arc::downgrade(&self.link),
-                        id: self.id,
-                        consumed: state.consumed,
-                    };
-                    return Ok(Some((data, confirmation)));
+            match self.link.windows.lock().unwrap().read(self.id)? {
+                Read::Grant => self.link.credit_changed.notify_one(),
+                Read::Wait => {}
+                Read::Data(bytes, confirmation) => {
+                    return Ok(Some((
+                        bytes,
+                        ByteConfirmation {
+                            link: Arc::downgrade(&self.link),
+                            confirmation,
+                        },
+                    )));
                 }
-                if let Some(end) = state.end {
-                    return match end {
-                        StreamEnd::Complete => Ok(None),
-                        reason => Err(ChannelError::StreamClosed(reason)),
-                    };
-                }
+                Read::Complete => return Ok(None),
             }
             tokio::select! {
                 () = self.link.until_closed() => return Err(ChannelError::Closed),
@@ -739,17 +507,15 @@ impl ByteStream {
 
 impl Drop for ByteStream {
     fn drop(&mut self) {
-        let mut state = self.slot.state.lock().unwrap();
-        if state.end.is_some() {
-            drop(state);
-            self.link.release(self.id);
-        } else if !self.link.is_closed() {
-            state.stopped = true;
-            state.data.clear();
-            drop(state);
-            self.link.credit.lock().unwrap().remove(&self.id);
-            self.link
-                .try_send(&FlowMessage::Stop { stream_id: self.id });
+        // A concurrent End must not enqueue Released ahead of Stop.
+        let result = {
+            let mut windows = self.link.windows.lock().unwrap();
+            windows
+                .stop(self.id)
+                .map(|message| self.link.enqueue(&message))
+        };
+        if let Some(Err(_)) = result {
+            self.link.close();
         }
     }
 }
@@ -758,20 +524,15 @@ impl Drop for ByteStream {
 #[must_use]
 pub struct ByteConfirmation {
     link: Weak<Link>,
-    id: u32,
-    consumed: u64,
+    confirmation: Confirmation,
 }
 
 impl ByteConfirmation {
     pub fn confirm(self) {
         if let Some(link) = self.link.upgrade()
-            && !link.is_closed()
-            && let Ok(slot) = link.receiving(self.id)
+            && link.windows.lock().unwrap().confirm(self.confirmation)
         {
-            let state = slot.state.lock().unwrap();
-            if !state.stopped && state.end.is_none() {
-                link.credit(self.id, self.consumed);
-            }
+            link.credit_changed.notify_one();
         }
     }
 }

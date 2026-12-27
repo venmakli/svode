@@ -8,10 +8,17 @@ const { instance } = await globalThis.WebAssembly.instantiate(readFileSync(proce
 const { memory, replay } = instance.exports;
 for (const expected of native) {
   const { fragment } = JSON.parse(expected);
-  const buffer = replay(BigInt(fragment));
+  const source = 9_007_199_254_740_993n;
+  const total = 9_007_199_254_740_999n;
+  const buffer = replay(BigInt(fragment), source, total);
   const offset = Number(buffer & 0xffff_ffffn);
   const length = Number(buffer >> 32n);
   const bytes = new Uint8Array(memory.buffer, offset, length);
-  assert.equal(new globalThis.TextDecoder().decode(bytes), expected);
+  const actual = new globalThis.TextDecoder().decode(bytes);
+  assert.equal(actual, expected);
+  const { transfers } = JSON.parse(actual);
+  assert.equal(BigInt(transfers.offset), source);
+  assert.equal(BigInt(transfers.length), total);
+  assert.deepEqual(transfers.bytes, [0, 254, 31, 255]);
 }
 console.log(`Native and WASM client transcripts match (${native.length} runs).`);

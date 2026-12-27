@@ -7,6 +7,4 @@ description = "Transport-independent client for the Svode runtime channel."
 [dependencies]
 svode-protocol = { path = "../svode-protocol" }
 uuid = "1"
-
-[dev-dependencies]
 serde_json = "1"
