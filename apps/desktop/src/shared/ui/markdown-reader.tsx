@@ -81,6 +81,7 @@ export interface MarkdownReaderPolicy {
   codeBlocks?: {
     copy: boolean;
     diagrams?: DiagramSource;
+    diagramRef?: React.RefCallback<HTMLDivElement>;
     openDiagram?: (snapshot: DiagramSnapshot) => void;
   };
   /**
@@ -189,6 +190,7 @@ export function MarkdownReader({
   const codeBlocks = Boolean(policy.codeBlocks);
   const canCopy = policy.codeBlocks?.copy ?? false;
   const locale = getLocale();
+  const diagramRef = policy.codeBlocks?.diagramRef;
   const openDiagram = policy.codeBlocks?.openDiagram;
   const diagrams = policy.codeBlocks?.diagrams;
   const blocks = useMemo(
@@ -201,10 +203,11 @@ export function MarkdownReader({
       locale,
       diagrams,
       openDiagram,
+      diagramRef,
       blocks,
       theme: colorScheme,
     }),
-    [canCopy, locale, diagrams, openDiagram, blocks, colorScheme],
+    [canCopy, locale, diagrams, openDiagram, diagramRef, blocks, colorScheme],
   );
   const components = useMemo<StreamdownProps["components"]>(
     () => ({

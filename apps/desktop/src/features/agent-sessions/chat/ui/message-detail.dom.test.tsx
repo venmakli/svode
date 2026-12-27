@@ -909,6 +909,153 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     }
   });
 
+  test("diagram resize follows the end or keeps the same line after returning from preview", async () => {
+    // jsdom has no layout. Feed synthetic border boxes to the real timeline and scroller.
+    const supports = CSS.supports;
+    CSS.supports = () => false;
+    const original = globalThis.ResizeObserver;
+    const callbacks = new Map<Element, (height: number) => void>();
+    globalThis.ResizeObserver = class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        callbacks.set(target, (height) =>
+          this.callback(
+            [{
+              target,
+              borderBoxSize: [{ blockSize: height, inlineSize: 300 }],
+              contentBoxSize: [],
+              devicePixelContentBoxSize: [],
+              contentRect: new DOMRect(0, 0, 300, height),
+            }],
+            this,
+          ),
+        );
+      }
+      unobserve(target: Element) {
+        callbacks.delete(target);
+      }
+      disconnect() {}
+    };
+    try {
+      let returnTo!: HTMLElement;
+      const summary = "~~~mermaid\nflowchart LR\n Alpha --> Beta\n~~~\n\nTail";
+      const view = await mount(
+        snapshot({ ...message(false), summary }, false),
+        undefined,
+        () => {
+          returnTo = document.activeElement as HTMLElement;
+          returnTo.blur();
+        },
+      );
+      const slot = (name: string) =>
+        view.container.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+      const viewport = slot("message-scroller-viewport");
+      const content = slot("message-scroller-content");
+      const block = slot("code-block");
+      let height = 200;
+      Object.defineProperties(viewport, {
+        clientHeight: { value: 400 },
+        scrollHeight: { get: () => 1600 + height },
+      });
+      viewport.scrollTo = (options?: ScrollToOptions | number) => {
+        if (typeof options === "object") viewport.scrollTop = options.top ?? 0;
+      };
+      block.getBoundingClientRect = () =>
+        new DOMRect(0, 200 - viewport.scrollTop, 300, height);
+      block.closest(
+        '[data-slot="message-scroller-item"]',
+      )!.getBoundingClientRect = () =>
+        new DOMRect(0, -viewport.scrollTop, 300, viewport.scrollHeight);
+      const resize = async (next: number) => {
+        height = next;
+        callbacks.get(block)!(height);
+        callbacks.get(content)!(viewport.scrollHeight);
+        await wait(35);
+      };
+      const gap = () =>
+        viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+      const line = () => 200 + height + 160 - viewport.scrollTop;
+      await resize(200);
+      expect(gap()).toBe(0);
+      await resize(296);
+      expect(gap()).toBe(0);
+      const preview = () =>
+        block.querySelector<HTMLElement>("[data-markdown-reader-diagram]");
+      for (let n = 0; n < 100 && !preview(); n++) await wait(20);
+      const wheel = new window.WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        deltaY: -300,
+      });
+      await act(async () => {
+        preview()!.dispatchEvent(wheel);
+        viewport.scrollTop = 600;
+        viewport.dispatchEvent(new Event("scroll"));
+      });
+      expect(wheel.defaultPrevented).toBe(false);
+      expect(line()).toBe(56);
+      await act(async () => preview()!.click());
+      expect(returnTo).toBe(preview()!);
+      await resize(180);
+      expect(line()).toBe(56);
+      await act(async () =>
+        returnTo.focus({ preventScroll: true }),
+      );
+      await resize(296);
+      expect(line()).toBe(56);
+      viewport.scrollTop = 150;
+      await resize(380);
+      expect(viewport.scrollTop).toBe(150);
+    } finally {
+      await unmountAll();
+      CSS.supports = supports;
+      globalThis.ResizeObserver = original;
+    }
+  });
+
+  test("refreshing a streaming detail keeps the confirmed SVG mounted without granting stale actions", async () => {
+    const source = "~~~mermaid\nflowchart LR\n Alpha --> Beta\n~~~\n\n";
+    let tail = "Tail";
+    answer = async () => text(source + tail);
+    try {
+      const view = await mount(snapshot(message()), undefined, () => {});
+      const preview = () =>
+        view.container.querySelector("[data-markdown-reader-diagram] svg");
+      for (let n = 0; n < 100 && !preview(); n++) await wait(20);
+      const svg = preview()!;
+      expect(svg).toBeTruthy();
+      const removed: Node[] = [];
+      const observer = new MutationObserver((changes) => {
+        for (const change of changes) removed.push(...change.removedNodes);
+      });
+      observer.observe(view.container, { childList: true, subtree: true });
+      const expand = () =>
+        view.container.querySelector(`button[aria-label="${m.peek_expand()}"]`);
+      expect(expand()).toBeTruthy();
+      let finish!: (value: AgentDetailOutcomeDto) => void;
+      answer = () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        });
+      for (const live of [true, false]) {
+        await view.update(snapshot(message(), live));
+        expect(preview()).toBe(svg);
+        expect(expand()).toBeNull();
+        expect(view.container.querySelector(copySelector)).toBeNull();
+        await wait(275);
+        tail += " more";
+        await act(async () => finish(text(source + tail)));
+        expect(view.container.textContent).toContain(tail);
+        expect(preview()).toBe(svg);
+        expect(expand()).toBeTruthy();
+      }
+      observer.disconnect();
+      expect(removed.some((node) => node.contains(svg))).toBe(false);
+    } finally {
+      await unmountAll();
+    }
+  });
+
   test("visible Mermaid fences in a stale detail, summary or excerpt cannot unlock copy after a session change", async () => {
     const source = "~~~mermaid\nflowchart LR\n  Alpha --> Beta\n~~~\n";
     const item = () => ({ ...message(), summary: source });

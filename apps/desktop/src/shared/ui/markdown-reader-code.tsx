@@ -40,6 +40,7 @@ export const CodeActionsContext = createContext<{
   canCopy: boolean;
   locale: Locale;
   diagrams?: DiagramSource;
+  diagramRef?: React.RefCallback<HTMLDivElement>;
   openDiagram?: (snapshot: DiagramSnapshot) => void;
   blocks?: ReturnType<typeof diagramBlocks>;
   theme: DiagramTheme;
@@ -106,12 +107,16 @@ function ReaderCodeBlock({
   language: string;
   diagram?: DiagramSource;
 }) {
-  const { canCopy, locale, theme, openDiagram } =
+  const { canCopy, locale, theme, openDiagram, diagramRef } =
     useContext(CodeActionsContext);
   const [wrap, setWrap] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const ready = diagram === "complete" && !!source.trim();
-  const result = useDiagram(ready ? source : null, theme);
+  const result = useDiagram(
+    ready || diagram === "refreshing" ? source : null,
+    theme,
+    ready,
+  );
   const reason =
     diagram === "incomplete"
       ? m.markdown_reader_diagram_incomplete({}, { locale })
@@ -121,7 +126,7 @@ function ReaderCodeBlock({
           ? m.markdown_reader_diagram_invalid({}, { locale })
           : null;
   const expand =
-    result && openDiagram
+    ready && result && openDiagram
       ? (trigger: HTMLElement) => {
           trigger.focus({ preventScroll: true });
           openDiagram(result.snapshot);
@@ -133,7 +138,7 @@ function ReaderCodeBlock({
   const sourceLabel = m.markdown_reader_diagram_source({}, { locale });
   const wrapLabel = m.markdown_reader_wrap_lines({}, { locale });
   return (
-    <CodeBlock className="not-typeset">
+    <CodeBlock ref={diagram ? diagramRef : undefined} className="not-typeset">
       <CodeBlockHeader className="flex-wrap">
         {language && <CodeBlockTitle>{language}</CodeBlockTitle>}
         <CodeBlockActions>
@@ -206,7 +211,7 @@ function ReaderCodeBlock({
         ) : (
           <div
             role="status"
-            className="flex h-40 items-center justify-center text-xs text-muted-foreground"
+            className="flex h-64 items-center justify-center text-xs text-muted-foreground"
           >
             {ready
               ? m.markdown_reader_diagram_drawing({}, { locale })

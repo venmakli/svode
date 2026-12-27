@@ -48,13 +48,12 @@ export function ChatMessage({
   const text = expanded ?? item.summary;
   // Display may fall back to a summary or an earlier read. Neither is a
   // source for actions on the complete message or on any of its code blocks.
-  const continuous =
+  const intact =
     !interrupted &&
     item.status !== "failed" &&
     (!item.hasDetail ||
-      (current &&
-        detail?.outcome === "available" &&
-        detail.blocks[0]?.type === "text"));
+      (detail?.outcome === "available" && detail.blocks[0]?.type === "text"));
+  const continuous = intact && (!item.hasDetail || current);
   const complete = continuous && !streaming;
   const user = item.kind === "user_message";
   const fork = useMessageFork(item, text, complete);
@@ -83,7 +82,13 @@ export function ChatMessage({
             media={item.media}
             streaming={streaming}
             sourceState={
-              continuous ? (streaming ? "growing" : "complete") : "incomplete"
+              !intact
+                ? "incomplete"
+                : !continuous
+                  ? "refreshing"
+                  : streaming
+                    ? "growing"
+                    : "complete"
             }
           />
         )}

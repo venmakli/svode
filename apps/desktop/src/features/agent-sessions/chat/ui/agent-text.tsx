@@ -1,3 +1,4 @@
+import type { DiagramSource } from "@/shared/ui/markdown-reader-diagram";
 import { DiagramOpenerContext } from "../hooks/use-media-opener";
 import { useContext, useMemo, type ReactNode } from "react";
 import {
@@ -32,8 +33,6 @@ import { ChatMediaView } from "./chat-media";
 import { TextImages } from "./text-media";
 import * as m from "@/paraglide/messages.js";
 
-type SourceState = "complete" | "growing" | "incomplete";
-
 /**
  * An agent message with its media at their places in the text (`08` R2):
  * the text as markdown, the media as tiles, player rows and file cards.
@@ -52,7 +51,7 @@ export function AgentMessageContent({
   media: readonly AgentMediaSegmentDto[];
   /** The agent is still writing it: its last line may grow. */
   streaming: boolean;
-  sourceState: SourceState;
+  sourceState: DiagramSource;
 }) {
   const origin = useSessionFileOrigin(session);
   const observation = origin ? { origin, itemId } : null;
@@ -98,7 +97,7 @@ export function AgentText({
   streaming?: boolean;
   typeset?: boolean;
   /** Only answers opt into code actions. */
-  sourceState?: SourceState;
+  sourceState?: DiagramSource;
 }) {
   const openDiagram = useContext(DiagramOpenerContext);
   const content = useMemo(
@@ -119,6 +118,7 @@ export function AgentText({
                 copy: sourceState === "complete",
                 diagrams: sourceState,
                 openDiagram,
+                diagramRef: observeDiagram,
               },
             }
           : agentTextPolicy
@@ -298,4 +298,38 @@ function Hint({
       </TooltipContent>
     </Tooltip>
   );
+}
+
+/** MessageScroller follows content resizes at the bottom. For a reader
+ * farther up, compensate only for a block entirely above the reading line.
+ * Engines with native scroll anchoring already make that adjustment. */
+function observeDiagram(block: HTMLDivElement | null) {
+  if (
+    !block ||
+    typeof ResizeObserver === "undefined" ||
+    globalThis.CSS?.supports?.("overflow-anchor", "auto")
+  )
+    return;
+  const viewport = block.closest<HTMLElement>(
+    '[data-slot="message-scroller-viewport"]',
+  );
+  if (!viewport) return;
+  let previous: number | undefined;
+  const observer = new ResizeObserver(([entry]) => {
+    const height = entry.borderBoxSize[0].blockSize;
+    if (!height) return;
+    const before = previous;
+    previous = height;
+    if (
+      !before ||
+      height === before ||
+      !viewport.matches('[data-scrollable~="end"]')
+    )
+      return;
+    const top =
+      block.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    if (top + before <= 0) viewport.scrollTop += height - before;
+  });
+  observer.observe(block, { box: "border-box" });
+  return () => observer.disconnect();
 }

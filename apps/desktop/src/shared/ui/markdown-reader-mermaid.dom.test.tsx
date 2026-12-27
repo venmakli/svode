@@ -379,6 +379,73 @@ if (process.env.SVODE_MARKDOWN_READER_MERMAID_DOM !== "1") {
     }
   });
 
+  test("late theme and source renders never replace the active preview or its action", async () => {
+    const { mermaid } = await import("@streamdown/mermaid");
+    const renderer = mermaid.getMermaid();
+    const original = renderer.render;
+    const pending: Array<
+      ReturnType<typeof Promise.withResolvers<{ svg: string }>>
+    > = [];
+    renderer.render = () => {
+      const job = Promise.withResolvers<{ svg: string }>();
+      pending.push(job);
+      return job.promise;
+    };
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    let opened = "";
+    const render = (source: string) =>
+      act(async () => {
+        root.render(
+          <MarkdownReader
+            content={`~~~mermaid\n${source}\n~~~\n`}
+            stream="growing"
+            policy={{
+              codeBlocks: {
+                copy: false,
+                diagrams: "growing",
+                openDiagram: ({ xml }) => {
+                  opened = xml;
+                },
+              },
+            }}
+          />,
+        );
+      });
+    const preview = () =>
+      container.querySelector<HTMLElement>("[data-markdown-reader-diagram]");
+    const image = (label: string) => ({
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text>${label}</text></svg>`,
+    });
+    try {
+      await render("current");
+      await act(async () => {
+        document.documentElement.classList.toggle("dark");
+      });
+      await waitFor(() => pending[1]);
+      await render("old");
+      await render("current");
+      expect(preview()).toBeNull();
+      await act(async () => pending[3].resolve(image("current")));
+      const svg = preview()!.firstChild;
+      await act(async () => pending[0].resolve(image("obsolete")));
+      expect(preview()!.firstChild).toBe(svg);
+      await act(async () => pending[2].reject(new Error("obsolete")));
+      expect(preview()!.firstChild).toBe(svg);
+      await act(async () => preview()!.click());
+      expect(opened).toContain(">current<");
+      await act(async () => pending[1].resolve(image("obsolete")));
+      expect(preview()!.firstChild).toBe(svg);
+      expect(pending).toHaveLength(4);
+    } finally {
+      renderer.render = original;
+      await act(async () => root.unmount());
+      container.remove();
+      document.documentElement.classList.remove("dark");
+    }
+  });
+
   // WebKit pulls a scrolled container back when a diagram SVG is re-inserted
   // near its end (DF-179), so an unchanged diagram keeps its element.
   test("rendering the reader again with the same text keeps the diagram SVG", async () => {

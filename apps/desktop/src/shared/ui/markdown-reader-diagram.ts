@@ -3,7 +3,11 @@ import { mermaid } from "@streamdown/mermaid";
 import { parseMarkdownIntoBlocks } from "streamdown";
 import { markdownFences } from "@/shared/lib/markdown-fences";
 
-export type DiagramSource = "growing" | "complete" | "incomplete";
+export type DiagramSource =
+  | "growing"
+  | "complete"
+  | "incomplete"
+  | "refreshing";
 export interface DiagramSnapshot {
   xml: string;
   width: number;
@@ -114,14 +118,21 @@ async function renderDiagram(source: string, theme: DiagramTheme) {
   return { svg: root, snapshot };
 }
 
-export function useDiagram(source: string | null, theme: DiagramTheme) {
+export function useDiagram(
+  source: string | null,
+  theme: DiagramTheme,
+  ready: boolean,
+) {
   const [result, setResult] = useState<{
     source: string;
     theme: DiagramTheme;
     svg: Awaited<ReturnType<typeof renderDiagram>> | null;
   } | null>(null);
+  // A refresh may keep a confirmed preview on screen, but cannot start
+  // a render from an unverified source or grant access to actions.
+  const matching = result?.source === source && result.theme === theme;
   useEffect(() => {
-    if (!source) return;
+    if (!ready || matching || !source) return;
     let active = true;
     renderDiagram(source, theme).then(
       (svg) => {
@@ -134,8 +145,6 @@ export function useDiagram(source: string | null, theme: DiagramTheme) {
     return () => {
       active = false;
     };
-  }, [source, theme]);
-  return result?.source === source && result.theme === theme
-    ? result.svg
-    : undefined;
+  }, [source, theme, ready, matching]);
+  return matching ? result.svg : undefined;
 }
