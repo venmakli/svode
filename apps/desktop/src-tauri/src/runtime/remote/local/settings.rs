@@ -1,16 +1,20 @@
-//! Host-level Git operations have no project address. The caller's
-//! qualified copy session, not the selected window, selects their owner.
+//! The local installation owns device settings, including OS Git identity.
+//! A captured external session addresses that machine's settings instead.
 
 use serde_json::Value;
+use svode_client::host;
 use svode_core::runtime::identity::ParticipantProfile;
-use svode_protocol::{Capability, RuntimeError, routing::Kind};
+use svode_protocol::{
+    Capability, RuntimeError,
+    routing::{OperationRouting, operations},
+};
 use svode_runtime::{Address, git::GitIdentity};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;
 
 impl RemoteRoutes {
-    pub(crate) async fn try_prepared_host_git(
+    pub(crate) async fn try_host_settings(
         &self,
         window: &str,
         operation: &str,
@@ -18,31 +22,25 @@ impl RemoteRoutes {
         copy_session: Option<u64>,
         package: &tauri::PackageInfo,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !matches!(
-            operation,
-            "get_git_identity" | "set_git_identity" | "git_check_availability" | "git_agent_rules"
-        ) {
+        if !host::setting(operation) {
             return Ok(None);
         }
-        let kind = svode_runtime::route_operation(operation, params, |address, route| {
-            debug_assert_eq!(route.capability, Capability::Git);
-            debug_assert!(matches!(address, Address::Host));
-            route.kind
-        })?;
+        let Some(route) = svode_runtime::route_operation(operation, params, |address, route| {
+            matches!(address, Address::Host).then_some(route)
+        })?
+        else {
+            return Ok(None);
+        };
         if let Some(remote) = self.host_target(window, copy_session)? {
-            // Git config belongs only to the OS-local caller. The paired
-            // participant profile is a different, authenticated workflow.
-            if matches!(operation, "get_git_identity" | "set_git_identity") {
-                return Err(RuntimeError::CapabilityUnavailable);
-            }
-            let result = remote.call(operation, params.clone(), None).await;
+            let params = host::external_params(route, params.clone(), || remote.root_key())?;
+            let result = remote.call(operation, params, None).await;
             let result = remote.describe_action_error(result, package).await;
             if !self.current(window, &remote) {
                 return Err(RuntimeError::RuntimeRestarted);
             }
             return result.map(Some);
         }
-        let result = self.call_local_git(operation, params, kind).await;
+        let result = self.call_installation(route, params).await;
         if operation == "git_check_availability" {
             // A failed host join is not a GitAvailability report. Preserve
             // the same typed connection failure as the existing Home Retry.
@@ -57,7 +55,7 @@ impl RemoteRoutes {
         &self,
     ) -> Result<Option<ParticipantProfile>, RuntimeError> {
         let value = self
-            .call_local_git("get_git_identity", &serde_json::json!({}), Kind::Read)
+            .call_installation(operations::get_git_identity, &serde_json::json!({}))
             .await?;
         let global = value
             .get("global")
@@ -76,27 +74,26 @@ impl RemoteRoutes {
         }))
     }
 
-    async fn call_local_git(
+    async fn call_installation(
         &self,
-        operation: &str,
+        route: OperationRouting,
         params: &Value,
-        kind: Kind,
     ) -> Result<Value, RuntimeError> {
-        self.await_local_home_startup().await;
-        if let Some(host) = self.retained_local_home().await {
-            return host.call(operation, params.clone()).await;
+        if route.capability == Capability::Git {
+            self.await_local_home_startup().await;
         }
-        if let Some(error) = self.local_start_failure.lock().unwrap().clone() {
+        if let Some(host) = self.retained_local_home().await {
+            return host.call(route.name, params.clone()).await;
+        }
+        if route.capability == Capability::Git
+            && let Some(error) = self.local_start_failure.lock().unwrap().clone()
+        {
             return Err(error);
         }
-        // Reads may join an already verified owner. A global config write
-        // needs the retained Home channel. No call starts a new installation.
-        if kind != Kind::Read {
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
+        host::permit_join(route)?;
         self.local_host(LocalHostIntent::JoinOnly)
             .await?
-            .call(operation, params.clone())
+            .call(route.name, params.clone())
             .await
     }
 }

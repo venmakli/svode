@@ -32,7 +32,7 @@ fn host_git(home: &Path, repo: &Path, args: &[&str]) -> String {
 
 async fn host_call(routes: &RemoteRoutes, window: &str, operation: &str, params: Value) -> Value {
     routes
-        .try_prepared_host_git(window, operation, &params, None, &package())
+        .try_host_settings(window, operation, &params, None, &package())
         .await
         .unwrap()
         .unwrap()
@@ -91,10 +91,10 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let routes = RemoteRoutes::client_only(config.clone());
         let startup_complete = routes.begin_local_home_startup().unwrap();
         assert!(routes.begin_local_home_startup().is_none());
-        assert!(tokio::time::timeout(Duration::from_millis(30),routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package())).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30),routes.try_host_settings("home","git_check_availability",&json!({}),None,&package())).await.is_err());
         startup_complete.send_replace(true);
-        assert!(matches!(routes.try_prepared_host_git("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
-        assert!(matches!(routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
+        assert!(matches!(routes.try_host_settings("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
         assert!(matches!(routes.local_host(local::LocalHostIntent::JoinOnly).await, Err(RuntimeError::RuntimeUnavailable)));
         ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
@@ -129,7 +129,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let initial = host_call(&routes,"home","get_git_identity",json!({})).await;
         assert_eq!(initial["global"]["email"],"local@example.invalid");
         let change=json!({"name":"Updated Local","email":"updated@example.invalid","expectedFingerprint":initial["fingerprint"]});
-        assert!(matches!(routes.try_prepared_host_git("home","set_git_identity",&change,None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home","set_git_identity",&change,None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         let signals = crate::runtime::RuntimeSignals::default();
         let (send,mut events)=tokio::sync::mpsc::unbounded_channel();
         signals.subscribe_for_test("home", SignalScope::Host, move |body| {
@@ -150,8 +150,8 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert_eq!(tokio::time::timeout(Duration::from_secs(5),events.recv()).await.unwrap(),Some(json!({"name":"git-identity:global-changed","payload":null})));
         assert_eq!(host_call(&routes,"home","set_git_identity",json!({"name":"Stale","email":"stale@example.invalid","expectedFingerprint":initial["fingerprint"]})).await["status"],"conflict");
         assert_eq!(host_git(&home,&home,&["config","--global","user.email"]),"updated@example.invalid");
-        assert!(matches!(routes.try_prepared_host_git("external","get_git_identity",&json!({}),external.copy_session(),&package()).await,Err(RuntimeError::CapabilityUnavailable)));
-        assert!(matches!(routes.try_prepared_host_git("external","git_check_availability",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));
+        assert!(matches!(routes.try_host_settings("external","get_git_identity",&json!({}),external.copy_session(),&package()).await,Err(RuntimeError::CapabilityUnavailable)));
+        assert!(matches!(routes.try_host_settings("external","git_check_availability",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));
         assert_eq!(host_call(&routes,"external","git_check_availability",json!({})).await["git"],true);
         assert!(host_call(&routes,"home","git_agent_rules",json!({})).await.is_string());
 
@@ -313,10 +313,10 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let paired_route=routes.project_copy(&key).unwrap();
         paired_route.connect().await.unwrap();
         routes.bind("paired",paired_route.clone());
-        let availability=routes.try_prepared_host_git("paired","git_check_availability",&json!({}),paired_route.copy_session(),&package()).await.unwrap().unwrap();
+        let availability=routes.try_host_settings("paired","git_check_availability",&json!({}),paired_route.copy_session(),&package()).await.unwrap().unwrap();
         assert_eq!(availability["git"],true);
-        assert_eq!(routes.try_prepared_host_git("paired","git_agent_rules",&json!({}),paired_route.copy_session(),&package()).await.unwrap().unwrap(),host_call(&routes,"home","git_agent_rules",json!({})).await);
-        assert!(matches!(routes.try_prepared_host_git("paired","get_git_identity",&json!({}),paired_route.copy_session(),&package()).await,Err(RuntimeError::CapabilityUnavailable)));
+        assert_eq!(routes.try_host_settings("paired","git_agent_rules",&json!({}),paired_route.copy_session(),&package()).await.unwrap().unwrap(),host_call(&routes,"home","git_agent_rules",json!({})).await);
+        assert!(matches!(routes.try_host_settings("paired","get_git_identity",&json!({}),paired_route.copy_session(),&package()).await,Err(RuntimeError::CapabilityUnavailable)));
         assert!(matches!(paired_route.call("get_repo_identity",json!({"repoPath":key}),None).await,Err(RuntimeError::CapabilityUnavailable)));
         assert_eq!(host_call(&routes,"paired","get_git_identity",json!({})).await["global"]["email"],"updated@example.invalid");
         call(&first,"git_set_user_policy",json!({"spacePath":alias,"policy":GitUserPolicy::default()})).await;
@@ -356,7 +356,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let _=bridge.kill().await;
         assert_eq!(host_git(&home,&second_path,&["rev-parse","HEAD"]),second_head);
         routes.detach_local_home().await;
-        assert!(matches!(routes.try_prepared_host_git("home","set_git_identity",&change,None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home","set_git_identity",&change,None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         drop(observer);
         server.kill().await.unwrap();
     }).await.expect("prepared Git owner process fixture");

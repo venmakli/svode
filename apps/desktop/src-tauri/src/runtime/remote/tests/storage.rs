@@ -66,7 +66,7 @@ async fn host_variables(
     params: Value,
 ) -> Value {
     routes
-        .try_prepared_host_variables(label, operation, &params, None, &package())
+        .try_host_settings(label, operation, &params, None, &package())
         .await
         .unwrap()
         .unwrap()
@@ -128,7 +128,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
 
         let routes = RemoteRoutes::client_only(config.clone());
         let global = json!({"scope":"global"});
-        assert!(matches!(routes.try_prepared_host_variables("home", "get_secret_store", &json!({}), None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home", "get_secret_store", &json!({}), None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
         ensure_server_profile(&config);
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
@@ -165,7 +165,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
             "operation":"create","value":value,"revision":revision,
         }});
         let denied = create("ACCESS", "synthetic-access", owner_revision(&empty, &global));
-        assert!(matches!(routes.try_prepared_host_variables("home", "upsert_app_variable", &denied, None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home", "upsert_app_variable", &denied, None, &package()).await, Err(RuntimeError::RuntimeUnavailable)));
         assert!(host_variables(&routes, "home", "get_app_variables", json!({})).await["entries"].as_array().unwrap().is_empty());
 
         let signals = crate::runtime::RuntimeSignals::default();
@@ -188,7 +188,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
         let foreign = routes.project_copy(&foreign_key).unwrap();
         routes.bind("external", foreign.clone());
         assert_eq!(host_variables(&routes, "external", "get_secret_store", json!({})).await, secret_location);
-        assert!(matches!(routes.try_prepared_host_variables("external", "get_secret_store", &json!({}), Some(foreign.copy_session().unwrap() + 1), &package()).await, Err(RuntimeError::RuntimeRestarted)));
+        assert!(matches!(routes.try_host_settings("external", "get_secret_store", &json!({}), Some(foreign.copy_session().unwrap() + 1), &package()).await, Err(RuntimeError::RuntimeRestarted)));
 
         let access = "synthetic-access";
         let secret = "synthetic-secret";
@@ -214,7 +214,7 @@ async fn prepared_local_variables_storage_and_lfs_share_the_exact_host() {
         let scoped = |scope: &Value| json!({"scope":scope,"includeGlobal":true});
         assert!(routes.route_call("second", "get_app_variables", &scoped(&child_scope)).is_err());
         assert!(routes.route_call("second", "get_assets_config", &child_scope).is_err());
-        assert!(routes.try_prepared_host_variables("first", "get_app_variables", &scoped(&child_scope), None, &package()).await.unwrap().is_none());
+        assert!(routes.try_host_settings("first", "get_app_variables", &scoped(&child_scope), None, &package()).await.unwrap().is_none());
 
         let project_owner = json!({"scope":"project"});
         let space_owner = json!({"scope":"space","id":child});

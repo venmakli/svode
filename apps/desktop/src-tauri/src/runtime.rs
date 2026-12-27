@@ -268,35 +268,7 @@ pub(crate) async fn runtime_request(
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(result) = app
                 .state::<remote::RemoteRoutes>()
-                .try_prepared_host_variables(
-                    window_label,
-                    &operation,
-                    &params,
-                    copy_session,
-                    app.package_info(),
-                )
-                .await?
-            {
-                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if let Some(result) = app
-                .state::<remote::RemoteRoutes>()
-                .try_prepared_host_git(
-                    window_label,
-                    &operation,
-                    &params,
-                    copy_session,
-                    app.package_info(),
-                )
-                .await?
-            {
-                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if let Some(result) = app
-                .state::<remote::RemoteRoutes>()
-                .try_prepared_host_device_agents(
+                .try_host_settings(
                     window_label,
                     &operation,
                     &params,

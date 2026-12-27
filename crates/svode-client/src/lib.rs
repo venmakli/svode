@@ -2,6 +2,7 @@
 
 pub mod active;
 pub mod flow;
+pub mod host;
 pub mod interests;
 pub mod management;
 pub mod navigation;
@@ -9,8 +10,10 @@ pub mod outcomes;
 pub mod positioned;
 pub mod project;
 pub mod recovery;
+pub mod repair;
 pub mod requests;
 pub mod session;
+pub mod settings;
 pub mod signals;
 pub mod targets;
 pub mod transfers;

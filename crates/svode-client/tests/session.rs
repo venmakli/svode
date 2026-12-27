@@ -283,3 +283,56 @@ fn data_call_keeps_the_original_copy_and_gates_stale_errors() {
         Err(RuntimeError::RuntimeRestarted)
     ));
 }
+
+#[test]
+fn routine_dispatch_reads_the_original_key_after_restart_without_replay() {
+    use serde_json::json;
+    use svode_client::outcomes::{self, ReadBack};
+    use svode_protocol::{OperationKey, OperationOutcome, routing::operations};
+    let (project, mut hello) = fixture();
+    hello
+        .capabilities
+        .extend([Capability::Routines, Capability::RoutineDefinitions]);
+    let mut session = Session::default();
+    session.install(&project, &hello).unwrap();
+    let route = operations::routines_dispatch_manual;
+    let key = OperationKey {
+        instance_id: hello.instance_id,
+        key: Uuid::from_u128(77),
+    };
+    let address = RequestAddress::Space {
+        project: project.clone(),
+        space_id: Some("child".into()),
+    };
+    let ReadBack::Key(original) = outcomes::interrupted(route, Some(key), None, true).unwrap()
+    else {
+        panic!()
+    };
+    session.retire();
+    hello.instance_id = Uuid::from_u128(9);
+    session.install(&project, &hello).unwrap();
+    let query = session
+        .read_outcome(&hello, &address, route.name, original)
+        .unwrap();
+    assert_eq!(query.address, address);
+    assert_eq!(query.key, key);
+    assert_eq!(query.operation, route.name);
+    let response = OperationOutcome::Completed {
+        value: json!({"runId":"accepted"}),
+    };
+    let observed = session.deliver(query.delivery, Ok(response)).unwrap();
+    assert_eq!(outcomes::recorded(observed).unwrap()["runId"], "accepted");
+    assert!(matches!(
+        outcomes::recorded(OperationOutcome::Unknown),
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+    assert!(matches!(
+        session.read_outcome(&hello, &address, operations::routines_create.name, key),
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+    hello.capabilities.clear();
+    assert!(matches!(
+        session.read_outcome(&hello, &address, route.name, key),
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+}

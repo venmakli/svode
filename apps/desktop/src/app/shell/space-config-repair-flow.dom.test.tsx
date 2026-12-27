@@ -92,11 +92,13 @@ if (process.env.SVODE_CONFIG_REPAIR_FLOW !== "1") {
         throw new Error(`Unexpected operation: ${command}`);
       const repair = args as {
         token: string;
-        action: { kind: string; generation?: string };
+        operation: string;
+        params: { spacePath: string; generation?: string };
       };
       expect(repair.token).toBe(token);
-      switch (repair.action.kind) {
-        case "status":
+      expect(repair.params.spacePath).toBe(projectPath);
+      switch (repair.operation) {
+        case "git_status":
           return {
             branch: "main",
             ahead: 0,
@@ -110,14 +112,14 @@ if (process.env.SVODE_CONFIG_REPAIR_FLOW !== "1") {
             totalFiles: resolved ? 0 : 1,
             omittedFiles: 0,
           };
-        case "conflict_kinds":
+        case "git_conflict_kinds":
           return resolved ? [] : [{ kind: "text", path }];
-        case "inspection_stats":
+        case "git_inspection_stats":
           return {
-            generation: repair.action.generation,
+            generation: repair.params.generation,
             items: [{ path, additions: null, deletions: null }],
           };
-        case "conflict_file":
+        case "git_conflict_file":
           // Explicit Retry must retain the exact repair opening.
           if (failFile) throw new Error("fixture conflict read refused");
           return {
@@ -136,11 +138,11 @@ if (process.env.SVODE_CONFIG_REPAIR_FLOW !== "1") {
             binary: false,
             changes: null,
           };
-        case "resolve":
+        case "git_resolve_conflict_file":
           resolved = true;
           return { type: "resolved" };
         default:
-          throw new Error(`Unexpected repair: ${repair.action.kind}`);
+          throw new Error(`Unexpected repair: ${repair.operation}`);
       }
     },
     { shouldMockEvents: true },
@@ -207,26 +209,38 @@ if (process.env.SVODE_CONFIG_REPAIR_FLOW !== "1") {
         .filter(({ command }) => command === "degraded_config_repair_call")
         .map(
           ({ args }) =>
-            args as { token: string; action: Record<string, unknown> },
+            args as {
+              token: string;
+              operation: string;
+              params: Record<string, unknown>;
+            },
         );
       const reads = repairs.filter(
-        ({ action }) => action.kind === "conflict_file",
+        ({ operation }) => operation === "git_conflict_file",
       );
       expect(reads.length).toBeGreaterThanOrEqual(2);
       expect(reads).toEqual(
-        reads.map(() => ({ token, action: { kind: "conflict_file" } })),
+        reads.map(() => ({
+          token,
+          operation: "git_conflict_file",
+          params: { spacePath: projectPath, path },
+        })),
       );
-      expect(repairs.filter(({ action }) => action.kind === "resolve")).toEqual(
-        [
-          {
-            token,
-            action: {
-              kind: "resolve",
-              resolution: { type: "places", version, choices: ["ours"] },
-            },
+      expect(
+        repairs.filter(
+          ({ operation }) => operation === "git_resolve_conflict_file",
+        ),
+      ).toEqual([
+        {
+          token,
+          operation: "git_resolve_conflict_file",
+          params: {
+            spacePath: projectPath,
+            path,
+            resolution: { type: "places", version, choices: ["ours"] },
           },
-        ],
-      );
+        },
+      ]);
       expect(calls.filter(({ command }) => command.startsWith("git_"))).toEqual(
         [],
       );

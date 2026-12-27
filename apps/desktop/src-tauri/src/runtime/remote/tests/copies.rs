@@ -2535,13 +2535,7 @@ async fn prepared_host_variables_require_the_exact_external_copy_session() {
     let left_session = left_route.copy_session();
     let host_call = async |session| {
         routes
-            .try_prepared_host_variables(
-                "window",
-                "get_app_variables",
-                &json!({}),
-                session,
-                &package,
-            )
+            .try_host_settings("window", "get_app_variables", &json!({}), session, &package)
             .await
     };
     assert_eq!(

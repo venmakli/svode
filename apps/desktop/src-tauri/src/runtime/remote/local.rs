@@ -3,13 +3,12 @@
 
 mod catalogue;
 mod device_agents;
-mod git;
 pub(super) mod home;
+mod settings;
 pub(crate) use home::schedule_active_context_publication;
 mod import;
 mod provisioning;
 pub(crate) mod sign_in;
-mod variables;
 pub(crate) mod windows;
 
 use std::collections::HashMap;
@@ -18,10 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use svode_install::host_inspection::HostInstallation;
-use svode_protocol::{
-    Capability, ProjectAddress, RequestAddress, RuntimeError,
-    routing::{Kind, Scope},
-};
+use svode_protocol::{Capability, ProjectAddress, RequestAddress, RuntimeError};
 use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::{ControlError, LocalControl};
@@ -122,15 +118,7 @@ impl DegradedSelection {
     ) -> Option<RuntimeError> {
         use svode_core::space_config::SpaceConfigError;
         use svode_runtime::Address;
-        if !matches!(
-            capability,
-            Capability::Pages
-                | Capability::Collections
-                | Capability::Spaces
-                | Capability::Index
-                | Capability::ProjectDetails
-                | Capability::RoutineDefinitions
-        ) {
+        if !svode_client::repair::exposes_root_error(capability) {
             return None;
         }
         // Nothing beneath an unreadable root has an issued Space identity.
@@ -645,12 +633,8 @@ impl LocalHostRoute {
         canonical: &Path,
         action: svode_runtime::git::config_repair::ConfigRepairAction,
     ) -> Result<Value, RuntimeError> {
-        let writes = action.writes();
-        let operation = if writes {
-            svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_RESOLVE
-        } else {
-            svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_READ
-        };
+        let intent = super::config_repair::intent(&action);
+        let operation = intent.operation();
         self.channel
             .call(
                 RequestAddress::Host,
@@ -664,8 +648,10 @@ impl LocalHostRoute {
             )
             .await
             .map_err(|error| match error {
-                ChannelError::Closed | ChannelError::UnexpectedReply if writes => {
-                    RuntimeError::OperationOutcomeUnknown
+                ChannelError::Closed | ChannelError::UnexpectedReply
+                    if intent == svode_client::repair::Action::Resolve =>
+                {
+                    intent.retired()
                 }
                 error => channel_error(error),
             })
@@ -711,21 +697,8 @@ impl LocalHostRoute {
     /// own slices.
     pub(crate) async fn call(&self, operation: &str, params: Value) -> Result<Value, RuntimeError> {
         let declaration = svode_runtime::route_operation(operation, &params, |address, route| {
-            (matches!(address, Address::Host)
-                && matches!(route.scope, Scope::Host | Scope::HostOrProject)
-                && route.kind != Kind::Subscription
-                && (route.channel_fields == Some(&[])
-                        // A Global Variables call has no project scope/context.
-                        // The registry's nested projectPath fields are optional
-                        // in this Host address form; nothing is stripped here.
-                        || (matches!(route.capability, Capability::Variables | Capability::Mcp)
-                            && route.scope == Scope::HostOrProject
-                            && route.channel_fields.is_some()))
-                && route.relative_fields.is_empty()
-                && !route.channel_stream)
-                .then_some(route)
-        })?
-        .ok_or(RuntimeError::AddressDenied)?;
+            svode_client::host::direct(route, matches!(address, Address::Host))
+        })??;
         if !self
             .channel
             .hello()
@@ -734,14 +707,7 @@ impl LocalHostRoute {
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }
-        let Value::Object(mut params) = params else {
-            return Err(RuntimeError::AddressDenied);
-        };
-        if declaration.capability == Capability::Mcp
-            && params.get("projectPath").is_some_and(Value::is_null)
-        {
-            params.remove("projectPath");
-        }
+        let params = svode_client::host::installation_params(declaration, params)?;
         let key =
             svode_client::outcomes::key_for(declaration, &params, || self.channel.operation_key())?;
         let reply = match key {

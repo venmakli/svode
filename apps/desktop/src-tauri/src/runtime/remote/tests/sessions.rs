@@ -360,7 +360,7 @@ async fn exercise(binary: PathBuf) {
     // No selected project (Settings/Home) still names the actual host for
     // the explicit startup check. No implicit host startup was involved.
     let checked = routes
-        .try_prepared_host_device_agents(
+        .try_host_settings(
             "home",
             "agent_runtime_check",
             &json!({"agent":agent}),
@@ -826,7 +826,7 @@ async fn exercise(binary: PathBuf) {
     })
     .await;
     let decl = routes
-        .try_prepared_host_device_agents(
+        .try_host_settings(
             "home",
             "agent_runtime_last_declarations",
             &json!({"agent":agent}),

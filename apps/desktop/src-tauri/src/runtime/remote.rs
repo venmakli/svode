@@ -46,6 +46,7 @@ pub(crate) mod native_intents;
 mod project_keys;
 pub(super) mod session_attachments;
 pub(crate) mod session_content;
+mod settings;
 mod signals;
 pub(crate) mod status;
 mod terminal;

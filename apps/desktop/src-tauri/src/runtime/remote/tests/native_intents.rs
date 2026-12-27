@@ -552,6 +552,15 @@ async fn exercise(binary: PathBuf) {
         .begin_config_repair("repair", "broken", path, epoch)
         .await
         .unwrap();
+    for (operation, file) in [
+        ("git_commit_file", CONFIG_PATH),
+        ("git_resolve_conflict_file", "sibling.md"),
+    ] {
+        assert!(matches!(
+            routes.repair_action("repair", operation, &json!({"spacePath":path, "path":file})),
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
     let retained = _other.connect().await.unwrap();
     for (action, canonical) in [
         (
@@ -818,12 +827,11 @@ async fn exercise(binary: PathBuf) {
             "repair",
             lease,
             epoch,
-            ConfigRepairAction::Resolve {
-                resolution: FileResolution::Places {
-                    version: conflict["version"].as_str().unwrap().into(),
-                    choices,
-                },
-            },
+            routes.repair_action("repair", "git_resolve_conflict_file", &json!({
+                "spacePath":path,
+                "path":CONFIG_PATH,
+                "resolution":{"type":"places", "version":conflict["version"], "choices":choices}
+            })).unwrap(),
         )
         .await
         .unwrap();

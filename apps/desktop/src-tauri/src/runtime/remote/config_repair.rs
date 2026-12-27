@@ -1,15 +1,28 @@
 //! Explicit conflict repair of one degraded registration. No normal
 //! RemoteProject is created and no project capability is made available.
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use svode_client::repair::{Action, Repair};
 use svode_runtime::git::config_repair::ConfigRepairAction;
 use tauri::WebviewWindow;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn intent(action: &ConfigRepairAction) -> Action {
+    match action {
+        ConfigRepairAction::Status => Action::Status,
+        ConfigRepairAction::ConflictKinds => Action::ConflictKinds,
+        ConfigRepairAction::Resolve { .. } => Action::Resolve,
+        ConfigRepairAction::NativePath
+        | ConfigRepairAction::ConflictFile
+        | ConfigRepairAction::WorkingItem { .. }
+        | ConfigRepairAction::InspectionStats { .. } => Action::Read,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) struct RepairOpening {
-    token: uuid::Uuid,
-    epoch: u64,
     host: Arc<local::LocalHostRoute>,
-    resolved_status: Mutex<Option<Value>>,
+    session: Mutex<Repair>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -48,7 +61,7 @@ impl RemoteRoutes {
                 ConfigRepairAction::Status,
             )
             .await?;
-        if status["hasConflicts"] != true || !host.native_source_current() {
+        if !host.native_source_current() {
             return Err(RuntimeError::AddressDenied);
         }
         let token = uuid::Uuid::new_v4();
@@ -58,12 +71,33 @@ impl RemoteRoutes {
             .filter(|current| current.generation == selection.generation)
             .ok_or(RuntimeError::AddressDenied)?;
         current.repair = Some(Arc::new(RepairOpening {
-            token,
-            epoch,
             host,
-            resolved_status: Mutex::new(None),
+            session: Mutex::new(Repair::open(token, epoch, &status)?),
         }));
         Ok(token)
+    }
+
+    pub(super) fn repair_action(
+        &self,
+        window: &str,
+        operation: &str,
+        params: &Value,
+    ) -> Result<ConfigRepairAction, RuntimeError> {
+        let path = self
+            .local_degraded
+            .lock()
+            .unwrap()
+            .get(window)
+            .ok_or(RuntimeError::AddressDenied)?
+            .project
+            .path
+            .clone();
+        decode(svode_client::repair::request(
+            operation,
+            params,
+            &path,
+            svode_runtime::git::config_repair::CONFIG_PATH,
+        )?)
     }
 
     pub(super) async fn call_config_repair(
@@ -83,18 +117,16 @@ impl RemoteRoutes {
         let repair = selection
             .repair
             .as_ref()
-            .filter(|opening| opening.token == token && opening.epoch == epoch)
+            .filter(|opening| opening.session.lock().unwrap().admits(epoch, Some(token)))
             .ok_or(RuntimeError::AddressDenied)?;
         if !repair.host.native_source_current() {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        let writes = action.writes();
-        let resolved = repair.resolved_status.lock().unwrap().clone();
-        let mut result = match (resolved, &action) {
-            (Some(status), ConfigRepairAction::Status) => Ok(status),
-            (Some(_), ConfigRepairAction::ConflictKinds) => Ok(Value::Array(Vec::new())),
-            (Some(_), _) => Err(RuntimeError::AddressDenied),
-            (None, _) => {
+        let intent = intent(&action);
+        let cached = repair.session.lock().unwrap().readback(intent)?;
+        let result = match cached {
+            Some(status) => Ok(status),
+            None => {
                 repair
                     .host
                     .config_repair(
@@ -119,22 +151,11 @@ impl RemoteRoutes {
                         .is_some_and(|active| Arc::ptr_eq(active, repair))
             });
         if !current {
-            return Err(if writes {
-                RuntimeError::OperationOutcomeUnknown
-            } else {
-                RuntimeError::AddressDenied
-            });
+            return Err(intent.retired());
         }
-        // A protected repair carries the final one-file status from the
-        // server's exact readback. The transient opening cannot regain Git
-        // authority merely to display the completed resolution.
-        if writes
-            && let Ok(Value::Object(fields)) = &mut result
-            && let Some(status) = fields.remove("repairStatus")
-        {
-            *repair.resolved_status.lock().unwrap() = Some(status);
-        }
-        result
+        let mut value = result?;
+        repair.session.lock().unwrap().finish(intent, &mut value);
+        Ok(value)
     }
 
     /// Only the exact conflict file may be handed to the native revealer
@@ -162,8 +183,9 @@ impl RemoteRoutes {
         let repair = selection
             .repair
             .as_ref()
-            .filter(|opening| opening.epoch == epoch)
+            .filter(|opening| opening.session.lock().unwrap().admits(epoch, None))
             .ok_or(RuntimeError::AddressDenied)?;
+        repair.session.lock().unwrap().readback(Action::Read)?;
         let proof: svode_runtime::content_source::native::NativePathProof = decode(
             repair
                 .host
@@ -201,7 +223,7 @@ impl RemoteRoutes {
             && selection
                 .repair
                 .as_ref()
-                .is_some_and(|repair| repair.token == token)
+                .is_some_and(|repair| repair.session.lock().unwrap().owns(token))
         {
             selection.repair = None;
         }
@@ -235,21 +257,23 @@ pub(crate) async fn begin_degraded_config_repair(
 pub(crate) async fn degraded_config_repair_call(
     window: WebviewWindow,
     token: uuid::Uuid,
-    action: ConfigRepairAction,
+    operation: String,
+    params: Value,
 ) -> Result<Value, RuntimeError> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let epoch = window
             .state::<svode_runtime::content_source::ContentSourceState>()
             .epoch(window.label());
-        return window
-            .state::<RemoteRoutes>()
+        let routes = window.state::<RemoteRoutes>();
+        let action = routes.repair_action(window.label(), &operation, &params)?;
+        return routes
             .call_config_repair(window.label(), token, epoch, action)
             .await;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (window, token, action);
+        let _ = (window, token, operation, params);
         Err(RuntimeError::CapabilityUnavailable)
     }
 }

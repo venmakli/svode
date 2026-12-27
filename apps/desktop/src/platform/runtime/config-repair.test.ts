@@ -32,7 +32,7 @@ if (process.env.SVODE_CONFIG_REPAIR_TEST !== "1") {
     configRepairRequest,
     endConfigRepair,
   } = await import("./config-repair");
-  test("only explicitly opened lease and exact config path", async () => {
+  test("only the active opening forwards Git requests to the repair gate", async () => {
     const params = { spacePath: "/one", path: ".svode/config.json" };
     expect(configRepairRequest("git_conflict_file", params)).toBeUndefined();
     const a = await beginConfigRepair("/one", "one");
@@ -40,7 +40,8 @@ if (process.env.SVODE_CONFIG_REPAIR_TEST !== "1") {
     activateConfigRepair(a);
     expect(configRepairRequest("git_conflict_file", params)).toEqual({
       token: a.token,
-      action: { kind: "conflict_file" },
+      operation: "git_conflict_file",
+      params,
     });
     expect(
       configRepairRequest("git_conflict_file", {
@@ -48,25 +49,12 @@ if (process.env.SVODE_CONFIG_REPAIR_TEST !== "1") {
         spacePath: "/two",
       }),
     ).toBeUndefined();
-    expect(
-      configRepairRequest("git_conflict_file", { ...params, path: "other.md" }),
-    ).toBeUndefined();
-    expect(configRepairRequest("git_commit_file", params)).toBeUndefined();
-    expect(configRepairRequest("git_merge_abort", params)).toBeUndefined();
-    expect(
-      configRepairRequest("git_inspection_stats", {
-        ...params,
-        paths: [params.path, "other.md"],
-        scope: { kind: "file", path: params.path },
-      }),
-    ).toBeUndefined();
-    expect(
-      configRepairRequest("git_inspection_stats", {
-        ...params,
-        paths: [params.path],
-        scope: { kind: "repository", path: "" },
-      }),
-    ).toBeUndefined();
+    expect(configRepairRequest("write_page_body", params)).toBeUndefined();
+    expect(configRepairRequest("git_commit_file", params)).toEqual({
+      token: a.token,
+      operation: "git_commit_file",
+      params,
+    });
     const resolution = {
       type: "places",
       version: "source-generation",
@@ -79,7 +67,8 @@ if (process.env.SVODE_CONFIG_REPAIR_TEST !== "1") {
       }),
     ).toEqual({
       token: a.token,
-      action: { kind: "resolve", resolution },
+      operation: "git_resolve_conflict_file",
+      params: { ...params, resolution },
     });
     const b = await beginConfigRepair("/one", "one");
     activateConfigRepair(b);

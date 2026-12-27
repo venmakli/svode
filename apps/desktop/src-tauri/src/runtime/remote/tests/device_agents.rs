@@ -21,7 +21,7 @@ fn package() -> tauri::PackageInfo {
 
 async fn host_call(routes: &RemoteRoutes, operation: &str, params: Value) -> Value {
     routes
-        .try_prepared_host_device_agents("home", operation, &params, None, &package())
+        .try_host_settings("home", operation, &params, None, &package())
         .await
         .unwrap()
         .unwrap()
@@ -269,7 +269,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         drop(startup);
         let mut server=Command::new(&binary).arg("--serve-on-demand").env("HOME",&home).env("XDG_CONFIG_HOME",home.join("config")).env("XDG_DATA_HOME",home.join("data")).env("SVODE_PRODUCT_IDENTIFIER","svode-test").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).env("GIT_CONFIG_NOSYSTEM","1").env("PATH",&path).env("SHELL",&shell).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let observer=tokio::time::timeout(Duration::from_secs(10),async { loop { if let Ok(host)=routes.local_host(local::LocalHostIntent::JoinOnly).await { break host; } assert!(server.try_wait().unwrap().is_none()); tokio::time::sleep(Duration::from_millis(25)).await; } }).await.unwrap();
-        assert!(matches!(routes.try_prepared_host_device_agents("home","agent_default_set",&json!({"defaultAgent":null}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_host_settings("home","agent_default_set",&json!({"defaultAgent":null}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         assert_eq!(svode_runtime::route_operation("mcp_get_status", &json!({}), |_, route|route.kind).unwrap(),svode_protocol::routing::Kind::Change);
         // Passive JoinOnly status retains actual reconcile work but does
         // not acquire a Home automation hold or start any provider.
@@ -304,7 +304,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert_eq!(enabled["enabled"],true);
         let disabled=host_call(&routes,"agent_setup_disable",json!({"agent":"opencode"})).await;
         assert_eq!(disabled["enabled"],false);
-        assert!(routes.try_prepared_host_device_agents("home","agent_setup_update_adapter",&json!({"agent":"opencode"}),None,&package()).await.is_err());
+        assert!(routes.try_host_settings("home","agent_setup_update_adapter",&json!({"agent":"opencode"}),None,&package()).await.is_err());
         let _=host_call(&routes,"agent_setup_remove_adapter",json!({"agent":"codex"})).await;
         let _=host_call(&routes,"agent_custom_remove",json!({"agent":id})).await;
         assert!(!observer.call("agent_custom_list",json!({})).await.unwrap().to_string().contains(&id));
@@ -441,8 +441,8 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         external.connect().await.unwrap();
         routes.bind("external",external.clone());
         assert!(matches!(routes.start_local_sign_in("external",AgentAdapterKind::Codex).await,Err(RuntimeError::CapabilityUnavailable)));
-        assert!(matches!(routes.try_prepared_host_device_agents("external","agent_default_get",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));
-        assert!(routes.try_prepared_host_device_agents("external","agent_default_get",&json!({}),external.copy_session(),&package()).await.is_ok());
+        assert!(matches!(routes.try_host_settings("external","agent_default_get",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));
+        assert!(routes.try_host_settings("external","agent_default_get",&json!({}),external.copy_session(),&package()).await.is_ok());
         // The exact admitted linked local route, unlike an unqualified
         // external-window request, may present this installation's private
         // sign-in owner. A paired route, old instance/owner/lease is denied.
