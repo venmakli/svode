@@ -817,7 +817,9 @@ async fn machine_flow(
                 }
                 Err(error) => {
                     let failure: ConnectionFailure = match error {
-                        ConnectError::Channel(error) => error.into(),
+                        ConnectError::Channel(error) => {
+                            crate::runtime::remote::status::channel_failure(error)
+                        }
                         ConnectError::Ssh(error) => bridge::classify_join_failure(error.message),
                     };
                     report.connection_failure(failure);

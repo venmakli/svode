@@ -4,7 +4,7 @@ use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -48,7 +48,8 @@ mod signals;
 pub(crate) mod status;
 mod terminal;
 
-use status::{ConnectionPhase, ConnectionState, ReconnectGate};
+use status::{ConnectionPhase, ConnectionState};
+use svode_client::recovery::Access;
 
 pub(crate) struct RemoteRoutes(Arc<RemoteRoutesState>);
 
@@ -113,13 +114,14 @@ impl RemoteRoutes {
             .filter(|route| {
                 route.is_external()
                     && route.address.machine_id == machine
-                    && route.manually_paused.borrow().is_none()
+                    && route.access.borrow().check().is_ok()
             })
             .find_map(|route| {
-                route
-                    .state
-                    .try_lock()
-                    .ok()?
+                let state = route.state.try_lock().ok()?;
+                if !state.session.current_access(&route.access.borrow()) {
+                    return None;
+                }
+                state
                     .client
                     .as_ref()
                     .filter(|client| !client.is_closed())
@@ -131,7 +133,7 @@ impl RemoteRoutes {
         self.machine_routes().iter().any(|route| {
             route.address.machine_id == machine
                 && route.is_external()
-                && route.manually_paused.borrow().is_none()
+                && route.access.borrow().check().is_ok()
         })
     }
 
@@ -143,10 +145,7 @@ impl RemoteRoutes {
             .iter()
             .filter(|route| route.is_external() && route.address.machine_id == machine)
         {
-            let phase = *route.manually_paused.borrow();
-            if phase == Some(ConnectionPhase::Disconnected) {
-                route.resume_pending.store(true, Ordering::SeqCst);
-                route.manually_paused.send_replace(None);
+            if route.access.send_if_modified(Access::resume) {
                 route.reconnect_wake.notify_one();
             }
         }
@@ -424,7 +423,6 @@ struct Connected {
     metadata_only: bool,
     session: svode_client::session::Session,
     client: Option<Arc<ChannelClient>>,
-    reconnect: ReconnectGate,
     watches: HashMap<String, (RequestAddress, bool)>,
     scopes: HashMap<SignalScope, (RequestAddress, Capability)>,
     catalogs: HashMap<u64, u64>,
@@ -437,6 +435,15 @@ struct Connected {
 }
 
 impl Connected {
+    fn synchronize(&mut self, access: &Access) -> Result<(), RuntimeError> {
+        if self.session.synchronize(access)?
+            && let Some(client) = self.client.take()
+        {
+            client.disconnect();
+        }
+        Ok(())
+    }
+
     fn retire_channel(&mut self) {
         self.session.retire();
         if let Some(client) = self.client.take() {
@@ -478,8 +485,7 @@ pub(crate) struct RemoteProject {
     address: ProjectAddress,
     placement: ProjectPlacement,
     stopped: watch::Sender<bool>,
-    manually_paused: watch::Sender<Option<ConnectionPhase>>,
-    resume_pending: AtomicBool,
+    access: watch::Sender<Access>,
     spaces: Mutex<HashMap<String, String>>,
     space_folders: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
@@ -504,8 +510,7 @@ impl RemoteProject {
             root,
             placement: ProjectPlacement::Local { canonical, control },
             stopped: watch::channel(false).0,
-            manually_paused: watch::channel(None).0,
-            resume_pending: AtomicBool::new(false),
+            access: watch::channel(Access::default()).0,
             spaces: Mutex::default(),
             space_folders: Mutex::default(),
             state: AsyncMutex::default(),
@@ -527,8 +532,7 @@ impl RemoteProject {
                 connector: source.connect,
             },
             stopped: watch::channel(false).0,
-            manually_paused: watch::channel(None).0,
-            resume_pending: AtomicBool::new(false),
+            access: watch::channel(Access::default()).0,
             spaces: Mutex::default(),
             space_folders: Mutex::default(),
             state: AsyncMutex::default(),
@@ -1150,7 +1154,9 @@ impl RemoteProject {
     }
 
     fn pause(self: &Arc<Self>, phase: ConnectionPhase) {
-        self.manually_paused.send_replace(Some(phase));
+        if !self.access.send_if_modified(|access| access.suspend(phase)) {
+            return;
+        }
         self.reconnect_wake.notify_one();
         if let Ok(mut state) = self.state.try_lock() {
             state.retire_channel();
@@ -1158,7 +1164,7 @@ impl RemoteProject {
             let route = self.clone();
             tauri::async_runtime::spawn(async move {
                 let mut state = route.state.lock().await;
-                if route.manually_paused.borrow().is_some() {
+                if !state.session.current_access(&route.access.borrow()) {
                     state.retire_channel();
                 }
             });
@@ -1167,10 +1173,7 @@ impl RemoteProject {
 
     fn can_connect(&self) -> Result<(), RuntimeError> {
         self.live()?;
-        if self.manually_paused.borrow().is_some() {
-            return Err(RuntimeError::RemoteConnectionUnavailable);
-        }
-        Ok(())
+        self.access.borrow().check()
     }
 
     fn live(&self) -> Result<(), RuntimeError> {
@@ -1453,10 +1456,11 @@ impl RemoteProject {
         client: &Arc<ChannelClient>,
     ) -> Result<(), RuntimeError> {
         self.can_connect()?;
-        if state
-            .client
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, client))
+        if state.session.current_access(&self.access.borrow())
+            && state
+                .client
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, client))
         {
             Ok(())
         } else {

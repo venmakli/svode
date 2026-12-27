@@ -17,8 +17,9 @@ use svode_runtime::signals::{DeviceAgentSignal, ProjectSignal, Signal, Variables
 use super::{LocalHostIntent, LocalHostRoute};
 use crate::mcp::active::{ActiveProjectState, PreparedWindowContext};
 use crate::runtime::remote::{
-    ReconnectGate, RemoteRoutes, RemoteRoutesState, channel_error, decode,
+    RemoteRoutes, RemoteRoutesState, channel_error, decode, status::elapsed,
 };
+use svode_client::recovery::{Recovery, Wait};
 use tauri::{AppHandle, Manager};
 
 /// One retained channel and one signal reader, owned for the Desktop
@@ -228,7 +229,7 @@ impl RemoteRoutes {
         owner: &Weak<RemoteRoutesState>,
         previous: &Arc<LocalHostRoute>,
     ) -> Option<Arc<LocalHostRoute>> {
-        let mut retries = ReconnectGate::default();
+        let mut retries = Recovery::default();
         loop {
             let routes = Self(owner.upgrade()?);
             if routes.client_exiting.load(Ordering::SeqCst) {
@@ -252,15 +253,16 @@ impl RemoteRoutes {
                     return Some(host);
                 }
                 Err(error) => {
-                    retries.failed(error.into());
-                    let Some(deadline) = retries.next_attempt() else {
+                    let now = elapsed();
+                    retries.failed(error.into(), now);
+                    let Wait::After(delay) = retries.wait(now) else {
                         // Permanent rejection needs an explicit new admission.
                         drop(slot.take());
                         return None;
                     };
                     drop(slot);
                     drop(routes);
-                    tokio::time::sleep_until(deadline).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }

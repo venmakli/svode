@@ -326,13 +326,15 @@ async fn exercise(binary: PathBuf) {
                     device,
                     Some(expected),
                 )
-                .await?;
+                .await
+                .map_err(status::channel_failure)?;
                 channel
                     .confirm_owner_profile(&ParticipantProfile {
                         name: "Synthetic owner".into(),
                         email: "linked@example.invalid".into(),
                     })
-                    .await?;
+                    .await
+                    .map_err(status::channel_failure)?;
                 Ok(channel)
             })
         }

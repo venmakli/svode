@@ -114,7 +114,9 @@ impl RemoteRoutes {
             connect: Arc::new(move || match source.claim() {
                 Ok(Some(channel)) => Box::pin(std::future::ready(Ok(channel))),
                 Ok(None) => reconnect(),
-                Err(error) => Box::pin(std::future::ready(Err(error.into()))),
+                Err(error) => Box::pin(std::future::ready(Err(super::status::channel_failure(
+                    error,
+                )))),
             }),
             prepared: Some(ready.clone()),
         });

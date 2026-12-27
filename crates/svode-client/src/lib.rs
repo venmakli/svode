@@ -2,6 +2,7 @@
 
 pub mod flow;
 pub mod positioned;
+pub mod recovery;
 pub mod requests;
 pub mod session;
 pub mod transfers;

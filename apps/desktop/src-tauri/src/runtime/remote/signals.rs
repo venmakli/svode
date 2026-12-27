@@ -9,10 +9,10 @@ use svode_runtime::channel::ChannelClient;
 use svode_runtime::signals::SignalScope;
 use tauri::{AppHandle, Manager};
 
-use super::client::RECONNECT_INTERVAL;
-use super::status::{ConnectionFailure, ConnectionPhase};
+use super::status::{ConnectionFailure, ConnectionPhase, elapsed};
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::runtime::RuntimeSignals;
+use svode_client::recovery::Wait;
 
 impl RemoteProject {
     pub(in crate::runtime) fn matches_scope(&self, scope: &SignalScope) -> bool {
@@ -228,13 +228,12 @@ impl RemoteProject {
     }
 
     pub(super) async fn relay_signals(&self, deliver: impl Fn(Value)) {
-        let mut previous: Option<Arc<ChannelClient>> = None;
-        let mut manual = self.manually_paused.subscribe();
+        let mut manual = self.access.subscribe();
         loop {
             if self.live().is_err() {
                 return;
             }
-            let phase = *manual.borrow_and_update();
+            let phase = manual.borrow_and_update().phase();
             if let Some(phase) = phase {
                 self.publish_connection_state(phase, None, None, &deliver);
                 let _ = manual.changed().await;
@@ -242,13 +241,14 @@ impl RemoteProject {
             }
             let client = match self.connect().await {
                 Ok(client) => client,
-                Err(error) => {
-                    if manual.has_changed().unwrap_or(false) {
-                        continue;
-                    }
-                    if self.uses_connection_recovery() {
+                Err(_) => {
+                    let wait = {
                         let state = self.state.lock().await;
-                        if let Some(failure) = state.reconnect.failure() {
+                        if manual.has_changed().unwrap_or(false) {
+                            continue;
+                        }
+                        let recovery = &state.session.recovery;
+                        if let Some(failure) = recovery.failure() {
                             self.publish_connection_state(
                                 failure.phase,
                                 None,
@@ -256,62 +256,49 @@ impl RemoteProject {
                                 &deliver,
                             );
                         }
-                        let deadline = state.reconnect.next_attempt();
-                        let still_failed = state.reconnect.failure().is_some();
-                        drop(state);
-                        match deadline {
-                            Some(deadline) => tokio::select! {
-                                _ = tokio::time::sleep_until(deadline) => {},
-                                _ = self.reconnect_wake.notified() => {},
-                            },
-                            None if still_failed => self.reconnect_wake.notified().await,
-                            None => {}
-                        }
-                    } else {
-                        self.publish_connection_state(error.into(), None, None, &deliver);
-                        tokio::time::sleep(RECONNECT_INTERVAL).await;
+                        recovery.wait(elapsed())
+                    };
+                    match wait {
+                        Wait::After(delay) => tokio::select! {
+                            _ = tokio::time::sleep(delay) => {},
+                            _ = self.reconnect_wake.notified() => {},
+                        },
+                        Wait::Explicit => self.reconnect_wake.notified().await,
+                        Wait::Ready => {}
                     }
                     continue;
                 }
             };
-            let phase = if previous
-                .as_ref()
-                .is_some_and(|old| old.hello().instance_id != client.hello().instance_id)
             {
-                ConnectionPhase::Restarted
-            } else {
-                ConnectionPhase::Connected
-            };
-            {
-                let state = self.state.lock().await;
+                let mut state = self.state.lock().await;
                 if self.require_client(&state, &client).is_err() {
                     continue;
                 }
+                let Some((phase, refresh)) = state.session.connected() else {
+                    continue;
+                };
                 self.publish_connection_state(
                     phase,
                     Some(&client.hello().machine.name),
                     None,
                     &deliver,
                 );
-                if previous
-                    .as_ref()
-                    .is_some_and(|old| !Arc::ptr_eq(old, &client))
-                {
+                if refresh {
                     // Hydration re-declared the interests before reading
                     // snapshots. Only the current generation may request a
                     // refresh of the renderer.
                     deliver(self.refresh_for(&state));
                 }
-                previous = Some(client.clone());
             }
             while let Ok(signal) = client.next_signal().await {
                 if matches!(&signal, SignalNotification::Changed { address, name, .. } if address == &self.project_target() && name == "project:retired")
                 {
                     let mut state = self.state.lock().await;
                     if self.require_client(&state, &client).is_ok() {
-                        state
-                            .reconnect
-                            .failed(ConnectionFailure::hydration(RuntimeError::AddressDenied));
+                        state.session.recovery.failed(
+                            ConnectionFailure::hydration(RuntimeError::AddressDenied),
+                            elapsed(),
+                        );
                         client.disconnect();
                     }
                     break;
@@ -324,21 +311,10 @@ impl RemoteProject {
                 }
             }
             let mut state = self.state.lock().await;
-            if !state
-                .client
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &client))
-                || self.live().is_err()
-            {
+            if self.require_client(&state, &client).is_err() {
                 continue;
             }
-            if self.uses_connection_recovery() && state.reconnect.failure().is_none() {
-                // Even channels that close immediately after hydration
-                // must not create a hot retry loop.
-                state
-                    .reconnect
-                    .failed(ConnectionFailure::from(RuntimeError::RuntimeUnavailable));
-            }
+            state.session.recovery.lost(elapsed());
             self.publish_connection_state(ConnectionPhase::Reconnecting, None, None, &deliver);
         }
     }

@@ -449,7 +449,7 @@ async fn exercise_routes(binary: PathBuf) {
                     },
                 )
                 .await
-                .map_err(Into::into)
+                .map_err(status::channel_failure)
             })
         }),
     );

@@ -16,7 +16,8 @@ for (const expected of native) {
   const bytes = new Uint8Array(memory.buffer, offset, length);
   const actual = new globalThis.TextDecoder().decode(bytes);
   assert.equal(actual, expected);
-  const { transfers, positions, pages, cases } = JSON.parse(actual);
+  const { transfers, positions, pages, cases, recovery } = JSON.parse(actual);
+  assert.deepEqual(recovery, [["connected", false], ["connected", true], ["restarted", true], 3]);
   assert.equal(pages.sent.length, 2);
   for (const { request } of pages.sent) {
     assert.equal(request.operation, "read_page");

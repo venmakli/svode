@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use svode_client::session::Session;
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
-    Capability, OperationKey, OperationOutcome, Projection, RequestAddress, RuntimeError,
+    Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
     routing::{Kind, OperationRouting, Scope},
     stream::PositionedItem,
 };
@@ -21,7 +22,7 @@ use crate::AppError;
 
 use super::{
     Connected, ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error,
-    status::{ConnectionFailure, ReconnectGate},
+    status::{ConnectionFailure, elapsed},
 };
 use crate::runtime::copy_address::{related_key, space_key, un_related_key};
 
@@ -116,25 +117,13 @@ impl RemoteProject {
         self.can_connect()?;
         let mut state = self.state.lock().await;
         self.can_connect()?;
-        if self
-            .resume_pending
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            state.reconnect = ReconnectGate::default();
-        }
+        let mut access = self.access.subscribe();
+        state.synchronize(&access.borrow_and_update())?;
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
-        if state.metadata_only {
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
-        if self.uses_connection_recovery()
-            && let Some(error) = state.reconnect.denied()
-        {
-            return Err(error);
-        }
+        state.session.admit_join(elapsed(), state.metadata_only)?;
         let mut stop = self.stopped.subscribe();
-        let mut pause = self.manually_paused.subscribe();
         let attempt = async {
             let client = self.connect_channel(state.client.as_deref()).await?;
             self.install_channel(&mut state, client)
@@ -144,17 +133,10 @@ impl RemoteProject {
         let result = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable.into()),
-            _ = pause.wait_for(|paused| paused.is_some()) => Err(ConnectionFailure::ssh(super::ConnectionPhase::Disconnected, "Disconnected on this Desktop".into())),
+            _ = access.changed() => return Err(RuntimeError::RemoteConnectionUnavailable),
             result = attempt => result,
         };
-        match result {
-            Ok(client) => {
-                state.reconnect = ReconnectGate::default();
-                Ok(client)
-            }
-            Err(error) if self.uses_connection_recovery() => Err(state.reconnect.failed(error)),
-            Err(error) => Err(error.error),
-        }
+        result.map_err(|error| state.session.recovery.failed(error, elapsed()))
     }
 
     /// An explicitly authenticated saved-machine channel repairs this same
@@ -181,10 +163,15 @@ impl RemoteProject {
         self.can_connect()?;
         let mut state = self.state.lock().await;
         self.can_connect()?;
+        let mut access = self.access.subscribe();
+        state.synchronize(&access.borrow_and_update())?;
         state.session.validate(&self.address, channel.hello())?;
-        if state.client.as_ref().is_some_and(|client| {
-            !client.is_closed() && client.hello().instance_id == channel.hello().instance_id
-        }) {
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.is_closed())
+            && state.session.already_connected(channel.hello())
+        {
             // The background attempt already restored the route. Retire the
             // extra interactive channel without disturbing its subscriptions.
             channel.disconnect();
@@ -195,27 +182,20 @@ impl RemoteProject {
         // or signals admitted if hydrating its replacement fails.
         state.retire_channel();
         let mut stop = self.stopped.subscribe();
-        let mut pause = self.manually_paused.subscribe();
         let result = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            _ = pause.wait_for(|paused| paused.is_some()) => Err(RuntimeError::RemoteConnectionUnavailable),
+            _ = access.changed() => return Err(RuntimeError::RemoteConnectionUnavailable),
             result = self.install_channel(&mut state, channel) => result,
         };
-        match result {
-            Ok(_) => {
-                state.reconnect = ReconnectGate::default();
-                self.reconnect_wake.notify_one();
-                Ok(())
-            }
-            Err(error) => {
-                state
-                    .reconnect
-                    .failed(ConnectionFailure::hydration(error.clone()));
-                self.reconnect_wake.notify_one();
-                Err(error)
-            }
+        if let Err(error) = &result {
+            state
+                .session
+                .recovery
+                .failed(ConnectionFailure::hydration(error.clone()), elapsed());
         }
+        self.reconnect_wake.notify_one();
+        result.map(|_| ())
     }
 
     /// A short-lived local metadata route skips operational hydration and
@@ -260,13 +240,8 @@ impl RemoteProject {
         client: ChannelClient,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
-        state.session.validate(&self.address, hello)?;
+        state.session.validate_project(&self.address, hello)?;
         let project_target = self.project_target();
-        if !hello.capabilities.contains(&Capability::ProjectDetails)
-            || !hello.capabilities.contains(&Capability::Pages)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
         // Membership changes can race this first read.
         self.set_channel_interest(
             &client,
@@ -339,6 +314,9 @@ impl RemoteProject {
             }
         }
         self.can_connect()?;
+        if !state.session.current_access(&self.access.borrow()) {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
+        }
         state.drafts.clear();
         state.session.install(&self.address, hello)?;
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
@@ -366,20 +344,7 @@ impl RemoteProject {
             })?
             .ok_or_else(ConnectionFailure::stopped_local)?,
         };
-        let hello = client.hello();
-        if self.uses_connection_recovery() && hello.machine.id != self.address.machine_id {
-            return Err(
-                ChannelError::Rejected(svode_protocol::Rejection::MachineChanged {
-                    expected: self.address.machine_id,
-                    actual: hello.machine.id,
-                })
-                .into(),
-            );
-        }
-        if hello.machine.id != self.address.machine_id || hello.projection != Projection::Interface
-        {
-            return Err(RuntimeError::AddressDenied.into());
-        }
+        Session::verify_host(&self.address, client.hello())?;
         Ok(client)
     }
 
@@ -2064,17 +2029,12 @@ impl RemoteProject {
     }
 
     pub(in crate::runtime) async fn retry_connection(&self) -> Result<(), RuntimeError> {
-        {
-            let mut state = self.state.lock().await;
-            if self.is_prepared_local() {
-                // A local explicit retry can check whether another admitted
-                // client has restored the source. It still never launches
-                // or selects a project; that belongs to explicit admission.
-                state.reconnect = ReconnectGate::default();
-            } else {
-                state.reconnect.retry_now();
-            }
-        }
+        self.state
+            .lock()
+            .await
+            .session
+            .recovery
+            .retry_now(self.is_prepared_local());
         let result = self.connect().await.map(|_| ());
         self.reconnect_wake.notify_one();
         result
@@ -2216,7 +2176,7 @@ impl RemoteProject {
             .await
             .map_err(channel_error);
         let state = self.state.lock().await;
-        self.can_connect()?;
+        self.require_client(&state, client)?;
         state
             .session
             .deliver(read.delivery, result)

@@ -114,7 +114,7 @@ impl ServedCopy {
                     },
                 )
                 .await
-                .map_err(Into::into)
+                .map_err(status::channel_failure)
             })
         })
     }
@@ -1071,15 +1071,10 @@ async fn machine_disconnect_keeps_copy_identity_and_fences_passive_join_until_re
     let old_channel = routes.machine_channel(a.address.machine_id).unwrap();
     // A terminal connection failure before local disconnect must not survive
     // an explicitly authenticated resume.
-    route_a
-        .state
-        .lock()
-        .await
-        .reconnect
-        .failed(status::ConnectionFailure::ssh(
-            ConnectionPhase::NeedsLogin,
-            "fixture".into(),
-        ));
+    route_a.state.lock().await.session.recovery.failed(
+        status::ConnectionFailure::transport(ConnectionPhase::NeedsLogin, "fixture".into()),
+        status::elapsed(),
+    );
     routes.suspend_machine(a.address.machine_id, ConnectionPhase::Disconnected);
     assert!(old_channel.is_closed());
     assert_eq!(
@@ -1093,7 +1088,24 @@ async fn machine_disconnect_keeps_copy_identity_and_fences_passive_join_until_re
     routes.resume_machine(a.address.machine_id);
     route_a.config().await.unwrap();
     assert_eq!(routes.machine_phase(a.address.machine_id), None);
+    // A rapid disconnect and resume can coalesce while the route is busy.
+    // The relay waiting on the old socket must still wake without a request.
+    let channel = routes.machine_channel(a.address.machine_id).unwrap();
+    let state = route_a.state.lock().await;
+    routes.suspend_machine(a.address.machine_id, ConnectionPhase::Disconnected);
+    routes.resume_machine(a.address.machine_id);
+    assert!(route_a.require_client(&state, &channel).is_err());
+    drop(state);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !channel.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred retirement must close the old socket");
+    route_a.config().await.unwrap();
     routes.suspend_machine(a.address.machine_id, ConnectionPhase::MachineRemoved);
+    routes.suspend_machine(a.address.machine_id, ConnectionPhase::Disconnected);
     assert!(Arc::ptr_eq(&route_a, &routes.window("a").unwrap()));
     assert!(routes.project_copy(&key_a).is_err());
     routes.resume_machine(a.address.machine_id);
@@ -1355,7 +1367,7 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
         let copy = ServedCopy::new(fixture.path(), "remote", "body");
         let routes = test_routes();
         let blocked: copy::CopyConnector = Arc::new(|| {
-            Box::pin(std::future::ready(Err(ConnectionFailure::ssh(
+            Box::pin(std::future::ready(Err(ConnectionFailure::transport(
                 ConnectionPhase::RuntimeStopped,
                 "The runtime is stopped".into(),
             ))))
@@ -1512,7 +1524,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
             let attempts = attempts.clone();
             Arc::new(move || {
                 attempts.fetch_add(1, Ordering::SeqCst);
-                Box::pin(std::future::ready(Err(ConnectionFailure::ssh(
+                Box::pin(std::future::ready(Err(ConnectionFailure::transport(
                     ConnectionPhase::NeedsLogin,
                     "Permission denied (publickey,password)".into(),
                 )))) as _

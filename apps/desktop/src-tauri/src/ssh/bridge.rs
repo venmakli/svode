@@ -194,15 +194,17 @@ pub(super) fn reconnect_connector(
                     .saved_machine(expected)
             })
             .await
-            .map_err(|error| ConnectionFailure::ssh(ConnectionPhase::Rejected, error.to_string()))?
             .map_err(|error| {
-                ConnectionFailure::ssh(ConnectionPhase::MachineRemoved, error.message)
+                ConnectionFailure::transport(ConnectionPhase::Rejected, error.to_string())
+            })?
+            .map_err(|error| {
+                ConnectionFailure::transport(ConnectionPhase::MachineRemoved, error.message)
             })?;
             if let Some(phase) = app
                 .state::<crate::runtime::remote::RemoteRoutes>()
                 .machine_phase(expected)
             {
-                return Err(ConnectionFailure::ssh(
+                return Err(ConnectionFailure::transport(
                     phase,
                     "Disconnected on this Desktop".into(),
                 ));
@@ -213,7 +215,7 @@ pub(super) fn reconnect_connector(
                 .machine_phase(expected)
             {
                 channel.disconnect();
-                return Err(ConnectionFailure::ssh(
+                return Err(ConnectionFailure::transport(
                     phase,
                     "Disconnected on this Desktop".into(),
                 ));
@@ -222,11 +224,11 @@ pub(super) fn reconnect_connector(
                 .state::<super::catalog::MachineCatalog>()
                 .saved_machine(expected)
                 .map_err(|error| {
-                    ConnectionFailure::ssh(ConnectionPhase::MachineRemoved, error.message)
+                    ConnectionFailure::transport(ConnectionPhase::MachineRemoved, error.message)
                 })?;
             if current.address != target.address {
                 channel.disconnect();
-                return Err(ConnectionFailure::ssh(
+                return Err(ConnectionFailure::transport(
                     ConnectionPhase::Reconnecting,
                     "The saved machine address changed.".into(),
                 ));
@@ -242,25 +244,24 @@ pub(super) async fn join(
     expected: Uuid,
 ) -> Result<ChannelClient, ConnectionFailure> {
     if !valid_address(&address) {
-        return Err(ConnectionFailure::ssh(
+        return Err(ConnectionFailure::transport(
             ConnectionPhase::Rejected,
             "The saved SSH address is invalid.".to_owned(),
         ));
     }
-    let client =
-        Arc::new(Client::background().map_err(|error| {
-            ConnectionFailure::ssh(ConnectionPhase::Rejected, error.to_string())
-        })?);
+    let client = Arc::new(Client::background().map_err(|error| {
+        ConnectionFailure::transport(ConnectionPhase::Rejected, error.to_string())
+    })?);
     let mut command = client.command(&address);
     command.arg(self::command(true));
     let tree = ProcessTree::spawn_without_terminal(&mut command).map_err(|error| {
-        ConnectionFailure::ssh(ConnectionPhase::HostUnavailable, error.to_string())
+        ConnectionFailure::transport(ConnectionPhase::HostUnavailable, error.to_string())
     })?;
     BridgeIo::new(tree, client, None)
         .connect_with_timeout(device, Some(expected), JOIN_READY_TIMEOUT)
         .await
         .map_err(|error| match error {
-            ConnectError::Channel(error) => error.into(),
+            ConnectError::Channel(error) => crate::runtime::remote::status::channel_failure(error),
             ConnectError::Ssh(error) => classify_join_failure(error.message),
         })
 }
@@ -293,7 +294,7 @@ pub(super) fn classify_join_failure(diagnostic: String) -> ConnectionFailure {
     } else {
         ConnectionPhase::HostUnavailable
     };
-    ConnectionFailure::ssh(phase, diagnostic)
+    ConnectionFailure::transport(phase, diagnostic)
 }
 
 #[cfg(all(test, unix))]

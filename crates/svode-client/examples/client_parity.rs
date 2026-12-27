@@ -67,6 +67,44 @@ fn deliver(mut handshake: Handshake, reply: Option<ServerMessage>, chunk: usize)
     panic!("complete frame did not finish the handshake")
 }
 
+fn recovery() -> Value {
+    use std::time::Duration;
+    use svode_client::recovery::{Access, ConnectionPhase, Wait};
+
+    let mut hello = welcome(Projection::Interface);
+    hello.capabilities.push(Capability::ProjectDetails);
+    let project = ProjectAddress {
+        machine_id: hello.machine.id,
+        project_id: "A".into(),
+    };
+    let mut session = Session::default();
+    session.validate_project(&project, &hello).unwrap();
+    session.install(&project, &hello).unwrap();
+    let first = session.connected().unwrap();
+    assert_eq!(first, (ConnectionPhase::Connected, false));
+    let old = session.read_page(&hello, None, "Plan.md".into()).unwrap();
+    session.recovery.lost(Duration::ZERO);
+    assert_eq!(
+        session.recovery.wait(Duration::ZERO),
+        Wait::After(Duration::from_millis(250))
+    );
+    let mut access = Access::default();
+    assert!(access.suspend(ConnectionPhase::Disconnected));
+    assert!(session.synchronize(&access).is_err());
+    assert!(access.resume());
+    assert!(session.synchronize(&access).unwrap());
+    assert!(session.deliver(old.delivery, Ok(())).is_err());
+    session.admit_join(Duration::ZERO, false).unwrap();
+    session.install(&project, &hello).unwrap();
+    let resumed = session.connected().unwrap();
+    assert_eq!(resumed, (ConnectionPhase::Connected, true));
+    hello.instance_id = Uuid::from_u128(42);
+    session.install(&project, &hello).unwrap();
+    let restarted = session.connected().unwrap();
+    assert_eq!(restarted, (ConnectionPhase::Restarted, true));
+    json!([first, resumed, restarted, session.generation()])
+}
+
 fn pages(hello: &ServerHello) -> Value {
     let a = ProjectAddress {
         machine_id: hello.machine.id,
@@ -424,7 +462,7 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let hello: ServerHello = serde_json::from_value(cases[0]["result"]["hello"].clone()).unwrap();
     let instance = hello.instance_id;
-    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
+    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "recovery": recovery(), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
         .to_string()
 }
 

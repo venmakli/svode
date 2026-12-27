@@ -375,9 +375,7 @@ async fn exercise_admission() {
         )
     );
     for missing_base in [[Pages], [ProjectDetails]] {
-        remote
-            .resume_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        remote.state.lock().await.session.recovery.retry_now(false);
         let (connection, ()) = tokio::join!(
             remote.connect(),
             serve(&listener, &server, &missing_base, &[])
@@ -388,9 +386,7 @@ async fn exercise_admission() {
         ));
     }
 
-    remote
-        .resume_pending
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    remote.state.lock().await.session.recovery.retry_now(false);
     let resumed = async {
         let body = call(
             &remote,

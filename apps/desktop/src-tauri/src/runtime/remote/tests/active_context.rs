@@ -799,7 +799,8 @@ async fn native_recovery_rejects_replaced_installation_or_caller() {
                     .state
                     .lock()
                     .await
-                    .reconnect
+                    .session
+                    .recovery
                     .failure()
                     .unwrap()
                     .phase,

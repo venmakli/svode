@@ -1,12 +1,14 @@
 //! An interface session belongs to one recipient's selection. Replacing the
 //! selection creates a new session, even when the same copy is opened again.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+use crate::recovery::{Access, ConnectionFailure, ConnectionPhase, Recovery};
 
 use serde_json::{Map, Value};
 use svode_protocol::{
-    CallerIdentity, ProjectAddress, Projection, RequestAddress, RuntimeError, ServerHello,
-    routing::operations,
+    CallerIdentity, Capability, ProjectAddress, Projection, RequestAddress, RuntimeError,
+    ServerHello, routing::operations,
 };
 use uuid::Uuid;
 
@@ -14,6 +16,9 @@ use uuid::Uuid;
 pub struct Session {
     channel: Option<Arc<Admission>>,
     retired: bool,
+    access: Access,
+    pub recovery: Recovery,
+    published: Option<(Uuid, u64)>,
 }
 
 struct Admission {
@@ -36,6 +41,83 @@ pub struct PageRead {
 }
 
 impl Session {
+    pub fn current_access(&self, access: &Access) -> bool {
+        self.access.same_epoch(access)
+    }
+
+    /// Return whether the adapter must release a channel from a prior
+    /// suspension, including one skipped by a coalesced pause/resume.
+    pub fn synchronize(&mut self, access: &Access) -> Result<bool, RuntimeError> {
+        access.check()?;
+        if self.current_access(access) {
+            return Ok(false);
+        }
+        self.access = access.clone();
+        self.retire();
+        self.recovery = Recovery::default();
+        Ok(true)
+    }
+
+    pub fn admit_join(&self, now: Duration, metadata_only: bool) -> Result<(), RuntimeError> {
+        if metadata_only {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        self.recovery.check(now)
+    }
+
+    pub fn verify_host(
+        project: &ProjectAddress,
+        hello: &ServerHello,
+    ) -> Result<(), ConnectionFailure> {
+        if hello.machine.id != project.machine_id {
+            return Err(ConnectionFailure::machine_changed());
+        }
+        if hello.projection != Projection::Interface {
+            return Err(RuntimeError::AddressDenied.into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_project(
+        &self,
+        project: &ProjectAddress,
+        hello: &ServerHello,
+    ) -> Result<(), RuntimeError> {
+        self.validate(project, hello)?;
+        if !hello.capabilities.contains(&Capability::ProjectDetails)
+            || !hello.capabilities.contains(&Capability::Pages)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        Ok(())
+    }
+
+    pub fn already_connected(&self, hello: &ServerHello) -> bool {
+        !self.retired
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(|prior| prior.instance == hello.instance_id)
+    }
+
+    /// Observe only admitted channels. Even a reconnect to the same server
+    /// needs a refresh when the recipient had an earlier generation.
+    pub fn connected(&mut self) -> Option<(ConnectionPhase, bool)> {
+        let current = self.channel.as_ref().filter(|_| !self.retired)?;
+        let prior = self
+            .published
+            .replace((current.instance, current.generation));
+        let phase = if prior.is_some_and(|(instance, _)| instance != current.instance) {
+            ConnectionPhase::Restarted
+        } else {
+            ConnectionPhase::Connected
+        };
+        Some((
+            phase,
+            prior.is_some_and(|(_, generation)| generation != current.generation),
+        ))
+    }
+
     pub fn generation(&self) -> u64 {
         self.channel
             .as_ref()
@@ -54,13 +136,10 @@ impl Session {
         project: &ProjectAddress,
         hello: &ServerHello,
     ) -> Result<(), RuntimeError> {
-        if hello.projection != Projection::Interface
-            || project.machine_id != hello.machine.id
-            || self.channel.as_ref().is_some_and(|prior| {
-                prior.project != *project
-                    || prior.caller.participant_id != hello.caller.participant_id
-            })
-        {
+        Self::verify_host(project, hello).map_err(|failure| failure.error)?;
+        if self.channel.as_ref().is_some_and(|prior| {
+            prior.project != *project || prior.caller.participant_id != hello.caller.participant_id
+        }) {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(())
@@ -86,6 +165,7 @@ impl Session {
                 .contains(&operations::read_page.capability),
         }));
         self.retired = false;
+        self.recovery = Recovery::default();
         Ok(())
     }
 
