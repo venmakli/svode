@@ -775,12 +775,21 @@ macro_rules! register_operations {
             params: &Value,
             inspect: impl FnOnce(Address<'_>, OperationRouting) -> T,
         ) -> Result<T, RuntimeError> {
+            let (route, target) = route_target(operation, params)?;
+            Ok(inspect(native_address(&target), route))
+        }
+
+        /// Typed preflight for clients that consume the portable address directly.
+        pub fn route_target(
+            operation: &str,
+            params: &Value,
+        ) -> Result<(OperationRouting, svode_protocol::routing::TargetAddress), RuntimeError> {
             let route = svode_protocol::routing::interface_operation(Projection::Interface, operation, |_| true)?;
             $(
                 if let Some(handler) = $group::Operation::lookup(operation) {
                     handler.validate(params)?;
                     let target = route.address(params)?;
-                    return Ok(inspect(native_address(&target), route));
+                    return Ok((route, target));
                 }
             )+
             Err(RuntimeError::CapabilityUnavailable)

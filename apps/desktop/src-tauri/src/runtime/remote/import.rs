@@ -74,9 +74,7 @@ impl RemoteProject {
             return Err(svode_runtime::attachment_import::cancelled_error());
         }
         let mut space = json!(space_id);
-        if self.is_external() {
-            self.un_scope_space_id(&mut space)?;
-        }
+        svode_client::project::Project(self).un_scope_space_id(&mut space)?;
         let content_path = svode_core::git::path::normalize_repo_relative(
             &content_path,
             svode_core::git::path::RootMode::Reject,

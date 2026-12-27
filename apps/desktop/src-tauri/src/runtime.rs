@@ -335,7 +335,7 @@ pub(crate) async fn runtime_request(
             } else {
                 None
             };
-            let navigation = if operation.starts_with("navigation_") {
+            let navigation = if svode_client::navigation::carries_keys(&operation) {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
             } else {

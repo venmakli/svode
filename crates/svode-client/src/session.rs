@@ -193,6 +193,25 @@ impl Session {
         Ok(channel)
     }
 
+    /// Capture the exact recipient before a request can leave the adapter.
+    pub fn begin_call(
+        &self,
+        hello: &ServerHello,
+        address: &RequestAddress,
+        route: routing::OperationRouting,
+    ) -> Result<Delivery, RuntimeError> {
+        let channel = self.admission(hello)?;
+        if let RequestAddress::Project { project } | RequestAddress::Space { project, .. } = address
+            && project != &channel.project
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if !hello.capabilities.contains(&route.capability) {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        Ok(Delivery(channel.clone()))
+    }
+
     /// The query requires a fresh authenticated admission, even for the
     /// same project. An old operation key is never reissued or rewritten.
     pub fn read_outcome(

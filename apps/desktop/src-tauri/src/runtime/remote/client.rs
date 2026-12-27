@@ -4,16 +4,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::project_keys::NavigationKeys;
 use serde_json::{Map, Value, json};
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
+use svode_client::project::Project;
 use svode_client::{management::Removal, session::Session};
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
-    routing::{OperationRouting, Scope, TargetAddress, operations},
+    routing::{OperationRouting, TargetAddress, operations},
     stream::PositionedItem,
 };
-use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::local::control::ControlError;
@@ -558,7 +559,7 @@ impl RemoteProject {
     /// the transport, and the host resolves the resulting registered id.
     fn un_scope_variable_owner(&self, owner: &mut Value) -> Result<(), RuntimeError> {
         if owner["scope"] == "space" {
-            self.un_scope_space_id(&mut owner["id"])?;
+            Project(self).un_scope_space_id(&mut owner["id"])?;
         }
         Ok(())
     }
@@ -570,7 +571,7 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         if let Some(id) = scope.get_mut("spaceId") {
-            self.un_scope_space_id(id)?;
+            Project(self).un_scope_space_id(id)?;
         }
         Ok(())
     }
@@ -595,7 +596,7 @@ impl RemoteProject {
         match capability {
             Capability::Storage => {
                 if let Some(id) = params.get_mut("spaceId") {
-                    self.un_scope_space_id(id)?;
+                    Project(self).un_scope_space_id(id)?;
                 }
                 for field in ["s3Bindings", "bindings"] {
                     if let Some(bindings) = params.get_mut(field) {
@@ -713,27 +714,6 @@ impl RemoteProject {
         }
     }
 
-    fn un_scope_child_id(&self, params: &mut Map<String, Value>) -> Result<(), RuntimeError> {
-        if !self.is_external() {
-            return Ok(());
-        }
-        let Some(value) = params.get_mut("spaceId") else {
-            return Ok(());
-        };
-        if value.is_null() {
-            return Ok(());
-        }
-        let key = value.as_str().ok_or(RuntimeError::AddressDenied)?;
-        let spaces = self.spaces.lock().unwrap();
-        let id = spaces
-            .iter()
-            .find(|(_, issued)| issued.as_str() == key)
-            .map(|(id, _)| id)
-            .ok_or(RuntimeError::AddressDenied)?;
-        *value = json!(id);
-        Ok(())
-    }
-
     fn scope_attachments_result(
         &self,
         value: &mut Value,
@@ -786,294 +766,13 @@ impl RemoteProject {
 
     // Schemas store a portable registered Space id. The Desktop surface
     // uses a copy-scoped Space id so equal ids in two clones cannot collide.
-    fn scope_collection_schema(&self, schema: &mut Value) {
-        if !self.is_external() {
-            return;
-        }
-        let Some(columns) = schema.get_mut("columns").and_then(Value::as_array_mut) else {
-            return;
-        };
-        for column in columns {
-            if let Some(scope) = column.get_mut("relation_scope")
-                && scope["type"] == "space"
-                && let Some(id) = scope["id"].as_str()
-            {
-                scope["id"] = json!(space_key(&self.address, id));
-            }
-        }
-    }
-
-    fn scope_collection_result(&self, operation: &str, value: &mut Value) {
-        match operation {
-            "get_page_schema" | "change_schema_type" => {
-                if let Some(schema) = value.get_mut("schema") {
-                    self.scope_collection_schema(schema);
-                }
-            }
-            // Only schema-valued operations; never rewrite user Page fields.
-            "get_collection_schema"
-            | "set_default_template"
-            | "reorder_templates"
-            | "add_view"
-            | "rename_view"
-            | "update_view"
-            | "delete_view"
-            | "duplicate_view"
-            | "reorder_views"
-            | "add_schema_column"
-            | "normalize_unique_id_counter"
-            | "rename_schema_column"
-            | "update_schema_column"
-            | "delete_schema_column"
-            | "add_option"
-            | "rename_option"
-            | "delete_option"
-            | "update_option"
-            | "promote_orphan"
-            | "update_system_field_label" => self.scope_collection_schema(value),
-            _ => {}
-        }
-    }
-
-    fn un_scope_relation_column(&self, column: &mut Value) -> Result<(), RuntimeError> {
-        if !self.is_external() {
-            return Ok(());
-        }
-        if let Some(scope) = column.get_mut("relation_scope")
-            && scope["type"] == "space"
-        {
-            let key = scope["id"].as_str().ok_or(RuntimeError::AddressDenied)?;
-            let spaces = self.spaces.lock().unwrap();
-            let id = spaces
-                .iter()
-                .find(|(_, issued)| issued.as_str() == key)
-                .map(|(id, _)| id)
-                .ok_or(RuntimeError::AddressDenied)?;
-            scope["id"] = json!(id);
-        }
-        Ok(())
-    }
-
-    pub(super) fn un_scope_space_id(&self, value: &mut Value) -> Result<(), RuntimeError> {
-        if !self.is_external() || value.is_null() {
-            return Ok(());
-        }
-        let key = value.as_str().ok_or(RuntimeError::AddressDenied)?;
-        let spaces = self.spaces.lock().unwrap();
-        let id = spaces
-            .iter()
-            .find(|(_, issued)| issued.as_str() == key)
-            .map(|(id, _)| id)
-            .ok_or(RuntimeError::AddressDenied)?;
-        *value = json!(id);
-        Ok(())
-    }
-
-    fn un_scope_index_filters(&self, value: &mut Value) -> Result<(), RuntimeError> {
-        match value {
-            Value::Object(fields) => {
-                if let Some(id) = fields.get_mut("spaceId") {
-                    self.un_scope_space_id(id)?;
-                }
-                for child in fields.values_mut() {
-                    self.un_scope_index_filters(child)?;
-                }
-            }
-            Value::Array(children) => {
-                for child in children {
-                    self.un_scope_index_filters(child)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn scope_space_response(&self, row: &mut Value) -> Result<(), RuntimeError> {
-        let id = row["id"]
-            .as_str()
-            .ok_or(RuntimeError::AddressDenied)?
-            .to_owned();
-        let key = if self.is_external() {
-            space_key(&self.address, &id)
-        } else {
-            let path = row["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
-            self.root
-                .join(self.relative(Path::new(path))?)
-                .to_string_lossy()
-                .into_owned()
-        };
-        self.spaces.lock().unwrap().insert(id.clone(), key.clone());
-        if let Some(folder) = row["relativePath"].as_str() {
-            self.space_folders
-                .lock()
-                .unwrap()
-                .insert(id, folder.to_owned());
-        }
-        if self.is_external() {
-            row["id"] = json!(&key);
-        }
-        row["path"] = json!(&key);
-        Ok(())
-    }
-
-    fn scope_index_source(&self, source: &mut Value) {
-        if let Some(raw) = source["spaceId"].as_str() {
-            source["spaceId"] = json!(space_key(&self.address, raw));
-        }
-    }
-
-    fn scope_knowledge_sources(&self, value: &mut Value) {
-        for (list, sources) in [
-            ("nodes", &["source"][..]),
-            ("edges", &["source", "target"][..]),
-            ("searchItems", &["source"][..]),
-        ] {
-            if let Some(rows) = value[list].as_array_mut() {
-                for row in rows {
-                    for field in sources {
-                        if let Some(source) = row.get_mut(*field) {
-                            self.scope_index_source(source);
-                        }
-                    }
-                    if let Some(provenance) = row.get_mut("provenance")
-                        && let Some(id) = provenance["effectiveSpaceId"].as_str()
-                    {
-                        provenance["effectiveSpaceId"] = json!(space_key(&self.address, id));
-                    }
-                }
-            }
-        }
-        for list in ["freshness", "diagnostics"] {
-            if let Some(rows) = value[list].as_array_mut() {
-                for row in rows {
-                    self.scope_index_source(row);
-                }
-            }
-        }
-    }
-
-    fn scope_structure_index_result(
+    fn routed_target(
         &self,
         operation: &str,
-        value: &mut Value,
-    ) -> Result<(), RuntimeError> {
-        match operation {
-            "list_spaces" | "reorder_spaces" => self.install_spaces(value)?,
-            "create_space" | "register_cloned_space" => self.scope_space_response(value)?,
-            "search_project_files" => {
-                for path in value.as_array_mut().ok_or(RuntimeError::AddressDenied)? {
-                    *path = json!(
-                        self.artifact_key(path.as_str().ok_or(RuntimeError::AddressDenied)?)?
-                    );
-                }
-            }
-            "resolve_doc_link" if !self.is_external() => {
-                if let Some(path) = value["targetSpacePath"].as_str() {
-                    value["targetSpacePath"] =
-                        json!(self.root.join(self.relative(Path::new(path))?));
-                }
-            }
-            "search_project_pages_by_title" if !self.is_external() => {
-                if let Some(items) = value["items"].as_array_mut() {
-                    for item in items {
-                        let path = item["spacePath"]
-                            .as_str()
-                            .ok_or(RuntimeError::AddressDenied)?;
-                        item["spacePath"] = json!(self.root.join(self.relative(Path::new(path))?));
-                    }
-                }
-            }
-            "resolve_doc_link" if self.is_external() => {
-                let key = value["targetSpaceId"]
-                    .as_str()
-                    .map(|id| space_key(&self.address, id));
-                if !value["targetSpacePath"].is_null() {
-                    value["targetSpacePath"] =
-                        json!(key.clone().unwrap_or_else(|| self.root_key()));
-                }
-                value["targetSpaceId"] = json!(key);
-            }
-            "search_project_pages_by_title" if self.is_external() => {
-                if let Some(items) = value["items"].as_array_mut() {
-                    for item in items {
-                        let key = item["spaceId"]
-                            .as_str()
-                            .map(|id| space_key(&self.address, id));
-                        item["spacePath"] = json!(key.clone().unwrap_or_else(|| self.root_key()));
-                        item["spaceId"] = json!(key);
-                        if let Some(id) = item["id"].as_str() {
-                            item["id"] = json!(related_key(&self.address, "search", id));
-                        }
-                    }
-                }
-            }
-            "get_knowledge_documents" if self.is_external() => {
-                self.scope_knowledge_sources(value);
-                for (list, fields) in [
-                    ("nodes", &["id"][..]),
-                    ("edges", &["sourceId", "targetId"][..]),
-                    ("searchItems", &["nodeId"][..]),
-                ] {
-                    if let Some(rows) = value[list].as_array_mut() {
-                        for row in rows {
-                            for field in fields {
-                                if let Some(id) = row[*field].as_str() {
-                                    row[*field] =
-                                        json!(related_key(&self.address, "knowledge", id));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn scope_page_result(&self, operation: &str, value: &mut Value) {
-        let (sources, key) = match operation {
-            "write_page_body" | "restore_page_file" => {
-                (value.get_mut("modified_sources"), "spaceId")
-            }
-            "get_backlinks" => (Some(value), "sourceSpaceId"),
-            _ => return,
-        };
-        if let Some(sources) = sources.and_then(Value::as_array_mut) {
-            for source in sources {
-                if let Some(id) = source[key].as_str() {
-                    source[key] = json!(space_key(&self.address, id));
-                }
-            }
-        }
-    }
-
-    fn target(&self, address: Address<'_>, scope: Scope) -> Result<RequestAddress, RuntimeError> {
-        match address {
-            Address::Host if scope == Scope::Project => Ok(self.project_target()),
-            Address::Host => Ok(RequestAddress::Host),
-            Address::Project(project) if self.is_root(Path::new(project)) => {
-                Ok(self.project_target())
-            }
-            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-                if project.is_some_and(|p| !p.is_empty() && !self.is_root(Path::new(p))) {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                self.space_target(Path::new(space))
-            }
-            Address::SpaceSet(spaces) if spaces.len() == 1 => {
-                self.space_target(Path::new(&spaces[0]))
-            }
-            Address::AgentWorkdir(path) => self.space_target(path),
-            Address::ReleaseSpace(Some(space)) => self.space_target(Path::new(space)),
-            Address::DocumentPair { source, target } => {
-                self.relative_wire(source)?;
-                self.relative_wire(target)?;
-                Ok(self.project_target())
-            }
-            _ => Err(RuntimeError::AddressDenied),
-        }
+        params: &Value,
+    ) -> Result<(OperationRouting, RequestAddress), RuntimeError> {
+        let (route, address) = svode_runtime::route_target(operation, params)?;
+        Ok((route, Project(self).target(route, address)?))
     }
 
     pub(in crate::runtime) async fn call(
@@ -1110,12 +809,11 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         if operation == svode_protocol::routing::operations::read_page.name {
-            let space_id = svode_runtime::route_operation(operation, &params, |address, _| {
-                let Address::Space { space, .. } = address else {
-                    return Err(RuntimeError::AddressDenied);
-                };
-                self.issued_space_id(Path::new(space))
-            })??;
+            let (_, RequestAddress::Space { space_id, .. }) =
+                self.routed_target(operation, &params)?
+            else {
+                return Err(RuntimeError::AddressDenied);
+            };
             let path = params["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
             let mut stop = self.stopped.subscribe();
             return tokio::select! {
@@ -1168,23 +866,7 @@ impl RemoteProject {
                 .ok_or(RuntimeError::AddressDenied)?;
             return self.unwatch_space(Path::new(space)).await;
         }
-        let (declaration, target) =
-            svode_runtime::route_operation(operation, &params, |address, declaration| {
-                let target = if declaration.channel_fields.is_none() && !declaration.channel_stream
-                {
-                    Err(RuntimeError::CapabilityUnavailable)
-                } else if declaration.capability == Capability::Mcp
-                    && matches!(address, Address::Host)
-                {
-                    // Existing selected-copy default: the caller chose this
-                    // exact project context. Home uses the explicit host route.
-                    Ok(self.project_target())
-                } else {
-                    self.target(address, declaration.scope)
-                };
-                (declaration, target)
-            })?;
-        let target = target?;
+        let (declaration, target) = self.routed_target(operation, &params)?;
         let Value::Object(mut params) = params else {
             return Err(RuntimeError::AddressDenied);
         };
@@ -1219,10 +901,7 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let operation = "content_source_web_issue";
-        let (declaration, target) =
-            svode_runtime::route_operation(operation, &params, |address, declaration| {
-                (declaration, self.target(address, declaration.scope))
-            })?;
+        let (declaration, target) = self.routed_target(operation, &params)?;
         let Value::Object(mut params) = params else {
             return Err(RuntimeError::AddressDenied);
         };
@@ -1230,7 +909,7 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation,declaration,target?,&mut params,None,None,Some(client)) => result,
+            result = self.dispatch(operation,declaration,target,&mut params,None,None,Some(client)) => result,
         }
     }
 
@@ -1330,12 +1009,16 @@ impl RemoteProject {
         } else {
             self.connect().await?
         };
-        if !client
-            .hello()
-            .capabilities
-            .contains(&declaration.capability)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
+        let delivery = {
+            let state = self.state.lock().await;
+            self.require_client(&state, &client)?;
+            state
+                .session
+                .begin_call(client.hello(), &target, declaration)?
+        };
+        let project = Project(self.as_ref());
+        if let Some(value) = project.personal_view(declaration)? {
+            return Ok(value);
         }
 
         if operation == "routines_dispatch_manual" {
@@ -1352,18 +1035,6 @@ impl RemoteProject {
             } else {
                 params.remove("supportsConfirmation");
             }
-        }
-
-        // The local same-device query overlay stays in the renderer's
-        // existing preference store. This explicit owner response follows
-        // exact Space admission and a live authenticated server channel,
-        // never a fallback after an unavailable participant query.
-        if self.is_prepared_local() && declaration.capability == Capability::PersonalViewQuery {
-            return if operation == "personal_view_read" {
-                Ok(json!({"owner":"client"}))
-            } else {
-                Err(RuntimeError::CapabilityUnavailable)
-            };
         }
 
         if declaration.capability == Capability::Terminals
@@ -1392,7 +1063,15 @@ impl RemoteProject {
                 // exact association before the newly admitted write.
                 admission.require_current()?;
             }
-            self.un_scope_navigation_call(&client, operation, params, navigation)?;
+            project.navigation_params(
+                params,
+                &NavigationKeys {
+                    project: self,
+                    client: &client,
+                    operation,
+                    admission: navigation,
+                },
+            )?;
         }
         self.un_scope_storage_call(operation, params, declaration.capability)?;
         if declaration.capability == Capability::Git {
@@ -1432,68 +1111,7 @@ impl RemoteProject {
             let id = params.get("spaceId")?.as_str()?;
             self.spaces.lock().unwrap().get(id).map(|path| json!(path))
         });
-        match operation {
-            "add_schema_column" => {
-                if let Some(column) = params.get_mut("column") {
-                    self.un_scope_relation_column(column)?;
-                }
-            }
-            "update_schema_column" => {
-                if let Some(patch) = params.get_mut("patch") {
-                    self.un_scope_relation_column(patch)?;
-                }
-            }
-            "change_schema_type" => {
-                if let Some(strategy) = params.get_mut("conversionStrategy") {
-                    self.un_scope_relation_column(strategy)?;
-                }
-            }
-            _ => {}
-        }
-        if matches!(
-            operation,
-            "attachments_list"
-                | "app_manifest_metadata"
-                | "content_source_issue"
-                | "content_source_web_issue"
-                | "content_source_html_app_directory"
-                | "app_process_status"
-                | "app_process_control_host"
-                | "reindex_space"
-                | "delete_space"
-                | "clone_missing_space"
-                | "remove_missing_space"
-        ) {
-            self.un_scope_child_id(params)?;
-        }
-        if self.is_external() {
-            for name in ["sourceSpaceId", "targetSpaceId"] {
-                if matches!(operation, "resolve_doc_link" | "suggest_link_fix")
-                    && let Some(value) = params.get_mut(name)
-                {
-                    self.un_scope_space_id(value)?;
-                }
-            }
-            if operation == "reorder_spaces"
-                && let Some(ids) = params
-                    .get_mut("orderedSpaceIds")
-                    .and_then(Value::as_array_mut)
-            {
-                for id in ids {
-                    self.un_scope_space_id(id)?;
-                }
-            }
-            if matches!(
-                operation,
-                "search_project_pages_by_title" | "get_knowledge_documents"
-            ) {
-                for field in ["scope", "filters"] {
-                    if let Some(value) = params.get_mut(field) {
-                        self.un_scope_index_filters(value)?;
-                    }
-                }
-            }
-        }
+        project.params(declaration, params)?;
         if self.is_external() {
             if matches!(
                 operation,
@@ -1564,27 +1182,9 @@ impl RemoteProject {
                 .get("standalone")
                 .and_then(Value::as_bool)
                 .unwrap_or(false))
-        .then(|| self.space_path(&target))
+        .then(|| project.space_path(&target))
         .flatten();
-        for (field, _) in declaration.channel_fields.unwrap_or_default() {
-            let mut owner = &mut *params;
-            let mut pieces = field.split('.').peekable();
-            while let Some(piece) = pieces.next() {
-                if pieces.peek().is_none() {
-                    owner.remove(piece);
-                    break;
-                }
-                match owner.get_mut(piece) {
-                    Some(Value::Object(nested)) => owner = nested,
-                    None | Some(Value::Null) => break,
-                    _ => return Err(RuntimeError::AddressDenied),
-                }
-            }
-        }
-        for field in declaration.relative_fields {
-            let value = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
-            *value = self.relative_value(value)?;
-        }
+        project.channel_params(declaration, params)?;
         let prompt = if operation == "agent_runtime_queue" {
             let action = &mut params
                 .get_mut("request")
@@ -1708,6 +1308,7 @@ impl RemoteProject {
                 }
                 let mut state = self.state.lock().await;
                 self.require_client(&state, &client)?;
+                state.session.deliver(delivery, Ok(()))?;
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if declaration.capability == Capability::Mcp
                     && let ProjectPlacement::Local { control, .. } = &self.placement
@@ -1724,12 +1325,20 @@ impl RemoteProject {
                     )?;
                 }
                 self.scope_terminal_result(&client, operation, &mut value)?;
-                self.scope_structure_index_result(operation, &mut value)?;
-                self.scope_collection_result(operation, &mut value);
+                self.project_result(declaration, &mut value)?;
                 self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
                 self.scope_storage_result(operation, &mut value);
                 if declaration.capability == Capability::Navigation {
-                    self.scope_navigation_result(&client, operation, &mut value)?;
+                    project.navigation_result(
+                        operation,
+                        &mut value,
+                        &NavigationKeys {
+                            project: self,
+                            client: &client,
+                            operation,
+                            admission: navigation,
+                        },
+                    )?;
                 }
                 if matches!(
                     operation,
@@ -1853,15 +1462,13 @@ impl RemoteProject {
                 if declaration.capability == Capability::RepositoryAccess {
                     self.scope_repository(&mut value);
                 }
-                if self.is_external() && declaration.capability == Capability::Pages {
-                    self.scope_page_result(operation, &mut value);
-                }
                 value
             }
             Err(ChannelError::Operation(mut error)) => {
                 if !outcomes::original_handle(operation) {
                     let state = self.state.lock().await;
                     self.require_client(&state, &client)?;
+                    state.session.deliver(delivery, Ok(()))?;
                 }
                 if declaration.capability != Capability::Git {
                     self.scope_access_error(&mut error);
@@ -1905,7 +1512,7 @@ impl RemoteProject {
                                 )?;
                             }
                         }
-                        self.scope_structure_index_result(operation, &mut result)?;
+                        self.project_result(declaration, &mut result)?;
                         self.scope_storage_result(operation, &mut result);
                         if declaration.capability == Capability::AgentSessions {
                             let client = self.connect().await?;
@@ -1972,9 +1579,7 @@ impl RemoteProject {
         params: Value,
     ) -> Result<Value, RuntimeError> {
         let operation = operations::write_page_body.name;
-        let target = svode_runtime::route_operation(operation, &params, |address, routing| {
-            self.target(address, routing.scope)
-        })??;
+        let (_, target) = self.routed_target(operation, &params)?;
         let body = params
             .as_object()
             .and_then(|params| Body::capture(operation, params))
@@ -1999,17 +1604,14 @@ impl RemoteProject {
         // A check carries only the original address fields. Never ask
         // the renderer to retain or resubmit a clone URL or write payload.
         let route = operations::lookup(operation).ok_or(RuntimeError::AddressDenied)?;
-        let target = match route.address(&params)? {
-            TargetAddress::Project(path) => self.target(Address::Project(&path), route.scope)?,
-            TargetAddress::Space { space, project } => self.target(
-                Address::Space {
-                    space: &space,
-                    project: project.as_deref(),
-                },
-                route.scope,
-            )?,
-            _ => return Err(RuntimeError::AddressDenied),
-        };
+        let address = route.address(&params)?;
+        if !matches!(
+            address,
+            TargetAddress::Project(_) | TargetAddress::Space { .. }
+        ) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let target = Project(self).target(route, address)?;
         let mut outcome = self
             .read_key(target, operation, key, Mode::Explicit)
             .await?;
@@ -2023,19 +1625,12 @@ impl RemoteProject {
                     self.scope_terminal_result(&client, operation, value)?;
                 }
                 Check::Collection => {
-                    self.scope_collection_result(operation, value);
-                    self.scope_structure_index_result(operation, value)?;
+                    self.project_result(route, value)?;
                 }
                 _ => {}
             }
         }
         Ok(json!(outcome))
-    }
-
-    fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {
-        Ok(json!(self.relative_wire(
-            path.as_str().ok_or(RuntimeError::AddressDenied)?
-        )?))
     }
 
     pub(super) async fn recover_key(

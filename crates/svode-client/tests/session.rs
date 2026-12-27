@@ -248,3 +248,38 @@ fn management_admission_keeps_passive_catalogue_and_explicit_selection_distinct(
     hello.projection = Projection::Agent;
     assert!(admit_host(&hello, LOCAL_SELECT_OPERATION).is_err());
 }
+
+#[test]
+fn data_call_keeps_the_original_copy_and_gates_stale_errors() {
+    use svode_protocol::routing::operations;
+    let (project, hello) = fixture();
+    let mut session = Session::default();
+    session.install(&project, &hello).unwrap();
+    let mut other = project.clone();
+    other.machine_id = Uuid::nil();
+    let address = |project| RequestAddress::Space {
+        project,
+        space_id: Some("common".into()),
+    };
+    let write = operations::write_page_body;
+    assert!(matches!(
+        session.begin_call(&hello, &address(other), write),
+        Err(RuntimeError::AddressDenied)
+    ));
+    let target = address(project.clone());
+    assert!(matches!(
+        session.begin_call(&hello, &target, operations::personal_view_read),
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    let delivery = session.begin_call(&hello, &target, write).unwrap();
+    let late = session.begin_call(&hello, &target, write).unwrap();
+    assert!(matches!(
+        session.deliver::<()>(delivery, Err(RuntimeError::AddressDenied)),
+        Err(RuntimeError::AddressDenied)
+    ));
+    session.install(&project, &hello).unwrap();
+    assert!(matches!(
+        session.deliver::<()>(late, Err(RuntimeError::AddressDenied)),
+        Err(RuntimeError::RuntimeRestarted)
+    ));
+}

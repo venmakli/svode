@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use svode_client::interests::{Change, Confirmed, Interests, Scope};
+use svode_client::project::Project;
 use svode_protocol::{RequestAddress, RuntimeError, SignalNotification};
 use svode_runtime::channel::ChannelClient;
 use svode_runtime::signals::SignalScope;
@@ -152,7 +153,7 @@ impl RemoteProject {
         target: RequestAddress,
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
-        let space = self
+        let space = Project(self)
             .space_path(&target)
             .ok_or(RuntimeError::AddressDenied)?;
         let watch_files = params
@@ -177,20 +178,6 @@ impl RemoteProject {
         self.update_interests(false, |interests| interests.watch(space.to_owned(), None))
             .await?;
         Ok(Value::Null)
-    }
-
-    pub(super) fn space_path(&self, target: &RequestAddress) -> Option<String> {
-        match target {
-            RequestAddress::Space {
-                project,
-                space_id: None,
-            } if *project == self.address => Some(self.root.to_string_lossy().into_owned()),
-            RequestAddress::Space {
-                project,
-                space_id: Some(id),
-            } if *project == self.address => self.spaces.lock().unwrap().get(id).cloned(),
-            _ => None,
-        }
     }
 
     pub(crate) fn relay(self: &Arc<Self>, app: &AppHandle, label: &str) {
@@ -409,8 +396,11 @@ impl RemoteProject {
                 "payload": {"projectPath": self.root, "ownerDirectory": owner}
             }));
         }
-        if route == Route::Project {
-            return Some(json!({"name":name, "payload":{"projectPath":self.root}}));
+        if matches!(route, Route::Project | Route::Space | Route::Membership) {
+            if route == Route::Membership {
+                self.reload_spaces(client).await?;
+            }
+            return Project(self).signal(route, &address, &name, evidence);
         }
         if route == Route::Lfs {
             let mut payload = evidence["status"].take();
@@ -427,9 +417,9 @@ impl RemoteProject {
             let space = if address == self.project_target() {
                 let key = self.artifact_key(evidence["relativePath"].as_str()?).ok()?;
                 let target = self.space_target(Path::new(&key)).ok()?;
-                self.space_path(&target)?
+                Project(self).space_path(&target)?
             } else {
-                self.space_path(&address)?
+                Project(self).space_path(&address)?
             };
             return Some(
                 json!({ "name": name, "payload": { "projectPath": self.root, "space": space } }),
@@ -448,25 +438,9 @@ impl RemoteProject {
         if route == Route::Repository {
             evidence["repositoryId"].as_str()?;
             self.scope_repository(&mut evidence);
-        } else if matches!(route, Route::Attachments | Route::Space) {
-            let space = self.space_path(&address)?;
-            if route == Route::Attachments {
-                evidence["spacePath"] = json!(space);
-                evidence["projectPath"] = json!(self.root);
-            } else {
-                evidence["space"] = json!(space);
-            }
-        } else if route == Route::Membership {
-            self.reload_spaces(client).await?;
+        } else if route == Route::Attachments {
+            evidence["spacePath"] = json!(Project(self).space_path(&address)?);
             evidence["projectPath"] = json!(self.root);
-            if name == "space:added" {
-                let id = evidence["spaceId"].as_str()?;
-                evidence["spacePath"] = json!(self.spaces.lock().unwrap().get(id)?);
-            }
-            if self.is_external() && name != "spaces:list_changed" {
-                let id = evidence["spaceId"].as_str()?;
-                evidence["spaceId"] = json!(super::space_key(&self.address, id));
-            }
         } else {
             return None;
         }

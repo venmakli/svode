@@ -16,6 +16,7 @@ use svode_protocol::{
 use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::LocalControl;
+#[cfg(test)]
 use svode_runtime::projects::SpaceInfo;
 #[cfg(test)]
 use svode_runtime::signals::SignalScope;
@@ -42,7 +43,7 @@ pub(crate) mod linked_sessions;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod local;
 pub(crate) mod native_intents;
-mod navigation_projection;
+mod project_keys;
 pub(super) mod session_attachments;
 pub(crate) mod session_content;
 mod signals;
@@ -1277,34 +1278,6 @@ impl RemoteProject {
             })
             .ok_or(RuntimeError::AddressDenied)?;
         Ok(Some(id.clone()))
-    }
-
-    fn install_spaces(&self, value: &mut Value) -> Result<(), RuntimeError> {
-        let rows = value
-            .as_array_mut()
-            .ok_or(RuntimeError::RuntimeUnavailable)?;
-        let mut spaces = HashMap::new();
-        let mut folders = HashMap::new();
-        for row in rows {
-            let info = decode::<SpaceInfo>(row.clone())?;
-            if let Some(folder) = &info.relative_path {
-                folders.insert(info.id.clone(), folder.clone());
-            }
-            let key = if self.is_external() {
-                space_key(&self.address, &info.id)
-            } else {
-                let relative = self.relative(Path::new(&info.path))?;
-                self.root.join(relative).to_string_lossy().into_owned()
-            };
-            row["path"] = json!(&key);
-            if self.is_external() {
-                row["id"] = json!(&key);
-            }
-            spaces.insert(info.id, key);
-        }
-        *self.spaces.lock().unwrap() = spaces;
-        *self.space_folders.lock().unwrap() = folders;
-        Ok(())
     }
 
     /// Convert an issued Space/project key, optionally followed by a relative

@@ -1170,45 +1170,10 @@ impl NavigationAdmission {
     }
 }
 
-fn visit_navigation_keys(
-    params: &mut Value,
-    mut visit: impl FnMut(&mut Value) -> Result<(), RuntimeError>,
-) -> Result<(), RuntimeError> {
-    if let Some(item) = params.get_mut("item") {
-        visit(&mut item["key"])?;
-    }
-    if let Some(before) = params.get_mut("before") {
-        visit(before)?;
-    }
-    if let Some(array) = params.get_mut("keys").and_then(Value::as_array_mut) {
-        for key in array {
-            visit(key)?;
-        }
-    }
-    Ok(())
-}
-
-fn navigation_kind(key: &Value) -> Option<(&'static str, &'static str)> {
-    match key["kind"].as_str() {
-        Some("session") => Some(("catalog-session", "sessionId")),
-        Some("sessionLaunch") => Some(("session-launch", "launchId")),
-        _ => None,
-    }
-}
-
-fn collect_navigation_references(
-    params: &Value,
-) -> Result<(Vec<NavigationReference>, Value), RuntimeError> {
-    let mut clean = params.clone();
+fn collect_navigation_references(params: &Value) -> Result<Vec<NavigationReference>, RuntimeError> {
     let mut references = Vec::new();
-    visit_navigation_keys(&mut clean, |key| {
-        let Some((kind, field)) = navigation_kind(key) else {
-            return Ok(());
-        };
-        if let Some(id) = key[field]
-            .as_str()
-            .filter(|id| crate::runtime::copy_address::is_remote_key(id))
-        {
+    svode_client::navigation::references(params, |kind, id| {
+        if crate::runtime::copy_address::is_remote_key(id) {
             let (address, participant) =
                 crate::runtime::copy_address::navigation_session_ref(id, kind)
                     .ok_or(RuntimeError::AddressDenied)?;
@@ -1218,18 +1183,10 @@ fn collect_navigation_references(
                 address,
                 participant,
             });
-            key[field] = json!("session-reference");
         }
         Ok(())
     })?;
-    Ok((references, clean))
-}
-
-fn removal(operation: &str) -> bool {
-    matches!(
-        operation,
-        "navigation_unpin" | "navigation_unkeep" | "navigation_forget"
-    )
+    Ok(references)
 }
 
 /// Capture exact member admissions from the explicit association. A
@@ -1251,7 +1208,7 @@ fn navigation_memberships(
             // The external route checks its own authenticated participant.
             continue;
         }
-        if removal(operation) {
+        if svode_client::navigation::removal(operation) {
             continue;
         }
         let group = group
@@ -1355,19 +1312,10 @@ pub(in crate::runtime) async fn validate_navigation(
     operation: &str,
     params: &Value,
 ) -> Result<Option<NavigationAdmission>, RuntimeError> {
-    if !matches!(
-        operation,
-        "navigation_pin"
-            | "navigation_keep"
-            | "navigation_unpin"
-            | "navigation_unkeep"
-            | "navigation_forget"
-            | "navigation_retitle"
-            | "navigation_describe"
-    ) {
+    if !svode_client::navigation::carries_keys(operation) {
         return Ok(None);
     }
-    let (references, _) = collect_navigation_references(params)?;
+    let references = collect_navigation_references(params)?;
     if references.is_empty() {
         return Ok(None);
     }
@@ -1502,7 +1450,7 @@ pub(super) fn admit_navigation_fixture(
     operation: &str,
     params: &Value,
 ) -> Result<NavigationAdmission, RuntimeError> {
-    let (references, _) = collect_navigation_references(params)?;
+    let references = collect_navigation_references(params)?;
     let own_local = (origin.machine_id == host.machine_id()).then_some(host.participant());
     let copies = catalog
         .project_copies(&host)

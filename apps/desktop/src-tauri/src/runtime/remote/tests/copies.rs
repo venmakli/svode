@@ -1174,6 +1174,17 @@ async fn exercise_two_copies() {
     let snapshot = project_call(&routes, "read_page", read(&space_a)).await;
     assert_eq!(snapshot["body"], "Source A");
     assert_eq!(snapshot["source_version"], "1");
+    // Reading another saved row between the editor snapshot and the CAS
+    // must not change the active recipient or the write owner.
+    b.navigation_caps.store(true, Ordering::Relaxed);
+    let passive = routes.passive_project_copy(&key_b).unwrap();
+    let navigation = call(&passive, "navigation_read", json!({"projectPath":key_b})).await;
+    assert_eq!(
+        navigation["pinned"][0]["key"]["spaceId"],
+        space_key(&b.address, "same/child:space")
+    );
+    passive.close();
+    assert!(routes.current("window", &route_a));
     let saved = project_call(
         &routes,
         "write_page_body",
