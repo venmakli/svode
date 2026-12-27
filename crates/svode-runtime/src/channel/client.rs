@@ -104,7 +104,8 @@ impl ChannelClient {
         io.write_all(&greeting).await.map_err(FrameError::Io)?;
         drop(greeting);
         io.flush().await.map_err(FrameError::Io)?;
-        let mut buffer = [0; 4096];
+        // Keep the scratch buffer out of nested connection futures.
+        let mut buffer = vec![0; 4096];
         loop {
             let limit = handshake.read_limit().min(buffer.len());
             let count = io
