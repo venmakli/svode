@@ -50,7 +50,7 @@ test("local Space errors, unconfirmed creation and failed opening are separate o
         request: { operation: string; type: string };
       };
       if (r.operation === "project_path_exists") return false;
-      if (r.type === "check_space_creation") {
+      if (r.type === "check_outcome") {
         checks++;
         throw new Error("offline");
       }

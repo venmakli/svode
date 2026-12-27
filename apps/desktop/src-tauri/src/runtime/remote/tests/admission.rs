@@ -599,17 +599,26 @@ async fn prepared_local_lost_create_requires_exact_key_readback_without_automati
             drop(channel);
             let (mut channel, _) = listener.accept().await.unwrap();
             welcome(&mut channel).await;
-            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
-                panic!()
-            };
-            assert_eq!(request["type"], "operation_outcome");
-            assert_eq!(request["operation"], "create_page");
-            assert_eq!(request["address"], json!(expected));
-            assert_eq!(request["key"], key);
-            send(&mut channel, json!({
-            "type":"reply", "id":request["id"],"instance_id":identity.instance_id,
-            "outcome":{"status":"ok","value":{"status":"completed","value":{"path":"Once.md"}}}
-        })).await;
+            for value in [
+                json!({"status":"running"}),
+                json!({"status":"completed","value":{"path":"Once.md"}}),
+            ] {
+                let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request["type"], "operation_outcome");
+                assert_eq!(request["operation"], "create_page");
+                assert_eq!(request["address"], json!(expected));
+                assert_eq!(request["key"], key);
+                send(
+                    &mut channel,
+                    json!({
+                        "type":"reply", "id":request["id"],"instance_id":identity.instance_id,
+                        "outcome":{"status":"ok","value":value}
+                    }),
+                )
+                .await;
+            }
             assert_eq!(read_frame(&mut channel).await.unwrap(), None);
         };
     let call = async {
@@ -618,7 +627,17 @@ async fn prepared_local_lost_create_requires_exact_key_readback_without_automati
             panic!("an accepted, unconfirmed local create needs an explicit key check: {result:?}")
         };
         assert_eq!(
-            route.check_page_creation(create, key).await.unwrap()["path"],
+            route
+                .check_creation("create_page", create.clone(), key)
+                .await
+                .unwrap(),
+            json!({"status":"running"})
+        );
+        assert_eq!(
+            route
+                .check_creation("create_page", create, key)
+                .await
+                .unwrap()["value"]["path"],
             "Once.md"
         );
         route.close();

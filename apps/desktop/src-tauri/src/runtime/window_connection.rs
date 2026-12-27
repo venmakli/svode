@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use svode_client::outcomes::{Check, Recipient};
 use svode_client::targets::ProjectCopy;
 use svode_protocol::{OperationKey, RuntimeError};
 use svode_runtime::Request;
@@ -20,6 +21,41 @@ pub(crate) enum DesktopRequest {
     ChatAttachments(super::remote::session_attachments::DeviceChatRequest),
     Viewport(super::web_viewport::WebViewportRequest),
     Window(WindowConnectionRequest),
+}
+
+impl DesktopRequest {
+    pub(super) fn admit_recipient(&self, recipient: Recipient) -> Result<(), RuntimeError> {
+        use super::remote::{
+            session_attachments::DeviceChatRequest, session_content::SessionContentRequest,
+        };
+        use super::web_viewport::{WebViewportRequest, WebViewportSource};
+        use crate::attachments::managed_import::ManagedImportRequest;
+        use svode_protocol::routing::operations;
+
+        let operation = match (self, recipient) {
+            (Self::Runtime(Request::Call { operation, .. }), Recipient::Handle) => {
+                operation.as_str()
+            }
+            (Self::Import(ManagedImportRequest::Start { .. }), _) => {
+                operations::attachments_import_file.name
+            }
+            (Self::ChatAttachments(DeviceChatRequest::Send { .. }), _) => {
+                operations::session_attachments_send.name
+            }
+            (Self::SessionContent(SessionContentRequest::Issue { .. }), _) => {
+                operations::content_source_session_issue.name
+            }
+            (
+                Self::Viewport(WebViewportRequest::OpenWebViewport {
+                    source: WebViewportSource::Session { .. },
+                    ..
+                }),
+                _,
+            ) => operations::content_source_session_web_issue.name,
+            _ => return Err(RuntimeError::AddressDenied),
+        };
+        recipient.admit(operation)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,23 +85,11 @@ pub(crate) enum WindowConnectionRequest {
         delete_files: bool,
         check_only: bool,
     },
-    CheckProjectCreation {
+    CheckOutcome {
         operation: String,
+        #[serde(default)]
+        params: Value,
         key: Option<OperationKey>,
-    },
-    CheckTerminalCreation {
-        params: Value,
-        key: OperationKey,
-    },
-    CheckPageCreation {
-        params: Value,
-        key: OperationKey,
-    },
-    #[serde(alias = "check_space_creation")]
-    CheckCollectionCreation {
-        operation: String,
-        params: Value,
-        key: OperationKey,
     },
 }
 
@@ -180,53 +204,32 @@ impl WindowConnectionRequest {
                     );
                     Ok(Value::Null)
                 }
-                Self::CheckProjectCreation { operation, key } => {
-                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                    if copy_session.is_none() {
-                        return routes.check_home_creation(&operation, key).await;
-                    }
-                    let _ = (operation, key);
-                    Err(RuntimeError::AddressDenied)
-                }
-                Self::CheckCollectionCreation {
+                Self::CheckOutcome {
                     operation,
                     params,
                     key,
                 } => {
-                    let route = super::remote_call_route(app, window, &operation, &params)?
+                    let check = Check::explicit(&operation)?;
+                    if check == Check::Home {
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                        if copy_session.is_none() {
+                            return routes.check_home_creation(&operation, key).await;
+                        }
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    let route = routes
+                        .window(window)
                         .filter(|route| {
                             route.uses_connection_recovery() && copy_session == route.copy_session()
                         })
                         .ok_or(RuntimeError::AddressDenied)?;
-                    let outcome = route
-                        .check_collection_creation(&operation, params, key)
-                        .await;
-                    if !routes.current(window, &route) {
-                        return Err(RuntimeError::AddressDenied);
-                    }
-                    outcome
-                }
-                Self::CheckTerminalCreation { params, key } => {
-                    let original =
-                        super::remote_call_route(app, window, "terminal_spawn_session", &params)?
-                            .filter(|route| {
-                                route.uses_connection_recovery()
-                                    && copy_session == route.copy_session()
-                            })
-                            .ok_or(RuntimeError::AddressDenied)?;
-                    let outcome = original.check_terminal_creation(params, key).await;
-                    if !routes.current(window, &original) {
-                        return Err(RuntimeError::AddressDenied);
-                    }
-                    outcome
-                }
-                Self::CheckPageCreation { params, key } => {
-                    let route = super::remote_call_route(app, window, "create_page", &params)?
-                        .filter(|route| {
-                            route.uses_connection_recovery() && copy_session == route.copy_session()
-                        })
-                        .ok_or(RuntimeError::AddressDenied)?;
-                    let outcome = route.check_page_creation(params, key).await;
+                    let outcome = match (check, key) {
+                        (Check::Body, None) => Box::pin(route.check_body(params)).await,
+                        (Check::Body, Some(_)) | (_, None) => {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        (_, Some(key)) => route.check_creation(&operation, params, key).await,
+                    };
                     if !routes.current(window, &route) {
                         return Err(RuntimeError::AddressDenied);
                     }

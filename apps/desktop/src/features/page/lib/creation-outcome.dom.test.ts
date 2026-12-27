@@ -24,7 +24,7 @@ test("creation Check reads the same key, and immediate recovery returns the orig
       calls.push({ ...request, copySession });
       if (request.type === "call")
         throw { class: "creation_outcome_unknown", key };
-      return outcome;
+      return outcome.then((value) => ({ status: "completed", value }));
     },
     { rawRuntimeRequests: true },
   );
@@ -75,11 +75,12 @@ test("creation Check reads the same key, and immediate recovery returns the orig
 
   try {
     expect((await create()).path).toBe("Notes.md");
-    expect(calls.map(({ type }) => type)).toEqual([
-      "call",
-      "check_page_creation",
-    ]);
-    expect(calls[1]).toMatchObject({ params: calls[0]?.params, key });
+    expect(calls.map(({ type }) => type)).toEqual(["call", "check_outcome"]);
+    expect(calls[1]).toMatchObject({
+      operation: "create_page",
+      params: { space: projectPath, projectPath },
+      key,
+    });
 
     // Another user action is initially unreadable, then explicitly checked.
     outcome = Promise.reject({ class: "operation_outcome_unknown" });
@@ -93,13 +94,13 @@ test("creation Check reads the same key, and immediate recovery returns the orig
     expect(messages.at(-1)).toBe(m.toast_page_created());
     expect(calls.map(({ type }) => type)).toEqual([
       "call",
-      "check_page_creation",
+      "check_outcome",
       "call",
-      "check_page_creation",
-      "check_page_creation",
+      "check_outcome",
+      "check_outcome",
     ]);
     expect(calls[4]).toMatchObject({
-      params: calls[2]?.params,
+      params: { space: projectPath, projectPath },
       key,
       copySession: 5,
     });

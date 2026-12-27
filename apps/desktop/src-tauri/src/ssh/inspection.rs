@@ -13,6 +13,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use svode_client::management::Owner;
+use svode_client::outcomes::{self, Check};
 use svode_core::process::{ProcessTree, TreeStop};
 use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::host_inspection::HostInspection;
@@ -1702,10 +1703,7 @@ async fn project_flow(
                     .into_iter()
                     .find(|p| p.key == key)
                     .ok_or_else(stale)?;
-                match channel
-                    .operation_outcome(RequestAddress::Host, &pending.operation, key)
-                    .await
-                {
+                match provision_outcome(&channel, &pending.operation, key).await {
                     Ok(OperationOutcome::Completed { value }) => {
                         match provision_address(&channel, value) {
                             Ok(address) => {
@@ -1753,10 +1751,7 @@ async fn project_flow(
                     .into_iter()
                     .find(|p| p.key == key)
                     .ok_or_else(stale)?;
-                match channel
-                    .operation_outcome(RequestAddress::Host, &pending.operation, key)
-                    .await
-                {
+                match provision_outcome(&channel, &pending.operation, key).await {
                     Ok(OperationOutcome::Unknown) => app
                         .state::<MachineCatalog>()
                         .finish_provision(machine.id, key)?,
@@ -1788,6 +1783,22 @@ fn provision_address(
         machine_id: channel.hello().machine.id,
         project_id: project.id,
     })
+}
+
+async fn provision_outcome(
+    channel: &ChannelClient,
+    operation: &str,
+    key: OperationKey,
+) -> Result<OperationOutcome, ChannelError> {
+    if Check::explicit(operation).map_err(ChannelError::Operation)? != Check::Home {
+        return Err(ChannelError::InvalidMessage);
+    }
+    if outcomes::admit_key(operation, key, channel.hello().instance_id).is_err() {
+        return Ok(OperationOutcome::Unknown);
+    }
+    channel
+        .operation_outcome(RequestAddress::Host, operation, key)
+        .await
 }
 
 async fn provision_project(

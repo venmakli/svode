@@ -30,7 +30,11 @@ pub(crate) async fn runtime_request(
     interest_revision: Option<u64>,
     copy_session: Option<u64>,
     saved: Option<bool>,
+    recipient: Option<svode_client::outcomes::Recipient>,
 ) -> Result<Response, RuntimeError> {
+    if let Some(recipient) = recipient {
+        request.admit_recipient(recipient)?;
+    }
     let app = webview.app_handle();
     let label = webview.label();
     let window = webview.window();
@@ -456,7 +460,7 @@ pub(crate) async fn runtime_request(
                 }
                 return Err(RuntimeError::AddressDenied);
             }
-            if operation != "terminal_spawn_session"
+            if !svode_client::outcomes::original_handle(&operation)
                 && !app
                     .state::<remote::RemoteRoutes>()
                     .current(window_label, &remote)

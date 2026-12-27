@@ -1,5 +1,8 @@
 import { spaceWatchReady } from "@/platform/runtime/signals";
-import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  invokeRuntime,
+  RuntimeOutcomeUnknownError,
+} from "@/platform/runtime/client";
 import type { RepositoryAccessBlockerDto } from "@/platform/git/repository-access-api";
 import type { UniqueIdDuplicateDto } from "@/platform/properties/properties-api";
 
@@ -101,7 +104,24 @@ export function getPageDetailState(input: {
 export function writePage(
   input: WritePageInputDto,
 ): Promise<WritePageResultDto> {
-  return invokeRuntime<WritePageResultDto>("write_page_body", input);
+  return invokeRuntime<WritePageResultDto>("write_page_body", input, {
+    owner: "body",
+  });
+}
+
+/** Only the originally admitted write can ask for its version evidence. */
+export async function confirmedBodyVersion(
+  error: unknown,
+): Promise<string | null> {
+  if (!(error instanceof RuntimeOutcomeUnknownError) || !error.check)
+    return null;
+  const result = await error.check().catch(() => null);
+  return result &&
+    typeof result === "object" &&
+    "source_version" in result &&
+    typeof result.source_version === "string"
+    ? result.source_version
+    : null;
 }
 
 /** The Page an open session holds: body and metadata with unsaved edits. */

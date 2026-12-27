@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use serde_json::Value;
-use svode_protocol::{Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError};
+use svode_client::outcomes::{self, Mode};
+use svode_protocol::{Capability, OperationKey, RequestAddress, RuntimeError};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::{
@@ -72,7 +73,7 @@ impl RemoteRoutes {
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
             loop {
-                match channel
+                let outcome = channel
                     .operation_outcome(
                         RequestAddress::Project {
                             project: address.clone(),
@@ -81,13 +82,11 @@ impl RemoteRoutes {
                         key,
                     )
                     .await
-                    .map_err(|_| unknown())?
-                {
-                    OperationOutcome::Completed { value } => return Ok(value),
-                    OperationOutcome::Failed { error } => return Err(error),
-                    OperationOutcome::Unknown => return Err(unknown()),
-                    OperationOutcome::Running => tokio::time::sleep(RECONNECT_INTERVAL).await,
+                    .map_err(|_| unknown())?;
+                if let Some(outcome) = Mode::Automatic.observe(Some(outcome)) {
+                    return outcomes::recorded(outcome);
                 }
+                tokio::time::sleep(RECONNECT_INTERVAL).await;
             }
         })
         .await

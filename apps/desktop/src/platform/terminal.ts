@@ -307,14 +307,18 @@ export async function spawnManagedTerminal(
   title: string,
   attemptId: string,
 ): Promise<PanelTerminal> {
-  const session = await invokeRuntime<PanelTerminal>("terminal_spawn_session", {
-    projectPath,
-    spacePath,
-    cols,
-    rows,
-    title,
-    attemptId,
-  });
+  const session = await invokeRuntime<PanelTerminal>(
+    "terminal_spawn_session",
+    {
+      projectPath,
+      spacePath,
+      cols,
+      rows,
+      title,
+      attemptId,
+    },
+    { owner: "handle" },
+  );
   bindTerminalProject(session.ptyId, projectPath);
   return session;
 }

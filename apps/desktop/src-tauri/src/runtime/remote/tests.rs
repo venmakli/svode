@@ -509,12 +509,13 @@ async fn exercise_routes(binary: PathBuf) {
     relay.disconnect();
     assert_eq!(
         remote
-            .check_page_creation(
+            .check_creation(
+                "create_page",
                 json!({ "space": child, "parentPath": null, "title": "Recovered once" }),
                 key
             )
             .await
-            .unwrap(),
+            .unwrap()["value"],
         accepted
     );
     let version = call(&remote, "read_page", read_params.clone()).await["source_version"].clone();
@@ -529,7 +530,15 @@ async fn exercise_routes(binary: PathBuf) {
         .await
         .unwrap();
     previous.disconnect();
-    assert!(remote.recover_body(wire_target.clone(), lost).await.is_ok());
+    assert!(
+        remote
+            .read_body_evidence(
+                &wire_target,
+                svode_client::outcomes::Body::capture("write_page_body", &lost).unwrap()
+            )
+            .await
+            .is_ok()
+    );
 
     process.kill().await.unwrap();
     call(&remote, "unwatch_space", json!({ "space": child })).await;

@@ -5,10 +5,18 @@ import type { Delivery, DeviceCommands, RuntimeClient } from "./transport";
 
 export class RuntimeCapabilityUnavailableError extends Error {}
 export class RemoteRuntimeActionError extends Error {}
-export class RuntimeOutcomeUnknownError extends Error {}
+export class RuntimeOutcomeUnknownError extends Error {
+  constructor(
+    message?: string,
+    options?: ErrorOptions,
+    readonly check?: () => Promise<unknown>,
+  ) {
+    super(message, options);
+  }
+}
 export class RuntimeCreationRunning extends Error {}
 
-type ProjectOutcome =
+type WriteOutcome =
   | { status: "running" | "unknown" }
   | { status: "completed"; value: unknown }
   | {
@@ -44,20 +52,54 @@ export class RuntimeCreationNeedsCheck extends Error {
   }
 }
 
+// Only routing fields and the opaque attempt belong to a readback.
+// Capture scalar values before dispatch, independently of mutable UI input.
+function checkAddress(params: Record<string, unknown>) {
+  const address: Record<string, string> = {};
+  for (const field of [
+    "projectPath",
+    "parentPath",
+    "space",
+    "spacePath",
+    "attemptId",
+  ]) {
+    const value = params[field];
+    if (typeof value === "string") address[field] = value;
+  }
+  return address;
+}
+
+interface Recipient<T> {
+  copySession?: number;
+  selected?: () => boolean;
+  send?: () => Promise<T>;
+  owner?: "source" | "handle" | "provisioning" | "body";
+}
+
 export function createCalls(
   client: RuntimeClient,
   device: DeviceCommands,
   copy: CopyAddress,
 ) {
   const { getActiveCopySession, isCurrentCopySession, isRemoteCopyKey } = copy;
-  async function checkProjectCreation(operation: string, key: unknown) {
-    // Only a recorded failure can reject the original action. The read
-    // itself can fail with domain-shaped evidence (including a kind).
-    const outcome = await invokeRuntimeRequest<ProjectOutcome>({
-      type: "check_project_creation",
-      operation,
-      key: key ?? null,
-    }).catch((cause) => {
+  async function checkOutcome(
+    request: Record<string, unknown>,
+    key: unknown,
+    copySession?: number,
+    selected?: () => boolean,
+  ) {
+    // A refused read is not a recorded failure of the original action.
+    const outcome = await invokeRuntimeRequest<WriteOutcome>(
+      {
+        type: "check_outcome",
+        operation: request.operation,
+        ...(request.params === undefined ? {} : { params: request.params }),
+        key: key ?? null,
+      },
+      {},
+      { copySession, selected },
+    ).catch((cause) => {
+      if (cause instanceof RuntimeCopySupersededError) throw cause;
       throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown(), {
         cause,
       });
@@ -93,13 +135,18 @@ export function createCalls(
   function invokeRuntime<T>(
     operation: string,
     params: Record<string, unknown> = {},
-    connectionId?: number,
+    connection?: number | { owner: "handle" | "body" },
     interestRevision?: number,
   ): Promise<T> {
-    return invokeRuntimeCall(operation, params, {
-      connectionId,
-      interestRevision,
-    });
+    return invokeRuntimeCall(
+      operation,
+      params,
+      {
+        connectionId: typeof connection === "number" ? connection : undefined,
+        interestRevision,
+      },
+      typeof connection === "object" ? connection.owner : undefined,
+    );
   }
 
   /** A native presentation command with a runtime-owned source already
@@ -112,8 +159,7 @@ export function createCalls(
     return invokeRuntimeRequest<T>(
       { type: "device_command" },
       {},
-      undefined,
-      () => device.invoke<T>(command, params),
+      { send: () => device.invoke<T>(command, params) },
     );
   }
 
@@ -121,18 +167,25 @@ export function createCalls(
   function invokeHome<T>(
     operation: string,
     params: Record<string, unknown> = {},
+    recipient?: "provisioning",
   ): Promise<T> {
-    return invokeRuntimeRequest<T>({ type: "call", operation, params });
+    return invokeRuntimeRequest<T>(
+      { type: "call", operation, params },
+      {},
+      { owner: recipient },
+    );
   }
 
   function openHomeStream<TResult, TMessage>(
     operation: string,
     params: Record<string, unknown>,
     onMessage: (message: TMessage) => void,
+    recipient?: "provisioning",
   ): Promise<TResult> {
     return invokeRuntimeRequest<TResult, TMessage>(
       { type: "call", operation, params },
       { onMessage },
+      { owner: recipient },
     );
   }
 
@@ -179,26 +232,27 @@ export function createCalls(
     operation: string,
     params: Record<string, unknown>,
     transport: Delivery<Message>,
+    recipient?: "handle" | "body",
   ): Promise<T> {
     const repair = device.repairRequest?.<T>(operation, params);
     if (repair)
       return invokeRuntimeRequest<T>(
         { type: "device_command" },
         {},
-        undefined,
-        repair,
+        { send: repair },
       );
     const copySession = getActiveCopySession();
+    const selected = copy.captureSelection();
     const { onMessage } = transport;
     if (onMessage) {
       transport.onMessage = (message) => {
-        if (isCurrentCopySession(copySession)) onMessage(message);
+        if (selected()) onMessage(message);
       };
     }
     return invokeRuntimeRequest<T, Message>(
       { type: "call", operation, params },
       transport,
-      copySession,
+      { copySession, selected, owner: recipient },
     );
   }
 
@@ -237,9 +291,11 @@ export function createCalls(
       }).catch(() => undefined);
     };
     signal?.addEventListener("abort", cancel, { once: true });
-    return invokeRuntimeRequest<T>(request, {}, copySession, send).finally(() =>
-      signal?.removeEventListener("abort", cancel),
-    );
+    return invokeRuntimeRequest<T>(
+      request,
+      {},
+      { copySession, send, owner: "source" },
+    ).finally(() => signal?.removeEventListener("abort", cancel));
   }
 
   /** An admitted linked source is independent of the artifact copy's admission. */
@@ -315,7 +371,7 @@ export function createCalls(
     return invokeRuntimeRequest<T, TProgress>(
       { type: "send_chat_attachments", ...request },
       { onMessage: onProgress },
-      request.lease ? undefined : copySession,
+      { copySession: request.lease ? undefined : copySession, owner: "source" },
     ).finally(() => signal.removeEventListener("abort", cancel));
   }
 
@@ -376,14 +432,19 @@ export function createCalls(
     request: Record<string, unknown>,
     projectPath?: string,
   ): Promise<T> {
+    const session =
+      request.type === "open_web_viewport" &&
+      (request.source as { kind?: string } | undefined)?.kind === "session";
     return invokeRuntimeRequest<T>(
       request,
       {},
-      isRemoteCopyKey(projectPath) ||
-        (request.type === "open_web_viewport" &&
-          (request.source as { kind?: string } | undefined)?.kind === "session")
-        ? getActiveCopySession()
-        : undefined,
+      {
+        copySession:
+          isRemoteCopyKey(projectPath) || session
+            ? getActiveCopySession()
+            : undefined,
+        owner: session ? "source" : undefined,
+      },
     );
   }
 
@@ -395,13 +456,16 @@ export function createCalls(
     return invokeRuntimeRequest<T>(
       request,
       {},
-      [
-        "session_content_issue",
-        "session_content_html_preview",
-        "session_content_native_open",
-      ].includes(String(request.type))
-        ? getActiveCopySession()
-        : undefined,
+      {
+        copySession: [
+          "session_content_issue",
+          "session_content_html_preview",
+          "session_content_native_open",
+        ].includes(String(request.type))
+          ? getActiveCopySession()
+          : undefined,
+        owner: request.type === "session_content_issue" ? "source" : undefined,
+      },
     );
   }
 
@@ -425,42 +489,45 @@ export function createCalls(
   async function invokeRuntimeRequest<T, Message = unknown>(
     request: Record<string, unknown>,
     transport: Delivery<Message> = {},
-    copySession?: number,
-    send?: () => Promise<T>,
+    { copySession, selected, send, owner: recipient }: Recipient<T> = {},
   ): Promise<T> {
-    if (!isCurrentCopySession(copySession)) {
+    const admitted = () =>
+      isCurrentCopySession(copySession) && (selected?.() ?? true);
+    if (!admitted()) {
       throw new RuntimeCopySupersededError(m.runtime_error_restarted());
     }
-    // An accepted import has an original owner independent of the current
-    // renderer selection. Its caller handles the scoped UI handoff.
-    const preserveImportOutcome =
-      request.type === "session_content_issue" ||
-      (request.type === "open_web_viewport" &&
-        (request.source as { kind?: string } | undefined)?.kind ===
-          "session") ||
-      request.type === "managed_attachment_import" ||
-      request.type === "send_chat_attachments" ||
-      request.type === "check_chat_attachments" ||
-      request.operation === "terminal_spawn_session";
+    const body =
+      recipient === "body"
+        ? { ...(request.params as Record<string, unknown>) }
+        : undefined;
+    const address =
+      request.type === "call" && recipient !== "provisioning"
+        ? checkAddress(request.params as Record<string, unknown>)
+        : undefined;
+    // Only the initiating promise can receive a detached handle or source.
+    // The original admission still fences every subsequent read.
+    const original =
+      recipient === "source" || recipient === "handle" ? recipient : undefined;
+    const current = () => original !== undefined || admitted();
     try {
       const result = await (send
         ? send()
         : client.request<T, Message>(request, {
             ...transport,
+            ...(original ? { recipient: original } : {}),
             ...(copySession === undefined ? {} : { copySession }),
           }));
-      if (!preserveImportOutcome && !isCurrentCopySession(copySession)) {
+      if (!current()) {
         throw new RuntimeCopySupersededError(m.runtime_error_restarted());
       }
       return result;
     } catch (error) {
-      if (!preserveImportOutcome && !isCurrentCopySession(copySession)) {
+      if (!current()) {
         throw new RuntimeCopySupersededError(m.runtime_error_restarted());
       }
       const operation = request.operation;
       if (
-        request.type === "call" &&
-        (operation === "create_project" || operation === "project_clone") &&
+        recipient === "provisioning" &&
         (!(error && typeof error === "object" && "class" in error) ||
           error.class === "creation_outcome_unknown" ||
           error.class === "operation_outcome_unknown" ||
@@ -471,7 +538,7 @@ export function createCalls(
             ? error.key
             : undefined;
         throw new RuntimeCreationNeedsCheck(
-          () => checkProjectCreation(operation, key),
+          () => checkOutcome({ operation }, key),
           error,
         );
       }
@@ -515,44 +582,17 @@ export function createCalls(
             throw new RuntimeOutcomeUnknownError(
               m.runtime_error_outcome_unknown(),
               { cause: error },
+              body
+                ? () =>
+                    checkOutcome(
+                      { operation, params: body },
+                      null,
+                      copySession,
+                      selected,
+                    )
+                : undefined,
             );
           case "creation_outcome_unknown":
-            if (
-              "key" in error &&
-              request.operation === "terminal_spawn_session"
-            ) {
-              return Promise.reject(
-                new RuntimeCreationNeedsCheck(
-                  () =>
-                    invokeRuntimeRequest(
-                      {
-                        type: "check_terminal_creation",
-                        params: request.params,
-                        key: error.key,
-                      },
-                      {},
-                      getActiveCopySession(),
-                    ),
-                  error,
-                  (error.key as { instanceId?: string }).instanceId,
-                ),
-              );
-            }
-            // Terminal creation recovery reads the host registry. No page or
-            // collection creation checker can resolve a PTY, and spawn is never
-            // retried automatically.
-            if (
-              [
-                "terminal_spawn",
-                "terminal_spawn_session",
-                "agent_sessions_reenter",
-              ].includes(String(request.operation))
-            ) {
-              throw new RuntimeOutcomeUnknownError(
-                m.runtime_error_outcome_unknown(),
-                { cause: error },
-              );
-            }
             if (
               "key" in error &&
               request.type === "managed_attachment_import"
@@ -560,47 +600,31 @@ export function createCalls(
               const params = request.params as { projectPath: string };
               throw new RuntimeCreationNeedsCheck(
                 () =>
-                  invokeRuntimeRequest(
-                    {
-                      type: "check_attachment_import",
-                      projectPath: params.projectPath,
-                      key: error.key,
-                    },
-                    {},
-                    undefined,
-                  ),
+                  invokeRuntimeRequest({
+                    type: "check_attachment_import",
+                    projectPath: params.projectPath,
+                    key: error.key,
+                  }),
                 error,
               );
             }
-            if ("key" in error && typeof request.operation === "string") {
+            if ("key" in error && request.type === "call") {
               throw new RuntimeCreationNeedsCheck(
                 () =>
-                  invokeRuntimeRequest(
-                    {
-                      type:
-                        request.operation === "create_page"
-                          ? "check_page_creation"
-                          : [
-                                "create_space",
-                                "git_clone_space",
-                                "register_cloned_space",
-                                "clone_missing_space",
-                              ].includes(String(request.operation))
-                            ? "check_space_creation"
-                            : "check_collection_creation",
-                      ...(request.operation === "create_page"
-                        ? {}
-                        : { operation: request.operation }),
-                      params: request.params,
-                      key: error.key,
-                    },
-                    {},
+                  checkOutcome(
+                    { operation, params: address },
+                    error.key,
                     copySession,
+                    selected,
                   ),
                 error,
+                (error.key as { instanceId?: string })?.instanceId,
               );
             }
-            break;
+            throw new RuntimeOutcomeUnknownError(
+              m.runtime_error_outcome_unknown(),
+              { cause: error },
+            );
           case "incompatible_runtime":
             throw new RemoteRuntimeActionError(
               "update_host" in error && error.update_host
@@ -646,7 +670,7 @@ export function createCalls(
         );
       }
       if (
-        request.operation === "terminal_spawn_session" &&
+        recipient === "handle" &&
         !(
           error &&
           typeof error === "object" &&

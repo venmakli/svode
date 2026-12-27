@@ -23,7 +23,7 @@ test("an unknown template creation reads the original key, does not create again
       if (request.type === "call")
         throw { class: "creation_outcome_unknown", key };
       if (!known) throw { class: "operation_outcome_unknown" };
-      return "Tasks/.templates/Preset.md";
+      return { status: "completed", value: "Tasks/.templates/Preset.md" };
     },
     { rawRuntimeRequests: true },
   );
@@ -69,13 +69,13 @@ test("an unknown template creation reads the original key, does not create again
     await checked.promise;
     expect(calls.map((call) => call.type)).toEqual([
       "call",
-      "check_collection_creation",
-      "check_collection_creation",
+      "check_outcome",
+      "check_outcome",
     ]);
     for (const call of calls.slice(1))
       expect(call).toMatchObject({
         operation: "create_template",
-        params: calls[0]?.params,
+        params: { space: projectPath, projectPath },
         key,
         copySession: 8,
       });

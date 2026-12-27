@@ -4,6 +4,7 @@ pub mod active;
 pub mod flow;
 pub mod interests;
 pub mod management;
+pub mod outcomes;
 pub mod positioned;
 pub mod recovery;
 pub mod requests;

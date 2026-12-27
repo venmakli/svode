@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use svode_client::management::{Owner, Removal};
+use svode_client::outcomes::{self, Check};
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, ProjectAddress, RequestAddress, RuntimeError,
     routing::names::{LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, OPEN_OPERATION},
@@ -119,9 +120,7 @@ impl LocalHostRoute {
         ) {
             return Err(RuntimeError::AddressDenied);
         }
-        if key.instance_id != self.channel.hello().instance_id {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
+        outcomes::admit_key(operation, key, self.channel.hello().instance_id)?;
         self.channel
             .operation_outcome(RequestAddress::Host, operation, key)
             .await
@@ -231,7 +230,7 @@ impl RemoteRoutes {
         operation: &str,
         key: Option<OperationKey>,
     ) -> Result<Value, RuntimeError> {
-        if !matches!(operation, "create_project" | "project_clone") {
+        if Check::explicit(operation)? != Check::Home {
             return Err(RuntimeError::AddressDenied);
         }
         let outcome = tokio::time::timeout(OUTCOME_TIMEOUT, async {
@@ -242,7 +241,9 @@ impl RemoteRoutes {
                 tokio::time::sleep(RECONNECT_INTERVAL).await;
             };
             host.require(Capability::ProjectProvisioning)?;
-            let Some(key) = key.filter(|key| key.instance_id == host.native_instance()) else {
+            let Some(key) = key
+                .filter(|key| outcomes::admit_key(operation, *key, host.native_instance()).is_ok())
+            else {
                 // A registration has no durable attempt ID. Even a matching
                 // path in the current catalogue cannot prove this attempt.
                 host.registered_projects().await?;

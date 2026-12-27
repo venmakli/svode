@@ -288,6 +288,127 @@ fn pages(hello: &ServerHello) -> Value {
     json!({ "sent": sent, "results": results, "denied": denied })
 }
 
+fn lost_creation(hello: &ServerHello) -> Value {
+    use svode_client::outcomes::{self, Mode};
+    use svode_protocol::{OperationKey, RuntimeError, routing::operations};
+
+    let project = ProjectAddress {
+        machine_id: hello.machine.id,
+        project_id: "A".into(),
+    };
+    let address = RequestAddress::Space {
+        project: project.clone(),
+        space_id: Some("notes".into()),
+    };
+    let mut session = Session::default();
+    session.install(&project, hello).unwrap();
+    let mut sent = vec![];
+    let mut transport = |frame| {
+        let bytes = encode_frame(&frame).unwrap();
+        let Decode::Complete {
+            value: Frame::Json(message),
+            ..
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let request: ClientMessage = decode_control(message).unwrap();
+        sent.push(json!(request));
+    };
+    let route = operations::create_page;
+    let params = json!({"title":"Once","parentPath":null})
+        .as_object()
+        .unwrap()
+        .clone();
+    let key = outcomes::key_for(route, &params, || OperationKey {
+        instance_id: hello.instance_id,
+        key: Uuid::from_u128(42),
+    })
+    .unwrap();
+    let mut calls = Requests::new(hello.instance_id);
+    let id = calls.reserve(key).unwrap();
+    let Call::Inline(frame) =
+        prepare_call(id, address.clone(), route.name.into(), params, key).unwrap()
+    else {
+        panic!()
+    };
+    calls.sent(id, None).unwrap();
+    transport(frame);
+    // The owner accepted this one request. Close before returning its reply.
+    session.retire();
+    let pending = calls.close().next().unwrap();
+    let Err(RuntimeError::CreationOutcomeUnknown { key }) =
+        outcomes::interrupted(route, pending, None, true)
+    else {
+        panic!()
+    };
+    session.install(&project, hello).unwrap();
+    let mut calls = Requests::new(hello.instance_id);
+    let mut results = Vec::new();
+    for reply in [
+        Reply::Error {
+            error: RuntimeError::AddressDenied,
+        },
+        Reply::Ok {
+            value: json!({"status":"running"}),
+        },
+        Reply::Ok {
+            value: json!({"status":"completed","value":{"path":"Once.md"}}),
+        },
+    ] {
+        let read = session
+            .read_outcome(hello, &address, route.name, key)
+            .unwrap();
+        let id = calls.reserve(read.delivery).unwrap();
+        calls.sent(id, None).unwrap();
+        transport(
+            control_frame(&ClientMessage::OperationOutcome {
+                id,
+                address: read.address,
+                operation: read.operation.into(),
+                key: read.key,
+            })
+            .unwrap(),
+        );
+        let reply = ServerMessage::Reply {
+            id,
+            instance_id: hello.instance_id,
+            outcome: reply,
+        };
+        let bytes = encode_frame(&control_frame(&reply).unwrap()).unwrap();
+        let Decode::Complete {
+            value: Frame::Json(message),
+            ..
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let Delivery::Complete { waiter, reply } =
+            calls.receive(decode_control(message).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let result = match reply {
+            Reply::Ok { value } => Some(serde_json::from_value(value).unwrap()),
+            Reply::Error { .. } => None,
+            _ => panic!(),
+        };
+        results.push(
+            session
+                .deliver(waiter, Ok(Mode::Explicit.observe(result)))
+                .unwrap(),
+        );
+    }
+    let mut replacement = welcome(Projection::Interface);
+    replacement.instance_id = Uuid::from_u128(999);
+    session.install(&project, &replacement).unwrap();
+    let changed = session
+        .read_outcome(&replacement, &address, route.name, key)
+        .err()
+        .unwrap();
+    json!({"sent":sent,"results":results,"changed":changed})
+}
+
 fn requests(instance: Uuid) -> Value {
     let mut calls = Requests::new(instance);
     let first = calls.reserve("first").unwrap();
@@ -565,7 +686,7 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let hello: ServerHello = serde_json::from_value(cases[0]["result"]["hello"].clone()).unwrap();
     let instance = hello.instance_id;
-    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "recovery": recovery(), "interests": interests(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
+    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "lost": lost_creation(&hello), "recovery": recovery(), "interests": interests(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
         .to_string()
 }
 

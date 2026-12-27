@@ -124,6 +124,23 @@ async function harness(path: string, body: string, markerSize = 7) {
   let reads = 0;
   mockNativeIpc((command, args) => {
     const input = args as Record<string, string>;
+    if (command === "check_outcome") {
+      const check = args as {
+        operation: string;
+        params: WriteCall & { path: string; space: string };
+      };
+      expect(check.operation).toBe("write_page_body");
+      expect(check.params.path).toBe(path);
+      expect(check.params.space).toBe(SPACE);
+      reads++;
+      if (disk.readFails || disk.missing) throw new Error("Read unavailable");
+      if (
+        check.params.content !== disk.body ||
+        check.params.sourceVersion === disk.version
+      )
+        return { status: "unknown" };
+      return { status: "completed", value: { source_version: disk.version } };
+    }
     if (command === "read_page") {
       reads += 1;
       if (disk.missing) throw `File not found: ${path}`;

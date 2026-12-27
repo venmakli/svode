@@ -742,7 +742,8 @@ impl LocalHostRoute {
         {
             params.remove("projectPath");
         }
-        let key = (declaration.kind == Kind::Create).then(|| self.channel.operation_key());
+        let key =
+            svode_client::outcomes::key_for(declaration, &params, || self.channel.operation_key())?;
         let reply = match key {
             Some(key) => {
                 self.channel
@@ -756,11 +757,9 @@ impl LocalHostRoute {
             }
         };
         let mut value = reply.map_err(|error| match error {
-            ChannelError::Closed | ChannelError::UnexpectedReply => match (key, declaration.kind) {
-                (Some(key), _) => RuntimeError::CreationOutcomeUnknown { key },
-                (_, Kind::Read) => RuntimeError::RuntimeUnavailable,
-                _ => RuntimeError::OperationOutcomeUnknown,
-            },
+            ChannelError::Closed | ChannelError::UnexpectedReply => {
+                svode_client::outcomes::lost_host(key, declaration.kind)
+            }
             error => channel_error(error),
         })?;
         if declaration.capability == Capability::Mcp {

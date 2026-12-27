@@ -30,6 +30,8 @@ import type {
 import { normalizePagePath } from "../lib/path";
 import { confirmPageCreation } from "../lib/creation-outcome";
 
+export { confirmedBodyVersion } from "@/platform/pages/pages-api";
+
 export interface ReadPageInput {
   spacePath: string;
   path: string;

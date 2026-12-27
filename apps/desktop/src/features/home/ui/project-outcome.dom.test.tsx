@@ -95,7 +95,7 @@ if (!process.env.SVODE_HOME_OUTCOME_DOM) {
               request: { type: string; operation: string; key?: unknown };
               copySession?: number;
             };
-            if (request.type === "check_project_creation") {
+            if (request.type === "check_outcome") {
               checks.push({ ...request, copySession });
               if (readDenied)
                 throw {
@@ -175,7 +175,7 @@ if (!process.env.SVODE_HOME_OUTCOME_DOM) {
           );
           expect(checks).toEqual(
             Array(3).fill({
-              type: "check_project_creation",
+              type: "check_outcome",
               operation,
               key,
               copySession: undefined,

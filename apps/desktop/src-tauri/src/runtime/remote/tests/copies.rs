@@ -1325,9 +1325,9 @@ async fn exercise_lost_creation() {
     assert_eq!(reconnecting["payload"]["status"]["phase"], "reconnecting");
     assert_eq!(
         route
-            .check_page_creation(create.clone(), operation_key)
+            .check_creation("create_page", create.clone(), operation_key)
             .await
-            .unwrap()["path"],
+            .unwrap()["value"]["path"],
         "Created.md"
     );
     assert_eq!(
@@ -1345,7 +1345,9 @@ async fn exercise_lost_creation() {
         }
     }
     assert!(matches!(
-        route.check_page_creation(create, operation_key).await,
+        route
+            .check_creation("create_page", create, operation_key)
+            .await,
         Err(RuntimeError::OperationOutcomeUnknown)
     ));
     relay.abort();
@@ -1954,9 +1956,9 @@ async fn collection_metadata_routes_to_the_copy_and_creation_outcome_is_read_onl
     };
     assert_eq!(
         route
-            .check_collection_creation("create_template", create, key)
+            .check_creation("create_template", create, key)
             .await
-            .unwrap(),
+            .unwrap()["value"],
         "Tasks/.templates/Preset.md"
     );
     let route = choose(&routes, &key_b).await;

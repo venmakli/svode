@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
 use svode_client::{management::Removal, session::Session};
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
-    routing::{Kind, OperationRouting, Scope},
+    routing::{OperationRouting, Scope, TargetAddress, operations},
     stream::PositionedItem,
 };
 use svode_runtime::Address;
@@ -1641,22 +1642,7 @@ impl RemoteProject {
         } else {
             None
         };
-        let mut key = (declaration.kind == Kind::Create).then(|| client.operation_key());
-        if operation == "agent_runtime_queue"
-            && let Some(key) = &mut key
-        {
-            key.key = decode(params["request"]["operation"].clone())?;
-        }
-        if operation == "terminal_spawn_session" {
-            let attempt = params
-                .get("attemptId")
-                .and_then(Value::as_str)
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                .ok_or(RuntimeError::AddressDenied)?;
-            if let Some(key) = &mut key {
-                key.key = attempt;
-            }
-        }
+        let key = outcomes::key_for(declaration, params, || client.operation_key())?;
         let request = std::mem::take(params);
         let playback_source = operation == "content_source_issue"
             && matches!(
@@ -1672,7 +1658,7 @@ impl RemoteProject {
             })
             .flatten();
         // Only a CAS write needs its input after an interrupted delivery.
-        let recovery = (operation == "write_page_body").then(|| request.clone());
+        let recovery = Body::capture(operation, &request);
         let opened_id = request
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1714,11 +1700,9 @@ impl RemoteProject {
                 // An accepted pending shell belongs to the original copy even
                 // if the window has detached since the reply. Its projection
                 // only needs the original immutable host/instance evidence.
-                if operation == "terminal_spawn_session" {
+                if outcomes::original_handle(operation) {
                     let key = key.ok_or(RuntimeError::OperationOutcomeUnknown)?;
-                    if value["attemptId"] != json!(key.key) {
-                        return Err(RuntimeError::CreationOutcomeUnknown { key });
-                    }
+                    outcomes::require_attempt(operation, &value, key)?;
                     self.scope_terminal_result(&client, operation, &mut value)?;
                     return Ok(value);
                 }
@@ -1875,7 +1859,7 @@ impl RemoteProject {
                 value
             }
             Err(ChannelError::Operation(mut error)) => {
-                if operation != "terminal_spawn_session" {
+                if !outcomes::original_handle(operation) {
                     let state = self.state.lock().await;
                     self.require_client(&state, &client)?;
                 }
@@ -1885,24 +1869,19 @@ impl RemoteProject {
                 return Err(error);
             }
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
-                match (key, recovery, declaration.kind) {
-                    (Some(key), _, _)
-                        if self.uses_connection_recovery()
-                            && (operation == "create_page"
-                                || matches!(
-                                    declaration.capability,
-                                    Capability::Collections | Capability::Spaces
-                                )) =>
-                    {
-                        return Err(RuntimeError::CreationOutcomeUnknown { key });
-                    }
-                    (Some(key), _, _) => {
+                match outcomes::interrupted(
+                    declaration,
+                    key,
+                    recovery,
+                    self.uses_connection_recovery(),
+                )? {
+                    ReadBack::Key(key) => {
                         let mut result =
                             match self.recover_key(target.clone(), operation, key).await {
                                 Err(
                                     RuntimeError::OperationOutcomeUnknown
                                     | RuntimeError::RuntimeUnavailable,
-                                ) if operation == "terminal_spawn_session"
+                                ) if outcomes::original_handle(operation)
                                     && self.uses_connection_recovery() =>
                                 {
                                     return Err(RuntimeError::CreationOutcomeUnknown { key });
@@ -1910,7 +1889,7 @@ impl RemoteProject {
                                 result => result?,
                             };
                         if declaration.capability == Capability::Terminals {
-                            if operation == "terminal_spawn_session" {
+                            if outcomes::original_handle(operation) {
                                 // recover_key proved the original instance; no
                                 // second current-route connection is required.
                                 self.scope_terminal_result(&client, operation, &mut result)?;
@@ -1950,11 +1929,7 @@ impl RemoteProject {
                         )?;
                         result
                     }
-                    (None, Some(request), _) => self.recover_body(target.clone(), request).await?,
-                    (_, _, Kind::Read | Kind::Subscription) => {
-                        return Err(RuntimeError::RuntimeUnavailable);
-                    }
-                    _ => return Err(RuntimeError::OperationOutcomeUnknown),
+                    ReadBack::Body(body) => self.read_body_evidence(&target, body).await?,
                 }
             }
             Err(error) => return Err(channel_error(error)),
@@ -1971,10 +1946,8 @@ impl RemoteProject {
                 .ok_or(RuntimeError::AddressDenied)?;
             self.validate_web_content(token).await?;
         }
-        if operation == "terminal_spawn_session"
-            && key.is_none_or(|key| value["attemptId"] != json!(key.key))
-        {
-            return Err(RuntimeError::OperationOutcomeUnknown);
+        if let Some(key) = key {
+            outcomes::require_attempt(operation, &value, key)?;
         }
         if declaration.capability == Capability::Git {
             self.scope_git_evidence(&mut value)?;
@@ -1994,67 +1967,69 @@ impl RemoteProject {
         result
     }
 
-    pub(in crate::runtime) async fn check_terminal_creation(
+    pub(in crate::runtime) async fn check_body(
         &self,
         params: Value,
-        key: OperationKey,
     ) -> Result<Value, RuntimeError> {
-        let attempt = params
-            .get("attemptId")
-            .and_then(Value::as_str)
-            .and_then(|value| uuid::Uuid::parse_str(value).ok());
-        if attempt != Some(key.key) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        let operation = "terminal_spawn_session";
+        let operation = operations::write_page_body.name;
         let target = svode_runtime::route_operation(operation, &params, |address, routing| {
             self.target(address, routing.scope)
         })??;
-        let mut result = self.recover_key(target, operation, key).await?;
-        if result["attemptId"] != json!(key.key) {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
-        let client = self.connect().await?;
-        if client.hello().instance_id != key.instance_id {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
-        self.scope_terminal_result(&client, operation, &mut result)?;
-        Ok(result)
+        let body = params
+            .as_object()
+            .and_then(|params| Body::capture(operation, params))
+            .ok_or(RuntimeError::OperationOutcomeUnknown)?;
+        let value = self.read_body_evidence(&target, body).await?;
+        Ok(json!(OperationOutcome::Completed { value }))
     }
 
-    pub(in crate::runtime) async fn check_page_creation(
-        &self,
-        params: Value,
-        key: OperationKey,
-    ) -> Result<Value, RuntimeError> {
-        let target =
-            svode_runtime::route_operation("create_page", &params, |address, routing| {
-                self.target(address, routing.scope)
-            })??;
-        self.recover_key(target, "create_page", key).await
-    }
-
-    pub(in crate::runtime) async fn check_collection_creation(
+    pub(in crate::runtime) async fn check_creation(
         &self,
         operation: &str,
         params: Value,
         key: OperationKey,
     ) -> Result<Value, RuntimeError> {
-        let (target, routing) =
-            svode_runtime::route_operation(operation, &params, |address, routing| {
-                (self.target(address, routing.scope), routing)
-            })?;
-        if !matches!(
-            routing.capability,
-            Capability::Collections | Capability::Spaces
-        ) || routing.kind != Kind::Create
-        {
+        let check = Check::explicit(operation)?;
+        if matches!(check, Check::Body | Check::Home) {
             return Err(RuntimeError::AddressDenied);
         }
-        let mut result = self.recover_key(target?, operation, key).await?;
-        self.scope_collection_result(operation, &mut result);
-        self.scope_structure_index_result(operation, &mut result)?;
-        Ok(result)
+        if check == Check::Terminal {
+            outcomes::attempt(&params, key)?;
+        }
+        // A check carries only the original address fields. Never ask
+        // the renderer to retain or resubmit a clone URL or write payload.
+        let route = operations::lookup(operation).ok_or(RuntimeError::AddressDenied)?;
+        let target = match route.address(&params)? {
+            TargetAddress::Project(path) => self.target(Address::Project(&path), route.scope)?,
+            TargetAddress::Space { space, project } => self.target(
+                Address::Space {
+                    space: &space,
+                    project: project.as_deref(),
+                },
+                route.scope,
+            )?,
+            _ => return Err(RuntimeError::AddressDenied),
+        };
+        let mut outcome = self
+            .read_key(target, operation, key, Mode::Explicit)
+            .await?;
+        if let OperationOutcome::Completed { value } = &mut outcome {
+            match check {
+                Check::Terminal => {
+                    outcomes::require_attempt(operation, value, key)
+                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                    let client = self.connect().await?;
+                    outcomes::admit_key(operation, key, client.hello().instance_id)?;
+                    self.scope_terminal_result(&client, operation, value)?;
+                }
+                Check::Collection => {
+                    self.scope_collection_result(operation, value);
+                    self.scope_structure_index_result(operation, value)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(json!(outcome))
     }
 
     fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {
@@ -2069,26 +2044,45 @@ impl RemoteProject {
         operation: &str,
         key: OperationKey,
     ) -> Result<Value, RuntimeError> {
+        outcomes::recorded(
+            self.read_key(target, operation, key, Mode::Automatic)
+                .await?,
+        )
+    }
+
+    async fn read_key(
+        &self,
+        target: RequestAddress,
+        operation: &str,
+        key: OperationKey,
+        mode: Mode,
+    ) -> Result<OperationOutcome, RuntimeError> {
         tokio::time::timeout(OUTCOME_TIMEOUT, async {
             loop {
                 self.live()
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 if let Ok(client) = self.connect().await {
-                    if client.hello().instance_id != key.instance_id {
-                        return Err(RuntimeError::OperationOutcomeUnknown);
-                    }
+                    let read = {
+                        let state = self.state.lock().await;
+                        self.require_client(&state, &client)
+                            .and_then(|_| {
+                                state
+                                    .session
+                                    .read_outcome(client.hello(), &target, operation, key)
+                            })
+                            .map_err(|_| RuntimeError::OperationOutcomeUnknown)?
+                    };
                     let outcome = client
-                        .operation_outcome(target.clone(), operation, key)
+                        .operation_outcome(read.address, read.operation, read.key)
                         .await;
-                    self.require_client(&*self.state.lock().await, &client)
+                    let state = self.state.lock().await;
+                    self.require_client(&state, &client)
                         .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                    match outcome {
-                        Ok(OperationOutcome::Completed { value }) => return Ok(value),
-                        Ok(OperationOutcome::Failed { error }) => return Err(error),
-                        Ok(OperationOutcome::Unknown) => {
-                            return Err(RuntimeError::OperationOutcomeUnknown);
-                        }
-                        _ => {}
+                    if let Some(outcome) = mode.observe(outcome.ok()) {
+                        return state
+                            .session
+                            .deliver(read.delivery, Ok(outcome))
+                            .map_err(|_| RuntimeError::OperationOutcomeUnknown);
                     }
                 }
                 tokio::time::sleep(RECONNECT_INTERVAL).await;
@@ -2140,43 +2134,20 @@ impl RemoteProject {
             })
     }
 
-    pub(super) async fn recover_body(
+    pub(super) async fn read_body_evidence(
         &self,
-        target: RequestAddress,
-        request: Map<String, Value>,
+        target: &RequestAddress,
+        body: Body,
     ) -> Result<Value, RuntimeError> {
+        let (space_id, path) = body.read(target, &self.address)?;
         tokio::time::timeout(OUTCOME_TIMEOUT, async {
             loop {
                 self.live()
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                if let Ok(client) = self.connect().await {
-                    let RequestAddress::Space { project, space_id } = &target else {
-                        return Err(RuntimeError::OperationOutcomeUnknown);
-                    };
-                    if project != &self.address {
-                        return Err(RuntimeError::OperationOutcomeUnknown);
-                    }
-                    let path = request
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .ok_or(RuntimeError::OperationOutcomeUnknown)?;
-                    if let Ok(current) = self.read_page_on(&client, space_id.clone(), path).await {
-                        // The read proves the current body and revision. It cannot
-                        // prove a rename, backlink rewrite, or the write's nonce.
-                        let body = request.get("content");
-                        let version = current.get("source_version").and_then(Value::as_str);
-                        if body.is_some()
-                            && current.get("body") == body
-                            && version.is_some()
-                            && current.get("source_version") != request.get("sourceVersion")
-                        {
-                            return Ok(json!({
-                                "new_path": null, "modified_files": [], "modified_sources": [],
-                                "source_version": version, "write_nonce": "",
-                            }));
-                        }
-                        return Err(RuntimeError::OperationOutcomeUnknown);
-                    }
+                if let Ok(client) = self.connect().await
+                    && let Ok(current) = self.read_page_on(&client, space_id.clone(), path).await
+                {
+                    return body.reconcile(&current);
                 }
                 tokio::time::sleep(RECONNECT_INTERVAL).await;
             }

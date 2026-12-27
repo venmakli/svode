@@ -520,7 +520,8 @@ printf 'MANAGED_DONE\n'
         .await
         .unwrap();
     let checked = first
-        .check_terminal_creation(
+        .check_creation(
+            "terminal_spawn_session",
             pending_params,
             OperationKey {
                 instance_id: instance,
@@ -528,7 +529,8 @@ printf 'MANAGED_DONE\n'
             },
         )
         .await
-        .unwrap();
+        .unwrap()["value"]
+        .clone();
     assert_eq!(checked["ptyId"], pending["ptyId"]);
     let catalog = call("agent_sessions_list", json!({"projectPath":alias}))
         .await

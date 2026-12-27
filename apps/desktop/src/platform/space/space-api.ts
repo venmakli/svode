@@ -206,7 +206,11 @@ export interface CreateProjectInput {
 export function createProject(
   input: CreateProjectInput,
 ): Promise<SpaceInfoDto> {
-  return invokeHome<SpaceInfoDto>("create_project", { ...input });
+  return invokeHome<SpaceInfoDto>(
+    "create_project",
+    { ...input },
+    "provisioning",
+  );
 }
 
 export function openProjectFolder(path: string): Promise<SpaceInfoDto> {
@@ -218,7 +222,12 @@ export function cloneProject(
   targetPath: string,
   onProgress: (progress: CloneProgressDto) => void,
 ): Promise<SpaceInfoDto> {
-  return openHomeStream("project_clone", { url, targetPath }, onProgress);
+  return openHomeStream(
+    "project_clone",
+    { url, targetPath },
+    onProgress,
+    "provisioning",
+  );
 }
 
 export function deleteProject(

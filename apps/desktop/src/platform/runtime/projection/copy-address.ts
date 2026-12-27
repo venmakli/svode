@@ -2,6 +2,7 @@
 export function createCopyAddress(
   isRemoteCopyKey: (key: string | null | undefined) => boolean,
 ) {
+  let selection = {};
   let activeProject: string | undefined;
   let activeSession: number | undefined;
   const listeners = new Set<() => void>();
@@ -9,6 +10,7 @@ export function createCopyAddress(
   return {
     isRemoteCopyKey,
     setActiveHostOwnedProject(project: string | undefined) {
+      selection = {};
       activeProject = project;
     },
     isHostOwnedProject(project: string | null | undefined) {
@@ -25,8 +27,13 @@ export function createCopyAddress(
     },
     setActiveCopySession(session: number | undefined) {
       if (session === activeSession) return;
+      selection = {};
       activeSession = session;
       listeners.forEach((listener) => listener());
+    },
+    captureSelection() {
+      const original = selection;
+      return () => selection === original;
     },
     getActiveCopySession() {
       return activeSession;

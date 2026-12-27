@@ -99,6 +99,7 @@ test("copy retirement does not discard an accepted import key or replay its byte
           params: { ...destination, operationId: expect.any(String) },
         },
         copySession: 17,
+        recipient: "source",
       },
       {
         request: { type: "check_attachment_import", projectPath: project, key },

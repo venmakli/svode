@@ -209,15 +209,21 @@ async fn exercise(binary: PathBuf) {
     old.disconnect();
     assert_eq!(
         route
-            .check_page_creation(
+            .check_creation(
+                "create_page",
                 json!({"space":first,"parentPath":null,"title":"Created once"}),
                 key,
             )
             .await
-            .unwrap(),
+            .unwrap()["value"],
         accepted
     );
-    assert!(route.recover_body(target.clone(), request).await.is_ok());
+    let mut body_check = Value::Object(request);
+    body_check["space"] = json!(first);
+    let checked = route.check_body(body_check).await.unwrap();
+    assert_eq!(checked["status"], "completed");
+    assert_eq!(checked["value"]["write_nonce"], "");
+    assert!(checked["value"]["new_path"].is_null());
     let refreshed = notice(&mut notices, "runtime:refresh", None).await;
     assert_eq!(refreshed["payload"]["projectPath"], json!(first));
     assert!(

@@ -16,7 +16,7 @@ for (const expected of native) {
   const bytes = new Uint8Array(memory.buffer, offset, length);
   const actual = new globalThis.TextDecoder().decode(bytes);
   assert.equal(actual, expected);
-  const { transfers, positions, pages, cases, recovery } = JSON.parse(actual);
+  const { transfers, positions, pages, cases, recovery, lost } = JSON.parse(actual);
   assert.deepEqual(recovery, [["connected", false], ["connected", true], ["restarted", true], 3]);
   const { plan, restored, delivered, lag } = JSON.parse(actual).interests;
   const project = { machineId: cases[0].result.hello.machine.id, projectId: "A" };
@@ -36,6 +36,20 @@ for (const expected of native) {
     { phase: "finished", relocations: [{ from: "Plan.md", to: "Moved.md" }] },
   ]);
   assert.deepEqual(lag, { kind: "refresh" });
+  assert.deepEqual(lost.sent.map((call) => call.type), [
+    "request", "operation_outcome", "operation_outcome", "operation_outcome",
+  ]);
+  assert.equal(lost.sent[0].key.instanceId, cases[0].result.hello.instanceId);
+  for (const call of lost.sent) {
+    assert.equal(call.operation, "create_page");
+    assert.deepEqual(call.address, space);
+    assert.deepEqual(call.key, lost.sent[0].key);
+    if (call.type === "operation_outcome") assert.ok(!("params" in call));
+  }
+  assert.deepEqual(lost.results, [
+    null, { status: "running" }, { status: "completed", value: { path: "Once.md" } },
+  ]);
+  assert.equal(lost.changed.class, "operation_outcome_unknown");
   assert.equal(pages.sent.length, 2);
   for (const { request } of pages.sent) {
     assert.equal(request.operation, "read_page");

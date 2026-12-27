@@ -17,7 +17,11 @@ import {
   type PageSourceConflict,
   type WritePageResult,
 } from "@/features/page";
-import { readPage, writePage } from "@/features/page/page-api";
+import {
+  confirmedBodyVersion,
+  readPage,
+  writePage,
+} from "@/features/page/page-api";
 import {
   commitFileAndMaybeSync,
   commitSaveScopeAndMaybeSync,
@@ -325,19 +329,15 @@ export function useEditorDocumentWriter({
                   unconfirmedBodyRef.current !== unknown
                 )
                   return false;
-                const page = await readPage({ spacePath, path }).catch(
-                  () => null,
-                );
+                const version = await confirmedBodyVersion(error);
                 if (
                   unconfirmedBodyRef.current !== unknown ||
                   currentCacheKeyRef.current !== cacheKey ||
-                  !page?.source_version ||
-                  page.source_version === sourceVersion ||
-                  page.body !== content
+                  !version
                 )
                   return false;
                 setDocumentBaseline(baselineKey(path), {
-                  version: page.source_version,
+                  version,
                   body,
                 });
                 unconfirmedBodyRef.current = null;

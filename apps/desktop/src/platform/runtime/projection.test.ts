@@ -4,6 +4,8 @@ import {
   createRuntimeProjection,
   RuntimeCapabilityUnavailableError,
   RuntimeCopySupersededError,
+  RuntimeCreationNeedsCheck,
+  RuntimeOutcomeUnknownError,
   type Delivery,
   type RuntimeClient,
 } from "./projection";
@@ -46,6 +48,16 @@ function recipient(session: number, watching?: Promise<void>) {
         request.operation === "unwatch_space"
       )
         return undefined as Result;
+      if (request.operation === "write_page_body" && request.type === "call")
+        throw { class: "operation_outcome_unknown" };
+      if (request.type === "check_outcome")
+        return { status: "completed", value: "confirmed" } as Result;
+      if (
+        request.operation === "terminal_spawn_session" ||
+        request.operation === "git_clone_space" ||
+        request.type === "managed_attachment_import"
+      )
+        return (await result.promise) as Result;
       if (request.operation === "read_page") return "body" as Result;
       if (
         request.operation === "navigation_read" ||
@@ -214,4 +226,112 @@ test("watch releases reach the client while a prior confirmation is pending", as
   wait.resolve();
   await Promise.all([snapshot, started]);
   expect(ready).toBe(true);
+});
+
+test("late imports and PTY handles settle only their initiating promise", async () => {
+  for (const kind of ["import", "terminal"]) {
+    const owner = recipient(18);
+    const other = recipient(19);
+    const pending =
+      kind === "import"
+        ? owner.api.invokeManagedAttachment(
+            { projectPath: "opaque" },
+            undefined,
+            18,
+          )
+        : owner.api.invokeRuntime(
+            "terminal_spawn_session",
+            { projectPath: "opaque", attemptId: "a" },
+            { owner: "handle" },
+          );
+    owner.copy.setActiveCopySession(19);
+    owner.result.resolve(kind);
+    expect(await pending).toBe(kind);
+    expect(owner.calls.map((call) => call.copySession)).toEqual([18]);
+    expect(owner.calls[0]).toMatchObject({
+      recipient: kind === "import" ? "source" : "handle",
+    });
+    expect(other.calls).toEqual([]);
+  }
+});
+
+test("checking captures only original address fields and never follows a later selection", async () => {
+  const owner = recipient(3);
+  const params = {
+    projectPath: "opaque",
+    url: "private",
+    targetPath: "elsewhere",
+  };
+  const pending = owner.api.invokeRuntime("git_clone_space", params);
+  params.projectPath = "other";
+  const key = { instanceId: "instance", key: "once" };
+  owner.result.reject({ class: "creation_outcome_unknown", key });
+  const issue: unknown = await pending.catch((error: unknown) => error);
+  if (!(issue instanceof RuntimeCreationNeedsCheck)) throw issue;
+  expect(await issue.check()).toBe("confirmed");
+  expect(owner.calls[1]?.request).toEqual({
+    type: "check_outcome",
+    operation: "git_clone_space",
+    params: { projectPath: "opaque" },
+    key,
+  });
+  owner.copy.setActiveCopySession(4);
+  owner.copy.setActiveCopySession(3);
+  await expect(issue.check()).rejects.toBeInstanceOf(
+    RuntimeCopySupersededError,
+  );
+  expect(owner.calls).toHaveLength(2);
+});
+
+test("an unknown PTY attempt cannot check through the replacement copy", async () => {
+  const owner = recipient(8);
+  const pending = owner.api.invokeRuntime(
+    "terminal_spawn_session",
+    { projectPath: "opaque", attemptId: "a" },
+    { owner: "handle" },
+  );
+  owner.copy.setActiveCopySession(9);
+  owner.result.reject({
+    class: "creation_outcome_unknown",
+    key: { instanceId: "original", key: "a" },
+  });
+  const issue: unknown = await pending.catch((error: unknown) => error);
+  if (!(issue instanceof RuntimeCreationNeedsCheck)) throw issue;
+  expect(issue.runtimeInstanceId).toBe("original");
+  await expect(issue.check()).rejects.toBeInstanceOf(
+    RuntimeCopySupersededError,
+  );
+  expect(owner.calls).toHaveLength(1);
+});
+
+test("an explicit body read cannot settle after reopening the same local root", async () => {
+  const owner = recipient(1);
+  owner.copy.setActiveCopySession(undefined);
+  owner.copy.setActiveHostOwnedProject("/project");
+  const input = {
+    space: "/project",
+    path: "Plan.md",
+    sourceVersion: "v1",
+    content: "draft",
+  };
+  const pending = owner.api.invokeRuntime("write_page_body", input, {
+    owner: "body",
+  });
+  input.content = "later";
+  const issue: unknown = await pending.catch((error: unknown) => error);
+  if (!(issue instanceof RuntimeOutcomeUnknownError) || !issue.check)
+    throw issue;
+  const checking = issue.check();
+  owner.copy.setActiveHostOwnedProject("/project");
+  await expect(checking).rejects.toBeInstanceOf(RuntimeCopySupersededError);
+  await expect(issue.check()).rejects.toBeInstanceOf(
+    RuntimeCopySupersededError,
+  );
+  expect(owner.calls).toHaveLength(2);
+  expect(owner.calls[1]?.request).toEqual({
+    type: "check_outcome",
+    operation: "write_page_body",
+    params: { ...input, content: "draft" },
+    key: null,
+  });
 });

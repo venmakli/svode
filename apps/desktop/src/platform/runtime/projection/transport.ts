@@ -1,6 +1,7 @@
 export interface Delivery<Message> {
   copySession?: number;
   saved?: true;
+  recipient?: "handle" | "source";
   connectionId?: number;
   interestRevision?: number;
   onMessage?: (message: Message) => void;

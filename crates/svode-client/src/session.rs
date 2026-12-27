@@ -7,8 +7,9 @@ use crate::recovery::{Access, ConnectionFailure, ConnectionPhase, Recovery};
 
 use serde_json::{Map, Value};
 use svode_protocol::{
-    CallerIdentity, Capability, ProjectAddress, Projection, RequestAddress, RuntimeError,
-    ServerHello, routing::operations,
+    CallerIdentity, Capability, OperationKey, ProjectAddress, Projection, RequestAddress,
+    RuntimeError, ServerHello,
+    routing::{self, Kind, operations},
 };
 use uuid::Uuid;
 
@@ -33,6 +34,13 @@ struct Admission {
 /// A pending delivery keeps its exact admission alive, not the transport.
 /// Equal addresses, server instances and counters in two windows do not match.
 pub struct Delivery(Arc<Admission>);
+
+pub struct OutcomeRead {
+    pub address: RequestAddress,
+    pub operation: &'static str,
+    pub key: OperationKey,
+    pub delivery: Delivery,
+}
 
 pub struct PageRead {
     pub address: RequestAddress,
@@ -172,14 +180,7 @@ impl Session {
         Ok(())
     }
 
-    /// The adapter resolves an issued Space key. Only the relative document
-    /// path crosses the channel alongside the project and Space identifiers.
-    pub fn read_page(
-        &self,
-        hello: &ServerHello,
-        space_id: Option<String>,
-        path: String,
-    ) -> Result<PageRead, RuntimeError> {
+    fn admission(&self, hello: &ServerHello) -> Result<&Arc<Admission>, RuntimeError> {
         let channel = self
             .channel
             .as_ref()
@@ -189,6 +190,48 @@ impl Session {
         if channel.instance != hello.instance_id || channel.caller != hello.caller {
             return Err(RuntimeError::RuntimeRestarted);
         }
+        Ok(channel)
+    }
+
+    /// The query requires a fresh authenticated admission, even for the
+    /// same project. An old operation key is never reissued or rewritten.
+    pub fn read_outcome(
+        &self,
+        hello: &ServerHello,
+        address: &RequestAddress,
+        operation: &str,
+        key: OperationKey,
+    ) -> Result<OutcomeRead, RuntimeError> {
+        let channel = self.admission(hello)?;
+        if let RequestAddress::Project { project } | RequestAddress::Space { project, .. } = address
+            && project != &channel.project
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let route = routing::interface_operation(hello.projection, operation, |capability| {
+            hello.capabilities.contains(&capability)
+        })?;
+        if route.kind != Kind::Create {
+            return Err(RuntimeError::AddressDenied);
+        }
+        crate::outcomes::admit_key(operation, key, hello.instance_id)?;
+        Ok(OutcomeRead {
+            address: address.clone(),
+            operation: route.name,
+            key,
+            delivery: Delivery(channel.clone()),
+        })
+    }
+
+    /// The adapter resolves an issued Space key. Only the relative document
+    /// path crosses the channel alongside the project and Space identifiers.
+    pub fn read_page(
+        &self,
+        hello: &ServerHello,
+        space_id: Option<String>,
+        path: String,
+    ) -> Result<PageRead, RuntimeError> {
+        let channel = self.admission(hello)?;
         let route = operations::read_page;
         if !channel.pages {
             return Err(RuntimeError::CapabilityUnavailable);
