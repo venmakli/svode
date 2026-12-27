@@ -289,6 +289,96 @@ if (process.env.SVODE_MARKDOWN_READER_MERMAID_DOM !== "1") {
     }
   });
 
+  test("answer previews use a single shell and a themed SVG with text labels", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const render = (
+      content: string,
+      state: "growing" | "complete" | "incomplete" = "growing",
+    ) =>
+      act(async () => {
+        root.render(
+          <MarkdownReader
+            content={content}
+            policy={{
+              codeBlocks: { copy: state === "complete", diagrams: state },
+            }}
+            stream={state === "growing" ? "growing" : "complete"}
+          />,
+        );
+      });
+    const opener = "Intro.\n\n~~~mermaid\nflowchart LR\n  Alpha --> Beta\n";
+    const preview = "[data-markdown-reader-diagram] svg";
+    const copy = '[data-slot="code-block-copy-button"]';
+    try {
+      await render(opener);
+      expect(container.querySelector(copy)).toBeNull();
+      for (const end of ["~~~", "~~~x\n", "```\n", "~~\n"]) {
+        await render(opener + end);
+        expect(container.querySelector(copy)).toBeNull();
+        expect(container.querySelector(preview)).toBeNull();
+      }
+      const closed = opener + "~~~~\n";
+      await render(closed);
+      expect(container.querySelector(copy)).toBeTruthy();
+      const svg = await waitFor(() => container.querySelector(preview));
+      expect(svg.querySelector("foreignObject, image, a, script")).toBeNull();
+      expect(
+        Array.from(svg.querySelectorAll("text"), (node) => node.textContent),
+      ).toContain("Alpha");
+      expect(
+        container.querySelector('[data-streamdown="mermaid-block"]'),
+      ).toBeNull();
+      await render(closed + "\nMore");
+      expect(container.querySelector(preview)).toBe(svg);
+      await act(async () => {
+        document.documentElement.classList.add("dark");
+      });
+      const dark = await waitFor(() => {
+        const next = container.querySelector(preview);
+        return next !== svg ? next : null;
+      });
+      expect(dark.outerHTML).toContain("#1f2020");
+      await render(
+        '~~~mermaid\nflowchart TD\nA["Data: ready<br/>second"] --> B\n~~~\n',
+      );
+      const formatted = await waitFor(() => {
+        const next = container.querySelector(preview);
+        return next && next !== dark ? next : null;
+      });
+      expect(formatted.textContent).toContain("Data: ready");
+      expect(formatted.textContent).toContain("second");
+      expect(
+        formatted.querySelector("[marker-end]")?.getAttribute("marker-end"),
+      ).toStartWith("url(#");
+      for (const invalid of [
+        "~~~mermaid\n~~~",
+        hostileDiagram,
+        "~~~mermaid\nflowchart TD\nA -->\n~~~",
+      ]) {
+        await render(invalid, "complete");
+        await waitFor(() =>
+          container.querySelector("[data-markdown-reader-diagram-error]"),
+        );
+        expect(container.querySelector("pre")).toBeTruthy();
+        expect(container.querySelector(preview)).toBeNull();
+        expect(container.querySelector(copy) !== null).toBe(
+          invalid.includes("flowchart"),
+        );
+      }
+      await render(opener, "incomplete");
+      expect(container.querySelector(copy)).toBeNull();
+      expect(container.querySelector("pre")).toBeTruthy();
+      await render(opener, "complete");
+      await waitFor(() => container.querySelector(preview));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      document.documentElement.classList.remove("dark");
+    }
+  });
+
   // WebKit pulls a scrolled container back when a diagram SVG is re-inserted
   // near its end (DF-179), so an unchanged diagram keeps its element.
   test("rendering the reader again with the same text keeps the diagram SVG", async () => {

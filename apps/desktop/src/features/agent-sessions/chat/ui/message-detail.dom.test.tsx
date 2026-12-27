@@ -776,6 +776,160 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     }
   });
 
+  test("two identical diagrams in a growing answer have independent mode, wrap and clipboard, including across media and reconnect", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(value: string) {
+          writes.push(value);
+        },
+      },
+    });
+    const source = "flowchart LR\r\n  Alpha --> Beta";
+    const fence = "````mermaid\r\n" + source + "\r\n";
+    const prefix = "Start\r\n\r\n" + fence + "````\r\n\r\nText\r\n\r\n" + fence;
+    const item = (summary: string) => ({ ...message(false), summary });
+    try {
+      const view = await mount(snapshot(item(prefix)));
+      const { container } = view;
+      const blocks = container.querySelectorAll(blockSelector);
+      expect(blocks).toHaveLength(2);
+      expect(blocks[0].querySelector(copySelector)).toBeTruthy();
+      expect(blocks[1].querySelector(copySelector)).toBeNull();
+      const toggle = blocks[1].querySelector<HTMLButtonElement>(
+        "button[aria-pressed]",
+      )!;
+      await act(async () => toggle.click());
+      const wrap = blocks[1].querySelector<HTMLButtonElement>(
+        `button[title="${m.markdown_reader_wrap_lines()}"]`,
+      )!;
+      await act(async () => wrap.click());
+      expect(blocks[0].querySelector("pre")).toBeNull();
+      expect(toggle.getAttribute("aria-label")).toBe("Show source");
+      setLocale("ru", { reload: false });
+      await view.update({ ...snapshot(item(prefix)), connection: "closed" });
+      expect(toggle.getAttribute("aria-label")).toBe("Показать исходник");
+      expect(blocks[1].querySelector(copySelector)).toBeNull();
+      const provisional = prefix + "````";
+      await view.update(snapshot(item(provisional)));
+      expect(blocks[1].querySelector(copySelector)).toBeNull();
+      const closed = provisional + "\r\n";
+      const full = {
+        ...message(false),
+        kind: "agent_message" as const,
+        summary: closed + "~~~js\nfoo\n~~~",
+        media: [
+          {
+            id: "p",
+            offset: closed.length,
+            kind: "file" as const,
+            name: "file",
+            mimeType: null,
+            size: null,
+            hasData: false,
+            path: null,
+          },
+        ],
+      };
+      await view.update(snapshot(full));
+      expect(container.querySelectorAll(copySelector)).toHaveLength(2);
+      expect(wrap.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.isConnected).toBe(true);
+      await act(async () =>
+        blocks[1].querySelector<HTMLButtonElement>(copySelector)!.click(),
+      );
+      expect(writes).toEqual([source]);
+      await view.update(snapshot(full, false));
+      expect(container.querySelectorAll(copySelector)).toHaveLength(3);
+      expect(wrap.isConnected).toBe(true);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      setLocale("en", { reload: false });
+      await unmountAll();
+    }
+  });
+
+  test("visible Mermaid fences in a stale detail, summary or excerpt cannot unlock copy after a session change", async () => {
+    const source = "~~~mermaid\nflowchart LR\n  Alpha --> Beta\n~~~\n";
+    const item = () => ({ ...message(), summary: source });
+    try {
+      let resolve!: (value: AgentDetailOutcomeDto) => void;
+      answer = () =>
+        new Promise((done) => {
+          resolve = done;
+        });
+      const view = await mount(snapshot(item()));
+      const copy = () => view.container.querySelector(copySelector);
+      expect(copy()).toBeNull();
+      const stale = resolve;
+      const next = () => ({
+        ...snapshot(item()),
+        session: { ...key, sessionId: "other" },
+      });
+      await view.update(next());
+      await wait(10);
+      await act(async () => stale(text(source)));
+      expect(copy()).toBeNull();
+      await act(async () =>
+        resolve({
+          outcome: "available",
+          blocks: [
+            { type: "excerpt", head: source, omittedChars: 20, tail: "more" },
+          ],
+        }),
+      );
+      expect(copy()).toBeNull();
+      await view.update(next());
+      await wait(300);
+      await act(async () => resolve(text(source)));
+      expect(copy()).toBeTruthy();
+      await view.update(next());
+      expect(copy()).toBeNull();
+    } finally {
+      await unmountAll();
+    }
+  });
+
+  test("short delimiters inside long fences preserve literal markers and images in the clipboard", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(value: string) {
+          writes.push(value);
+        },
+      },
+    });
+    try {
+      for (const mark of ["~", "`"]) {
+        const source = [
+          "graph LR",
+          mark.repeat(3),
+          "MEDIA:/a/one.png",
+          "![one](/a/one.png)",
+          "[[as_document]]",
+        ].join("\n");
+        const summary = mark.repeat(4) + "mermaid\n" + source + "\n";
+        const item = (suffix: string) => ({
+          ...message(false),
+          summary: summary + suffix,
+        });
+        const view = await mount(snapshot(item("")));
+        expect(view.container.querySelector(copySelector)).toBeNull();
+        expect(view.container.querySelector("[data-media-state]")).toBeNull();
+        await view.update(snapshot(item(mark.repeat(5) + "\n")));
+        const copy =
+          view.container.querySelector<HTMLButtonElement>(copySelector)!;
+        await act(async () => copy.click());
+        expect(writes.at(-1)).toBe(source);
+        expect(view.container.querySelector("[data-media-state]")).toBeNull();
+      }
+    } finally {
+      await unmountAll();
+    }
+  });
+
   async function wait(ms: number) {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, ms));
@@ -787,7 +941,12 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
 }
 
 function installDomGlobals(dom: JSDOM) {
+  Object.assign(dom.window.SVGElement.prototype, {
+    getBBox: () => ({ x: 0, y: 0, width: 40, height: 16 }),
+    getComputedTextLength: () => 40,
+  });
   const values: Record<string, unknown> = {
+    DOMParser: dom.window.DOMParser,
     cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
     CSS: dom.window.CSS ?? { escape: (value: string) => value },
     CustomEvent: dom.window.CustomEvent,

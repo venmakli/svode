@@ -223,3 +223,25 @@ test("an agent message shows as tiles its segments, local markdown images and ME
     "/a/apple.png",
   ]);
 });
+
+test("the gallery and MEDIA conversion respect the same long fences as the reader", () => {
+  for (const mark of ["`", "~"]) {
+    for (const image of [
+      (path: string) => "MEDIA:" + path,
+      (path: string) => `![alt](${path})`,
+    ]) {
+      const first = image("/a/inside.png");
+      const second = image("/a/outside.png");
+      const source = [
+        mark.repeat(4) + "mermaid",
+        mark.repeat(3),
+        "[[as_document]]",
+        first,
+        mark.repeat(5),
+      ].join("\n");
+      const markdown = source + "\n" + second;
+      expect(withMediaImages(markdown, done).startsWith(source)).toBe(true);
+      expect(messageMediaPaths(markdown, [], base)).toEqual(["/a/outside.png"]);
+    }
+  }
+});

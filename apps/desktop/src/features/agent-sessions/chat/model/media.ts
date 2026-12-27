@@ -4,6 +4,7 @@ import type {
   AgentMediaSegmentDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
 import { mediaFamilyFromFormat, mediaFormatFromPath } from "@/features/media";
+import { markdownFences } from "@/shared/lib/markdown-fences";
 import { pathKey } from "@/shared/lib/local-paths";
 import { fileExtension, fileName, type Attachment } from "./attachments";
 import type { TimelineTurn } from "./timeline";
@@ -177,7 +178,13 @@ export function agentMessageParts(
     .sort((left, right) => left.at - right.at || left.index - right.index);
   const parts: MessagePart[] = [];
   let cursor = 0;
-  for (const { segment, at } of placed) {
+  // A media offset can fall inside a fence, including its closing line.
+  // Keep the entire code block together so neither half becomes prose.
+  const fences = markdownFences(text);
+  let fence = fences.next().value;
+  for (const { segment, at: offset } of placed) {
+    while (fence && offset >= fence.end) fence = fences.next().value;
+    const at = fence && offset > fence.start ? fence.end : offset;
     const between = text.slice(cursor, at);
     const last = parts.at(-1);
     const media = chatMediaOf(itemId, segment);

@@ -24,7 +24,8 @@ import * as m from "@/paraglide/messages.js";
 import { getLocale } from "@/paraglide/runtime.js";
 import { cn } from "@/shared/lib/utils";
 
-import { CodeActionsContext, ReaderPre } from "./markdown-reader-code";
+import { diagramBlocks, type DiagramSource } from "./markdown-reader-diagram";
+import { CodeActionsContext, ReaderBlock, ReaderPre } from "./markdown-reader-code";
 
 type RehypePlugin = NonNullable<StreamdownProps["rehypePlugins"]>[number];
 
@@ -69,7 +70,7 @@ export interface MarkdownReaderImage {
 
 export interface MarkdownReaderPolicy {
   /** Interactive blocks with a per-block wrap toggle and optional copying. */
-  codeBlocks?: { copy: boolean };
+  codeBlocks?: { copy: boolean; diagrams?: DiagramSource };
   /**
    * A link as the policy shows it; nothing leaves its text. `label` is that
    * text as plain text, without its markup.
@@ -176,7 +177,15 @@ export function MarkdownReader({
   const codeBlocks = Boolean(policy.codeBlocks);
   const canCopy = policy.codeBlocks?.copy ?? false;
   const locale = getLocale();
-  const codeActions = useMemo(() => ({ canCopy, locale }), [canCopy, locale]);
+  const diagrams = policy.codeBlocks?.diagrams;
+  const blocks = useMemo(
+    () => (diagrams ? diagramBlocks(content) : undefined),
+    [content, diagrams],
+  );
+  const codeActions = useMemo(
+    () => ({ canCopy, locale, diagrams, blocks, theme: colorScheme }),
+    [canCopy, locale, diagrams, blocks, colorScheme],
+  );
   const components = useMemo<StreamdownProps["components"]>(
     () => ({
       ...(typeset && typesetComponents),
@@ -235,6 +244,7 @@ export function MarkdownReader({
         mode={stream ? "streaming" : "static"}
         parseIncompleteMarkdown={stream === "growing"}
         animated={false}
+        BlockComponent={diagrams ? ReaderBlock : undefined}
         components={components}
         controls={readerControls}
         isAnimating={false}
@@ -253,6 +263,7 @@ export function MarkdownReader({
       colorScheme,
       components,
       content,
+      diagrams,
       copyCode,
       rehypePlugins,
       stream,

@@ -244,3 +244,16 @@ test("media without a file get a file name by their MIME type", () => {
     "shot.png",
   );
 });
+
+test("a media offset never splits a Markdown fence into independently renderable fragments", () => {
+  const code = "~~~mermaid\nA --> B\n~~~\n";
+  const parts = agentMessageParts("m", code + "After", [
+    segment("1", { offset: code.indexOf("B") }),
+    segment("2", { offset: code.length - 1 }),
+  ]);
+  expect(parts).toMatchObject([
+    { type: "text", text: code },
+    { type: "media", media: [{ key: "m:1" }, { key: "m:2" }] },
+    { type: "text", text: "After" },
+  ]);
+});

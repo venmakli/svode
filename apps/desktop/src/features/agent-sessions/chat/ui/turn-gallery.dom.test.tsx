@@ -353,6 +353,43 @@ if (process.env.SVODE_TURN_GALLERY_DOM !== "1") {
     }
   });
 
+  test("media in long fences stay in the gallery, media after the fence stay in the answer", async () => {
+    const source = [
+      "````mermaid",
+      "```",
+      "MEDIA:/project/inside.png",
+      "[[as_document]]",
+      "````",
+      "MEDIA:/project/outside.png",
+      "",
+      "~~~~mermaid",
+      "~~~",
+      "![second](/project/second.png)",
+      "~~~~",
+      "![after.png](/project/after.png)",
+    ].join("\n");
+    try {
+      await mount([
+        user("t6", "Fenced media"),
+        tool("gen6", "t6", "other", [
+          segment("inside"),
+          segment("outside"),
+          segment("second"),
+          segment("after"),
+        ]),
+        answer("done6", "t6", source),
+        done("t6"),
+      ]);
+      const rows = turnItems("Fenced media", "More");
+      expect(tiles(rows.find(isGallery))).toBe("inside.png,second.png");
+      const reply = rows.find((row) => row.querySelector("[data-slot=code-block]"));
+      expect(tiles(reply)).toBe("outside.png,after.png");
+      expect(reply?.textContent).toContain("[[as_document]]");
+    } finally {
+      await unmountAll();
+    }
+  });
+
   test("the gallery leaves out what the answer shows, keeps media without a path and of earlier messages", async () => {
     try {
       await mount();

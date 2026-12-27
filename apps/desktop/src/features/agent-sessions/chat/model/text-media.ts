@@ -1,3 +1,4 @@
+import { markdownLines } from "@/shared/lib/markdown-fences";
 import { fileName } from "./attachments";
 import { mediaKindOfPath, type ChatMedia } from "./media";
 import { isAbsolute, linkTarget, type PathBase } from "./text-paths";
@@ -98,7 +99,6 @@ export function textImageParts(
   return parts;
 }
 
-const FENCE = /^ {0,3}(?:```|~~~)/;
 const HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
 const INLINE_CODE = /(`+)[^`]*?\1/g;
 const MARKDOWN_IMAGE =
@@ -111,12 +111,7 @@ const ESCAPED = /\\([!-/:-@[-`{-~])/g;
  */
 export function markdownImages(text: string): TextImage[] {
   const images: TextImage[] = [];
-  let fenced = false;
-  for (const line of text.split("\n")) {
-    if (FENCE.test(line)) {
-      fenced = !fenced;
-      continue;
-    }
+  for (const { line, fenced } of markdownLines(text)) {
     if (fenced || HEADING.test(line)) continue;
     const code = line.replace(INLINE_CODE, (span) => " ".repeat(span.length));
     for (const match of code.matchAll(MARKDOWN_IMAGE)) {
@@ -192,20 +187,12 @@ export function withMediaImages(
   { complete }: { complete: boolean },
 ): string {
   if (!text.includes(MEDIA_MARKER) && !text.includes("[[")) return text;
-  let fenced = false;
   let shown = "";
-  for (const line of text.split(/(?<=\n)/)) {
-    const start = line.trimStart();
-    if (start.startsWith("```") || start.startsWith("~~~")) {
-      fenced = !fenced;
-      shown += line;
-      continue;
-    }
-    if (fenced || (!complete && !line.endsWith("\n"))) {
-      shown += line;
-      continue;
-    }
-    shown += lineWithMediaImages(line.replace(HIDDEN_MARKERS, ""));
+  for (const { line, fenced } of markdownLines(text)) {
+    shown +=
+      fenced || (!complete && !line.endsWith("\n"))
+        ? line
+        : lineWithMediaImages(line.replace(HIDDEN_MARKERS, ""));
   }
   return shown;
 }

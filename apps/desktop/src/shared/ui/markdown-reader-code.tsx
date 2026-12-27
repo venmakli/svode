@@ -12,7 +12,14 @@ import {
   type HighlightOptions,
   type HighlightResult,
 } from "@streamdown/code";
-import { WrapTextIcon } from "lucide-react";
+import { Block, type BlockProps } from "streamdown";
+import {
+  useDiagram,
+  type diagramBlocks,
+  type DiagramSource,
+  type DiagramTheme,
+} from "./markdown-reader-diagram";
+import { CodeXmlIcon, WrapTextIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   CodeBlock,
@@ -31,9 +38,24 @@ import { baseLocale, type Locale } from "@/paraglide/runtime.js";
 export const CodeActionsContext = createContext<{
   canCopy: boolean;
   locale: Locale;
-}>({ canCopy: false, locale: baseLocale });
+  diagrams?: DiagramSource;
+  blocks?: ReturnType<typeof diagramBlocks>;
+  theme: DiagramTheme;
+}>({ canCopy: false, locale: baseLocale, theme: "light" });
+
+const BlockIndex = createContext(-1);
+
+export function ReaderBlock(props: BlockProps) {
+  return (
+    <BlockIndex.Provider value={props.index}>
+      <Block {...props} />
+    </BlockIndex.Provider>
+  );
+}
 
 export function ReaderPre({ children }: { children?: ReactNode }) {
+  const { diagrams, blocks } = useContext(CodeActionsContext);
+  const index = useContext(BlockIndex);
   if (
     !isValidElement<{
       children?: ReactNode;
@@ -45,6 +67,22 @@ export function ReaderPre({ children }: { children?: ReactNode }) {
   }
   const { className, children: text } = children.props;
   const language = className?.match(/\blanguage-(\S+)/)?.[1] ?? "";
+  if (
+    language === "mermaid" &&
+    diagrams &&
+    (text == null || typeof text === "string")
+  ) {
+    const fence = blocks?.get(index);
+    const state =
+      diagrams === "growing" && fence?.closedLine ? "complete" : diagrams;
+    return (
+      <ReaderCodeBlock
+        language="Mermaid"
+        source={fence?.source ?? (text ?? "").replace(/\n$/, "")}
+        diagram={state}
+      />
+    );
+  }
   if (language === "mermaid" || (text != null && typeof text !== "string")) {
     // Preserve Streamdown's own pre-to-code marker for diagram rendering.
     return cloneElement(children, { "data-block": "true" });
@@ -60,31 +98,61 @@ export function ReaderPre({ children }: { children?: ReactNode }) {
 function ReaderCodeBlock({
   source,
   language,
+  diagram,
 }: {
   source: string;
   language: string;
+  diagram?: DiagramSource;
 }) {
-  const { canCopy, locale } = useContext(CodeActionsContext);
+  const { canCopy, locale, theme } = useContext(CodeActionsContext);
   const [wrap, setWrap] = useState(false);
-  const tokens = useTokens(source, language);
+  const [showSource, setShowSource] = useState(false);
+  const ready = diagram === "complete" && !!source.trim();
+  const svg = useDiagram(ready ? source : null, theme);
+  const reason =
+    diagram === "incomplete"
+      ? m.markdown_reader_diagram_incomplete({}, { locale })
+      : diagram === "complete" && !ready
+        ? m.markdown_reader_diagram_empty({}, { locale })
+        : svg === null
+          ? m.markdown_reader_diagram_invalid({}, { locale })
+          : null;
+  const codeVisible = !diagram || showSource || !!reason;
+  const tokens = useTokens(source, diagram ? "" : language);
+  const sourceLabel = m.markdown_reader_diagram_source({}, { locale });
   const wrapLabel = m.markdown_reader_wrap_lines({}, { locale });
   return (
     <CodeBlock className="not-typeset">
-      <CodeBlockHeader>
+      <CodeBlockHeader className="flex-wrap">
         {language && <CodeBlockTitle>{language}</CodeBlockTitle>}
         <CodeBlockActions>
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost"
-            title={wrapLabel}
-            aria-label={wrapLabel}
-            aria-pressed={wrap}
-            onClick={() => setWrap((value) => !value)}
-          >
-            <WrapTextIcon />
-          </Button>
-          {canCopy && (
+          {diagram && !reason && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              title={sourceLabel}
+              aria-label={sourceLabel}
+              aria-pressed={showSource}
+              onClick={() => setShowSource((value) => !value)}
+            >
+              <CodeXmlIcon />
+            </Button>
+          )}
+          {codeVisible && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              title={wrapLabel}
+              aria-label={wrapLabel}
+              aria-pressed={wrap}
+              onClick={() => setWrap((value) => !value)}
+            >
+              <WrapTextIcon />
+            </Button>
+          )}
+          {(diagram ? ready : canCopy) && (
             <CodeBlockCopyButton
               key={source}
               type="button"
@@ -96,27 +164,63 @@ function ReaderCodeBlock({
           )}
         </CodeBlockActions>
       </CodeBlockHeader>
-      <CodeBlockContent wrap={wrap} className="data-wrap:**:wrap-anywhere">
-        {source.split("\n").map((line, index) => {
-          const row = tokens?.[index];
-          return (
-            <CodeBlockLine key={index}>
-              {row && row.map((token) => token.content).join("") === line
-                ? row.map((token, position) => (
-                    <span
-                      key={position}
-                      style={token.htmlStyle}
-                      className="dark:text-(--shiki-dark)!"
-                    >
-                      {token.content}
-                    </span>
-                  ))
-                : line}
-            </CodeBlockLine>
-          );
-        })}
-      </CodeBlockContent>
+      {reason && (
+        <p
+          role="status"
+          className="px-3 pt-2 text-xs text-muted-foreground"
+          data-markdown-reader-diagram-error
+        >
+          {reason}
+        </p>
+      )}
+      {!codeVisible &&
+        (svg ? (
+          <DiagramPreview svg={svg} />
+        ) : (
+          <div
+            role="status"
+            className="flex h-40 items-center justify-center text-xs text-muted-foreground"
+          >
+            {ready
+              ? m.markdown_reader_diagram_drawing({}, { locale })
+              : m.markdown_reader_diagram_waiting({}, { locale })}
+          </div>
+        ))}
+      {codeVisible && (
+        <CodeBlockContent wrap={wrap} className="data-wrap:**:wrap-anywhere">
+          {source.split("\n").map((line, index) => {
+            const row = tokens?.[index];
+            return (
+              <CodeBlockLine key={index}>
+                {row && row.map((token) => token.content).join("") === line
+                  ? row.map((token, position) => (
+                      <span
+                        key={position}
+                        style={token.htmlStyle}
+                        className="dark:text-(--shiki-dark)!"
+                      >
+                        {token.content}
+                      </span>
+                    ))
+                  : line}
+              </CodeBlockLine>
+            );
+          })}
+        </CodeBlockContent>
+      )}
     </CodeBlock>
+  );
+}
+
+function DiagramPreview({ svg }: { svg: Element }) {
+  return (
+    <div
+      className="h-64 w-full p-3"
+      data-markdown-reader-diagram
+      ref={(node) => {
+        if (node && node.firstChild !== svg) node.replaceChildren(svg);
+      }}
+    />
   );
 }
 

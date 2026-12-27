@@ -48,14 +48,14 @@ export function ChatMessage({
   const text = expanded ?? item.summary;
   // Display may fall back to a summary or an earlier read. Neither is a
   // source for actions on the complete message or on any of its code blocks.
-  const complete =
-    !streaming &&
+  const continuous =
     !interrupted &&
     item.status !== "failed" &&
     (!item.hasDetail ||
       (current &&
         detail?.outcome === "available" &&
         detail.blocks[0]?.type === "text"));
+  const complete = continuous && !streaming;
   const user = item.kind === "user_message";
   const fork = useMessageFork(item, text, complete);
   const canCopy =
@@ -82,7 +82,9 @@ export function ChatMessage({
             text={text}
             media={item.media}
             streaming={streaming}
-            copyCode={canCopy}
+            sourceState={
+              continuous ? (streaming ? "growing" : "complete") : "incomplete"
+            }
           />
         )}
         {notice !== null && (
