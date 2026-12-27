@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use svode_client::targets::Opening;
+use svode_client::{management::Handoff, targets::Opening};
 
 use serde::Serialize;
 
@@ -99,7 +99,7 @@ impl RemoteRoutes {
         reconnect: CopyConnector,
     ) -> (String, PreparedCopy) {
         let ready = Arc::new(PreparedState {
-            channel: std::sync::Mutex::new(PreparedChannel::Waiting(Box::new(channel))),
+            channel: std::sync::Mutex::new(Handoff::Waiting(Box::new(channel))),
             taken: tokio::sync::Notify::new(),
         });
         let source = ready.clone();
@@ -132,12 +132,10 @@ impl RemoteRoutes {
             .cloned()
             .ok_or(RuntimeError::AddressDenied)?;
         suspended.saved(&source.address, passive, || {
-            source.prepared.as_ref().is_some_and(|prepared| {
-                matches!(
-                    *prepared.channel.lock().unwrap(),
-                    PreparedChannel::Waiting(_)
-                )
-            })
+            source
+                .prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.channel.lock().unwrap().waiting())
         })?;
         Ok(source)
     }
@@ -204,14 +202,8 @@ impl RemoteRoutes {
     }
 }
 
-enum PreparedChannel {
-    Waiting(Box<ChannelClient>),
-    Claimed,
-    Cancelled,
-}
-
 struct PreparedState {
-    channel: std::sync::Mutex<PreparedChannel>,
+    channel: std::sync::Mutex<Handoff<Box<ChannelClient>>>,
     taken: tokio::sync::Notify,
 }
 
@@ -219,18 +211,16 @@ impl PreparedState {
     /// Only the first explicit consumer takes the authenticated channel.
     /// Claimed sources may subsequently use the strict reconnect connector.
     fn claim(&self) -> Result<Option<ChannelClient>, ChannelError> {
-        let mut state = self.channel.lock().unwrap();
-        match std::mem::replace(&mut *state, PreparedChannel::Claimed) {
-            PreparedChannel::Waiting(channel) => {
-                self.taken.notify_one();
-                Ok(Some(*channel))
-            }
-            PreparedChannel::Claimed => Ok(None),
-            PreparedChannel::Cancelled => {
-                *state = PreparedChannel::Cancelled;
-                Err(ChannelError::Closed)
-            }
-        }
+        let channel = self
+            .channel
+            .lock()
+            .unwrap()
+            .claim()
+            .map_err(|_| ChannelError::Closed)?;
+        Ok(channel.map(|channel| {
+            self.taken.notify_one();
+            *channel
+        }))
     }
 }
 
@@ -244,10 +234,7 @@ impl PreparedCopy {
 
 impl Drop for PreparedCopy {
     fn drop(&mut self) {
-        let mut state = self.0.channel.lock().unwrap();
-        if matches!(*state, PreparedChannel::Waiting(_)) {
-            *state = PreparedChannel::Cancelled;
-        }
+        self.0.channel.lock().unwrap().cancel();
     }
 }
 

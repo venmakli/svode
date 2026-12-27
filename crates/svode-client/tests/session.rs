@@ -112,3 +112,139 @@ fn a_different_server_or_device_cannot_submit_on_the_installed_channel() {
         Err(RuntimeError::RuntimeRestarted)
     ));
 }
+
+#[test]
+fn management_binds_selection_and_removal_before_focus_changes() {
+    use svode_client::{
+        active::ActiveContexts,
+        management::{Owner, Removal},
+    };
+    use svode_protocol::ActiveProjectContext;
+
+    let (a, mut hello) = fixture();
+    hello.capabilities.push(Capability::ProjectRemoval);
+    let owner = Owner::from_host(&hello);
+    let b = owner.address("other".into());
+    let mut contexts = ActiveContexts::default();
+    let context = || ActiveProjectContext {
+        project_path: "same".into(),
+        active_space_id: None,
+        active_space_path: "same".into(),
+    };
+    contexts.bind("a".into(), context(), Some((a.clone(), 1)));
+    let (revision, source) = contexts.selection();
+    let source = source.unwrap();
+    let removal = Removal::bind(&hello, &source.project).unwrap();
+    contexts.bind("b".into(), context(), Some((b.clone(), 2)));
+    assert_ne!(revision, contexts.revision());
+    assert_eq!(contexts.selection().1.unwrap().route, 2);
+    assert!(!source.admitted(&hello, &b, &hello));
+    assert!(source.admitted(&hello, &a, &hello));
+    assert!(owner.selection(Some(&a), &b).is_err());
+    assert!(owner.snapshot(&a, "other").is_err());
+    assert!(owner.catalogue([&a, &a]).is_err());
+    let params = removal
+        .external_params(&hello, true, || unreachable!())
+        .unwrap();
+    assert_eq!(params["hostAddress"], serde_json::json!(a));
+    assert!(removal.verify([&a, &b]).is_err());
+    removal.verify([&b]).unwrap();
+    let mut substituted = serde_json::json!({"id":a.project_id,"hostAddress":b});
+    assert!(Removal::local_params(&hello, &mut substituted).is_err());
+    contexts.invalidate("b", true);
+    assert!(contexts.selection().1.is_none());
+    assert!(contexts.current().is_none());
+
+    let (_, mut reader) = fixture();
+    reader.instance_id = Uuid::nil();
+    removal.reader(&reader).unwrap();
+    assert!(!source.admitted(&hello, &a, &reader));
+    reader.caller.device_id = Uuid::nil();
+    assert!(removal.reader(&reader).is_err());
+    reader.caller = hello.caller;
+    reader.machine.id = Uuid::nil();
+    assert!(removal.reader(&reader).is_err());
+}
+
+#[test]
+fn passive_machine_read_never_claims_explicit_channel_or_survives_disconnect() {
+    use svode_client::{management::Handoff, recovery::ConnectionPhase, targets::Machines};
+    let (address, hello) = fixture();
+    let machine = hello.machine.id;
+    let mut machines = Machines::default();
+    let mut handoff = Handoff::Waiting(42);
+    assert!(
+        machines
+            .saved(&address, true, || handoff.waiting())
+            .is_err()
+    );
+    machines
+        .saved(&address, false, || handoff.waiting())
+        .unwrap();
+    assert_eq!(handoff.claim().unwrap(), Some(42));
+    handoff.cancel();
+    assert_eq!(handoff.claim().unwrap(), None);
+    let mut cancelled = Handoff::Waiting(1);
+    cancelled.cancel();
+    assert!(cancelled.claim().is_err());
+    machines
+        .saved(&address, true, || handoff.waiting())
+        .unwrap();
+
+    let read = machines.begin_read(machine).unwrap();
+    machines.suspend(machine, ConnectionPhase::Disconnected);
+    assert!(machines.begin_read(machine).is_err());
+    machines.resume(machine);
+    assert!(machines.validate_read(&read, true, Some(machine)).is_err());
+    let fresh = machines.begin_read(machine).unwrap();
+    machines.validate_read(&fresh, true, Some(machine)).unwrap();
+    assert!(
+        machines
+            .validate_read(&fresh, false, Some(machine))
+            .is_err()
+    );
+    assert!(
+        machines
+            .validate_read(&fresh, true, Some(Uuid::nil()))
+            .is_err()
+    );
+}
+
+#[test]
+fn profile_edit_requires_the_admitted_participant_on_request_and_readback() {
+    use svode_client::management::Owner;
+    let (_, mut hello) = fixture();
+    let owner = Owner::from_host(&hello);
+    owner.profile(hello.caller.participant_id).unwrap();
+    assert!(owner.profile(Uuid::nil()).is_err());
+    hello.projection = Projection::Agent;
+    assert!(
+        Owner::from_host(&hello)
+            .profile(hello.caller.participant_id)
+            .is_err()
+    );
+}
+
+#[test]
+fn management_admission_keeps_passive_catalogue_and_explicit_selection_distinct() {
+    use svode_client::management::admit_host;
+    use svode_protocol::routing::names::{
+        LIST_OPERATION, LOCAL_SELECT_OPERATION, SELECT_OPERATION,
+    };
+    let (_, mut hello) = fixture();
+    hello.capabilities.push(Capability::ProjectCatalogue);
+    admit_host(&hello, LIST_OPERATION).unwrap();
+    assert!(admit_host(&hello, SELECT_OPERATION).is_err());
+    assert!(admit_host(&hello, LOCAL_SELECT_OPERATION).is_err());
+    hello.capabilities = vec![Capability::ProjectSelection, Capability::Pages];
+    admit_host(&hello, LIST_OPERATION).unwrap();
+    assert!(admit_host(&hello, SELECT_OPERATION).is_err());
+    hello.capabilities.push(Capability::ProjectDetails);
+    admit_host(&hello, SELECT_OPERATION).unwrap();
+    assert!(admit_host(&hello, LOCAL_SELECT_OPERATION).is_err());
+    assert!(admit_host(&hello, "read_page").is_err());
+    hello.capabilities.push(Capability::LocalProjectOpen);
+    admit_host(&hello, LOCAL_SELECT_OPERATION).unwrap();
+    hello.projection = Projection::Agent;
+    assert!(admit_host(&hello, LOCAL_SELECT_OPERATION).is_err());
+}

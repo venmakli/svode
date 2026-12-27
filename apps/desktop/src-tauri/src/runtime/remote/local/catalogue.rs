@@ -4,9 +4,12 @@
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use svode_client::management::{Owner, admit_host};
 use svode_protocol::{
     Capability, ProjectAddress, RequestAddress, RuntimeError, SignalNotification,
-    routing::names::{LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, SNAPSHOT_OPERATION},
+    routing::names::{
+        LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, LOCAL_RECHECK_OPERATION, SNAPSHOT_OPERATION,
+    },
 };
 use svode_runtime::channel::ChannelClient;
 use svode_runtime::project_open::KnownProject;
@@ -25,34 +28,17 @@ impl LocalHostRoute {
     /// reads and reconnections stay join-only, even for a missing folder.
     pub(crate) async fn recheck_projects(&self) -> Result<(), RuntimeError> {
         let channel = self.catalogue_client()?;
-        if !channel
-            .hello()
-            .capabilities
-            .contains(&Capability::LocalProjectOpen)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
+        admit_host(channel.hello(), LOCAL_RECHECK_OPERATION)?;
         decode(
             channel
-                .call(
-                    RequestAddress::Host,
-                    svode_protocol::routing::names::LOCAL_RECHECK_OPERATION,
-                    Map::new(),
-                )
+                .call(RequestAddress::Host, LOCAL_RECHECK_OPERATION, Map::new())
                 .await
                 .map_err(channel_error)?,
         )
     }
 
     fn catalogue_client(&self) -> Result<&ChannelClient, RuntimeError> {
-        if !self
-            .channel
-            .hello()
-            .capabilities
-            .contains(&Capability::ProjectCatalogue)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
+        admit_host(self.channel.hello(), LIST_LOCAL_PROJECTS_OPERATION)?;
         Ok(&self.channel)
     }
 
@@ -76,23 +62,17 @@ impl LocalHostRoute {
 
     pub(crate) async fn registered_projects(&self) -> Result<Vec<KnownProject>, RuntimeError> {
         let records: Vec<KnownProject> = self.catalogue_read(LIST_OPERATION, Map::new()).await?;
-        if records
-            .iter()
-            .any(|record| record.address.machine_id != self.channel.hello().machine.id)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
+        Owner::from_host(self.channel.hello())
+            .catalogue(records.iter().map(|record| &record.address))?;
         Ok(records)
     }
 
     async fn validated_registered_projects(&self) -> Result<Vec<KnownProject>, RuntimeError> {
         let records = self.registered_projects().await?;
-        let mut seen = std::collections::HashSet::new();
-        if records.iter().any(|record| {
-            record.address.project_id.is_empty()
-                || !Path::new(&record.path).is_absolute()
-                || !seen.insert(&record.address)
-        }) {
+        if records
+            .iter()
+            .any(|record| !Path::new(&record.path).is_absolute())
+        {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(records)
@@ -102,18 +82,15 @@ impl LocalHostRoute {
         &self,
         address: &ProjectAddress,
     ) -> Result<SpaceInfo, RuntimeError> {
-        if address.machine_id != self.channel.hello().machine.id {
-            return Err(RuntimeError::AddressDenied);
-        }
+        let owner = Owner::from_host(self.channel.hello());
+        owner.project(address)?;
         let snapshot: SpaceInfo = self
             .catalogue_read(
                 SNAPSHOT_OPERATION,
                 Map::from_iter([("address".into(), json!(address))]),
             )
             .await?;
-        if snapshot.id != address.project_id {
-            return Err(RuntimeError::AddressDenied);
-        }
+        owner.snapshot(address, &snapshot.id)?;
         Ok(snapshot)
     }
 
@@ -189,7 +166,7 @@ impl RemoteRoutes {
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
         let host = self.local_host(LocalHostIntent::JoinOnly).await?;
         let path = PathBuf::from(&record.path);
-        if host.channel.hello().machine.id != record.address.machine_id || !path.is_absolute() {
+        if !path.is_absolute() {
             return Err(RuntimeError::AddressDenied);
         }
         let snapshot = host.registered_snapshot(&record.address).await?;
@@ -210,8 +187,7 @@ impl RemoteRoutes {
                 .select_registered(&record.address, &path, false)
                 .await?
             {
-                svode_runtime::project_open::LocalSelectionOutcome::Opened { address }
-                    if address == record.address => {}
+                svode_runtime::project_open::LocalSelectionOutcome::Opened { .. } => {}
                 _ => return Err(RuntimeError::AddressDenied),
             }
         }

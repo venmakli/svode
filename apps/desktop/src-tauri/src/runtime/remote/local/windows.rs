@@ -53,21 +53,11 @@ impl LocalWindowOpening {
 
 impl LocalHostRoute {
     pub(crate) fn address(&self, id: String) -> ProjectAddress {
-        ProjectAddress {
-            machine_id: self.channel.hello().machine.id,
-            project_id: id,
-        }
+        svode_client::management::Owner::from_host(self.channel.hello()).address(id)
     }
 
     pub(crate) async fn last_view(&self) -> Result<LocalLastView, RuntimeError> {
-        if !self
-            .channel
-            .hello()
-            .capabilities
-            .contains(&svode_protocol::Capability::LocalProjectOpen)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
+        svode_client::management::admit_host(self.channel.hello(), LOCAL_LAST_VIEW_OPERATION)?;
         decode(
             self.channel
                 .call(RequestAddress::Host, LOCAL_LAST_VIEW_OPERATION, Map::new())
@@ -80,14 +70,7 @@ impl LocalHostRoute {
         &self,
         view: LastView,
     ) -> Result<(), RuntimeError> {
-        if !self
-            .channel
-            .hello()
-            .capabilities
-            .contains(&svode_protocol::Capability::LocalProjectOpen)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
+        svode_client::management::admit_host(self.channel.hello(), LOCAL_SET_LAST_VIEW_OPERATION)?;
         decode(
             self.channel
                 .call(
@@ -408,8 +391,10 @@ impl RemoteRoutes {
         let outcome = host
             .select_registered(&route.address, &route.root, false)
             .await?;
-        if !matches!(outcome, svode_runtime::project_open::LocalSelectionOutcome::Opened { address } if address == route.address)
-            || !self.current(label, route)
+        if !matches!(
+            outcome,
+            svode_runtime::project_open::LocalSelectionOutcome::Opened { .. }
+        ) || !self.current(label, route)
         {
             return Err(RuntimeError::AddressDenied);
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use svode_client::session::Session;
+use svode_client::{management::Removal, session::Session};
 use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
@@ -45,32 +45,20 @@ impl RemoteProject {
                 error.error
             }
         })?;
+        let removal = Removal::bind(channel.hello(), &self.address)?;
         if check_only {
-            return self.check_removal(&channel).await;
+            return Self::check_removal(&removal, &channel).await;
         }
-        if !channel
-            .hello()
-            .capabilities
-            .contains(&Capability::ProjectRemoval)
-        {
-            let update_host = channel
+        let params = removal.external_params(channel.hello(), delete_files, || {
+            channel
                 .hello()
                 .build
                 .parse()
                 .ok()
-                .is_some_and(|build| std::cmp::Ord::cmp(&build, &package.version).is_lt());
-            return Err(RuntimeError::RemoteCapabilityUnavailable { update_host });
-        }
+                .is_some_and(|build| std::cmp::Ord::cmp(&build, &package.version).is_lt())
+        })?;
         match channel
-            .call(
-                RequestAddress::Host,
-                "delete_project",
-                Map::from_iter([
-                    ("id".into(), json!(self.address.project_id)),
-                    ("hostAddress".into(), json!(self.address)),
-                    ("deleteFiles".into(), json!(delete_files)),
-                ]),
-            )
+            .call(RequestAddress::Host, "delete_project", params)
             .await
         {
             Ok(_) => Ok(Value::Null),
@@ -81,7 +69,7 @@ impl RemoteProject {
                 let Ok(reader) = self.connect_channel(None).await else {
                     return Err(RuntimeError::OperationOutcomeUnknown);
                 };
-                self.check_removal(&reader)
+                Self::check_removal(&removal, &reader)
                     .await
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)
             }
@@ -89,18 +77,20 @@ impl RemoteProject {
         }
     }
 
-    async fn check_removal(&self, channel: &ChannelClient) -> Result<Value, RuntimeError> {
+    async fn check_removal(
+        removal: &Removal<'_>,
+        channel: &ChannelClient,
+    ) -> Result<Value, RuntimeError> {
         use svode_protocol::routing::names::LIST_OPERATION;
         use svode_runtime::project_open::KnownProject;
+        removal.reader(channel.hello())?;
         let records: Vec<KnownProject> = decode(
             channel
                 .call(RequestAddress::Host, LIST_OPERATION, Map::new())
                 .await
                 .map_err(channel_error)?,
         )?;
-        if records.iter().any(|record| record.address == self.address) {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
+        removal.verify(records.iter().map(|record| &record.address))?;
         Ok(Value::Null)
     }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use svode_client::{management::Owner, targets::MachineRead};
 use svode_core::process::ProcessTree;
 use svode_core::runtime::identity::{
     DeviceIdentity, MachineIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
@@ -166,11 +167,7 @@ impl MachineReport {
 }
 
 pub(super) async fn read_lifecycle(channel: &ChannelClient) -> Result<LifecycleStatus, SshError> {
-    if !channel
-        .hello()
-        .capabilities
-        .contains(&svode_protocol::Capability::Lifecycle)
-    {
+    if svode_client::management::admit_host(channel.hello(), STATUS_OPERATION).is_err() {
         return Err(SshError::new(
             "SSH_LIFECYCLE_UNAVAILABLE",
             "This runtime does not advertise machine lifecycle controls.",
@@ -207,11 +204,7 @@ pub(super) async fn stop_runtime(
     channel: &ChannelClient,
     confirmation: Option<String>,
 ) -> Result<StopOutcome, SshError> {
-    if !channel
-        .hello()
-        .capabilities
-        .contains(&svode_protocol::Capability::Lifecycle)
-    {
+    if svode_client::management::admit_host(channel.hello(), STOP_OPERATION).is_err() {
         return Err(SshError::new(
             "SSH_LIFECYCLE_UNAVAILABLE",
             "This runtime does not advertise machine lifecycle controls.",
@@ -441,19 +434,26 @@ async fn saved(app: &AppHandle, id: Uuid) -> Result<SavedMachine, SshError> {
         .map_err(SshError::catalog)?
 }
 
+fn unavailable_profile() -> SshError {
+    SshError::new(
+        "SSH_PROFILE_UNAVAILABLE",
+        "Connect to the saved machine to read its participant profile.",
+    )
+}
+
 /// A machine profile is host-scoped, even when accessed from a project row.
-async fn profile_channel(app: &AppHandle, id: Uuid) -> Result<Arc<ChannelClient>, SshError> {
-    let record = saved(app, id).await?;
+async fn profile_channel(
+    app: &AppHandle,
+    id: Uuid,
+) -> Result<(MachineRead, Arc<ChannelClient>), SshError> {
     let routes = app.state::<RemoteRoutes>();
-    let unavailable = || {
-        SshError::new(
-            "SSH_PROFILE_UNAVAILABLE",
-            "Connect to the saved machine to read its participant profile.",
-        )
-    };
-    if routes.machine_phase(id).is_some() {
-        return Err(unavailable());
-    }
+    let read = routes
+        .begin_machine_read(id)
+        .map_err(|_| unavailable_profile())?;
+    let record = saved(app, id).await?;
+    routes
+        .validate_machine_read(&read, true, None)
+        .map_err(|_| unavailable_profile())?;
     let channel = if let Some(active) = routes.machine_channel(id) {
         active
     } else {
@@ -470,13 +470,14 @@ async fn profile_channel(app: &AppHandle, id: Uuid) -> Result<Arc<ChannelClient>
                 })?,
         )
     };
-    if routes.machine_phase(id).is_some()
-        || saved(app, id).await?.address != record.address
-        || channel.hello().machine.id != id
-    {
-        return Err(unavailable());
-    }
-    Ok(channel)
+    routes
+        .validate_machine_read(
+            &read,
+            saved(app, id).await?.address == record.address,
+            Some(&channel),
+        )
+        .map_err(|_| unavailable_profile())?;
+    Ok((read, channel))
 }
 
 fn profile_channel_error(error: ChannelError) -> SshError {
@@ -497,7 +498,8 @@ pub(crate) async fn ssh_read_owner_profile(
     app: AppHandle,
     machine_id: Uuid,
 ) -> Result<ProfileSnapshot, SshError> {
-    let channel = profile_channel(&app, machine_id).await?;
+    let (read, channel) = profile_channel(&app, machine_id).await?;
+    let owner = Owner::from_host(channel.hello());
     let snapshot = tokio::time::timeout(STATUS_TIMEOUT, channel.read_owner_profile())
         .await
         .map_err(|_| {
@@ -507,7 +509,10 @@ pub(crate) async fn ssh_read_owner_profile(
             )
         })?
         .map_err(profile_channel_error)?;
-    if snapshot.participant_id != channel.hello().caller.participant_id {
+    app.state::<RemoteRoutes>()
+        .validate_machine_read(&read, true, Some(&channel))
+        .map_err(|_| unavailable_profile())?;
+    if owner.profile(snapshot.participant_id).is_err() {
         return Err(SshError::new(
             "SSH_PROFILE_UNAVAILABLE",
             "The profile belongs to a different participant.",
@@ -524,8 +529,9 @@ pub(crate) async fn ssh_update_owner_profile(
     expected_revision: Uuid,
     profile: ParticipantProfile,
 ) -> Result<ProfileMutation, SshError> {
-    let channel = profile_channel(&app, machine_id).await?;
-    if channel.hello().caller.participant_id != participant_id {
+    let (read, channel) = profile_channel(&app, machine_id).await?;
+    let owner = Owner::from_host(channel.hello());
+    if owner.profile(participant_id).is_err() {
         return Err(SshError::new(
             "SSH_PROFILE_UNAVAILABLE",
             "The saved participant identity has changed.",
@@ -551,7 +557,12 @@ pub(crate) async fn ssh_update_owner_profile(
                     canonical
                 }
             };
-            if canonical.participant_id != participant_id {
+            if owner.profile(canonical.participant_id).is_err()
+                || app
+                    .state::<RemoteRoutes>()
+                    .validate_machine_read(&read, true, Some(&channel))
+                    .is_err()
+            {
                 return Err(unknown());
             }
             Ok(mutation)
@@ -569,14 +580,17 @@ pub(crate) async fn ssh_machine_status(
     let Some(id) = machine_id else {
         return local_status(&app).await;
     };
-    let record = saved(&app, id).await?;
     let routes = app.state::<RemoteRoutes>();
-    if let Some(phase) = routes.machine_phase(id) {
-        // A user-disconnected machine must not be joined by a background read.
+    let read = match routes.begin_machine_read(id) {
+        Ok(read) => read,
+        Err(phase) => return Ok(MachineReport::blank(phase)),
+    };
+    let record = saved(&app, id).await?;
+    let client_device = device(&app).await?;
+    if let Err(phase) = routes.validate_machine_read(&read, true, None) {
         return Ok(MachineReport::blank(phase));
     }
     let active = routes.machine_channel(id);
-    let client_device = device(&app).await?;
     let (service, joined) = tokio::join!(background_service_report(&record), async {
         if let Some(active) = active {
             Ok(active)
@@ -586,11 +600,12 @@ pub(crate) async fn ssh_machine_status(
                 .map(Arc::new)
         }
     });
-    if let Some(phase) = routes.machine_phase(id) {
+    if let Err(phase) = routes.validate_machine_read(
+        &read,
+        saved(&app, id).await?.address == record.address,
+        joined.as_deref().ok(),
+    ) {
         return Ok(MachineReport::blank(phase));
-    }
-    if saved(&app, id).await?.address != record.address {
-        return Ok(MachineReport::blank(ConnectionPhase::Reconnecting));
     }
     if let Err(error) = &service {
         if error.code == "SSH_MACHINE_CHANGED" {
@@ -612,6 +627,9 @@ pub(crate) async fn ssh_machine_status(
             }
         }
         Err(failure) => report.connection_failure(failure),
+    }
+    if let Err(phase) = routes.validate_machine_read(&read, true, None) {
+        return Ok(MachineReport::blank(phase));
     }
     Ok(report)
 }

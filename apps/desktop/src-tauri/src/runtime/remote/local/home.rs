@@ -366,8 +366,6 @@ impl RemoteRoutes {
         };
         if !self.current(&selected.label, &route)
             || !matches!(&route.placement, super::super::ProjectPlacement::Local { control, .. } if Arc::ptr_eq(control, &host.control))
-            || route.address != selected.project
-            || selected.project.machine_id != host.channel.hello().machine.id
         {
             return clear;
         }
@@ -375,8 +373,7 @@ impl RemoteRoutes {
         if state.metadata_only
             || !state.client.as_ref().is_some_and(|channel| {
                 !channel.is_closed()
-                    && channel.hello().instance_id == host.channel.hello().instance_id
-                    && channel.hello().caller == host.channel.hello().caller
+                    && selected.admitted(host.channel.hello(), &route.address, channel.hello())
             })
             || route.live().is_err()
             || !self.current(&selected.label, &route)

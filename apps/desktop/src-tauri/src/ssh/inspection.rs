@@ -12,6 +12,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use svode_client::management::Owner;
 use svode_core::process::{ProcessTree, TreeStop};
 use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::host_inspection::HostInspection;
@@ -1373,16 +1374,7 @@ async fn project_flow(
         }
     }
 
-    if !channel
-        .hello()
-        .capabilities
-        .contains(&Capability::ProjectSelection)
-        || !channel
-            .hello()
-            .capabilities
-            .contains(&Capability::ProjectDetails)
-        || !channel.hello().capabilities.contains(&Capability::Pages)
-    {
+    if svode_client::management::admit_host(channel.hello(), SELECT_OPERATION).is_err() {
         return Err(SshError::new(
             "SSH_PROJECT_CAPABILITY",
             "The host runtime cannot open projects with this Desktop. Update the host runtime.",
@@ -1391,6 +1383,9 @@ async fn project_flow(
 
     if registry_only {
         let address = saved.ok_or_else(stale)?;
+        Owner::from_host(channel.hello())
+            .project(&address)
+            .map_err(|_| stale())?;
         attempts.transfer(session.owner, session.id)?;
         let (key, prepared) = app.state::<RemoteRoutes>().prepare_authenticated_copy(
             address,
@@ -1432,7 +1427,9 @@ async fn project_flow(
                         "Choose an existing registered project.",
                     ));
                 };
-                if address.machine_id != machine.id || *session.cancel.borrow() {
+                if Owner::from_host(channel.hello()).project(&address).is_err()
+                    || *session.cancel.borrow()
+                {
                     return Err(stale());
                 }
                 // Host selection has opening/repair side effects. This read is
@@ -1450,6 +1447,9 @@ async fn project_flow(
                     .map_err(SshError::channel)?;
                 let snapshot: svode_runtime::projects::SpaceInfo =
                     serde_json::from_value(value).map_err(SshError::catalog)?;
+                Owner::from_host(channel.hello())
+                    .snapshot(&address, &snapshot.id)
+                    .map_err(|_| stale())?;
                 if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready
                     || *session.cancel.borrow()
                 {
@@ -1608,6 +1608,9 @@ async fn project_flow(
             .map_err(SshError::channel)?;
         let projects: Vec<KnownProject> =
             serde_json::from_value(value).map_err(SshError::catalog)?;
+        Owner::from_host(channel.hello())
+            .catalogue(projects.iter().map(|record| &record.address))
+            .map_err(|_| stale())?;
         let view = Ulid::new().to_string();
         attempts.publish_view(session.owner, session.id, &view)?;
         session
@@ -2088,8 +2091,16 @@ async fn select_project(
     selection: ProjectSelection,
 ) -> Result<(ProjectAddress, svode_runtime::projects::SpaceInfo), ChannelError> {
     // Keyed operation, sent once. A lost response does not retry a mutation.
+    let owner = Owner::from_host(channel.hello());
+    let requested = match &selection {
+        ProjectSelection::Registered { address } => {
+            owner.project(address).map_err(ChannelError::Operation)?;
+            Some(address)
+        }
+        ProjectSelection::Path { .. } => None,
+    };
     let Value::Object(params) =
-        serde_json::to_value(selection).map_err(|_| ChannelError::InvalidMessage)?
+        serde_json::to_value(&selection).map_err(|_| ChannelError::InvalidMessage)?
     else {
         return Err(ChannelError::InvalidMessage);
     };
@@ -2099,9 +2110,9 @@ async fn select_project(
         .await?;
     let address: ProjectAddress =
         serde_json::from_value(value).map_err(|_| ChannelError::InvalidMessage)?;
-    if address.machine_id != channel.hello().machine.id {
-        return Err(ChannelError::InvalidMessage);
-    }
+    owner
+        .selection(requested, &address)
+        .map_err(|_| ChannelError::InvalidMessage)?;
     let value = channel
         .call(
             RequestAddress::Space {

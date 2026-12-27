@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use svode_client::management::{Owner, Removal};
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, ProjectAddress, RequestAddress, RuntimeError,
     routing::names::{LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, OPEN_OPERATION},
@@ -60,11 +61,14 @@ impl LocalHostRoute {
         &self,
         path: &Path,
     ) -> Result<ProjectAddress, RuntimeError> {
-        self.local_open_call(
-            OPEN_OPERATION,
-            Map::from_iter([("path".into(), json!(path))]),
-        )
-        .await
+        let address = self
+            .local_open_call(
+                OPEN_OPERATION,
+                Map::from_iter([("path".into(), json!(path))]),
+            )
+            .await?;
+        Owner::from_host(self.channel.hello()).selection(None, &address)?;
+        Ok(address)
     }
 
     pub(super) async fn select_registered(
@@ -73,18 +77,29 @@ impl LocalHostRoute {
         expected_path: &Path,
         record_open: bool,
     ) -> Result<LocalSelectionOutcome, RuntimeError> {
-        if address.machine_id != self.channel.hello().machine.id {
-            return Err(RuntimeError::AddressDenied);
-        }
-        self.local_open_call(
-            LOCAL_SELECT_OPERATION,
-            Map::from_iter([
-                ("address".into(), json!(address)),
-                ("expectedPath".into(), json!(expected_path)),
-                ("recordOpen".into(), json!(record_open)),
-            ]),
-        )
-        .await
+        let owner = Owner::from_host(self.channel.hello());
+        owner.project(address)?;
+        let outcome = self
+            .local_open_call(
+                LOCAL_SELECT_OPERATION,
+                Map::from_iter([
+                    ("address".into(), json!(address)),
+                    ("expectedPath".into(), json!(expected_path)),
+                    ("recordOpen".into(), json!(record_open)),
+                ]),
+            )
+            .await?;
+        let received = match &outcome {
+            LocalSelectionOutcome::Opened { address } => address,
+            LocalSelectionOutcome::ConfigUnreadable {
+                address, project, ..
+            } => {
+                owner.snapshot(address, &project.id)?;
+                address
+            }
+        };
+        owner.selection(Some(address), received)?;
+        Ok(outcome)
     }
 
     /// Explicit readback never replays a mutation, including selection or
@@ -121,17 +136,13 @@ impl LocalHostRoute {
         address: &ProjectAddress,
         deleted_path: Option<&Path>,
     ) -> Result<(), RuntimeError> {
-        if address.machine_id != self.channel.hello().machine.id {
-            return Err(RuntimeError::AddressDenied);
-        }
-        if self
-            .registered_projects()
-            .await?
-            .iter()
-            .any(|record| &record.address == address)
-        {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
+        let removal = Removal::bind(self.channel.hello(), address)?;
+        removal.verify(
+            self.registered_projects()
+                .await?
+                .iter()
+                .map(|record| &record.address),
+        )?;
         if let Some(path) = deleted_path {
             let exists = self
                 .call("project_target_exists", json!({"path":path}))
@@ -164,21 +175,7 @@ impl LocalHostRoute {
             | "git_credential_save_clone"
             | "git_credential_check_clone" => self.call(operation, params).await,
             "delete_project" => {
-                let id = params
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or(RuntimeError::AddressDenied)?;
-                let address = ProjectAddress {
-                    machine_id: self.channel.hello().machine.id,
-                    project_id: id.into(),
-                };
-                if params
-                    .get("hostAddress")
-                    .is_some_and(|value| !value.is_null() && value != &json!(address))
-                {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                params["hostAddress"] = json!(address);
+                Removal::local_params(self.channel.hello(), &mut params)?;
                 self.call(operation, params).await
             }
             "project_clone" => {

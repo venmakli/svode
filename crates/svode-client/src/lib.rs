@@ -1,6 +1,8 @@
 //! Transport-independent state of a single Svode channel.
 
+pub mod active;
 pub mod flow;
+pub mod management;
 pub mod positioned;
 pub mod recovery;
 pub mod requests;

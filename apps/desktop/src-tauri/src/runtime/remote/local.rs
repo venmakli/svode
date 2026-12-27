@@ -517,16 +517,10 @@ impl RemoteRoutes {
         if !Arc::ptr_eq(&self.local_control, &host.control) {
             return Err(RuntimeError::AddressDenied);
         }
-        let machine_id = host.channel.hello().machine.id;
-        for capability in [
-            Capability::LocalProjectOpen,
-            Capability::ProjectDetails,
-            Capability::Pages,
-        ] {
-            if !host.channel.hello().capabilities.contains(&capability) {
-                return Err(RuntimeError::CapabilityUnavailable);
-            }
-        }
+        svode_client::management::admit_host(
+            host.channel.hello(),
+            svode_protocol::routing::names::LOCAL_SELECT_OPERATION,
+        )?;
         async {
             // Preserve the opening generation across the registered snapshot
             // read, not only after its reply arrives.
@@ -583,14 +577,13 @@ impl RemoteRoutes {
                     return Err(RuntimeError::AddressDenied);
                 }
                 match host.select_registered(&address, &path, record_open).await? {
-                    LocalSelectionOutcome::Opened { address: opened } if opened == address => {
+                    LocalSelectionOutcome::Opened { address: opened } => {
                         // Preparation can import existing submodules and
                         // explicit open stamps the registry. Deliver the
                         // post-open projection, still fenced to the chosen path.
                         let current = host.registered_snapshot(&opened).await?;
                         if current.status != svode_core::index::resolver::SpaceStatus::Ready
                             || current.config_unreadable.is_some()
-                            || current.id != address.project_id
                             || Path::new(&current.path) != path
                         {
                             return Err(RuntimeError::AddressDenied);
@@ -599,12 +592,10 @@ impl RemoteRoutes {
                         opened
                     }
                     LocalSelectionOutcome::ConfigUnreadable {
-                        address: opened,
+                        address: _,
                         project,
                         canonical_path,
-                    } if opened == address
-                        && project.id == address.project_id
-                        && Path::new(&project.path) == path
+                    } if Path::new(&project.path) == path
                         && project.config_unreadable.is_some()
                         && canonical.as_ref().is_some_and(|path| path == &canonical_path) =>
                     {
@@ -615,9 +606,6 @@ impl RemoteRoutes {
             } else {
                 host.open_project_path(request_path).await?
             };
-            if address.machine_id != machine_id {
-                return Err(RuntimeError::AddressDenied);
-            }
             let canonical = match canonical {
                 Some(canonical) => canonical,
                 None => {
@@ -688,10 +676,7 @@ impl LocalHostRoute {
         id: &str,
         expected_path: &str,
     ) -> Result<svode_runtime::content_source::native::NativePathProof, RuntimeError> {
-        let address = ProjectAddress {
-            machine_id: self.channel.hello().machine.id,
-            project_id: id.into(),
-        };
+        let address = self.address(id.into());
         let value = self
             .channel
             .call(

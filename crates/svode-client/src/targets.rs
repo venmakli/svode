@@ -14,6 +14,12 @@ use crate::recovery::ConnectionPhase;
 pub trait ProjectCopy {
     fn address(&self) -> &ProjectAddress;
     fn session(&self) -> Option<u64>;
+
+    fn require_address(&self, expected: &ProjectAddress) -> Result<(), RuntimeError> {
+        (self.address() == expected)
+            .then_some(())
+            .ok_or(RuntimeError::AddressDenied)
+    }
 }
 
 pub struct Recipients<T>(HashMap<String, Arc<T>>);
@@ -163,23 +169,67 @@ impl Openings {
 }
 
 #[derive(Default)]
-pub struct Machines(HashMap<Uuid, ConnectionPhase>);
+pub struct Machines {
+    suspended: HashMap<Uuid, ConnectionPhase>,
+    readers: HashMap<Uuid, Arc<()>>,
+}
+
+/// An in-flight passive read belongs to one admission, even across a
+/// disconnect immediately followed by an explicit resume of the same host.
+pub struct MachineRead {
+    machine: Uuid,
+    admission: Arc<()>,
+}
 
 impl Machines {
     pub fn phase(&self, machine: Uuid) -> Option<ConnectionPhase> {
-        self.0.get(&machine).copied()
+        self.suspended.get(&machine).copied()
     }
 
     pub fn suspend(&mut self, machine: Uuid, phase: ConnectionPhase) {
-        self.0.insert(machine, phase);
+        self.readers.remove(&machine);
+        self.suspended.insert(machine, phase);
     }
 
     pub fn resume(&mut self, machine: Uuid) {
-        self.0.remove(&machine);
+        self.suspended.remove(&machine);
+    }
+
+    pub fn begin_read(&mut self, machine: Uuid) -> Result<MachineRead, ConnectionPhase> {
+        if let Some(phase) = self.phase(machine) {
+            return Err(phase);
+        }
+        Ok(MachineRead {
+            machine,
+            admission: self.readers.entry(machine).or_default().clone(),
+        })
+    }
+
+    pub fn validate_read(
+        &self,
+        read: &MachineRead,
+        unchanged: bool,
+        connected: Option<Uuid>,
+    ) -> Result<(), ConnectionPhase> {
+        if let Some(phase) = self.phase(read.machine) {
+            return Err(phase);
+        }
+        if !unchanged
+            || !self
+                .readers
+                .get(&read.machine)
+                .is_some_and(|admission| Arc::ptr_eq(admission, &read.admission))
+        {
+            return Err(ConnectionPhase::Reconnecting);
+        }
+        if connected.is_some_and(|id| id != read.machine) {
+            return Err(ConnectionPhase::MachineChanged);
+        }
+        Ok(())
     }
 
     pub fn admit(&self, machine: Uuid) -> Result<(), RuntimeError> {
-        if self.0.contains_key(&machine) {
+        if self.suspended.contains_key(&machine) {
             return Err(RuntimeError::RemoteConnectionUnavailable);
         }
         Ok(())

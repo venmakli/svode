@@ -187,6 +187,10 @@ pub(super) fn reconnect_connector(
         let app = app.clone();
         let device = device.clone();
         Box::pin(async move {
+            let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
+            let disconnected =
+                |phase| ConnectionFailure::transport(phase, "Disconnected on this Desktop".into());
+            let read = routes.begin_machine_read(expected).map_err(disconnected)?;
             let handle = app.clone();
             let target = tokio::task::spawn_blocking(move || {
                 handle
@@ -200,38 +204,27 @@ pub(super) fn reconnect_connector(
             .map_err(|error| {
                 ConnectionFailure::transport(ConnectionPhase::MachineRemoved, error.message)
             })?;
-            if let Some(phase) = app
-                .state::<crate::runtime::remote::RemoteRoutes>()
-                .machine_phase(expected)
-            {
-                return Err(ConnectionFailure::transport(
-                    phase,
-                    "Disconnected on this Desktop".into(),
-                ));
-            }
+            routes
+                .validate_machine_read(&read, true, None)
+                .map_err(disconnected)?;
             let channel = join(target.address.clone(), device, expected).await?;
-            if let Some(phase) = app
-                .state::<crate::runtime::remote::RemoteRoutes>()
-                .machine_phase(expected)
-            {
-                channel.disconnect();
-                return Err(ConnectionFailure::transport(
-                    phase,
-                    "Disconnected on this Desktop".into(),
-                ));
-            }
             let current = app
                 .state::<super::catalog::MachineCatalog>()
                 .saved_machine(expected)
                 .map_err(|error| {
                     ConnectionFailure::transport(ConnectionPhase::MachineRemoved, error.message)
                 })?;
-            if current.address != target.address {
+            if let Err(phase) = routes.validate_machine_read(
+                &read,
+                current.address == target.address,
+                Some(&channel),
+            ) {
                 channel.disconnect();
-                return Err(ConnectionFailure::transport(
-                    ConnectionPhase::Reconnecting,
-                    "The saved machine address changed.".into(),
-                ));
+                return Err(if phase == ConnectionPhase::Reconnecting {
+                    ConnectionFailure::transport(phase, "The saved machine address changed.".into())
+                } else {
+                    disconnected(phase)
+                });
             }
             Ok(channel)
         })

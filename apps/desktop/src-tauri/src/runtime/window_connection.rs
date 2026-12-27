@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use svode_client::targets::ProjectCopy;
 use svode_protocol::{OperationKey, RuntimeError};
 use svode_runtime::Request;
 use tauri::AppHandle;
@@ -159,6 +160,7 @@ impl WindowConnectionRequest {
                         .saved_project(&project_key)
                         .map_err(|_| RuntimeError::AddressDenied)?;
                     let route = routes.project_copy(&project_key)?;
+                    route.require_address(&address)?;
                     route
                         .remove_saved_project(delete_files, check_only, app.package_info())
                         .await?;

@@ -111,8 +111,29 @@ impl RemoteRoutes {
         routes
     }
 
+    #[cfg(test)]
     pub(crate) fn machine_phase(&self, machine: uuid::Uuid) -> Option<ConnectionPhase> {
         self.suspended_machines.lock().unwrap().phase(machine)
+    }
+
+    pub(crate) fn begin_machine_read(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<svode_client::targets::MachineRead, ConnectionPhase> {
+        self.suspended_machines.lock().unwrap().begin_read(id)
+    }
+
+    pub(crate) fn validate_machine_read(
+        &self,
+        read: &svode_client::targets::MachineRead,
+        unchanged: bool,
+        channel: Option<&ChannelClient>,
+    ) -> Result<(), ConnectionPhase> {
+        self.suspended_machines.lock().unwrap().validate_read(
+            read,
+            unchanged,
+            channel.map(|client| client.hello().machine.id),
+        )
     }
 
     pub(crate) fn machine_channel(&self, machine: uuid::Uuid) -> Option<Arc<ChannelClient>> {
