@@ -423,9 +423,9 @@ async fn exercise_admission() {
             &[ProjectDetails, Pages],
             &[
                 "interest",
-                "list_spaces",
                 "interest",
                 "watch_space",
+                "list_spaces",
                 "read_page"
             ]
         )

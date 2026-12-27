@@ -114,12 +114,14 @@ impl RemoteProject {
         }
         state.session.admit_join(elapsed(), state.metadata_only)?;
         let mut stop = self.stopped.subscribe();
-        let attempt = async {
+        // Keep connection setup and subscription replay out of the future
+        // carried by every call on an already connected project.
+        let attempt = Box::pin(async {
             let client = self.connect_channel(state.client.as_deref()).await?;
             self.install_channel(&mut state, client)
                 .await
                 .map_err(ConnectionFailure::hydration)
-        };
+        });
         let result = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable.into()),
