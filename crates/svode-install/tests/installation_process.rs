@@ -1778,6 +1778,89 @@ fn unchanged_desktop_launch_selects_the_exact_checked_server() {
 }
 
 #[test]
+fn waiting_desktop_cannot_publish_another_generation_or_retry_a_failed_image() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let before = svode_install::select_installed_server(&layout).unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&before, None).unwrap() else {
+        panic!("no serving lease")
+    };
+    let stage = |marker| {
+        let (next, _) = machine.desktop(marker);
+        replace_package_at_same_path(&bin, &next);
+        let Ownership::Pending { update, .. } = prepare_image(&layout, &bin, &payload).unwrap()
+        else {
+            panic!("expected waiting image")
+        };
+        update
+    };
+    let first = stage("B");
+    assert!(layout.desktop_update_waiting(&first).unwrap());
+    let second = stage("C");
+    let status = layout.install_status().unwrap();
+    drop(lease);
+    assert_eq!(
+        layout.apply_waiting_desktop(&first).unwrap_err().code,
+        "INSTALL_UPDATE_IN_PROGRESS"
+    );
+    assert_eq!(
+        layout.desktop_update_waiting(&first).unwrap_err().code,
+        "INSTALL_UPDATE_CHANGED"
+    );
+    assert_eq!(layout.install_status().unwrap(), status);
+    let id = status.pending.unwrap().id;
+    let candidate = layout.root().join("runtimes").join(&id);
+    fs::write(
+        candidate
+            .join(svode_install::PAYLOAD)
+            .join(".claude-plugin/plugin.json"),
+        "corrupt",
+    )
+    .unwrap();
+    assert_eq!(
+        layout.apply_waiting_desktop(&second).unwrap_err().code,
+        "INSTALL_IMAGE_CHANGED"
+    );
+    let failure = layout.desktop_update_waiting(&second).unwrap_err();
+    assert_eq!(failure.code, "INSTALL_UPDATE_FAILED");
+    assert!(failure.message.contains("INSTALL_IMAGE_CHANGED"));
+    assert_eq!(layout.install_status().unwrap().pending.unwrap().id, id);
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn waiting_desktop_preserves_publication_failure() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let before = svode_install::select_installed_server(&layout).unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&before, None).unwrap() else {
+        panic!("no serving lease")
+    };
+    let (next, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &next);
+    svode_testkit::write_executable(bin.join(SERVER_BINARY), "#!/bin/sh\nexit 1\n").unwrap();
+    let Ownership::Pending { update, .. } = prepare_image(&layout, &bin, &payload).unwrap() else {
+        panic!("expected waiting image")
+    };
+    drop(lease);
+    let error = layout.apply_waiting_desktop(&update).unwrap_err();
+    assert_eq!(error.code, "INSTALL_RUNTIME_START_FAILED");
+    let status = layout.install_status().unwrap();
+    assert_eq!(status.pending.unwrap().error, Some(error.to_string()));
+    assert_eq!(
+        svode_install::select_installed_server(&layout).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pending() {
     let machine = Machine::new();
     let layout = machine.layout();
@@ -1796,10 +1879,9 @@ fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pend
     };
     let (new_bin, _) = machine.desktop("B");
     replace_package_at_same_path(&bin, &new_bin);
-    let outcome = Ownership::Pending {
-        active: selected.record.clone(),
-    };
-    assert_eq!(prepare_image(&layout, &bin, &payload).unwrap(), outcome);
+    let outcome = prepare_image(&layout, &bin, &payload).unwrap();
+    assert!(matches!(&outcome, Ownership::Pending { active, .. } if active == &selected.record));
+    assert_eq!(outcome.replaced_version("2"), None);
     let pending = layout.install_status().unwrap().pending.unwrap();
     layout
         .confirm_update(&pending.id, "confirmed-work".to_owned())
@@ -1918,12 +2000,10 @@ fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_ima
     let files_b = companion_bytes(&b_bin);
     replace_package_at_same_path(&bin, &b_bin);
     assert_eq!(machine.svode(), "svode A --version\n");
-    assert_eq!(
+    assert!(matches!(
         prepare_image(&layout, &bin, &payload).unwrap(),
-        Ownership::Pending {
-            active: a.record.clone()
-        }
-    );
+        Ownership::Pending { active, .. } if active == a.record
+    ));
     let pending = layout.install_status().unwrap().pending.unwrap();
     assert_eq!(pending.candidate.version, a.record.version);
     assert_ne!(pending.id, a.dir.file_name().unwrap().to_str().unwrap());
@@ -2003,8 +2083,15 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
         let (b_bin, _) = machine.desktop("B");
         svode_testkit::write_executable(b_bin.join("svode-launcher"), launcher_b).unwrap();
         replace_package_at_same_path(&bin, &b_bin);
-        prepare_image(&layout, &bin, &payload).unwrap();
+        let Ownership::Pending { update, .. } = prepare_image(&layout, &bin, &payload).unwrap()
+        else {
+            panic!("expected waiting image")
+        };
         let id = reserve_idle_restart(&layout);
+        assert_eq!(
+            layout.desktop_update_waiting(&update).unwrap_err().code,
+            "INSTALL_UPDATE_IN_PROGRESS"
+        );
         let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
         drop(transaction);
         // The replacement's prehost read and a concurrent client polling
@@ -2018,6 +2105,10 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
                 .pending
                 .unwrap()
                 .restarting
+        );
+        assert_eq!(
+            layout.desktop_update_waiting(&update).unwrap_err().code,
+            "INSTALL_UPDATE_IN_PROGRESS"
         );
         assert_eq!(fs::read(layout.launcher("svode")).unwrap(), launcher_b);
         drop(handoff);
@@ -2049,6 +2140,10 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
                 executable
             );
         }
+        assert_eq!(
+            layout.desktop_update_waiting(&update).unwrap_err().code,
+            "INSTALL_UPDATE_FAILED"
+        );
         assert_eq!(layout.active().unwrap().dir, a.dir);
         assert_image(&layout.active().unwrap(), &files_a, "A");
         #[cfg(target_os = "macos")]

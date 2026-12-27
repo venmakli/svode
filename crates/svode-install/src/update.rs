@@ -113,6 +113,29 @@ impl RuntimeLease {
     }
 }
 
+/// The exact Waiting selection witnessed by Desktop preparation. This is
+/// not authority to retire an owner or to interrupt work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingDesktop {
+    previous: String,
+    candidate: String,
+    image: String,
+}
+
+impl WaitingDesktop {
+    pub(crate) fn new(
+        previous: &Runtime,
+        candidate: &Runtime,
+        image: &str,
+    ) -> Result<Self, InstallError> {
+        Ok(Self {
+            previous: runtime_id(previous)?.to_owned(),
+            candidate: runtime_id(candidate)?.to_owned(),
+            image: image.to_owned(),
+        })
+    }
+}
+
 pub enum ServingBundle {
     External,
     Installed(RuntimeLease),
@@ -133,7 +156,7 @@ impl Layout {
     }
 
     #[cfg(unix)]
-    fn try_installation_lock(&self) -> Result<Option<File>, InstallError> {
+    pub(crate) fn try_installation_lock(&self) -> Result<Option<File>, InstallError> {
         let directory = self.root().parent().unwrap_or(self.root());
         let file = open(directory)?;
         match file.try_lock() {
@@ -623,13 +646,70 @@ impl Layout {
             self.record_failure(pending, &interrupted_restart())?;
             return Ok(false);
         }
+        self.publish_idle(pending)?;
+        Ok(true)
+    }
+
+    /// Reconcile a previously prepared selection, including an update
+    /// already published by another start or a real restart in progress.
+    pub fn desktop_update_waiting(&self, expected: &WaitingDesktop) -> Result<bool, InstallError> {
+        let state = self
+            .try_install_status()
+            .map_err(InstallError::without_observed_handoff)?;
+        let Some(pending) = state.pending else {
+            return Ok(false);
+        };
+        if pending.restarting {
+            return Err(update_in_progress());
+        }
+        if pending.id != expected.candidate || state.active_id.as_ref() != Some(&expected.previous)
+        {
+            return Err(update_changed());
+        }
+        if let Some(error) = pending.error {
+            return Err(InstallError::new("INSTALL_UPDATE_FAILED", error));
+        }
+        Ok(true)
+    }
+
+    /// The caller holds the startup lock and has checked the endpoint and
+    /// election. A competing writer may still have changed the selection.
+    pub fn apply_waiting_desktop(&self, expected: &WaitingDesktop) -> Result<(), InstallError> {
+        let _transaction = self.try_installation_lock()?.ok_or_else(desktop_busy)?;
+        let Some(pending) = self
+            .read_pending()?
+            .filter(|p| p.phase == Phase::Waiting && p.candidate == expected.candidate)
+        else {
+            // Force a new snapshot before admitting another owner or failing
+            // a superseded request. Never publish the replacement by ID alone.
+            return Err(update_in_progress());
+        };
+        if pending.previous.as_ref() != Some(&expected.previous)
+            || self.link("current")? != expected.previous
+        {
+            return Err(update_changed());
+        }
+        let _idle = self.try_idle_installation()?.ok_or_else(|| InstallError::new(
+            "INSTALL_BUSY",
+            "The installation is still in use without a reachable server. Retry when it is free.",
+        ))?;
+        let candidate = self.pending_runtime(&pending.candidate)?;
+        if candidate.record.kind != RuntimeKind::Desktop
+            || candidate.image_sha256.as_ref() != Some(&expected.image)
+        {
+            return Err(update_changed());
+        }
+        self.publish_idle(pending)
+    }
+
+    fn publish_idle(&self, pending: Pending) -> Result<(), InstallError> {
         if let Err(error) = self.publish(&pending) {
             self.record_failure(pending, &error)?;
             return Err(error);
         }
         self.remove_pending()?;
         let _ = self.collect_garbage();
-        Ok(true)
+        Ok(())
     }
 
     /// Stage a complete candidate and switch it immediately only if no
@@ -643,12 +723,7 @@ impl Layout {
         )?;
         self.write_pending(&pending)?;
         if let Some(_idle) = idle {
-            if let Err(error) = self.publish(&pending) {
-                self.record_failure(pending, &error)?;
-                return Err(error);
-            }
-            self.remove_pending()?;
-            let _ = self.collect_garbage();
+            self.publish_idle(pending)?;
             Ok(true)
         } else {
             let _ = self.collect_garbage();
@@ -674,22 +749,23 @@ impl Layout {
     /// retain the pending generation and any existing update consent.
     pub(crate) fn reuse_waiting_desktop(
         &self,
+        previous: &Runtime,
         record: &RuntimeRecord,
         image: &str,
-    ) -> Result<bool, InstallError> {
+    ) -> Result<Option<WaitingDesktop>, InstallError> {
         let Some(pending) = self
             .read_pending()?
             .filter(|pending| pending.phase == Phase::Waiting)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let candidate = self.pending_runtime(&pending.candidate)?;
         if !crate::ownership::desktop_matches(&candidate, record, Some(image)) {
-            return Ok(false);
+            return Ok(None);
         }
         self.require_previous(&pending)?;
         validate_runtime(&candidate)?;
-        Ok(true)
+        WaitingDesktop::new(previous, &candidate, image).map(Some)
     }
 
     pub(crate) fn has_desktop_update(&self) -> Result<bool, InstallError> {
@@ -1511,6 +1587,24 @@ pub(super) fn invalid_pending() -> InstallError {
     InstallError::new(
         "INSTALL_UPDATE_INVALID",
         "The pending installation is not a recognized regular journal",
+    )
+}
+
+impl InstallError {
+    /// Contention before a journal observation cannot prove a restart.
+    pub fn without_observed_handoff(self) -> Self {
+        if self.code == "INSTALL_UPDATE_IN_PROGRESS" {
+            desktop_busy()
+        } else {
+            self
+        }
+    }
+}
+
+pub(crate) fn desktop_busy() -> InstallError {
+    InstallError::new(
+        "INSTALL_BUSY",
+        "The installation is locked. Retry when it is free.",
     )
 }
 

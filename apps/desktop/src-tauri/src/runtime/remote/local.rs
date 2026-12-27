@@ -857,6 +857,24 @@ mod local_startup_tests {
     }
 
     #[test]
+    fn idle_update_failures_keep_the_installers_diagnostic_for_retry() {
+        for expected in [
+            "INSTALL_BUSY",
+            "INSTALL_UPDATE_CHANGED",
+            "INSTALL_UPDATE_FAILED",
+            "INSTALL_RUNTIME_START_FAILED",
+            "INSTALL_IO_ERROR",
+        ] {
+            let error = svode_install::InstallError::new(expected, "installation detail");
+            assert!(matches!(
+                control_error(ControlError::Installation(error)),
+                RuntimeError::Operation { code, evidence }
+                    if code == expected && evidence["message"] == "installation detail"
+            ));
+        }
+    }
+
+    #[test]
     fn local_startup_control_errors_keep_distinct_causes() {
         for (error, expected) in [
             (ControlError::OwnerUnavailable, "LOCAL_OWNER_UNAVAILABLE"),

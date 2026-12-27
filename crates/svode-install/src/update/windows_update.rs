@@ -58,7 +58,7 @@ impl Layout {
         .ok_or_else(update_in_progress)
     }
 
-    pub(super) fn try_installation_lock(&self) -> Result<Option<InstallationLock>, InstallError> {
+    pub(crate) fn try_installation_lock(&self) -> Result<Option<InstallationLock>, InstallError> {
         PrivateFileLock::acquire(self.root(), INSTALL_LOCK_FILE, LockMode::ExclusiveTry, true)
     }
 

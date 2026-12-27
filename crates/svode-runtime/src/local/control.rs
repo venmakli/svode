@@ -539,17 +539,18 @@ impl LocalControl {
         if fresh {
             prepare_startup(&executable).await?;
         }
-        retry_handoff(|| self.join_selected(&layout, pending)).await
+        retry_handoff(|| self.join_selected(&layout, pending.as_ref())).await
     }
 
     async fn stage(
         &self,
         layout: &svode_install::Layout,
         source: &crate::installed_source::VerifiedDesktopSource,
-    ) -> Result<(PathBuf, bool, bool), ControlError> {
+    ) -> Result<(PathBuf, bool, Option<svode_install::WaitingDesktop>), ControlError> {
         tokio::task::spawn_blocking(svode_install::guard_effective_account_ingress)
             .await
-            .map_err(LocalError::Task)??;
+            .map_err(LocalError::Task)?
+            .map_err(svode_install::InstallError::without_observed_handoff)?;
         let fresh = match std::fs::symlink_metadata(&self.config) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => return Err(ControlError::Bootstrap(error)),
@@ -620,34 +621,57 @@ impl LocalControl {
     async fn join_selected(
         &self,
         layout: &svode_install::Layout,
-        staged: bool,
+        staged: Option<&svode_install::WaitingDesktop>,
     ) -> Result<ChannelClient, ControlError> {
-        // The retiring server, never this client, chooses the new generation.
-        let waiting = if staged {
+        let waiting = if let Some(update) = staged {
             let layout = layout.clone();
-            let state = tokio::task::spawn_blocking(move || layout.try_install_status())
-                .await
-                .map_err(LocalError::Task)??;
-            if state.pending.as_ref().is_some_and(|p| p.restarting) {
-                return Err(ControlError::UpdateRestarting);
+            let update = update.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                layout
+                    .desktop_update_waiting(&update)
+                    .map(|waiting| waiting.then_some(update))
+            })
+            .await
+            .map_err(LocalError::Task)??;
+            if let Some(update) = pending {
+                // Serialize the absence proof and publication with explicit
+                // starts. Bootstrap then takes the same lock independently.
+                let startup = super::try_lock_startup(&self.config)
+                    .await
+                    .map_err(|error| match error {
+                        LocalError::OwnershipBusy => ControlError::OwnerUnavailable,
+                        other => other.into(),
+                    })?;
+                Some((startup, update))
+            } else {
+                None
             }
-            state.pending.is_some_and(|p| p.error.is_none())
         } else {
-            false
+            None
         };
         match self.join_only().await {
             Ok(Some(client)) => {
                 let report = status(&client).await?;
-                update_admission(waiting, true, &report)?;
+                update_admission(waiting.is_some(), true, &report)?;
                 Ok(client)
             }
-            Err(error) if waiting && incompatible(&error) => {
+            Err(error) if waiting.is_some() && incompatible(&error) => {
                 let report = self.incumbent_status(layout).await?;
                 update_admission(true, false, &report)?;
                 Err(error)
             }
-            Ok(None) if waiting => Err(ControlError::UpdateRestarting),
-            Ok(None) => self.bootstrap(&selected_server(layout).await?).await,
+            Ok(None) => {
+                if let Some((startup, update)) = waiting {
+                    let layout = layout.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _startup = startup;
+                        layout.apply_waiting_desktop(&update)
+                    })
+                    .await
+                    .map_err(LocalError::Task)??;
+                }
+                self.bootstrap(&selected_server(layout).await?).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -902,11 +926,13 @@ async fn retry_handoff<T, F: Future<Output = Result<T, ControlError>>>(
             error,
             ControlError::UpdateRestarting | ControlError::Stopping
         ) || matches!(&error, ControlError::Installation(e) if e.code == "INSTALL_UPDATE_IN_PROGRESS");
+        let busy = matches!(&error, ControlError::Installation(e) if e.code == "INSTALL_BUSY");
         let disconnected = matches!(
             &error, ControlError::Channel(ChannelError::Frame(crate::framing::FrameError::Io(e)))
                 if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
         );
         if !restarting
+            && !busy
             && !disconnected
             && !matches!(
                 error,
@@ -1076,6 +1102,24 @@ mod tests {
             Err(ControlError::UpdateRestarting)
         ));
         assert!(Instant::now() - start <= BOOTSTRAP_TIMEOUT + Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_installation_has_a_bounded_wait_and_retains_the_cause() {
+        let start = Instant::now();
+        let result = retry_handoff(|| {
+            ready(Err::<(), _>(
+                svode_install::InstallError::new("INSTALL_BUSY", "still held").into(),
+            ))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(ControlError::Installation(error)) if error.code == "INSTALL_BUSY" && error.message == "still held")
+        );
+        assert!(
+            (BOOTSTRAP_TIMEOUT..=BOOTSTRAP_TIMEOUT + Duration::from_millis(100))
+                .contains(&(Instant::now() - start))
+        );
     }
 
     #[test]
@@ -1285,16 +1329,12 @@ mod tests {
             ssh_bridge: true,
         };
         let replacement = Ownership::Taken {
-            previous: Some(previous.clone()),
+            previous: Some(previous),
         };
         assert_eq!(replacement.replaced_version("1"), None);
         assert_eq!(Ownership::Unchanged.replaced_version("2"), None);
         assert_eq!(
             Ownership::Taken { previous: None }.replaced_version("2"),
-            None
-        );
-        assert_eq!(
-            Ownership::Pending { active: previous }.replaced_version("2"),
             None
         );
 

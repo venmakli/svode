@@ -33,8 +33,11 @@ pub enum Ownership {
     Unchanged,
     /// The stable location now points to this desktop runtime.
     Taken { previous: Option<RuntimeRecord> },
-    /// The active bundle is still serving work and will switch on retirement.
-    Pending { active: RuntimeRecord },
+    /// The prepared generation is waiting for retirement or an idle start.
+    Pending {
+        active: RuntimeRecord,
+        update: crate::WaitingDesktop,
+    },
 }
 
 impl Ownership {
@@ -242,7 +245,13 @@ fn desktop_ownership(
 ) -> Result<(Ownership, Option<PathBuf>), InstallError> {
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
-    let _transaction = layout.installation_lock()?;
+    let _transaction = if select_server {
+        layout
+            .try_installation_lock()?
+            .ok_or_else(crate::update::desktop_busy)?
+    } else {
+        layout.installation_lock()?
+    };
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
         layout.guard_offline_first_open_selection(desktop.binaries, desktop.payload)?;
@@ -274,11 +283,12 @@ fn desktop_ownership(
     }
     let record = desktop_record(desktop);
     if let Some(active) = &previous
-        && layout.reuse_waiting_desktop(&record, verified_image)?
+        && let Some(update) = layout.reuse_waiting_desktop(active, &record, verified_image)?
     {
         return Ok((
             Ownership::Pending {
                 active: active.record.clone(),
+                update,
             },
             None,
         ));
@@ -315,9 +325,11 @@ fn desktop_ownership(
             None,
         ))
     } else {
+        let previous = previous.ok_or_else(missing_active)?;
         Ok((
             Ownership::Pending {
-                active: previous.ok_or_else(missing_active)?.record,
+                update: crate::WaitingDesktop::new(&previous, &runtime, verified_image)?,
+                active: previous.record,
             },
             None,
         ))

@@ -264,3 +264,151 @@ async fn installed_rejoin_only_retries_the_proven_exit_of_its_own_authenticated_
     .await
     .expect("replacement installed peer and exit evidence");
 }
+
+#[tokio::test]
+async fn explicit_start_reselects_the_same_waiting_image_after_owner_exit() {
+    use svode_install::{
+        DesktopRuntime, Ownership, ServingBundle, prepare_immutable_desktop_server,
+    };
+    let temp = tempfile::Builder::new()
+        .prefix("sv-w-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let layout = Layout::at(home.join(".svode"));
+    let config = home.join("config");
+    device::create_config_dir(&config).unwrap();
+    let control = LocalControl::new(&config, "test");
+    let bin = home.join("bin");
+    let payload = home.join(PAYLOAD);
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(payload.join(".claude-plugin")).unwrap();
+    fs::write(payload.join(".claude-plugin/plugin.json"), "{}").unwrap();
+    let desktop = DesktopRuntime {
+        binaries: &bin,
+        payload: &payload,
+        version: "1.0.0",
+    };
+    let marker = home.join("launched");
+    let package = |name| {
+        for binary in RUNTIME_BINARIES {
+            svode_testkit::write_executable(
+                bin.join(binary),
+                format!("#!/bin/sh\nif [ \"$1\" = stdio-bridge ]; then echo {name} >> '{}'; exit 1; fi\n", marker.display()),
+            ).unwrap();
+        }
+        desktop.immutable_image_sha256().unwrap()
+    };
+    let (active, _) =
+        prepare_immutable_desktop_server(&layout, &desktop, &package("A"), false).unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&active, None).unwrap() else {
+        panic!("no lease")
+    };
+    let image = package("B");
+    let prepare = || {
+        let (_, ownership) =
+            prepare_immutable_desktop_server(&layout, &desktop, &image, false).unwrap();
+        let Ownership::Pending { update, .. } = ownership else {
+            panic!("no pending update")
+        };
+        update
+    };
+    let staged = prepare();
+    let before = layout.install_status().unwrap();
+    let id = before.pending.as_ref().unwrap().id.clone();
+    assert_ne!(before.active_id.as_ref(), Some(&id));
+    let transaction = fs::File::open(&home).unwrap();
+    transaction.try_lock().unwrap();
+    assert!(
+        matches!(control.join_selected(&layout, Some(&staged)).await,
+        Err(ControlError::Installation(error)) if error.code == "INSTALL_BUSY")
+    );
+    transaction.unlock().unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    let owner = crate::local::LocalOwner::elect_for_test(&host).unwrap();
+    assert!(matches!(
+        control.join_selected(&layout, Some(&staged)).await,
+        Err(ControlError::OwnerUnavailable)
+    ));
+    drop(owner);
+    assert!(
+        matches!(control.join_selected(&layout, Some(&staged)).await,
+        Err(ControlError::Installation(error)) if error.code == "INSTALL_BUSY")
+    );
+    assert_eq!(layout.install_status().unwrap(), before);
+    assert!(!marker.exists());
+    drop(lease);
+    assert_eq!(prepare(), staged);
+    let owner = crate::local::LocalOwner::elect_for_test(&host).unwrap();
+    let mut owner = Some(owner);
+    let mut attempts = 0;
+    let result = retry_handoff(|| {
+        attempts += 1;
+        if attempts == 2 {
+            drop(owner.take());
+        }
+        control.join_selected(&layout, Some(&staged))
+    })
+    .await;
+    assert!(attempts >= 2);
+    // The test executable deliberately exits before sending Ready. Publication
+    // must survive that lost reply, and the original error must reach Desktop.
+    assert!(
+        matches!(result, Err(ControlError::Bootstrap(_))),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "B\n");
+    let status = layout.install_status().unwrap();
+    assert_eq!(status.active_id, Some(id));
+    assert!(status.pending.is_none());
+    assert!(matches!(
+        prepare_immutable_desktop_server(&layout, &desktop, &image, false)
+            .unwrap()
+            .1,
+        Ownership::Unchanged
+    ));
+
+    // Two explicit clients, one with the original pending observation and
+    // one with a fresh selection, must accept the same elected replacement.
+    let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+        panic!("no election")
+    };
+    let lifecycle = Lifecycle::new(
+        host.identity().instance_id,
+        Guarantees {
+            mode: RuntimeMode::OnDemand,
+            supervisor: Supervisor::Foreground,
+            last_logout: LoginSurvival::Unknown,
+            boot_start: BootStart::NotStarted,
+            condition: HostCondition::ForegroundProcess,
+            action: OwnerAction::ConnectExplicitly,
+        },
+    );
+    let serve = async || {
+        let (io, caller) = listener.accept().await.unwrap();
+        let registry = ChannelRegistry::new([]).with_lifecycle(lifecycle.clone());
+        serve_channel(
+            io,
+            &host,
+            &caller,
+            &registry,
+            "replacement",
+            |_, _, _| false,
+            ChannelResources::default(),
+        )
+        .await
+        .unwrap();
+    };
+    let join = async |pending| {
+        let client = control.join_selected(&layout, pending).await.unwrap();
+        assert_eq!(client.hello().instance_id, host.identity().instance_id);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(serve(), serve(), join(Some(&staged)), join(None));
+    })
+    .await
+    .unwrap();
+    assert_eq!(layout.install_status().unwrap(), status);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "B\n");
+}
