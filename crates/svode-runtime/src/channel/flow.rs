@@ -11,12 +11,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::framing::write_frame;
-use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN, decode_control};
-use svode_protocol::stream::{
-    FlowMessage, MAX_JSON_BYTES, MAX_STREAMS_PER_DIRECTION, StreamEnd, WINDOW,
+use svode_protocol::{
+    framing::{Frame, MAX_PAYLOAD_LEN, decode_control},
+    stream::{FlowMessage, MAX_JSON_BYTES, MAX_STREAMS_PER_DIRECTION, StreamEnd, WINDOW},
 };
 
-use super::{ChannelError, control_frame};
+use super::ChannelError;
+use svode_protocol::framing::control_frame;
 
 const CONTROL_QUEUE: usize = 64;
 

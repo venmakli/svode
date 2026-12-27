@@ -26,13 +26,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId};
 
-use crate::identity::ProjectAddress;
 use crate::lifecycle::WorkLease;
 use chrono::{SecondsFormat, Utc};
 use portable_pty::{Child as PtyChild, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use svode_agents::turns::TurnHold;
+use svode_protocol::ProjectAddress;
 use uuid::Uuid;
 
 use crate::agent_sessions::catalog::AgentSessionResumeCommand;

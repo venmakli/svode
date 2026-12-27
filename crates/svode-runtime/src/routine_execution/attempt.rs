@@ -217,11 +217,11 @@ pub(crate) fn resolve_registered_routine_source(
     machine_id: uuid::Uuid,
     descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
 ) -> Result<(ResolvedRoutineOwner, RoutinePhysicalSource), RoutineAttemptError> {
-    use crate::identity::ProjectAddress;
     use svode_core::routines::{
         model::{RoutineOwnerInputKind, RoutineOwnerKind},
         service::resolve_owner,
     };
+    use svode_protocol::ProjectAddress;
     let address = ProjectAddress {
         machine_id,
         project_id: project_id.to_owned(),

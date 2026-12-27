@@ -5,8 +5,7 @@ use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub use svode_protocol::framing::Frame;
-use svode_protocol::framing::{self, Decode, decode_frame, encode_frame};
+use svode_protocol::framing::{self, Decode, Frame, decode_frame, encode_frame};
 
 #[derive(Debug, Error)]
 pub enum FrameError {

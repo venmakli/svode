@@ -61,8 +61,8 @@ mod tests {
             "OPERATION_OUTCOME_UNKNOWN"
         );
         assert!(matches!(
-            crate::RuntimeError::from(AppError::SpaceCreationUnconfirmed),
-            crate::RuntimeError::OperationOutcomeUnknown
+            svode_protocol::RuntimeError::from(AppError::SpaceCreationUnconfirmed),
+            svode_protocol::RuntimeError::OperationOutcomeUnknown
         ));
     }
 

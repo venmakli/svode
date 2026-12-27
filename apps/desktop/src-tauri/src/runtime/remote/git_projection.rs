@@ -2,7 +2,7 @@
 use super::RemoteProject;
 use crate::runtime::copy_address::related_key;
 use serde_json::{Value, json};
-use svode_runtime::RuntimeError;
+use svode_protocol::RuntimeError;
 
 impl RemoteProject {
     pub(super) fn scope_git_evidence(&self, value: &mut Value) -> Result<(), RuntimeError> {

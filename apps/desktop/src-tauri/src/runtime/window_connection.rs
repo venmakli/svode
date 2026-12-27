@@ -2,8 +2,8 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use svode_runtime::channel::OperationKey;
-use svode_runtime::{Request, RuntimeError};
+use svode_protocol::{OperationKey, RuntimeError};
+use svode_runtime::Request;
 use tauri::AppHandle;
 
 use tauri::Manager;

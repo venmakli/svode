@@ -10,12 +10,14 @@ use std::sync::{Arc, Mutex};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use svode_agents::identity::SessionKey;
-use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
-use svode_runtime::identity::ProjectAddress;
+use svode_protocol::{
+    Capability, ProjectAddress, RequestAddress, RuntimeError, routing::OperationRouting,
+};
+use svode_runtime::Address;
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::LocalControl;
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::signals::SignalScope;
-use svode_runtime::{Address, Capability, OperationRouting, RuntimeError};
 use tauri::Manager;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
@@ -281,7 +283,9 @@ impl RemoteRoutes {
         let bound = routes.get(window);
         // Host intent cannot be inferred from the active window (which
         // may be an SSH copy). Use the explicit host route instead.
-        if matches!(address, Address::Host) && operation.scope != svode_runtime::Scope::Project {
+        if matches!(address, Address::Host)
+            && operation.scope != svode_protocol::routing::Scope::Project
+        {
             return Err(RuntimeError::AddressDenied);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -874,10 +878,10 @@ impl RemoteProject {
             }
             let mut bytes = Vec::with_capacity(window.length as usize);
             while let Some(chunk) = stream.read().await.map_err(|error| match error {
-                ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed) => {
+                ChannelError::StreamClosed(svode_protocol::stream::StreamEnd::SourceFailed) => {
                     svode_runtime::content_source::source_changed_error()
                 }
-                ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::Cancelled) => {
+                ChannelError::StreamClosed(svode_protocol::stream::StreamEnd::Cancelled) => {
                     RuntimeError::AddressDenied
                 }
                 error => channel_error(error),
@@ -1476,7 +1480,7 @@ fn channel_error(error: ChannelError) -> RuntimeError {
 
 fn external_channel_open_error(error: ChannelError) -> RuntimeError {
     match error {
-        ChannelError::Rejected(svode_runtime::channel::Rejection::IncompatibleGenerations {
+        ChannelError::Rejected(svode_protocol::Rejection::IncompatibleGenerations {
             client,
             runtime,
         }) => RuntimeError::IncompatibleRuntime {

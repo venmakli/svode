@@ -5,7 +5,7 @@ use super::{Observation, ServerObserver, ServerState, WorkSummary};
 use crate::channel::ChannelError;
 use crate::lifecycle::{BootStart, LifecycleStatus, RuntimeMode, StopOutcome};
 use crate::local::control::{ControlError, request_stop};
-use crate::{Capability, RuntimeError};
+use svode_protocol::{Capability, RuntimeError};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

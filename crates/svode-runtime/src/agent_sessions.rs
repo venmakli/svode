@@ -49,10 +49,10 @@ use svode_agents::prompt::PromptPart;
 use svode_agents::turns::TurnMark;
 use svode_agents::{AgentCheck, SettingValue};
 
-use crate::RuntimeError;
 use crate::error::AppError;
 use crate::registry::operations;
 use catalog::{AgentSessionsHotStatusResult, AgentSessionsListResult};
+use svode_protocol::RuntimeError;
 
 /// A history link explicitly opened from a Routine. All identities are
 /// validated against the current physical source before any provider read.

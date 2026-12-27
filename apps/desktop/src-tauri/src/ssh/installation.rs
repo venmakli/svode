@@ -41,10 +41,10 @@ pub(crate) enum Action {
     },
     CancelProvisionCredentials,
     CheckProvision {
-        key: svode_runtime::channel::OperationKey,
+        key: svode_protocol::OperationKey,
     },
     ForgetProvision {
-        key: svode_runtime::channel::OperationKey,
+        key: svode_protocol::OperationKey,
     },
     Install {
         archive: PathBuf,
@@ -102,7 +102,8 @@ pub(super) fn can_upgrade(report: &HostInspection, version: &str) -> bool {
 }
 
 pub(super) fn host_too_old(error: &svode_runtime::channel::ChannelError) -> bool {
-    use svode_runtime::channel::{ChannelError, Rejection};
+    use svode_protocol::Rejection;
+    use svode_runtime::channel::ChannelError;
     matches!(error, ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime }) if runtime.max < client.min)
         || matches!(
             error,

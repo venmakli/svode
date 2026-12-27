@@ -3,7 +3,8 @@
 use super::{RemoteProject, linked_sessions::NavigationAdmission};
 use crate::runtime::copy_address::{navigation_session_ref, related_key, space_key};
 use serde_json::{Map, Value, json};
-use svode_runtime::{RuntimeError, channel::ChannelClient};
+use svode_protocol::RuntimeError;
+use svode_runtime::channel::ChannelClient;
 
 impl RemoteProject {
     fn un_scope_navigation_key(

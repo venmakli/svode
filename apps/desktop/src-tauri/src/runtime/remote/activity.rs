@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
+use svode_protocol::{Capability, RequestAddress, RuntimeError, stream::PositionedItem};
 use svode_runtime::agent_sessions::ActivityTarget;
-use svode_runtime::channel::{ChannelClient, ChannelError, PositionedItem, RequestAddress};
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::stream::Stream;
-use svode_runtime::{Capability, RuntimeError};
 
 use super::client::RECONNECT_INTERVAL;
 use super::{RemoteProject, channel_error, decode};

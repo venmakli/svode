@@ -4,11 +4,11 @@
 use super::*;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 use crate::local::AcceptedAgent;
-use crate::mcp::context::ActiveProjectContext;
 use crate::routine_execution::attempt::RoutinePromptProducer;
 use crate::terminal::{CurrentManagedPty, PreparedTerminalHost, TerminalManager};
 use svode_agents::AgentRuntime;
 use svode_core::git::{version_context::VersionWork, versions::turns};
+use svode_protocol::ActiveProjectContext;
 use svode_tools::host::RoutineCaller;
 
 #[derive(Clone)]

@@ -14,7 +14,8 @@ use svode_agents::{
 use svode_core::{project::registry, runtime::session_origin::SessionOriginStore, system_path};
 
 use super::{ContentSourceHost, source_changed_error};
-use crate::{RuntimeError, agent_sessions::CatalogOwner, session_attachments::SessionAttachments};
+use crate::{agent_sessions::CatalogOwner, session_attachments::SessionAttachments};
+use svode_protocol::RuntimeError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(

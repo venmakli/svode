@@ -9,8 +9,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use svode_agents::identity::SessionKey;
+use svode_protocol::RuntimeError;
 use svode_runtime::{
-    RuntimeError,
     agent_sessions::CatalogOwner,
     content_source::{ContentSourceState, range::ReadWindow, session::SessionSourceReference},
 };

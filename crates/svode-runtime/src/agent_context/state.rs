@@ -123,9 +123,9 @@ impl AgentContextState {
         item_id: &str,
         generation: u64,
         relative: Option<&str>,
-    ) -> Result<PathBuf, crate::RuntimeError> {
-        use crate::RuntimeError;
+    ) -> Result<PathBuf, svode_protocol::RuntimeError> {
         use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
+        use svode_protocol::RuntimeError;
         let snapshots = self
             .snapshots
             .lock()

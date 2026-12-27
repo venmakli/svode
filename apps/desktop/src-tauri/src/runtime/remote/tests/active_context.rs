@@ -10,6 +10,7 @@ use std::task::Poll;
 use svode_core::index::IndexKey;
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::device::create_config_dir;
+use svode_protocol::ActiveProjectContext;
 use svode_runtime::ChannelRegistry;
 use svode_runtime::channel::{ChannelResources, serve_channel_with_registry};
 use svode_runtime::lifecycle::{
@@ -17,7 +18,6 @@ use svode_runtime::lifecycle::{
     StopOutcome, Supervisor,
 };
 use svode_runtime::local::{LocalListener, LocalStart, server_lease_held, start_or_connect};
-use svode_runtime::mcp::context::ActiveProjectContext;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime, StartupRecoveryState};
 use svode_runtime::signals::{ProjectSignal, Signal};
 use svode_runtime::subscriptions::SignalSubscriptions;

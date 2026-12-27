@@ -5,14 +5,14 @@ use crate::apps::{
     launch::LaunchRequest,
     process::{AppProcessAction, AppProcessNotification, AppProcessSnapshot, AppProcessState},
 };
-use crate::channel::RequestAddress;
-use crate::identity::{ProjectAddress, RuntimeHost};
+use crate::identity::RuntimeHost;
 use crate::lifecycle::{
     BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
     Supervisor, Work,
 };
 use crate::local::{LocalError, LocalOwner};
 use svode_core::apps::manifest::{AppProcessRuntime, ValidatedRuntime, read_and_validate_manifest};
+use svode_protocol::{ProjectAddress, RequestAddress};
 use tokio::time::{Instant, sleep};
 
 use super::*;

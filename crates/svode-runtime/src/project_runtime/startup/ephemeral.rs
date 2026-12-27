@@ -3,13 +3,13 @@
 //! created here; ordinary startup admission remains unchanged.
 
 use super::*;
-use crate::mcp::context::ActiveProjectContext;
 use crate::project_sessions::{
     AdmittedLocalMcpRequest, PreparedLocalMcpRequest, ProtectedSessionError,
 };
 use svode_core::index::state::IndexRuntimeState;
 use svode_core::runtime::session::SharedProjectSessionServices;
 use svode_core::{page::resolve_space_target, system_path};
+use svode_protocol::ActiveProjectContext;
 
 #[derive(Clone, PartialEq, Eq)]
 struct ReadySource {

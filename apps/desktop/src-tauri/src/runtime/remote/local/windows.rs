@@ -4,13 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use svode_core::project::registry::LastView;
 use svode_core::space_config::SpaceConfig;
-use svode_runtime::RuntimeError;
-use svode_runtime::channel::RequestAddress;
-use svode_runtime::identity::ProjectAddress;
-use svode_runtime::navigation::NavigationItem;
-use svode_runtime::project_open::{
-    LOCAL_LAST_VIEW_OPERATION, LOCAL_SET_LAST_VIEW_OPERATION, LocalLastView,
+use svode_protocol::{
+    ProjectAddress, RequestAddress, RuntimeError,
+    routing::names::{LOCAL_LAST_VIEW_OPERATION, LOCAL_SET_LAST_VIEW_OPERATION},
 };
+use svode_runtime::navigation::NavigationItem;
+use svode_runtime::project_open::LocalLastView;
 use svode_runtime::projects::{EnterProjectResult, ProjectWindowRequest, SpaceInfo};
 use tauri::{AppHandle, Manager};
 
@@ -65,7 +64,7 @@ impl LocalHostRoute {
             .channel
             .hello()
             .capabilities
-            .contains(&svode_runtime::Capability::LocalProjectOpen)
+            .contains(&svode_protocol::Capability::LocalProjectOpen)
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }
@@ -85,7 +84,7 @@ impl LocalHostRoute {
             .channel
             .hello()
             .capabilities
-            .contains(&svode_runtime::Capability::LocalProjectOpen)
+            .contains(&svode_protocol::Capability::LocalProjectOpen)
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }

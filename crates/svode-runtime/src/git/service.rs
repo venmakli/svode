@@ -36,7 +36,7 @@ pub trait GitEffects: Send + Sync {
         &self,
         _repo: &Path,
         _operation: &str,
-    ) -> Result<Option<crate::lifecycle::WorkLease>, crate::RuntimeError> {
+    ) -> Result<Option<crate::lifecycle::WorkLease>, svode_protocol::RuntimeError> {
         Ok(None)
     }
     /// A served project must not publish a physical parent outside its

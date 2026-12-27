@@ -4,13 +4,15 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use svode_core::project::{registry, scaffold};
 use svode_core::routines::storage::database_path;
-use svode_runtime::RuntimeError;
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, ChannelResources, RequestAddress, serve_channel_with_registry,
+use svode_protocol::{
+    RequestAddress, RuntimeError,
+    routing::names::{LIST_LOCAL_PROJECTS_OPERATION, OPEN_OPERATION, STOP_OPERATION},
 };
-use svode_runtime::lifecycle::{STOP_OPERATION, Work};
+use svode_runtime::channel::{
+    ChannelClient, ChannelError, ChannelResources, serve_channel_with_registry,
+};
+use svode_runtime::lifecycle::Work;
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, Placement};
-use svode_runtime::project_open::{LIST_LOCAL_PROJECTS_OPERATION, OPEN_OPERATION};
 
 use super::*;
 use crate::server::{
@@ -767,7 +769,7 @@ async fn external_agent_client(
     project: Option<&Path>,
     cwd: &Path,
 ) -> (ChannelClient, tokio::task::JoinHandle<()>) {
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
     let config = f.config.clone();
     let explicit = project.map(svode_core::system_path::user_facing_path);
@@ -1743,7 +1745,7 @@ async fn protected_topology_client(
 #[tokio::test]
 async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_owner() {
     use svode_core::routines::store_state::RoutineStoreState;
-    use svode_runtime::project_open::{
+    use svode_protocol::routing::names::{
         LIST_OPERATION, LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION, SNAPSHOT_OPERATION,
     };
     let f = RecoveryClaimFixture::new().await;
@@ -1774,7 +1776,7 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     };
     let clean = f.host.local_project_address("unopened".into());
     let disk = f.host.local_project_address("disk".into());
-    let open = async |address: &svode_runtime::identity::ProjectAddress, path: &Path| {
+    let open = async |address: &svode_protocol::ProjectAddress, path: &Path| {
         client
             .call_keyed(
                 RequestAddress::Host,
@@ -1812,7 +1814,7 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
     assert!(!f.replacement.exists());
     assert_eq!(open(&clean, &f.alias).await.unwrap()["outcome"], "opened");
     host(
-        svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+        svode_protocol::routing::names::SET_LOCAL_AUTOMATION_HOLD,
         json!({"enabled":true}),
     )
     .await
@@ -1941,7 +1943,7 @@ async fn actual_protected_unavailable_catalogue_and_explicit_recheck_share_one_o
 
 #[tokio::test]
 async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folder_replacement() {
-    use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
+    use svode_protocol::routing::names::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
     let f = RecoveryClaimFixture::new().await;
     let third = f.project.with_file_name("third");
     scaffold::scaffold(&third, "Third", "", "", scaffold::Storage::Own).unwrap();
@@ -2052,7 +2054,7 @@ async fn catalogue_keeps_disjoint_projects_open_across_corrupt_history_and_folde
 
 #[tokio::test]
 async fn actual_protected_unavailable_rejects_degraded_selection_until_full_recheck() {
-    use svode_runtime::project_open::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
+    use svode_protocol::routing::names::{LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION};
     let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "disk", f.replacement.to_str().unwrap()).unwrap();
     let parked = f.project.with_file_name("offline");
@@ -2276,8 +2278,8 @@ async fn check_protected_owner_device(f: &RecoveryClaimFixture, params: Value) {
     let (io, server) = local_active_context::accepted_interface(f).await;
     let owner = ChannelClient::connect_owner(
         io,
-        svode_runtime::channel::ClientHello {
-            client_class: svode_runtime::channel::ClientClass::Desktop,
+        svode_protocol::ClientHello {
+            client_class: svode_protocol::ClientClass::Desktop,
             ..hello()
         },
         DeviceIdentity {
@@ -2324,7 +2326,8 @@ async fn check_protected_owner_device(f: &RecoveryClaimFixture, params: Value) {
 
 async fn check_protected_sign_in(f: &RecoveryClaimFixture, client: &ChannelClient, home: &Path) {
     use svode_core::agent_adapters::AgentAdapterKind;
-    use svode_runtime::terminal::local_sign_in::{self, CLOSE, START};
+    use svode_protocol::routing::names::local_sign_in::{CLOSE, START};
+    use svode_runtime::terminal::local_sign_in;
 
     // The short request returns, but a separate Work must hold the real
     // PTY until the synthetic provider exits or is explicitly closed.
@@ -2394,7 +2397,7 @@ async fn check_protected_sign_in(f: &RecoveryClaimFixture, client: &ChannelClien
 
 #[tokio::test]
 async fn actual_protected_topology_native_project_space_create_close_remove() {
-    use svode_runtime::channel::RequestAddress;
+    use svode_protocol::RequestAddress;
     let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     assert_eq!(
@@ -3175,7 +3178,7 @@ async fn actual_protected_topology_native_clone_and_independent_child_handoff() 
 #[tokio::test]
 async fn actual_protected_topology_native_existing_folder_creation_and_reopen() {
     use std::os::unix::fs::MetadataExt;
-    use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
+    use svode_protocol::routing::names::OPEN_FOLDER_OPERATION;
     let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     f.placement.recover_prepared_startup().await.unwrap();
@@ -3283,7 +3286,7 @@ async fn actual_protected_topology_native_creation_rejects_replaced_or_appearing
 #[tokio::test]
 async fn actual_protected_topology_native_existing_folder_refusals_and_rollback() {
     use std::os::unix::fs::symlink;
-    use svode_runtime::project_open::OPEN_FOLDER_OPERATION;
+    use svode_protocol::routing::names::OPEN_FOLDER_OPERATION;
     let f = RecoveryClaimFixture::new().await;
     registry::remove(&f.config, "unopened").unwrap();
     f.placement.recover_prepared_startup().await.unwrap();
@@ -3414,7 +3417,7 @@ async fn existing_registration_fixture() -> (RecoveryClaimFixture, u64) {
 #[tokio::test]
 async fn actual_protected_home_waits_for_its_verified_registration_publication() {
     use std::os::unix::fs::MetadataExt;
-    use svode_runtime::project_open::{LOCAL_LAST_VIEW_OPERATION, SNAPSHOT_OPERATION};
+    use svode_protocol::routing::names::{LOCAL_LAST_VIEW_OPERATION, SNAPSHOT_OPERATION};
     let (f, inode) = existing_registration_fixture().await;
     let (client, server) = protected_topology_client(&f).await;
     let projects = f.placement.projects();
@@ -3495,7 +3498,7 @@ async fn actual_protected_home_waits_for_its_verified_registration_publication()
 
 #[tokio::test]
 async fn actual_protected_home_refuses_failed_publication_and_rechecks_after_rollback() {
-    use svode_runtime::project_open::{LIST_OPERATION, LOCAL_RECHECK_OPERATION};
+    use svode_protocol::routing::names::{LIST_OPERATION, LOCAL_RECHECK_OPERATION};
     let (f, _) = existing_registration_fixture().await;
     let (client, server) = protected_topology_client(&f).await;
     let projects = f.placement.projects();
@@ -3561,7 +3564,7 @@ async fn actual_protected_topology_native_existing_verified_registration_preserv
     let selected = client
         .call_keyed(
             RequestAddress::Host,
-            svode_runtime::project_open::OPEN_FOLDER_OPERATION,
+            svode_protocol::routing::names::OPEN_FOLDER_OPERATION,
             object(json!({"path":f.replacement})),
             client.operation_key(),
         )
@@ -4281,11 +4284,11 @@ async fn protected_config_repair_leaves_sibling_conflict_and_reopens_exact_sourc
 async fn protected_config_repair_fixture(sibling_conflict: bool) {
     use std::os::unix::fs::MetadataExt;
     use svode_core::routines::store_state::RoutineStoreState;
-    use svode_runtime::git::config_repair::CONFIG_PATH;
-    use svode_runtime::project_open::{
+    use svode_protocol::routing::names::{
         LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE, LOCAL_SELECT_OPERATION,
         SNAPSHOT_OPERATION,
     };
+    use svode_runtime::git::config_repair::CONFIG_PATH;
 
     let f = RecoveryClaimFixture::new().await;
     registry::add(&f.config, "neighbor", f.replacement.to_str().unwrap()).unwrap();
@@ -4673,8 +4676,8 @@ async fn protected_config_repair_fixture(sibling_conflict: bool) {
 #[tokio::test]
 async fn protected_config_repair_rejects_lookalikes_and_ignores_missing_routine_history() {
     use svode_core::routines::store_state::RoutineStoreState;
+    use svode_protocol::routing::names::{LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE};
     use svode_runtime::git::config_repair::CONFIG_PATH;
-    use svode_runtime::project_open::{LOCAL_CONFIG_REPAIR_READ, LOCAL_CONFIG_REPAIR_RESOLVE};
 
     let f = RecoveryClaimFixture::new().await;
     let root = &f.project;
@@ -4789,12 +4792,11 @@ async fn delegation_delivery_survives_local_detach_and_rejoins_on_owner_device()
 
 async fn exercise_delegation() {
     use svode_core::runtime::identity::DeviceIdentity;
-    use svode_runtime::channel::{
-        ChannelStreamProvider, ClientClass, ClientHello, PositionedItem, ResolvedAddress,
-        StreamQuery,
-    };
+    use svode_protocol::{ClientClass, ClientHello, StreamQuery, stream::PositionedItem};
+    use svode_runtime::channel::{ChannelStreamProvider, ResolvedAddress};
 
-    use svode_runtime::{Capability, Connection, Projection, agent_sessions::ActivityTarget};
+    use svode_protocol::{Capability, Projection};
+    use svode_runtime::{Connection, agent_sessions::ActivityTarget};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let f = RecoveryClaimFixture::new().await;

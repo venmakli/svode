@@ -178,7 +178,7 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert!(Arc::ptr_eq(&first_channel, &first.connect().await.unwrap()));
         // Even if a project-level channel receives a host-wide invalidation,
         // that channel is not the prepared Desktop's own-Git signal relay.
-        assert!(first.translate(&first_channel,svode_runtime::channel::SignalNotification::Changed{
+        assert!(first.translate(&first_channel,svode_protocol::SignalNotification::Changed{
             address:RequestAddress::Host,
             name:"git-identity:global-changed".into(),
             evidence:Value::Null,
@@ -297,9 +297,9 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         svode_runtime::ssh_bridge::wait_for_ready(&mut output,Duration::from_secs(5)).await.unwrap();
         let paired=ChannelClient::connect_owner(
             tokio::io::join(output,bridge.stdin.take().unwrap()),
-            svode_runtime::channel::ClientHello{
-                generations:svode_runtime::channel::SUPPORTED_GENERATIONS,
-                client_class:svode_runtime::channel::ClientClass::Desktop,
+            svode_protocol::ClientHello{
+                generations:svode_protocol::SUPPORTED_GENERATIONS,
+                client_class:svode_protocol::ClientClass::Desktop,
                 build:"git fixture".into(),
             },
             svode_core::runtime::identity::DeviceIdentity{id:uuid::Uuid::new_v4(),name:"Paired fixture".into()},

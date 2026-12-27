@@ -26,8 +26,8 @@ impl GitTransfers {
     pub fn open_positioned(
         &self,
         project: &std::path::Path,
-    ) -> Result<crate::channel::StreamSource, crate::RuntimeError> {
-        use crate::channel::PositionedItem;
+    ) -> Result<crate::channel::StreamSource, svode_protocol::RuntimeError> {
+        use svode_protocol::stream::PositionedItem;
         let (sender, receiver) = tokio::sync::mpsc::channel(128);
         let root = project.to_path_buf();
         let stream = Stream::new(move |encoded| {

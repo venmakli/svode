@@ -7,11 +7,12 @@ pub mod property_action;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod recovery;
 
-use crate::{RuntimeError, error::AppError, registry::operations};
+use crate::{error::AppError, registry::operations};
 use svode_core::routines::model::{
     RoutineAutomaticConsent, RoutineHistoryCursor, RoutineHistoryPage, RoutineLaunchLink,
     RoutineManualDispatchResult, RoutineOwnerInputKind,
 };
+use svode_protocol::RuntimeError;
 
 operations! {
     routes svode_protocol::routing::operations;

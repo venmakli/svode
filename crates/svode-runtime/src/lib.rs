@@ -63,7 +63,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
 
-pub use svode_protocol::{Capability, Projection, RuntimeError};
+use svode_protocol::{Projection, RuntimeError, routing::OperationRouting};
 
 /// The accepting host, not request parameters, establishes the author source.
 /// Local Desktop and local service calls retain Git config precedence.
@@ -207,10 +207,7 @@ impl Connection {
     }
 }
 
-pub use svode_protocol::routing::{Kind, OperationRouting, Scope};
-
-/// Embedded addresses are the local handles already issued to the Desktop
-/// platform layer. The host resolves them against its served projects.
+/// Native addresses for typed preflight and admission against served projects.
 pub enum Address<'a> {
     Space {
         space: &'a str,
@@ -294,32 +291,32 @@ pub enum Request {
 }
 
 register_operations! {
-    pages: [PageOperations, StructureOperations, LinkOperations, WatchOperations],
-    collections: [CollectionOperations, SchemaOperations],
-    index: [IndexOperations],
-    agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
-    terminal: [TerminalOperations],
-    routines: [RoutineOperations],
-    routine_execution: [RoutineExecutionOperations],
-    project_details: [ProjectDetailsOperations],
-    project_removal: [ProjectRemovalOperations],
-    project_provisioning: [ProjectProvisioningOperations],
-    spaces: [SpaceOperations],
-    git: [GitTransferOperations, GitOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
-    repository_access: [RepositoryAccessOperations],
-    app_process: [AppProcessOperations],
-    app_manifest: [AppManifestOperations],
-    attachments: [AttachmentOperations],
-    attachment_import: [AttachmentImportOperations],
-    session_attachments: [SessionAttachmentOperations],
-    content_source: [ContentSourceOperations],
-    device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
-    agent_context: [AgentContextOperations],
-    actors: [ActorOperations, ActorCandidateOperations, AgentActorOperations],
-    storage: [StorageOperations, S3BindingOperations, LfsOperations, LfsPolicyOperations],
-    variables: [VariableOperations],
-    navigation: [NavigationOperations],
-    navigation_expansion: [NavigationExpansionOperations],
-    personal_view: [PersonalViewOperations],
-    mcp: [McpOperations],
+    pages,
+    collections,
+    index,
+    agent_sessions,
+    terminal,
+    routines,
+    routine_execution,
+    project_details,
+    project_removal,
+    project_provisioning,
+    spaces,
+    git,
+    repository_access,
+    app_process,
+    app_manifest,
+    attachments,
+    attachment_import,
+    session_attachments,
+    content_source,
+    device_agents,
+    agent_context,
+    actors,
+    storage,
+    variables,
+    navigation,
+    navigation_expansion,
+    personal_view,
+    mcp,
 }

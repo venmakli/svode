@@ -21,10 +21,10 @@ use svode_core::{
         service,
     },
 };
+use svode_protocol::{OperationOutcome, RequestAddress, RuntimeError};
 use svode_runtime::{
-    ChannelCallContext, RuntimeError,
+    ChannelCallContext,
     agent_sessions::{RoutineCatalogTarget, catalog_session_id},
-    channel::{OperationOutcome, RequestAddress},
     error::AppError,
     project_runtime::{
         CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,

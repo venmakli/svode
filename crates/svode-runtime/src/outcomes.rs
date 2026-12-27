@@ -10,9 +10,9 @@ use svode_protocol::{OperationKey, OperationOutcome};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::channel::RequestAddress;
+use crate::Connection;
 use crate::registry::OperationFuture;
-use crate::{Connection, Projection, RuntimeError};
+use svode_protocol::{Projection, RequestAddress, RuntimeError};
 
 #[derive(Eq, Hash, PartialEq)]
 struct ScopedKey {

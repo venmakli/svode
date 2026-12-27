@@ -41,12 +41,11 @@ pub use startup::{
     CurrentRoutinePreflightError, CurrentRoutinePromptRefusal, CurrentRoutinePromptResult,
     CurrentRoutineReady, CurrentRoutineTaskOutcome, CurrentRoutineUnavailable,
     CurrentSchedulerDispatches, LocalMcpActiveContextUpdate, ManagedAgentOrigin,
-    PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, PreparedCurrentAutomaticAcpDispatch,
-    PreparedCurrentAutomaticDispatch, PreparedCurrentAutomaticIntent,
-    PreparedCurrentAutomaticPropertyDispatch, PreparedCurrentManualDispatch,
-    PreparedCurrentManualExecution, PreparedCurrentRoutineExecution, PreparedLocalMcpClaim,
-    ProtectedConfigRepair, ProtectedTopology, RoutineCatalogReadSource, StartupRecoveryProject,
-    StartupRecoveryReport, StartupRecoveryState,
+    PreparedCurrentAutomaticAcpDispatch, PreparedCurrentAutomaticDispatch,
+    PreparedCurrentAutomaticIntent, PreparedCurrentAutomaticPropertyDispatch,
+    PreparedCurrentManualDispatch, PreparedCurrentManualExecution, PreparedCurrentRoutineExecution,
+    PreparedLocalMcpClaim, ProtectedConfigRepair, ProtectedTopology, RoutineCatalogReadSource,
+    StartupRecoveryProject, StartupRecoveryReport, StartupRecoveryState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use startup::{CurrentPropertySelection, CurrentRoutineExecutionCustody, StartupGate};
@@ -71,7 +70,7 @@ pub trait ProjectHost {
     fn admit_index_work(
         &self,
         _project: &Path,
-    ) -> Result<Option<crate::lifecycle::WorkLease>, crate::RuntimeError> {
+    ) -> Result<Option<crate::lifecycle::WorkLease>, svode_protocol::RuntimeError> {
         Ok(None)
     }
 }
@@ -1282,7 +1281,7 @@ impl ProjectRuntime {
         let denied = || crate::error::AppError::PathNotAccessible(project.display().to_string());
         let canonical = project.canonicalize().map_err(|_| denied())?;
         let user_path = svode_core::system_path::user_facing_path(&canonical);
-        let target = crate::mcp::context::ActiveProjectContext {
+        let target = svode_protocol::ActiveProjectContext {
             project_path: user_path.clone(),
             active_space_id: None,
             active_space_path: user_path,

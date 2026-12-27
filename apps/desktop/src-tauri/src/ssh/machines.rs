@@ -13,10 +13,12 @@ use svode_core::runtime::identity::{
     RuntimeIdentity,
 };
 use svode_install::host_inspection::HostInstallation;
-use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
-use svode_runtime::lifecycle::{
-    Guarantees, LifecycleStatus, RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
+use svode_protocol::{
+    RequestAddress,
+    routing::names::{STATUS_OPERATION, STOP_OPERATION},
 };
+use svode_runtime::channel::{ChannelClient, ChannelError};
+use svode_runtime::lifecycle::{Guarantees, LifecycleStatus, RuntimeMode, StopOutcome};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
@@ -167,7 +169,7 @@ pub(super) async fn read_lifecycle(channel: &ChannelClient) -> Result<LifecycleS
     if !channel
         .hello()
         .capabilities
-        .contains(&svode_runtime::Capability::Lifecycle)
+        .contains(&svode_protocol::Capability::Lifecycle)
     {
         return Err(SshError::new(
             "SSH_LIFECYCLE_UNAVAILABLE",
@@ -208,7 +210,7 @@ pub(super) async fn stop_runtime(
     if !channel
         .hello()
         .capabilities
-        .contains(&svode_runtime::Capability::Lifecycle)
+        .contains(&svode_protocol::Capability::Lifecycle)
     {
         return Err(SshError::new(
             "SSH_LIFECYCLE_UNAVAILABLE",
@@ -479,7 +481,7 @@ async fn profile_channel(app: &AppHandle, id: Uuid) -> Result<Arc<ChannelClient>
 
 fn profile_channel_error(error: ChannelError) -> SshError {
     match error {
-        ChannelError::Operation(svode_runtime::RuntimeError::CapabilityUnavailable) => {
+        ChannelError::Operation(svode_protocol::RuntimeError::CapabilityUnavailable) => {
             // Older hosts know confirm-first but have no live profile API.
             SshError::new(
                 "SSH_PROFILE_UPDATE_HOST",
@@ -646,7 +648,7 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
     let observation = async {
         let channel = connection?;
         let installation = routes.inspect_local_installation(channel.as_ref()).await?;
-        Ok::<_, svode_runtime::RuntimeError>((channel, installation))
+        Ok::<_, svode_protocol::RuntimeError>((channel, installation))
     }
     .await;
     match observation {
@@ -665,11 +667,11 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
             report.local_client = true;
             if matches!(
                 error,
-                svode_runtime::RuntimeError::IncompatibleRuntime { .. }
+                svode_protocol::RuntimeError::IncompatibleRuntime { .. }
             ) {
                 report.compatibility = Some(false);
             }
-            if let svode_runtime::RuntimeError::Operation { code, evidence } = &error {
+            if let svode_protocol::RuntimeError::Operation { code, evidence } = &error {
                 report.installation = Some(HostInstallation::Unknown {
                     code: code.clone(),
                     reason: evidence["message"].as_str().unwrap_or_default().into(),
@@ -682,8 +684,8 @@ pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineRepor
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn local_join_failure(error: svode_runtime::RuntimeError) -> SshError {
-    use svode_runtime::RuntimeError;
+fn local_join_failure(error: svode_protocol::RuntimeError) -> SshError {
+    use svode_protocol::RuntimeError;
     match error {
         RuntimeError::Operation { code, evidence } => SshError::new(
             "SSH_RUNTIME_UNAVAILABLE",
@@ -812,7 +814,7 @@ mod tests {
     #[test]
     fn old_host_profile_api_is_unavailable_not_fallback() {
         let error = profile_channel_error(ChannelError::Operation(
-            svode_runtime::RuntimeError::CapabilityUnavailable,
+            svode_protocol::RuntimeError::CapabilityUnavailable,
         ));
         assert_eq!(error.code, "SSH_PROFILE_UPDATE_HOST");
         assert!(error.message.contains("Update Svode on the host"));

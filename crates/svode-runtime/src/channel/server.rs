@@ -9,6 +9,14 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
 use svode_core::project::registry::RegistryEntry;
 use svode_core::runtime::identity::{CallerIdentity, IdentityError};
+use svode_protocol::{
+    Capability, ClientMessage, GENERATION, MAX_REQUESTS, OperationKey, OperationOutcome,
+    REPLY_OK_PREFIX, REPLY_OK_SUFFIX, Rejection, Reply, RequestAddress, RuntimeError,
+    SUPPORTED_GENERATIONS, ServerHello, ServerMessage, StreamQuery,
+    framing::{Frame, MAX_PAYLOAD_LEN, control_frame, decode_control as decode, fits_control},
+    routing::Kind,
+    stream::MAX_JSON_BYTES,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -20,20 +28,13 @@ use crate::registry::{
     ChannelCallContext, ChannelReply, Invocation, OperationMembership, encode_result,
 };
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
-use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
+use crate::{ChannelRegistry, Connection};
 
 use super::events::{Interests, SignalQueue};
 use super::flow::ByteStream;
 use super::{
-    ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
-    OperationOutcome, Rejection, RequestAddress, ResolveAddress, ResolvedAddress,
-    SUPPORTED_GENERATIONS, ServerHello, StreamQuery, StreamSource, control_frame, decode,
-    fits_control, read_control, reject, run_link, write_control,
-};
-use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN};
-use svode_protocol::stream::MAX_JSON_BYTES;
-use svode_protocol::{
-    ClientMessage, MAX_REQUESTS, REPLY_OK_PREFIX, REPLY_OK_SUFFIX, Reply, ServerMessage,
+    ChannelError, ChannelStreamProvider, CloseLink, Link, ResolveAddress, ResolvedAddress,
+    StreamSource, read_control, reject, run_link, write_control,
 };
 
 /// The issued project stays with the accepted Work, including a keyed
@@ -113,7 +114,7 @@ pub(crate) async fn serve_agent_channel<F: std::future::Future<Output = ChannelR
     runtime: &Arc<RuntimeHost>,
     connection: &Connection,
     build: &str,
-    build_registry: impl FnOnce(super::AgentHelloContext) -> F,
+    build_registry: impl FnOnce(svode_protocol::AgentHelloContext) -> F,
 ) -> Result<(), ChannelError> {
     serve_channel_inner(
         io,
@@ -135,7 +136,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     build_registry: impl FnOnce(
         Option<Arc<SignalSubscriber>>,
         Option<CallerIdentity>,
-        Option<super::AgentHelloContext>,
+        Option<svode_protocol::AgentHelloContext>,
     ) -> F,
     build: &str,
     may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
@@ -147,8 +148,8 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
         Ok(Some(ClientMessage::Hello(hello))) if !agent_context => (hello, None, None),
         Ok(Some(ClientMessage::AgentHello { hello, context }))
             if agent_context
-                && connection.projection() == crate::Projection::Agent
-                && hello.client_class == super::ClientClass::AgentBridge =>
+                && connection.projection() == svode_protocol::Projection::Agent
+                && hello.client_class == svode_protocol::ClientClass::AgentBridge =>
         {
             (hello, None, Some(context))
         }
@@ -185,8 +186,8 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     let registered = if let Some((device, expected_machine_id)) = owner_device {
         if !resources.allow_owner_devices
             || connection.identity() != identity.owner()
-            || connection.projection() != crate::Projection::Interface
-            || hello.client_class != super::ClientClass::Desktop
+            || connection.projection() != svode_protocol::Projection::Interface
+            || hello.client_class != svode_protocol::ClientClass::Desktop
         {
             return reject(&mut io, Rejection::OwnerIdentityUnavailable).await;
         }
@@ -232,7 +233,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
         "runtime byte channel negotiated"
     );
     let signals = Arc::new(SignalQueue::default());
-    let interests = (connection.projection() == crate::Projection::Interface)
+    let interests = (connection.projection() == svode_protocol::Projection::Interface)
         .then_some(resources.signals)
         .flatten()
         .map(|sources| Interests::connect(sources, signals.clone()));
@@ -245,7 +246,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     let registry = registry.borrow();
     let mut capabilities = registry.capabilities(connection);
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let routine_confirmation = hello.client_class == super::ClientClass::Desktop
+    let routine_confirmation = hello.client_class == svode_protocol::ClientClass::Desktop
         && connection.is_current_local_interface(runtime)
         && capabilities.contains(&Capability::Routines);
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -253,7 +254,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     if routine_confirmation {
         capabilities.push(Capability::RoutineRestartConfirmation);
     }
-    if hello.client_class == super::ClientClass::Desktop
+    if hello.client_class == svode_protocol::ClientClass::Desktop
         && capabilities.contains(&Capability::AgentSessions)
     {
         capabilities.push(Capability::AgentDelegation);
@@ -452,7 +453,7 @@ impl Server<'_> {
         &self,
         kind: Kind,
     ) -> Result<Option<svode_core::git::version_context::VersionWork>, RuntimeError> {
-        if self.caller.projection() != crate::Projection::Interface {
+        if self.caller.projection() != svode_protocol::Projection::Interface {
             return Ok(None);
         }
         match self.registry.git_runtime.as_deref() {
@@ -479,10 +480,10 @@ impl Server<'_> {
                 key,
             } => {
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
-                let interface = self.caller.projection() == crate::Projection::Interface;
+                let interface = self.caller.projection() == svode_protocol::Projection::Interface;
                 let registered_metadata = interface
                     && self.registry.local_registered_metadata
-                    && scope == crate::Scope::Project
+                    && scope == svode_protocol::routing::Scope::Project
                     && crate::project_open::registered_metadata_operation(&operation);
                 let resolved = if let Some(result) =
                     self.registry
@@ -587,7 +588,7 @@ impl Server<'_> {
                     };
                     let call = (group.dispatch)(
                         &operation,
-                        Invocation::Channel {
+                        Invocation {
                             params,
                             address: resolved,
                             context: routine_manual.then(|| {
@@ -674,7 +675,7 @@ impl Server<'_> {
                 };
                 let call = (group.dispatch)(
                     &operation,
-                    Invocation::Channel {
+                    Invocation {
                         params,
                         address: resolved,
                         context: routine_context,
@@ -734,7 +735,7 @@ impl Server<'_> {
             } => {
                 // Agent calls use only ordinary Read/Change admission in this
                 // prepared gate, not Interface's keyed outcome API.
-                if self.caller.projection() != crate::Projection::Interface {
+                if self.caller.projection() != svode_protocol::Projection::Interface {
                     return Err(RuntimeError::ProjectionDenied);
                 }
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;

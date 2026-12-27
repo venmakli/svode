@@ -2,7 +2,7 @@ use super::*;
 use crate::ssh::catalog::MachineCatalog;
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::runtime::identity::MachineIdentity;
-use svode_runtime::channel::SignalNotification;
+use svode_protocol::SignalNotification;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
 };
@@ -131,9 +131,8 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
-    use svode_runtime::lifecycle::local_automation::{
-        LOCAL_AUTOMATION_CONTEXT, LocalAutomationContext,
-    };
+    use svode_protocol::routing::names::LOCAL_AUTOMATION_CONTEXT;
+    use svode_runtime::lifecycle::local_automation::LocalAutomationContext;
     use svode_runtime::local::control::{LocalControl, status};
     use svode_runtime::signals::SignalScope;
 

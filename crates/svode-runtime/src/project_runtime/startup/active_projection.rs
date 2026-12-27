@@ -7,13 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{ProjectRuntime, StartupGate, ephemeral::ObservedLocalActiveSource};
 use crate::channel::ResolvedAddress;
-use crate::identity::{ProjectAddress, RuntimeHost};
-use crate::mcp::context::ActiveProjectContext;
+use crate::identity::RuntimeHost;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-use crate::{ChannelCapability, ChannelRegistry, Connection, RuntimeError};
-
-pub const PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT: &str =
-    svode_protocol::routing::operations::publish_local_mcp_active_context.name;
+use crate::{ChannelCapability, ChannelRegistry, Connection};
+use svode_protocol::{ActiveProjectContext, ProjectAddress, RuntimeError};
 
 /// No paths or connection identity can be supplied by the client. A
 /// selection is typed; clear is distinct from selecting the root Space.
@@ -212,7 +209,7 @@ impl ChannelRegistry {
                 let publisher = publisher.clone();
                 let projects = projects.clone();
                 Box::pin(async move {
-                    let Invocation::Channel {
+                    let Invocation {
                         params,
                         address: ResolvedAddress::Host,
                         ..

@@ -18,10 +18,11 @@ use crate::apps::launch::{
 use crate::apps::process::{AppProcessAdmission, AppProcessNotification};
 use crate::error::{AppError, VariablesProblem};
 use crate::project_runtime::ProjectRuntime;
+use crate::registry::operations;
 use crate::signals::VariablesChange;
 use crate::variables::catalog::AppEnvironment;
 use crate::variables::host::VariableHost;
-use crate::{RuntimeError, registry::operations};
+use svode_protocol::RuntimeError;
 
 operations! {
     routes svode_protocol::routing::operations;

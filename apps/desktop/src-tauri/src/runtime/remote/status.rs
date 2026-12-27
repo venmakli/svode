@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use svode_runtime::RuntimeError;
-use svode_runtime::channel::{ChannelError, Rejection};
+use svode_protocol::{Rejection, RuntimeError};
+use svode_runtime::channel::ChannelError;
 use tokio::time::Instant;
 
 use super::RemoteProject;
@@ -191,7 +191,7 @@ pub(super) struct ConnectionState {
     phase: ConnectionPhase,
     machine_name: Option<String>,
     diagnostic: Option<String>,
-    pub(super) capabilities: Vec<svode_runtime::Capability>,
+    pub(super) capabilities: Vec<svode_protocol::Capability>,
 }
 
 impl RemoteProject {
@@ -263,7 +263,8 @@ impl RemoteProject {
 mod tests {
     use super::*;
     use crate::runtime::remote::{channel_error, external_channel_open_error};
-    use svode_runtime::channel::{ChannelError, Generations, Rejection};
+    use svode_protocol::{Generations, Rejection};
+    use svode_runtime::channel::ChannelError;
 
     #[test]
     fn reconnect_pause_grows_and_an_authentication_failure_waits_for_explicit_login() {

@@ -3,10 +3,8 @@
 use super::{ContentBinding, RemoteProject, channel_error};
 use crate::content_export::{ExportExtent, export_windows, source_changed};
 use serde_json::json;
-use svode_runtime::{
-    Capability, RuntimeError,
-    channel::{ChannelError, StreamEnd},
-};
+use svode_protocol::{Capability, RuntimeError, stream::StreamEnd};
+use svode_runtime::channel::ChannelError;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 impl RemoteProject {

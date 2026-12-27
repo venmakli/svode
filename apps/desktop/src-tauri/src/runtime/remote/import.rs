@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use svode_protocol::{Capability, RequestAddress, RuntimeError};
 use svode_runtime::{
-    Capability, RuntimeError,
     attachment_import::DeviceImportSource,
-    channel::{ChannelClient, ChannelError, RequestAddress},
+    channel::{ChannelClient, ChannelError},
 };
 
 use super::{RemoteProject, RemoteRoutes, channel_error};
@@ -134,7 +134,7 @@ impl RemoteProject {
         }
         // The operation key belongs to the publication of this exact staged
         // object. A lost reply only queries this key, never resends bytes.
-        let key = svode_runtime::channel::OperationKey {
+        let key = svode_protocol::OperationKey {
             instance_id: client.hello().instance_id,
             key: operation_id,
         };
@@ -181,14 +181,14 @@ impl RemoteProject {
 
     pub(crate) async fn check_attachment_import(
         &self,
-        key: Option<svode_runtime::channel::OperationKey>,
+        key: Option<svode_protocol::OperationKey>,
         operation_id: Option<uuid::Uuid>,
     ) -> Result<Value, RuntimeError> {
         let key = match (key, operation_id) {
             (Some(key), None) => key,
             (None, Some(id)) => {
                 let client = self.connect().await?;
-                svode_runtime::channel::OperationKey {
+                svode_protocol::OperationKey {
                     instance_id: client.hello().instance_id,
                     key: id,
                 }
@@ -209,7 +209,7 @@ impl RemoteRoutes {
         app: &tauri::AppHandle,
         window: &str,
         project_path: &str,
-        key: Option<svode_runtime::channel::OperationKey>,
+        key: Option<svode_protocol::OperationKey>,
         operation_id: Option<uuid::Uuid>,
     ) -> Result<Value, RuntimeError> {
         use tauri::Manager;

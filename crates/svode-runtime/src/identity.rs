@@ -10,13 +10,14 @@ use svode_core::page::{PageSourceError, ResolvedSpaceTarget, resolve_space_targe
 use svode_core::project::registry::{self, ProjectRegistry, RegistryEntry, RegistryError};
 use svode_core::runtime::identity::{IdentityError, ProfileSnapshot, RuntimeIdentity};
 
+use crate::Connection;
 use crate::outcomes::OperationOutcomes;
-use crate::{Connection, Kind, Projection, RuntimeError};
+use svode_protocol::{Projection, RuntimeError, routing::Kind};
 
 mod host_work;
 pub use host_work::AcceptedHostWorkWitness;
 
-pub use svode_protocol::ProjectAddress;
+use svode_protocol::ProjectAddress;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectAddressError {
@@ -154,20 +155,6 @@ impl RuntimeHost {
         self.caller_version_work(git, connection)
             .map(Some)
             .map_err(crate::channel::owner_profile::profile_error)
-    }
-
-    pub fn embedded_version_work(
-        &self,
-        git: &GitRuntime,
-        connection: &Connection,
-        operation: &str,
-        params: &serde_json::Value,
-    ) -> Result<Option<VersionWork>, RuntimeError> {
-        if !VERSION_AUTHORITY_ACTIVE {
-            return Ok(None);
-        }
-        let kind = crate::route_operation(operation, params, |_, routing| routing.kind)?;
-        self.request_version_work(git, connection, kind)
     }
 
     pub fn config_dir(&self) -> &Path {

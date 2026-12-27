@@ -10,12 +10,10 @@ use crate::channel::ResolvedAddress;
 use crate::identity::RuntimeHost;
 use crate::project_open::KnownProject;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
+use crate::{ChannelCapability, ChannelRegistry};
+use svode_protocol::RuntimeError;
 
-pub const SET_LOCAL_AUTOMATION_HOLD: &str =
-    svode_protocol::routing::operations::runtime_local_automation_hold.name;
-pub const LOCAL_AUTOMATION_CONTEXT: &str =
-    svode_protocol::routing::operations::runtime_local_automation_context.name;
+use svode_protocol::routing::names::LOCAL_AUTOMATION_CONTEXT;
 
 /// The scheduler's *candidate registrations*, not evidence that a project is
 /// ready, claimed, has its automation enabled or can dispatch. The normal
@@ -124,7 +122,7 @@ impl ChannelRegistry {
                 let runtime = runtime.clone();
                 let held = held.clone();
                 Box::pin(async move {
-                    let Invocation::Channel {
+                    let Invocation {
                         params,
                         address: ResolvedAddress::Host,
                         ..
@@ -180,12 +178,12 @@ impl ChannelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::RequestAddress;
     use crate::lifecycle::{
         BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, StopOutcome,
         Supervisor, Work,
     };
     use svode_core::project::registry;
+    use svode_protocol::RequestAddress;
 
     #[test]
     fn automation_interest_does_not_change_the_work_fence_or_keep_work_alive() {

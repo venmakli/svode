@@ -13,10 +13,11 @@ use tokio::task::JoinHandle;
 
 use crate::lifecycle::{
     BootStart, Guarantees, HostCondition, Lifecycle, LifecycleStatus, LoginSurvival, OwnerAction,
-    RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
+    RuntimeMode, StopOutcome, Supervisor, Work,
 };
 use crate::pages::PageRead;
 use crate::registry::operations;
+use svode_protocol::routing::names::{STATUS_OPERATION, STOP_OPERATION};
 
 use super::*;
 

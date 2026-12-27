@@ -15,10 +15,8 @@ use svode_core::{
     agent_adapters::AgentAdapterKind,
     runtime::identity::{DeviceIdentity, ParticipantProfile, RuntimeIdentity},
 };
-use svode_runtime::{
-    agent_sessions::CatalogOwner,
-    channel::{ClientClass, ClientHello, PositionedItem, SUPPORTED_GENERATIONS},
-};
+use svode_protocol::{ClientClass, ClientHello, SUPPORTED_GENERATIONS, stream::PositionedItem};
+use svode_runtime::agent_sessions::CatalogOwner;
 
 fn installation(root: &Path, binary: &Path, project: &Path, name: &str) -> InstalledProcess {
     let home = root.join(name);

@@ -3,8 +3,9 @@
 //! are retained. The channel owns transport credit, not a terminal history.
 
 use super::*;
-use crate::channel::{PositionedItem, StreamSource};
+use crate::channel::StreamSource;
 use serde_json::json;
+use svode_protocol::stream::PositionedItem;
 use tokio::sync::{broadcast, mpsc as async_mpsc};
 
 const LIVE_QUEUE: usize = 1024;

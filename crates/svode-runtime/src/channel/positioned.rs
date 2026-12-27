@@ -5,19 +5,23 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
-use svode_protocol::StreamQuery;
-use svode_protocol::framing::Decode;
-use svode_protocol::stream::{
-    PositionedItem, RECORD_PREFIX_LEN, RecordError, StreamEnd, decode_record, encode_record,
+use svode_protocol::{
+    StreamQuery,
+    framing::Decode,
+    stream::{
+        PositionedItem, RECORD_PREFIX_LEN, RecordError, StreamEnd, decode_record, encode_record,
+    },
 };
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
-use crate::{Capability, Connection, RuntimeError};
+use crate::Connection;
+use svode_protocol::{Capability, RuntimeError};
 
 use super::flow::ByteStream;
-use super::{ChannelClient, ChannelError, RequestAddress, ResolvedAddress};
+use super::{ChannelClient, ChannelError, ResolvedAddress};
+use svode_protocol::RequestAddress;
 
 /// The registered capability opens a source for this already authorized scope.
 /// The placement applies resource authorization and owns the source lifetime.

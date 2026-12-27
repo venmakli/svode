@@ -63,7 +63,7 @@ impl AutomaticRoutineFixture {
         let (home, home_task) = super::super::local_active_context::connect_interface(&f).await;
         home.call(
             RequestAddress::Host,
-            svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+            svode_protocol::routing::names::SET_LOCAL_AUTOMATION_HOLD,
             object(json!({"enabled": true})),
         )
         .await
@@ -1149,7 +1149,7 @@ async fn scheduler_home_hold(client: &ChannelClient, enabled: bool) {
     client
         .call(
             RequestAddress::Host,
-            svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD,
+            svode_protocol::routing::names::SET_LOCAL_AUTOMATION_HOLD,
             object(json!({"enabled": enabled})),
         )
         .await

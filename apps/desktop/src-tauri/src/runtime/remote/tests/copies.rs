@@ -2,8 +2,10 @@ use super::*;
 use crate::runtime::copy_address::related_key;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS, SignalNotification};
-use svode_runtime::framing::{Frame, read_frame, write_frame};
+use svode_protocol::{
+    ClientClass, ClientHello, SUPPORTED_GENERATIONS, SignalNotification, framing::Frame,
+};
+use svode_runtime::framing::{read_frame, write_frame};
 use tokio::io::DuplexStream;
 use tokio::sync::Notify;
 

@@ -24,12 +24,13 @@ use svode_agents::{
 };
 use svode_core::agent_adapters::AgentId;
 
+use crate::ChannelCallContext;
 use crate::error::AppError;
 use crate::identity::{AcceptedHostWorkWitness, RuntimeHost};
 use crate::lifecycle::{Lifecycle, Work, WorkLease};
 use crate::local::{LocalOwner, ProjectLease};
 use crate::stream::Stream;
-use crate::{ChannelCallContext, RuntimeError};
+use svode_protocol::RuntimeError;
 
 use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsListResult};
 use super::origins::begin_accepted_work_origin;

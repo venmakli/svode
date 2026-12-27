@@ -1,7 +1,7 @@
 //! Desktop's opaque string keys for project and Space addresses.
 
 use serde_json::Value;
-use svode_runtime::identity::ProjectAddress;
+use svode_protocol::ProjectAddress;
 
 const PREFIX: &str = "svode-remote:";
 
@@ -55,26 +55,26 @@ pub(super) fn un_related_key(
     address: &ProjectAddress,
     kind: &str,
     key: &str,
-) -> Result<String, svode_runtime::RuntimeError> {
+) -> Result<String, svode_protocol::RuntimeError> {
     let value: Value = serde_json::from_str(
         key.strip_prefix(PREFIX)
-            .ok_or(svode_runtime::RuntimeError::AddressDenied)?,
+            .ok_or(svode_protocol::RuntimeError::AddressDenied)?,
     )
-    .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+    .map_err(|_| svode_protocol::RuntimeError::AddressDenied)?;
     let parts = value
         .as_array()
         .filter(|parts| parts.len() == 4)
-        .ok_or(svode_runtime::RuntimeError::AddressDenied)?;
+        .ok_or(svode_protocol::RuntimeError::AddressDenied)?;
     if parts[0] != serde_json::json!(address.machine_id)
         || parts[1] != address.project_id
         || parts[2] != kind
     {
-        return Err(svode_runtime::RuntimeError::AddressDenied);
+        return Err(svode_protocol::RuntimeError::AddressDenied);
     }
     parts[3]
         .as_str()
         .map(str::to_owned)
-        .ok_or(svode_runtime::RuntimeError::AddressDenied)
+        .ok_or(svode_protocol::RuntimeError::AddressDenied)
 }
 
 pub(crate) fn has_remote_path_argument(value: &Value) -> bool {

@@ -5,11 +5,12 @@ use super::{
     GitInspectionStatsOperations, GitOperations, GitWorkingTreeOperations, InspectionScope,
     InspectionScopeKind, operations_host::GitOperationHost,
 };
-use crate::{RuntimeError, error::AppError};
+use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use svode_core::git::conflict_file::FileResolution;
+use svode_protocol::RuntimeError;
 
 pub const CONFIG_PATH: &str = ".svode/config.json";
 

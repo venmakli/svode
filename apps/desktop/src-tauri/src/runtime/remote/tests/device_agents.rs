@@ -3,12 +3,11 @@
 use super::*;
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_runtime::channel::PositionedItem;
+use svode_protocol::{routing::names::local_sign_in, stream::PositionedItem};
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
 };
 use svode_runtime::stream::Stream;
-use svode_runtime::terminal::local_sign_in;
 
 fn package() -> tauri::PackageInfo {
     tauri::PackageInfo {
@@ -271,7 +270,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         let mut server=Command::new(&binary).arg("--serve-on-demand").env("HOME",&home).env("XDG_CONFIG_HOME",home.join("config")).env("XDG_DATA_HOME",home.join("data")).env("SVODE_PRODUCT_IDENTIFIER","svode-test").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).env("GIT_CONFIG_NOSYSTEM","1").env("PATH",&path).env("SHELL",&shell).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let observer=tokio::time::timeout(Duration::from_secs(10),async { loop { if let Ok(host)=routes.local_host(local::LocalHostIntent::JoinOnly).await { break host; } assert!(server.try_wait().unwrap().is_none()); tokio::time::sleep(Duration::from_millis(25)).await; } }).await.unwrap();
         assert!(matches!(routes.try_prepared_host_device_agents("home","agent_default_set",&json!({"defaultAgent":null}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
-        assert_eq!(svode_runtime::route_operation("mcp_get_status", &json!({}), |_, route|route.kind).unwrap(),svode_runtime::Kind::Change);
+        assert_eq!(svode_runtime::route_operation("mcp_get_status", &json!({}), |_, route|route.kind).unwrap(),svode_protocol::routing::Kind::Change);
         // Passive JoinOnly status retains actual reconcile work but does
         // not acquire a Home automation hold or start any provider.
         assert!(host_call(&routes,"mcp_get_status",json!({})).await["clients"].is_array());
@@ -357,7 +356,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
                 grant=receive_until(&mut events,|v|v["value"]["type"]=="writer" && v["value"]["writer"]["grant"].is_string()).await["value"]["writer"]["grant"].clone();
                 routes.detach_local_sign_in("home",view);
                 routes.detach_local_home().await;
-                let status = channel.call(RequestAddress::Host, svode_runtime::lifecycle::STATUS_OPERATION, Map::new()).await.unwrap();
+                let status = channel.call(RequestAddress::Host, svode_protocol::routing::names::STATUS_OPERATION, Map::new()).await.unwrap();
                 assert!(status["work"].to_string().contains(local_sign_in::START));
                 assert!(matches!(routes.call_local_sign_in(instance,local_sign_in::WRITE,json!({"ptyId":pty,"grant":grant,"data":"never"})).await,Err(RuntimeError::RuntimeUnavailable)));
                 let (notify,new_notifications)=tokio::sync::mpsc::unbounded_channel();
@@ -380,7 +379,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
             // Provider returned: actual exit, work released and readiness
             // invalidated before the user dismisses the private dialog.
             receive_until(&mut events,|v|v["value"]["type"]=="exit").await;
-            let state=channel.call(RequestAddress::Host,svode_runtime::lifecycle::STATUS_OPERATION,Map::new()).await.unwrap();
+            let state=channel.call(RequestAddress::Host,svode_protocol::routing::names::STATUS_OPERATION,Map::new()).await.unwrap();
             assert!(!state["work"].to_string().contains(local_sign_in::START));
             receive_until(&mut notifications,|v|v["name"]=="agents:enabled-changed").await;
             routes.call_local_sign_in(instance,local_sign_in::CLOSE,json!({"ptyId":pty})).await.unwrap();
@@ -408,7 +407,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         let failure=receive_until(&mut events,|v|v["value"]["type"]=="error").await;
         assert!(failure["value"]["message"].as_str().unwrap().contains("code 17"));
         receive_until(&mut events,|v|v["value"]["type"]=="exit").await;
-        let state=channel.call(RequestAddress::Host, svode_runtime::lifecycle::STATUS_OPERATION, Map::new()).await.unwrap();
+        let state=channel.call(RequestAddress::Host, svode_protocol::routing::names::STATUS_OPERATION, Map::new()).await.unwrap();
         assert!(!state["work"].to_string().contains(local_sign_in::START));
         let mut late=channel.follow(RequestAddress::Host,Capability::LocalAgentSignIn,pty.clone(),None).await.unwrap();
         let PositionedItem::Snapshot { value, .. }=late.next().await.unwrap().unwrap() else {panic!("expected settled snapshot")};
@@ -423,7 +422,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert_ne!(retried.session.pty_id,pty);
         // Explicit cancellation is valid even before the renderer attaches.
         routes.call_local_sign_in(instance,local_sign_in::CLOSE,json!({"ptyId":retried.session.pty_id})).await.unwrap();
-        let state=channel.call(RequestAddress::Host, svode_runtime::lifecycle::STATUS_OPERATION, Map::new()).await.unwrap();
+        let state=channel.call(RequestAddress::Host, svode_protocol::routing::names::STATUS_OPERATION, Map::new()).await.unwrap();
         assert!(!state["work"].to_string().contains(local_sign_in::START));
 
 
@@ -432,7 +431,7 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         let mut bridge=Command::new(&binary).args(["stdio-bridge","--join-only"]).env("HOME",&home).env("XDG_CONFIG_HOME",home.join("config")).env("XDG_DATA_HOME",home.join("data")).env("SVODE_PRODUCT_IDENTIFIER","svode-test").env("PATH",&path).env("SHELL",&shell).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let mut output=tokio::io::BufReader::new(bridge.stdout.take().unwrap());
         svode_runtime::ssh_bridge::wait_for_ready(&mut output,Duration::from_secs(5)).await.unwrap();
-        let paired=ChannelClient::connect_owner(tokio::io::join(output,bridge.stdin.take().unwrap()),svode_runtime::channel::ClientHello { generations:svode_runtime::channel::SUPPORTED_GENERATIONS,client_class:svode_runtime::channel::ClientClass::Desktop,build:"private fixture".into() },svode_core::runtime::identity::DeviceIdentity{id:uuid::Uuid::new_v4(),name:"Paired fixture".into()},Some(first.machine_id())).await.unwrap();
+        let paired=ChannelClient::connect_owner(tokio::io::join(output,bridge.stdin.take().unwrap()),svode_protocol::ClientHello { generations:svode_protocol::SUPPORTED_GENERATIONS,client_class:svode_protocol::ClientClass::Desktop,build:"private fixture".into() },svode_core::runtime::identity::DeviceIdentity{id:uuid::Uuid::new_v4(),name:"Paired fixture".into()},Some(first.machine_id())).await.unwrap();
         paired.confirm_owner_profile(&svode_core::runtime::identity::ParticipantProfile{name:"Fixture".into(),email:"fixture@example.invalid".into()}).await.unwrap();
         assert!(!paired.hello().capabilities.contains(&Capability::LocalAgentSignIn));
         assert!(paired.call(RequestAddress::Host,"mcp_get_status",Map::new()).await.is_err());

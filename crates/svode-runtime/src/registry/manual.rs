@@ -2,15 +2,17 @@
 //! publish only the declarations it handles, even if a future route
 //! advertises the same capability.
 use super::OperationMembership;
-use crate::{Capability, Kind, Scope};
-use svode_protocol::routing::operations;
+use svode_protocol::{
+    Capability,
+    routing::{Kind, Scope, operations},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Handlers {
     pub capability: Capability,
     select: fn(&str) -> Option<(Scope, Kind)>,
     #[cfg(test)]
-    pub operations: &'static [crate::OperationRouting],
+    pub operations: &'static [svode_protocol::routing::OperationRouting],
 }
 
 impl Handlers {
@@ -24,7 +26,7 @@ macro_rules! bind {
         $(pub(crate) const $group: Handlers = Handlers {
             capability: operations::$first.capability,
             select: |name| {
-                const ROUTES: &[crate::OperationRouting] = &[operations::$first $(, operations::$method)*];
+                const ROUTES: &[svode_protocol::routing::OperationRouting] = &[operations::$first $(, operations::$method)*];
                 ROUTES.iter().find(|route| route.name == name && route.supports(operations::$first.capability))
                     .map(|route| (route.scope, route.kind))
             },

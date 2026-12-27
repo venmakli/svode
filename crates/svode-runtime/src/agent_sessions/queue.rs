@@ -3,8 +3,7 @@
 mod send;
 use super::operations_host::{AgentHost, prompt_admitted};
 use crate::{
-    RuntimeError,
-    channel::{PositionedItem, StreamSource},
+    channel::StreamSource,
     error::AppError,
     session_attachments::{QueuedFiles, SendPart, project_id},
 };
@@ -23,6 +22,7 @@ use svode_agents::{
     turns::TurnMark,
 };
 use svode_core::runtime::identity::CallerIdentity;
+use svode_protocol::{RuntimeError, stream::PositionedItem};
 use tokio::sync::watch;
 use uuid::Uuid;
 

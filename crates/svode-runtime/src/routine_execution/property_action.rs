@@ -38,14 +38,14 @@ use svode_core::{
 
 use crate::{
     error::AppError,
-    identity::{ProjectAddress, RuntimeHost},
+    identity::RuntimeHost,
     local::{LocalOwner, ProjectLease},
     project_runtime::ProjectRuntime,
 };
+use svode_protocol::ProjectAddress;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
-    channel::RequestAddress,
     git::service::GitService,
     lifecycle::{Lifecycle, PropertyRoutineIntent, RoutineWorkProtection, Work, WorkLease},
     project_runtime::CurrentPropertySelection,
@@ -60,6 +60,8 @@ use svode_core::routines::{
     operational::validate_admission,
     store_state::RoutineStoreState,
 };
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use svode_protocol::RequestAddress;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use svode_core::git::{

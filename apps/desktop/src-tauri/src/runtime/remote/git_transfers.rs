@@ -12,11 +12,8 @@ use std::{
 use super::client::RECONNECT_INTERVAL;
 use super::{RemoteProject, channel_error};
 use serde_json::{Map, Value, json};
-use svode_runtime::{
-    Capability, RuntimeError,
-    channel::{ChannelClient, PositionedItem, RequestAddress},
-    stream::Stream,
-};
+use svode_protocol::{Capability, RequestAddress, RuntimeError, stream::PositionedItem};
+use svode_runtime::{channel::ChannelClient, stream::Stream};
 
 static NEXT: AtomicU64 = AtomicU64::new(1 << 44);
 

@@ -8,8 +8,9 @@ use svode_core::storage::lfs_download::LfsStatus;
 use svode_core::variables::Change;
 pub use svode_tools::host::ContentRelocation;
 
+use crate::Address;
 use crate::git::GitSignal;
-use crate::{Address, Capability};
+use svode_protocol::Capability;
 
 /// Declared interest in changes rooted at an issued project or Space.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]

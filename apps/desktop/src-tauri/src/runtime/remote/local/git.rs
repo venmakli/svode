@@ -3,7 +3,8 @@
 
 use serde_json::Value;
 use svode_core::runtime::identity::ParticipantProfile;
-use svode_runtime::{Address, Capability, Kind, RuntimeError, git::GitIdentity};
+use svode_protocol::{Capability, RuntimeError, routing::Kind};
+use svode_runtime::{Address, git::GitIdentity};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;

@@ -30,12 +30,17 @@ use crate::attachments::{
     AttachmentsSnapshot,
 };
 use crate::error::AppError;
-use crate::identity::ProjectAddress;
 use crate::signals::{AttachmentsInvalidation, AttachmentsInvalidationPayload, Signal};
 use crate::subscriptions::SignalSubscriptions;
-use crate::{AddressResolver, Capability, ChannelRegistry, Projection, attachments};
+use crate::{AddressResolver, ChannelRegistry, attachments};
+use svode_protocol::{Capability, ProjectAddress, Projection};
 
 use super::*;
+use svode_protocol::{
+    ClientClass, ClientHello, ClientMessage, GENERATION, Generations, OperationKey,
+    OperationOutcome, Reply, SUPPORTED_GENERATIONS, ServerHello, SignalNotification, StreamQuery,
+    routing::names::READ_OWNER_PROFILE, stream::PositionedItem,
+};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -370,7 +375,7 @@ async fn owner_profile_readback_and_edits_are_host_scoped() {
         );
         assert_eq!(fixture.runtime.caller_author_profile(&local).unwrap(), None);
         let remote = Connection::authenticated_owner_device(
-            crate::Projection::Interface,
+            svode_protocol::Projection::Interface,
             second.caller_identity(),
         );
         assert_eq!(

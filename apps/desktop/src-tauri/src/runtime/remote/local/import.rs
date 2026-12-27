@@ -4,8 +4,7 @@
 use std::path::Path;
 
 use serde_json::Value;
-use svode_runtime::channel::{OperationKey, OperationOutcome, RequestAddress};
-use svode_runtime::{Capability, RuntimeError};
+use svode_protocol::{Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::{

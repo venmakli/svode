@@ -2,7 +2,7 @@ use tauri::{Manager, State, Window};
 
 use super::active::ActiveProjectState;
 use crate::AppError;
-use svode_runtime::mcp::context::ActiveProjectContext;
+use svode_protocol::ActiveProjectContext;
 
 #[tauri::command]
 pub fn mcp_get_active_context(

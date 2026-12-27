@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 use svode_agents::identity::SessionKey;
-use svode_runtime::RuntimeError;
+use svode_protocol::RuntimeError;
 use svode_runtime::agent_sessions::CatalogOwner;
 use svode_runtime::channel::ChannelClient;
 
@@ -79,7 +79,7 @@ impl RemoteProject {
             && !client
                 .hello()
                 .capabilities
-                .contains(&svode_runtime::Capability::AgentDelegation)
+                .contains(&svode_protocol::Capability::AgentDelegation)
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }
@@ -328,7 +328,7 @@ impl RemoteProject {
         let supported = client
             .hello()
             .capabilities
-            .contains(&svode_runtime::Capability::Terminals);
+            .contains(&svode_protocol::Capability::Terminals);
         if let Some(runtime) = row.get_mut("runtime").and_then(Value::as_object_mut) {
             if supported {
                 if let Some(id) = runtime.get("ptyId").and_then(Value::as_str) {
@@ -484,7 +484,7 @@ impl RemoteProject {
                     if client
                         .hello()
                         .capabilities
-                        .contains(&svode_runtime::Capability::Terminals)
+                        .contains(&svode_protocol::Capability::Terminals)
                     {
                         if value.get("terminalInstanceId").is_some()
                             && value["terminalInstanceId"] != json!(client.hello().instance_id)

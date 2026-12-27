@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use svode_protocol::RuntimeError;
+use svode_runtime::Request;
 use svode_runtime::signals::Signal;
 #[cfg(test)]
 use svode_runtime::signals::SignalScope;
 use svode_runtime::stream::Stream;
 use svode_runtime::subscriptions::{SignalSubscriber, SignalSubscriptions};
-use svode_runtime::{Request, RuntimeError};
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
 use tauri::{AppHandle, Manager, Webview};
 
@@ -102,9 +103,9 @@ pub(crate) async fn runtime_request(
             if matches!(
                 operation.as_str(),
                 "content_source_native_path"
-                    | svode_runtime::project_open::LOCAL_NATIVE_PROJECT_PATH
-                    | svode_runtime::project_open::LOCAL_CONFIG_REPAIR_READ
-                    | svode_runtime::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+                    | svode_protocol::routing::names::LOCAL_NATIVE_PROJECT_PATH
+                    | svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_READ
+                    | svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_RESOLVE
             ) {
                 return Err(RuntimeError::AddressDenied);
             }

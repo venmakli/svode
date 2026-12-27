@@ -1,5 +1,6 @@
 use super::*;
-use svode_runtime::framing::{Frame, read_frame, write_frame};
+use svode_protocol::framing::Frame;
+use svode_runtime::framing::{read_frame, write_frame};
 use svode_runtime::local::{LocalChannel, LocalListener, LocalStart, start_or_connect};
 
 async fn send(channel: &mut LocalChannel, message: Value) {
@@ -532,7 +533,7 @@ async fn prepared_local_host_rejects_a_foreign_identity_before_any_action() {
 
 #[tokio::test]
 async fn prepared_local_lost_create_requires_exact_key_readback_without_automatic_replay() {
-    use svode_runtime::channel::RequestAddress;
+    use svode_protocol::RequestAddress;
 
     let dir = tempfile::Builder::new()
         .prefix("sv-lost-local-")

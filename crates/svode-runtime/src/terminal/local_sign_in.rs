@@ -2,24 +2,22 @@
 //! and writer grant use the same TerminalManager as project terminals, but
 //! there is no project address, catalogue row or cross-device takeover.
 use super::*;
-use crate::channel::{RequestAddress, ResolvedAddress};
+use crate::channel::ResolvedAddress;
 use crate::identity::RuntimeHost;
 use crate::lifecycle::{Lifecycle, Work};
 use crate::registry::{
     ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
 };
-use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
+use crate::{ChannelCapability, ChannelRegistry};
 use serde_json::Value;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_core::agent_adapters::resolve_space_executable;
+use svode_protocol::{RequestAddress, RuntimeError};
 
-pub const START: &str = svode_protocol::routing::operations::local_agent_sign_in_start.name;
-pub const WRITE: &str = svode_protocol::routing::operations::local_agent_sign_in_write.name;
-pub const RESIZE: &str = svode_protocol::routing::operations::local_agent_sign_in_resize.name;
-pub const CLOSE: &str = svode_protocol::routing::operations::local_agent_sign_in_close.name;
-pub const PATHS: &str = svode_protocol::routing::operations::local_agent_sign_in_paths.name;
-pub const RESOURCES: &str = svode_protocol::routing::operations::local_agent_sign_in_resources.name;
+use svode_protocol::routing::names::local_sign_in::{
+    CLOSE, PATHS, RESIZE, RESOURCES, START, WRITE,
+};
 
 const OPERATIONS: OperationMembership = crate::registry::manual::LOCAL_AGENT_SIGN_IN.membership();
 
@@ -292,7 +290,7 @@ impl ChannelRegistry {
                 let name = name.to_owned();
                 let on_finished = on_finished.clone();
                 Box::pin(async move {
-                    let Invocation::Channel {
+                    let Invocation {
                         params,
                         address: ResolvedAddress::Host,
                         ..

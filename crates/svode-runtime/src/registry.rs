@@ -9,9 +9,11 @@ use svode_tools::{
     host::ToolHost,
 };
 
-use crate::{
-    Capability, Connection, Kind, Projection, RuntimeError, Scope,
-    channel::{AgentTool, OperationKey, OperationOutcome, RequestAddress, ResolvedAddress},
+use crate::{Connection, channel::ResolvedAddress};
+use svode_protocol::{
+    AgentTool, Capability, OperationKey, OperationOutcome, Projection, RequestAddress,
+    RuntimeError,
+    routing::{Kind, Scope},
 };
 
 pub(crate) type OperationFuture<'a> =
@@ -74,13 +76,10 @@ impl ChannelCallContext {
     }
 }
 
-pub(crate) enum Invocation {
-    Embedded(Value),
-    Channel {
-        params: Map<String, Value>,
-        address: ResolvedAddress,
-        context: Option<Box<ChannelCallContext>>,
-    },
+pub(crate) struct Invocation {
+    pub(crate) params: Map<String, Value>,
+    pub(crate) address: ResolvedAddress,
+    pub(crate) context: Option<Box<ChannelCallContext>>,
 }
 
 pub(crate) struct ChannelReply {
@@ -206,12 +205,9 @@ impl ChannelCapability {
             capability: Capability::AgentTools,
             select: OperationMembership::Agent(ServedAgentOperations(operations)),
             dispatch: Box::new(move |name, invocation| {
-                let Invocation::Channel {
+                let Invocation {
                     params, address, ..
-                } = invocation
-                else {
-                    return Box::pin(async { Err(RuntimeError::ProjectionDenied) });
-                };
+                } = invocation;
                 let invoke = invoke.clone();
                 let name = name.to_owned();
                 Box::pin(async move {
@@ -239,7 +235,7 @@ pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) local_registered_metadata: bool,
     agent_origin_error: Option<RuntimeError>,
-    agent_project: Option<crate::identity::ProjectAddress>,
+    agent_project: Option<svode_protocol::ProjectAddress>,
     // A contextual Agent address can represent an unsaved local project.
     // This path is selected once by the accepting owner, never decoded
     // from the request's address.
@@ -288,7 +284,7 @@ impl ChannelRegistry {
 
     /// The accepting native Agent owner has frozen this exact project. The
     /// client may discover its address, never select one using this metadata.
-    pub fn with_agent_project(mut self, project: crate::identity::ProjectAddress) -> Self {
+    pub fn with_agent_project(mut self, project: svode_protocol::ProjectAddress) -> Self {
         self.agent_project = Some(project);
         self
     }
@@ -300,7 +296,7 @@ impl ChannelRegistry {
         machine_id: uuid::Uuid,
         root: Option<std::path::PathBuf>,
     ) -> Self {
-        self.agent_project = Some(crate::identity::ProjectAddress {
+        self.agent_project = Some(svode_protocol::ProjectAddress {
             machine_id,
             project_id: uuid::Uuid::new_v4().to_string(),
         });
@@ -309,7 +305,7 @@ impl ChannelRegistry {
     }
 
     pub fn with_managed_agent_target(mut self, machine_id: uuid::Uuid) -> Self {
-        self.agent_project = Some(crate::identity::ProjectAddress {
+        self.agent_project = Some(svode_protocol::ProjectAddress {
             machine_id,
             project_id: uuid::Uuid::new_v4().to_string(),
         });
@@ -529,14 +525,14 @@ pub(crate) fn decode_parameters<T: serde::de::DeserializeOwned>(
 
 pub(crate) async fn encode_result<T: serde::Serialize + Send + 'static>(
     result: T,
-    on_channel: bool,
+    offload: bool,
 ) -> Result<String, RuntimeError> {
     let encode = move || {
         serde_json::to_string(&result).map_err(|error| RuntimeError::ResponseEncoding {
             message: error.to_string(),
         })
     };
-    if on_channel {
+    if offload {
         // Encoding large snapshots must not occupy the connection driver.
         tokio::task::spawn_blocking(encode).await.map_err(|error| {
             RuntimeError::ResponseEncoding {
@@ -568,7 +564,7 @@ macro_rules! operations {
                     -> impl std::future::Future<Output = Result<$result, $error>> + Send;
                 $(
                     fn $routine_outcome(&self, context: $crate::registry::ChannelCallContext)
-                        -> impl std::future::Future<Output = Result<$crate::channel::OperationOutcome, $crate::RuntimeError>> + Send;
+                        -> impl std::future::Future<Output = Result<svode_protocol::OperationOutcome, svode_protocol::RuntimeError>> + Send;
                 )?
             )*
         })+
@@ -586,15 +582,15 @@ macro_rules! operations {
                 }
             }
 
-            pub(crate) fn declaration(self) -> $crate::OperationRouting {
+            pub(crate) fn declaration(self) -> svode_protocol::routing::OperationRouting {
                 use $routes as routes;
                 match self { $($(Self::$variant => routes::$method,)*)+ }
             }
 
             pub fn name(self) -> &'static str { self.declaration().name }
-            pub fn capability(self) -> $crate::Capability { self.declaration().capability }
-            pub fn scope(self) -> $crate::Scope { self.declaration().scope }
-            pub fn kind(self) -> $crate::Kind { self.declaration().kind }
+            pub fn capability(self) -> svode_protocol::Capability { self.declaration().capability }
+            pub fn scope(self) -> svode_protocol::routing::Scope { self.declaration().scope }
+            pub fn kind(self) -> svode_protocol::routing::Kind { self.declaration().kind }
             pub fn uses_channel_stream(self) -> bool { self.declaration().channel_stream }
 
             /// Bind this capability once every registered operation has a
@@ -641,7 +637,7 @@ macro_rules! operations {
             }
 
             #[cfg_attr(test, allow(dead_code))]
-            pub(crate) fn validate(self, params: &serde_json::Value) -> Result<(), $crate::RuntimeError> {
+            pub(crate) fn validate(self, params: &serde_json::Value) -> Result<(), svode_protocol::RuntimeError> {
                 match self {
                     $($(
                         Self::$variant => {
@@ -650,7 +646,7 @@ macro_rules! operations {
                             #[allow(dead_code)]
                             struct Parameters { $($param: $ty),* }
                             <Parameters as serde::Deserialize>::deserialize(params)
-                                .map_err(|error| $crate::RuntimeError::InvalidParameters {
+                                .map_err(|error| svode_protocol::RuntimeError::InvalidParameters {
                                     message: error.to_string(),
                                 })?;
                             Ok(())
@@ -659,7 +655,7 @@ macro_rules! operations {
                 }
             }
 
-            pub(crate) fn dispatch(
+            fn dispatch(
                 self,
                 host: &(impl $($host +)+ $crate::AddressResolver + Sync),
                 invocation: $crate::registry::Invocation,
@@ -675,56 +671,41 @@ macro_rules! operations {
                             ) -> $crate::registry::OperationFuture<'_> {
                                 Box::pin(async move {
                                     #[derive(serde::Deserialize)]
-                                    #[serde(rename_all = "camelCase")]
+                                    #[serde(rename_all = "camelCase", deny_unknown_fields)]
                                     struct Parameters { $($param: $ty),* }
 
                                     use $routes as routes;
                                     let route = routes::$method;
                                     #[allow(unused_variables)]
-                                    let (args, target, bound, context) = match invocation {
-                                        $crate::registry::Invocation::Embedded(params) => {
-                                            let target = route.address(&params);
-                                            let args: Parameters = $crate::registry::decode_parameters(params)?;
-                                            (args, target?, None, None)
-                                        }
-                                        $crate::registry::Invocation::Channel { params, address, context } => {
-                                            let params = if route.relative_fields.is_empty() {
-                                                params
-                                            } else {
-                                                address.document_pair_parameters(params, route.relative_fields)?
-                                            };
-                                            $(
-                                                address.check_contained_parameters(&params, &[$($contained),+]).await?;
-                                            )?
-                                            $(
-                                                if !params.get($version).and_then(serde_json::Value::as_str)
-                                                    .is_some_and(|value| !value.is_empty())
-                                                {
-                                                    return Err($crate::RuntimeError::InvalidParameters {
-                                                        message: format!("{} must carry the version that was read", $version),
-                                                    });
-                                                }
-                                            )?
-                                            let params = $crate::registry::bind_channel_parameters(route, params, &address)?;
-                                            let target = route.address(&params);
-                                            #[derive(serde::Deserialize)]
-                                            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                                            struct StrictParameters { $($param: $ty),* }
-                                            let StrictParameters { $($param),* } = $crate::registry::decode_parameters(params)?;
-                                            (Parameters { $($param),* }, target?, Some(address), context)
-                                        }
+                                    let $crate::registry::Invocation { params, address, context } = invocation;
+                                    let params = if route.relative_fields.is_empty() {
+                                        params
+                                    } else {
+                                        address.document_pair_parameters(params, route.relative_fields)?
                                     };
-                                    let on_channel = bound.is_some();
+                                    $(
+                                        address.check_contained_parameters(&params, &[$($contained),+]).await?;
+                                    )?
+                                    $(
+                                        if !params.get($version).and_then(serde_json::Value::as_str)
+                                            .is_some_and(|value| !value.is_empty())
+                                        {
+                                            return Err(svode_protocol::RuntimeError::InvalidParameters {
+                                                message: format!("{} must carry the version that was read", $version),
+                                            });
+                                        }
+                                    )?
+                                    let params = $crate::registry::bind_channel_parameters(route, params, &address)?;
+                                    let target = route.address(&params);
+                                    let Parameters { $($param),* } = $crate::registry::decode_parameters(params)?;
+                                    let target = target?;
                                     let actual_address = $crate::native_address(&target);
-                                    if let Some(bound) = bound {
-                                        bound.check(&actual_address)?;
-                                    }
+                                    address.check(&actual_address)?;
                                     host.admit_operation(stringify!($method), actual_address).await?;
-                                    let Parameters { $($param),* } = args;
                                     $(let $call_context = context.as_deref();)?
                                     let result = host.$method($($param),* $(, $call_context)?).await
                                         .map_err($crate::registry::OperationError::into_runtime_error)?;
-                                    $crate::registry::encode_result(result, on_channel).await
+                                    $crate::registry::encode_result(result, true).await
                                 })
                             }
 
@@ -738,7 +719,7 @@ macro_rules! operations {
 }
 
 pub(crate) fn bind_channel_parameters(
-    route: crate::OperationRouting,
+    route: svode_protocol::routing::OperationRouting,
     mut params: Map<String, Value>,
     address: &ResolvedAddress,
 ) -> Result<Value, RuntimeError> {
@@ -786,32 +767,7 @@ pub(crate) fn bind_address_parameter(
 }
 
 macro_rules! register_operations {
-    ($($group:ident: [$($host:ident),+]),+ $(,)?) => {
-        #[allow(non_camel_case_types)]
-        #[derive(Clone, Copy)]
-        enum RegisteredOperation {
-            $($group($group::Operation),)+
-        }
-
-        fn select_operation(
-            connection: &Connection,
-            name: &str,
-            enabled: impl Fn(Capability) -> bool,
-        ) -> Result<RegisteredOperation, RuntimeError> {
-            if connection.projection() != Projection::Interface {
-                return Err(RuntimeError::ProjectionDenied);
-            }
-            $(
-                if let Some(operation) = $group::Operation::lookup(name) {
-                    if !enabled(operation.capability()) {
-                        return Err(RuntimeError::CapabilityUnavailable);
-                    }
-                    return Ok(RegisteredOperation::$group(operation));
-                }
-            )+
-            Err(RuntimeError::CapabilityUnavailable)
-        }
-
+    ($($group:ident),+ $(,)?) => {
         /// Preserve typed preflight failures before any native side effects.
         /// Manual channel operations are not ordinary Desktop IPC commands.
         pub fn route_operation<T>(
@@ -828,19 +784,6 @@ macro_rules! register_operations {
                 }
             )+
             Err(RuntimeError::CapabilityUnavailable)
-        }
-
-        pub async fn dispatch(
-            connection: &Connection,
-            host: &(impl $($($group::$host +)+)+ AddressResolver + Sync),
-            capabilities: &[Capability],
-            operation: &str,
-            params: Value,
-        ) -> Result<String, RuntimeError> {
-            let invocation = registry::Invocation::Embedded(params);
-            match select_operation(connection, operation, |capability| capabilities.contains(&capability))? {
-                $(RegisteredOperation::$group(operation) => operation.dispatch(host, invocation).await,)+
-            }
         }
 
         #[cfg(test)]
@@ -877,8 +820,9 @@ pub(crate) use {operations, register_operations};
 
 #[cfg(test)]
 mod tests {
-    use crate::{Address, RuntimeError, route_operation};
+    use crate::{Address, route_operation};
     use serde_json::json;
+    use svode_protocol::RuntimeError;
 
     #[test]
     fn invalid_typed_parameters_fail_before_the_delivery_callback() {

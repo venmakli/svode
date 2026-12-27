@@ -2,8 +2,9 @@
 //! Global catalog and the location of the active secret store.
 
 use serde_json::Value;
+use svode_protocol::{Capability, RuntimeError, routing::Kind};
+use svode_runtime::Address;
 use svode_runtime::variables::Operation;
-use svode_runtime::{Address, Capability, Kind, RuntimeError};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;

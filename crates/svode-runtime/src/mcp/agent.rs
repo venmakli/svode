@@ -5,13 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    RuntimeError,
-    channel::{AgentHelloContext, ChannelClient, ChannelError, Rejection, ShortTopologyContext},
+    channel::{ChannelClient, ChannelError},
     framing::FrameError,
-    local::ShortTopology,
-    local::{AgentConnectError, Placement, connect_agent_with_context},
+    local::{AgentConnectError, Placement, ShortTopology, connect_agent_with_context},
 };
 use serde_json::{Map, Value};
+use svode_protocol::{AgentHelloContext, Rejection, RuntimeError, ShortTopologyContext};
 use svode_tools::dispatch::{call_tool, decode};
 use svode_tools::error::ToolError;
 use svode_tools::host::{RequestTarget, ToolHost};
@@ -21,7 +20,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn protocol() -> String {
-    format!("svode-agent-r2-generation-{}", crate::channel::GENERATION)
+    format!("svode-agent-r2-generation-{}", svode_protocol::GENERATION)
 }
 
 /// Launch inputs must not be re-resolved after a server replacement.
@@ -192,7 +191,7 @@ impl FrozenToolTarget {
         Ok(&self.target)
     }
 
-    fn observed_context(&self) -> Result<super::context::ActiveProjectContext, ToolError> {
+    fn observed_context(&self) -> Result<svode_protocol::ActiveProjectContext, ToolError> {
         let stale = || {
             ToolError::new(
                 "PROJECT_UNAVAILABLE",
@@ -293,7 +292,7 @@ async fn short_create(
                 let _work = lifecycle
                     .admit(Work::Operation {
                         operation: name.to_owned(),
-                        address: crate::channel::RequestAddress::Host,
+                        address: svode_protocol::RequestAddress::Host,
                     })
                     .map_err(|_| unavailable(&"Project creation was not admitted"))?;
                 crate::project_provisioning::create_project_result(

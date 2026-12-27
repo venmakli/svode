@@ -7,9 +7,13 @@ use svode_protocol::ParticipantProfile;
 
 use crate::identity::RuntimeHost;
 use crate::registry::{ChannelReply, Invocation, decode_parameters};
-use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
+use crate::{ChannelCapability, ChannelRegistry};
+use svode_protocol::RuntimeError;
 
-use super::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, ResolvedAddress, UPDATE_OWNER_PROFILE};
+use super::ResolvedAddress;
+use svode_protocol::routing::names::{
+    CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +42,7 @@ impl ChannelRegistry {
                 let name = name.to_owned();
                 let runtime = runtime.clone();
                 Box::pin(async move {
-                    let Invocation::Channel {
+                    let Invocation {
                         params,
                         address: ResolvedAddress::Host,
                         ..

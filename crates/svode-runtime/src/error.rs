@@ -1039,11 +1039,11 @@ mod tests {
 
     #[test]
     fn qwen_legacy_drive_root_survives_the_runtime_operation_wire() {
-        let error = crate::RuntimeError::from(AppError::from(
+        let error = svode_protocol::RuntimeError::from(AppError::from(
             svode_agents::AgentRuntimeError::QwenLegacyDriveRoot,
         ));
         let wire = serde_json::to_value(error).unwrap();
-        let crate::RuntimeError::Operation { code, evidence } =
+        let svode_protocol::RuntimeError::Operation { code, evidence } =
             serde_json::from_value(wire).unwrap()
         else {
             panic!("missing operation error");

@@ -5,7 +5,8 @@ use tauri::{AppHandle, WebviewWindow, ipc::Response};
 use crate::external_apps::{self, ExternalAppDto};
 use crate::runtime::remote::native_intents;
 use svode_core::system_path;
-use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::native::NativeSource;
 
 #[cfg(test)]
 use svode_runtime::content_source::document::resolve_document_source_for_external;

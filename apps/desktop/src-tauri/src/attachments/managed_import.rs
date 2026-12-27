@@ -3,7 +3,8 @@
 use crate::AppError;
 use serde::Deserialize;
 use serde_json::Value;
-use svode_runtime::{RuntimeError, attachment_import::DeviceImportSource};
+use svode_protocol::RuntimeError;
+use svode_runtime::attachment_import::DeviceImportSource;
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Deserialize)]
@@ -34,7 +35,7 @@ pub(crate) enum ManagedImportRequest {
     #[serde(rename = "check_attachment_import")]
     Check {
         project_path: String,
-        key: Option<svode_runtime::channel::OperationKey>,
+        key: Option<svode_protocol::OperationKey>,
         operation_id: Option<uuid::Uuid>,
     },
 }

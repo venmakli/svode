@@ -8,7 +8,6 @@ use svode_core::page::{ResolvedSpaceTarget, registered_spaces};
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 
 use super::{ProjectAddress, RuntimeHost};
-use crate::RuntimeError;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::lifecycle::TerminalWorkWitness;
@@ -16,6 +15,7 @@ use crate::lifecycle::{
     AgentWorkWitness, Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease,
 };
 use crate::local::{LocalOwner, ProjectLease, ProjectLeaseWitness};
+use svode_protocol::RuntimeError;
 
 /// Weak, non-serializable evidence only: it retains neither the accepted
 /// lifecycle work nor the project's physical lock. No producer/session or
@@ -387,13 +387,13 @@ impl RuntimeHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::RequestAddress;
     use crate::lifecycle::{
         BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
     };
     use std::{fs, path::PathBuf};
     use svode_agents::identity::SessionKey;
     use svode_core::project::registry;
+    use svode_protocol::RequestAddress;
 
     fn lifecycle(host: &RuntimeHost) -> Lifecycle {
         Lifecycle::new(

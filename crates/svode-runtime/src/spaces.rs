@@ -991,10 +991,10 @@ impl CloneProgressStreams {
     pub fn open(
         &self,
         target: &crate::channel::ResolvedAddress,
-        query: &crate::channel::StreamQuery,
-    ) -> Result<crate::channel::StreamSource, crate::RuntimeError> {
-        use crate::RuntimeError;
-        use crate::channel::{PositionedItem, ResolvedAddress, StreamQuery, StreamSource};
+        query: &svode_protocol::StreamQuery,
+    ) -> Result<crate::channel::StreamSource, svode_protocol::RuntimeError> {
+        use crate::channel::{ResolvedAddress, StreamSource};
+        use svode_protocol::{RuntimeError, StreamQuery, stream::PositionedItem};
         let StreamQuery::Positioned {
             object,
             after: None,

@@ -10,8 +10,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use svode_core::project::registry;
 use svode_core::runtime::{device, identity::RuntimeIdentity};
+use svode_protocol::Projection;
 use svode_runtime::local::control::{LocalControl, status};
-use svode_runtime::{Projection, lifecycle::StopOutcome, local};
+use svode_runtime::{lifecycle::StopOutcome, local};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 

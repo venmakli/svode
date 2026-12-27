@@ -1543,8 +1543,8 @@ async fn accepted_manual_fixture_caller(
     (client, server, caller)
 }
 
-fn manual_operation(f: &RecoveryClaimFixture) -> svode_runtime::channel::OperationKey {
-    svode_runtime::channel::OperationKey {
+fn manual_operation(f: &RecoveryClaimFixture) -> svode_protocol::OperationKey {
+    svode_protocol::OperationKey {
         instance_id: f.host.identity().instance_id,
         key: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b510".parse().unwrap(),
     }
@@ -1553,7 +1553,7 @@ fn manual_operation(f: &RecoveryClaimFixture) -> svode_runtime::channel::Operati
 async fn actual_manual_dispatch<'a>(
     f: &'a RecoveryClaimFixture,
     caller: &svode_runtime::Connection,
-    operation: svode_runtime::channel::OperationKey,
+    operation: svode_protocol::OperationKey,
     routine_id: &str,
     expected_fingerprint: Option<&str>,
 ) -> Result<
@@ -1588,7 +1588,7 @@ async fn current_routine_r2(
         host,
         placement,
         lifecycle,
-        svode_runtime::channel::ClientClass::Desktop,
+        svode_protocol::ClientClass::Desktop,
     )
     .await
 }
@@ -1599,7 +1599,7 @@ async fn current_routine_client(
     host: &Arc<RuntimeHost>,
     placement: &ProjectPlacement,
     lifecycle: &svode_runtime::lifecycle::Lifecycle,
-    client_class: svode_runtime::channel::ClientClass,
+    client_class: svode_protocol::ClientClass,
 ) -> (ChannelClient, tokio::task::JoinHandle<()>) {
     let io = local::connect(config).await.unwrap();
     let (accepted_io, caller) = listener.accept().await.unwrap();
@@ -1637,7 +1637,7 @@ async fn current_routine_client(
     (
         ChannelClient::connect(
             io,
-            svode_runtime::channel::ClientHello {
+            svode_protocol::ClientHello {
                 client_class,
                 ..hello()
             },
@@ -1650,7 +1650,8 @@ async fn current_routine_client(
 
 #[tokio::test]
 async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
-    use svode_runtime::{Capability, channel::ClientClass, routine_execution::Operation};
+    use svode_protocol::{Capability, ClientClass};
+    use svode_runtime::routine_execution::Operation;
     let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(program.with_extension("terminal-mode"), "lost").unwrap();
@@ -1778,7 +1779,7 @@ async fn routine_restart_requires_negotiated_desktop_and_current_predecessor() {
     wait_for_work_empty(&f.lifecycle).await;
     assert!(matches!(
         other.operation_outcome(target.clone(), operation, confirmed_key).await.unwrap(),
-        svode_runtime::channel::OperationOutcome::Completed { value } if value == second
+        svode_protocol::OperationOutcome::Completed { value } if value == second
     ));
     drop(other);
     other_server.await.unwrap();
@@ -2007,7 +2008,8 @@ async fn actual_prepared_server_r2_history_reads_same_recovery_and_served_source
 )]
 async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
-    use svode_runtime::{channel::OperationOutcome, routine_execution::Operation};
+    use svode_protocol::OperationOutcome;
+    use svode_runtime::routine_execution::Operation;
     let f = RecoveryClaimFixture::new().await;
     let (_, program, routine_id) = seed_current_fixture(&f).await;
     fs::write(
@@ -2034,7 +2036,7 @@ async fn actual_prepared_server_routine_r2_exact_outer_key_and_task() {
         client
             .hello()
             .capabilities
-            .contains(&svode_runtime::Capability::RoutineRestartConfirmation)
+            .contains(&svode_protocol::Capability::RoutineRestartConfirmation)
     );
     let operation = Operation::DispatchManual.name();
     assert!(matches!(
@@ -2646,8 +2648,9 @@ async fn actual_prepared_server_manual_dispatch_concurrent_first_returns_one_ori
 
 #[tokio::test]
 async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_without_effects() {
+    use svode_protocol::Projection;
     use svode_runtime::{
-        Connection, Projection,
+        Connection,
         project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
     };
     let f = RecoveryClaimFixture::new().await;
@@ -2674,11 +2677,11 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
         Err(CurrentManualDispatchError::CallerUnavailable)
     ));
     for key in [
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             instance_id: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b511".parse().unwrap(),
             ..operation
         },
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             key: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
             ..operation
         },
@@ -2726,7 +2729,7 @@ async fn actual_prepared_server_manual_dispatch_refuses_caller_key_and_source_wi
             .prepare_current_manual_dispatch(
                 &caller,
                 operation,
-                &svode_runtime::identity::ProjectAddress {
+                &svode_protocol::ProjectAddress {
                     machine_id: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b512".parse().unwrap(),
                     project_id: "unopened".into()
                 },
@@ -4702,7 +4705,7 @@ async fn actual_prepared_server_current_task_refuses_foreign_handoff_and_no_send
 async fn read_fixture_manual_key(
     f: &RecoveryClaimFixture,
     caller: &svode_runtime::Connection,
-    operation: svode_runtime::channel::OperationKey,
+    operation: svode_protocol::OperationKey,
     routine_id: &str,
 ) -> Result<
     Option<svode_core::routines::model::RoutineRunRecord>,
@@ -4775,8 +4778,9 @@ async fn actual_prepared_server_manual_key_readback_never_creates_store_or_claim
 // only the isolated fixture and expected observation for the next owner.
 async fn manual_key_readback_original_fixture(parent: &Path) {
     use svode_core::{git::versions::turns, routines::operational::read_run_by_id};
+    use svode_protocol::Projection;
     use svode_runtime::{
-        Connection, Projection,
+        Connection,
         project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
     };
 
@@ -4862,11 +4866,11 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         Err(CurrentManualDispatchError::CallerUnavailable)
     ));
     for bad_key in [
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             instance_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
             ..operation
         },
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             key: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
             ..operation
         },
@@ -4877,11 +4881,11 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
         ));
     }
     for other_key in [
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             instance_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             ..operation
         },
-        svode_runtime::channel::OperationKey {
+        svode_protocol::OperationKey {
             key: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
             ..operation
         },
@@ -4903,7 +4907,7 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     );
     let address = f.host.local_project_address("unopened".into());
     for wrong_address in [
-        svode_runtime::identity::ProjectAddress {
+        svode_protocol::ProjectAddress {
             machine_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
             ..address.clone()
         },
@@ -5149,9 +5153,9 @@ async fn manual_key_readback_original_fixture(parent: &Path) {
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_owner_restart() {
-    use svode_runtime::{
-        channel::OperationKey,
-        project_runtime::{CurrentManualDispatchError, PreparedCurrentManualDispatch},
+    use svode_protocol::OperationKey;
+    use svode_runtime::project_runtime::{
+        CurrentManualDispatchError, PreparedCurrentManualDispatch,
     };
     const CHILD: &str = "SVODE_MANUAL_KEY_READBACK_FIXTURE_PARENT";
     let test_name = format!(
@@ -5262,7 +5266,7 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
     let r2_operation = svode_runtime::routine_execution::Operation::DispatchManual.name();
     assert!(matches!(
         r2.operation_outcome(r2_target.clone(), r2_operation, operation).await.unwrap(),
-        svode_runtime::channel::OperationOutcome::Completed { value }
+        svode_protocol::OperationOutcome::Completed { value }
             if value["status"] == "started" && value["routineRunId"] == row.routine_run_id
     ));
     assert!(matches!(
@@ -5276,7 +5280,7 @@ async fn actual_prepared_server_manual_key_readback_original_task_and_recovery_o
         )
         .await
         .unwrap(),
-        svode_runtime::channel::OperationOutcome::Unknown
+        svode_protocol::OperationOutcome::Unknown
     ));
     drop(r2);
     r2_server.await.unwrap();
@@ -5979,7 +5983,7 @@ async fn actual_protected_topology_unregistered_attempt_does_not_block_project_o
     assert!(lifecycle.stop_if_idle());
 }
 
-fn managed_agent_project(f: &RecoveryClaimFixture) -> svode_runtime::identity::ProjectAddress {
+fn managed_agent_project(f: &RecoveryClaimFixture) -> svode_protocol::ProjectAddress {
     let entry = svode_core::project::registry::find_by_path(&f.config, &f.project).unwrap();
     f.host.local_project_address(entry.id)
 }
@@ -6742,7 +6746,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             &config,
             svode_runtime::local::Placement::Standalone,
             "common-protected-agent-fixture",
-            svode_runtime::channel::AgentHelloContext {
+            svode_protocol::AgentHelloContext {
                 project_path: Some(project.to_string_lossy().into_owned()),
                 ..Default::default()
             },
@@ -6750,7 +6754,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         .await
         .unwrap();
         assert_eq!(agent.hello().instance_id, instance);
-        assert_eq!(agent.hello().projection, svode_runtime::Projection::Agent);
+        assert_eq!(agent.hello().projection, svode_protocol::Projection::Agent);
         let tools = agent.agent_catalogue().await.unwrap();
         let list_spaces = tools
             .iter()
@@ -6826,7 +6830,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             .await
             .unwrap();
         assert!(
-            matches!(outcome, svode_runtime::channel::OperationOutcome::Completed { value } if value == launched)
+            matches!(outcome, svode_protocol::OperationOutcome::Completed { value } if value == launched)
         );
         fs::remove_file(provider.with_extension("hold-prompt")).unwrap();
         wait_until_idle().await;
@@ -6989,10 +6993,9 @@ async fn short_topology_uses_the_elected_owner_and_preserves_git_head() {
     use svode_core::git::policy::{GitUserPolicy, write_user_policy};
     use svode_core::routines::storage::database_path;
     use svode_core::system_path::user_facing_path;
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::{ActiveProjectContext, AgentHelloContext};
     use svode_runtime::local::{Placement, ProjectStartupError, connect_agent_with_context};
     use svode_runtime::mcp::agent::{FrozenToolTarget, TopologyResult, call_short_topology};
-    use svode_runtime::mcp::context::ActiveProjectContext;
     use svode_runtime::project_sessions::ProtectedSessionError;
     use svode_tools::host::RequestTarget;
     use svode_tools::standalone::StandaloneHost;
@@ -7275,7 +7278,7 @@ fn assert_agent_origin_unverified<T: std::fmt::Debug>(
         matches!(
             result,
             Err(svode_runtime::channel::ChannelError::Operation(
-                svode_runtime::RuntimeError::Operation { ref code, .. }
+                svode_protocol::RuntimeError::Operation { ref code, .. }
             )) if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
         ),
         "expected AGENT_CALLER_ORIGIN_UNVERIFIED, got {result:?}"
@@ -7284,7 +7287,7 @@ fn assert_agent_origin_unverified<T: std::fmt::Debug>(
 
 #[tokio::test]
 async fn contextual_managed_token_routine_acp_survives_detach_and_revokes_on_settlement() {
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
@@ -7471,7 +7474,7 @@ done
 
 #[tokio::test]
 async fn contextual_managed_token_pty_survives_detach_and_revokes_on_exit() {
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::terminal::TerminalPlacement;
 
@@ -7660,12 +7663,12 @@ done
 async fn contextual_managed_token_exclusive_reconnection_revokes_previous_token_permanently() {
     use svode_agents::host::session_types::OpenIntent;
     use svode_agents::prompt::PromptPart;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::agent_sessions::AgentSessionsOperations;
     use svode_runtime::agent_sessions::operations_host::{
         AcceptedExclusiveManagedStart, prompt_canonical_managed_exclusive,
         start_provisional_managed_exclusive,
     };
-    use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
     let f = RecoveryClaimFixture::new().await;
@@ -8024,7 +8027,7 @@ async fn contextual_external_agent_run_routine_parity_and_settlement() {
         model::{RoutineManualProjection, RoutineRunTerminalStatus},
         operational::read_run_by_id,
     };
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
     let f = RecoveryClaimFixture::new().await;
@@ -8210,7 +8213,7 @@ async fn contextual_agent_run_routine_stale_fingerprint_missing_and_fenced_refus
         model::RoutineRunTerminalStatus,
         operational::{RoutineRunChangeResult, read_run_by_id},
     };
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
     let f = RecoveryClaimFixture::new().await;
@@ -8419,10 +8422,10 @@ async fn managed_run_routine_fixture(stop_during_acp: bool) {
     use svode_agents::prompt::PromptPart;
     use svode_core::routines::model::RoutineRunTerminalStatus;
     use svode_core::routines::operational::read_run_by_id;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::agent_sessions::operations_host::{
         AcceptedExclusiveManagedStart, start_provisional_managed_exclusive,
     };
-    use svode_runtime::channel::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::terminal::TerminalPlacement;
 
@@ -8898,7 +8901,7 @@ done
 
 #[tokio::test]
 async fn contextual_routine_token_recursion_guard_blocks_nested_run_routine() {
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
     use svode_runtime::project_runtime::PreparedCurrentManualDispatch;
 
@@ -9073,7 +9076,7 @@ done
 
 #[tokio::test]
 async fn contextual_unregistered_short_project_run_routine_refuses_without_store() {
-    use svode_runtime::channel::AgentHelloContext;
+    use svode_protocol::AgentHelloContext;
     use svode_runtime::local::{Placement, connect_agent_with_context};
 
     let f = RecoveryClaimFixture::new().await;
@@ -9369,8 +9372,9 @@ async fn confirmed_stop_and_owner_crash_recover_distinct_original_runs() {
     use svode_core::routines::model::{
         RoutineRunReasonCode as Reason, RoutineRunTerminalStatus as Status,
     };
+    use svode_protocol::OperationKey;
     use svode_runtime::{
-        channel::OperationKey, lifecycle::StopOutcome, local::control::request_stop,
+        lifecycle::StopOutcome, local::control::request_stop,
         project_runtime::PreparedCurrentManualDispatch, routine_execution::Operation,
     };
     const CHILD: &str = "SVODE_STOP_OR_CRASH_CHILD";

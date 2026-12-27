@@ -2,7 +2,8 @@
 //! derive host authority from an unqualified window or local path.
 
 use serde_json::{Value, json};
-use svode_runtime::{Address, Capability, Kind, RuntimeError};
+use svode_protocol::{Capability, RuntimeError, routing::Kind};
+use svode_runtime::Address;
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;
@@ -87,9 +88,9 @@ impl RemoteRoutes {
         project: &str,
         space_id: Option<String>,
         space_path: Option<String>,
-    ) -> Result<svode_runtime::mcp::context::ActiveProjectContext, crate::AppError> {
+    ) -> Result<svode_protocol::ActiveProjectContext, crate::AppError> {
         use std::path::Path;
-        use svode_runtime::mcp::context::ActiveProjectContext;
+        use svode_protocol::ActiveProjectContext;
         let windows = self.windows.lock().unwrap();
         let result = (|| {
             let route = windows

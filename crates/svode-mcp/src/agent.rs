@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use svode_protocol::AgentTool;
 use svode_runtime::{
-    channel::{AgentTool, ChannelClient, ChannelError},
+    channel::{ChannelClient, ChannelError},
     mcp::agent::{AgentLaunch, call_error, channel_error, installation_changing},
 };
 use svode_tools::error::ToolError;
@@ -159,13 +160,13 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use svode_runtime::RuntimeError;
+    use svode_protocol::RuntimeError;
 
     #[test]
     fn only_definition_changes_invalidate_the_list() {
         let tool = |name: &str, description: &str| AgentTool {
             definition: json!({"name":name,"description":description}),
-            address: svode_runtime::channel::RequestAddress::Host,
+            address: svode_protocol::RequestAddress::Host,
         };
         let old = [tool("a", "first"), tool("b", "second")];
         assert!(same_definitions(
@@ -181,7 +182,7 @@ mod tests {
 
     #[test]
     fn incompatible_handshake_instructs_the_caller_to_restart() {
-        use svode_runtime::channel::{Generations, Rejection};
+        use svode_protocol::{Generations, Rejection};
         let error = channel_error(ChannelError::Rejected(Rejection::IncompatibleGenerations {
             client: Generations { min: 1, max: 1 },
             runtime: Generations { min: 2, max: 2 },

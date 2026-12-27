@@ -18,12 +18,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use svode_install::host_inspection::HostInstallation;
-use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
-use svode_runtime::identity::ProjectAddress;
+use svode_protocol::{
+    Capability, ProjectAddress, RequestAddress, RuntimeError,
+    routing::{Kind, Scope},
+};
+use svode_runtime::Address;
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::{ControlError, LocalControl};
 use svode_runtime::project_open::LocalSelectionOutcome;
 use svode_runtime::projects::SpaceInfo;
-use svode_runtime::{Address, Capability, Kind, RuntimeError, Scope};
 
 use super::{
     RemoteProject, RemoteRoutes, RemoteRoutesState, channel_error, external_channel_open_error,
@@ -656,9 +659,9 @@ impl LocalHostRoute {
     ) -> Result<Value, RuntimeError> {
         let writes = action.writes();
         let operation = if writes {
-            svode_runtime::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+            svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_RESOLVE
         } else {
-            svode_runtime::project_open::LOCAL_CONFIG_REPAIR_READ
+            svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_READ
         };
         self.channel
             .call(
@@ -693,7 +696,7 @@ impl LocalHostRoute {
             .channel
             .call(
                 RequestAddress::Host,
-                svode_runtime::project_open::LOCAL_NATIVE_PROJECT_PATH,
+                svode_protocol::routing::names::LOCAL_NATIVE_PROJECT_PATH,
                 serde_json::Map::from_iter([
                     ("address".into(), serde_json::json!(address)),
                     ("expectedPath".into(), serde_json::json!(expected_path)),

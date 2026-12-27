@@ -9,12 +9,10 @@ use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::session::SharedProjectSessionServices;
 use tokio::sync::watch;
 
-use crate::RuntimeError;
-use crate::identity::ProjectAddress;
 use crate::lifecycle::{Lifecycle, WorkLease};
 use crate::local::ProjectStartupError;
-use crate::mcp::context::ActiveProjectContext;
 use crate::project_runtime::{PreparedLocalMcpClaim, ProjectRuntime, StartupGate};
+use svode_protocol::{ActiveProjectContext, ProjectAddress, RuntimeError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectedSessionError {

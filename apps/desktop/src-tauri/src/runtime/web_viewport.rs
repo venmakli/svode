@@ -4,12 +4,10 @@ use crate::apps::{AppSourceState, SourceOwner, WEB_SOURCE_CHANGED_EVENT};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
-use svode_runtime::{
-    RuntimeError,
-    content_source::{
-        ContentSourceState,
-        web::{Theme, WebSourceDescriptor, WebSourceKind},
-    },
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::{
+    ContentSourceState,
+    web::{Theme, WebSourceDescriptor, WebSourceKind},
 };
 use tauri::{AppHandle, Emitter, Manager};
 

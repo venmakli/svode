@@ -5,10 +5,8 @@ use super::web_html::{
     observe_outside, render_entry, resolve_html_document,
 };
 use super::{ContentSourceHost, ContentSourceState, document_error, source_changed_error};
-use crate::RuntimeError;
 use crate::agent_context::state::SkillReadAdmission;
 use crate::attachments::source::resolve_registered_owner;
-use crate::channel::StreamEnd;
 use crate::watcher::{ByteSourceChanges, ByteSourceObservation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +25,7 @@ use svode_core::apps::manifest::{
     APP_MANIFEST_NAME, ValidatedRuntime, read_and_validate_manifest, resolve_app_owner,
 };
 use svode_core::git::path::{RootMode, normalize_repo_relative, path_to_repo_path};
+use svode_protocol::{RuntimeError, stream::StreamEnd};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::watch;
 

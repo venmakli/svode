@@ -15,17 +15,17 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::{device, identity::DeviceIdentity};
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, PositionedStream,
-    Rejection, RequestAddress, SUPPORTED_GENERATIONS,
+use svode_protocol::{
+    Capability, ClientClass, ClientHello, ProjectAddress, Projection, Rejection, RequestAddress,
+    RuntimeError, SUPPORTED_GENERATIONS, stream::PositionedItem,
 };
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::channel::{ChannelClient, ChannelError, PositionedStream};
+use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{
     BootStart, LoginSurvival, RuntimeMode, StopOutcome, Supervisor, Work,
 };
 use svode_runtime::local::control::{request_stop, status};
 use svode_runtime::local::{self, LocalError, LocalOwner, Placement, control::LocalControl};
-use svode_runtime::{Capability, Projection, RuntimeError};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -146,7 +146,7 @@ async fn open(client: &ChannelClient, path: &Path) -> Result<ProjectAddress, Cha
     let value = client
         .call_keyed(
             RequestAddress::Host,
-            svode_runtime::project_open::OPEN_OPERATION,
+            svode_protocol::routing::names::OPEN_OPERATION,
             object(json!({"path": path})),
             client.operation_key(),
         )
@@ -278,7 +278,7 @@ async fn installed_windows_update_transfers_the_private_interface_after_confirme
     // A newer Desktop fails admission, but can still stage the image
     // and request confirmation through the incumbent's own CLI.
     let next = SUPPORTED_GENERATIONS.max + 1;
-    let incompatible = svode_runtime::channel::Generations {
+    let incompatible = svode_protocol::Generations {
         min: next,
         max: next,
     };

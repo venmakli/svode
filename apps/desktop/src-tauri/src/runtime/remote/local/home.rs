@@ -5,14 +5,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Map, json};
-use svode_runtime::channel::{RequestAddress, SignalNotification};
-use svode_runtime::git::GitSignal;
-use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
-use svode_runtime::project_runtime::{
-    LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
+use svode_protocol::routing::names::PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT;
+use svode_protocol::{
+    Capability, RequestAddress, RuntimeError, SignalNotification,
+    routing::names::SET_LOCAL_AUTOMATION_HOLD,
 };
+use svode_runtime::git::GitSignal;
+use svode_runtime::project_runtime::LocalMcpActiveContextUpdate;
 use svode_runtime::signals::{DeviceAgentSignal, ProjectSignal, Signal, VariablesChange};
-use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
 use crate::mcp::active::{ActiveProjectState, PreparedWindowContext};

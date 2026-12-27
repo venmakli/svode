@@ -331,8 +331,8 @@ async fn protected_short_native_foreign_and_retarget_never_rebind_cached_entry()
 
 #[tokio::test]
 async fn local_mcp_work_native_unregistered_exact_task_outlives_waiter_and_confirmed_stop() {
-    use crate::channel::RequestAddress;
     use crate::lifecycle::Work;
+    use svode_protocol::RequestAddress;
 
     let f = Fixture::new(IDLE_CLOSE, false).await;
     let prepared = f.request(&f.root, None).await;

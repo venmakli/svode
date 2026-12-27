@@ -11,8 +11,8 @@ use std::{
     },
 };
 use svode_core::git::path::{RootMode, normalize_repo_relative};
+use svode_protocol::{Capability, RuntimeError};
 use svode_runtime::{
-    Capability, RuntimeError,
     apps::control::ProcessControlAction,
     channel::{ChannelClient, ChannelError},
     content_source::{

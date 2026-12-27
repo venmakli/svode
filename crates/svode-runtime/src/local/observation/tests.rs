@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    channel::RequestAddress,
     identity::RuntimeHost,
     lifecycle::{
         BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
@@ -11,6 +10,7 @@ use crate::{
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
+use svode_protocol::RequestAddress;
 use tokio::process::Command;
 
 const CHILD: &str = "SVODE_OBSERVATION_TEST_CONFIG";
@@ -227,12 +227,13 @@ async fn passive_observation_readback_is_not_work_or_automation_authority() {
 
 use super::menu::{MenuSummary, Phase, Reason, StopDialog, StopStep};
 use crate::ChannelRegistry;
-use crate::channel::{ChannelResources, OperationKey, serve_channel};
+use crate::channel::{ChannelResources, serve_channel};
 use crate::lifecycle::CurrentManualOperation;
 use crate::project_runtime::ProjectRuntime;
 use svode_core::routines::model::{
     RoutineManualProjection, RoutineManualRequest, RoutineOwnerDescriptor, RoutineOwnerKind,
 };
+use svode_protocol::OperationKey;
 
 async fn menu_child(
     config: PathBuf,
@@ -270,7 +271,8 @@ async fn menu_child(
                 let lose = config.join("lose").exists();
                 clients.spawn(async move {
                     if lose {
-                        use crate::framing::{Frame, read_frame, write_frame};
+                        use svode_protocol::framing::Frame;
+                        use crate::framing::{read_frame,write_frame};
                         // Forward the real Hello and Welcome, then cut the socket
                         // after receiving the mutation with no reply.
                         let (server, mut wire) = tokio::io::duplex(65536);
@@ -280,7 +282,7 @@ async fn menu_child(
                             let welcome = read_frame(&mut wire).await.unwrap().unwrap();
                             write_frame(&mut io,&welcome).await.unwrap();
                             let Some(Frame::Json(request)) = read_frame(&mut io).await.unwrap() else { panic!("missing Stop") };
-                            assert!(serde_json::to_string(&request).unwrap().contains(crate::lifecycle::STOP_OPERATION));
+                            assert!(serde_json::to_string(&request).unwrap().contains(svode_protocol::routing::names::STOP_OPERATION));
                             fs::write(host.config_dir().join("lost"), "").unwrap();
                         };
                         tokio::select! {

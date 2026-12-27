@@ -23,8 +23,9 @@ use svode_core::routines::{
     },
     operational::{RoutineRunAdmitResult, RoutineRunChangeResult},
 };
+use svode_protocol::ActiveProjectContext;
 use svode_runtime::mcp::agent::{FrozenToolTarget, is_topology_tool};
-use svode_runtime::mcp::context::{ActiveProjectContext, CallerPaths, resolve_context};
+use svode_runtime::mcp::context::{CallerPaths, resolve_context};
 use svode_runtime::project_runtime::{
     CurrentManualAdmissionRefusal, CurrentManualDispatchError, CurrentRoutineDispatch,
     CurrentRoutinePreflightError, ManagedAgentOrigin, PreparedCurrentManualDispatch,
@@ -50,7 +51,7 @@ fn source_error(error: ProtectedSessionError) -> ToolError {
     match error {
         ProtectedSessionError::Index(error) => error.into(),
         ProtectedSessionError::IndexUnavailable(error) => error.into(),
-        ProtectedSessionError::Work(svode_runtime::RuntimeError::Operation { code, .. })
+        ProtectedSessionError::Work(svode_protocol::RuntimeError::Operation { code, .. })
             if code == "AGENT_CALLER_ORIGIN_UNVERIFIED" =>
         {
             ToolError::new(
@@ -93,7 +94,7 @@ fn manual_dispatch_error(error: CurrentManualDispatchError) -> ToolError {
             "AGENT_CALLER_ORIGIN_UNVERIFIED",
             "The origin of this automatic Agent call could not be verified.",
         ),
-        CurrentManualDispatchError::Work(svode_runtime::RuntimeError::Operation {
+        CurrentManualDispatchError::Work(svode_protocol::RuntimeError::Operation {
             code, ..
         }) if code == "AGENT_CALLER_ORIGIN_UNVERIFIED" => ToolError::new(
             "AGENT_CALLER_ORIGIN_UNVERIFIED",
@@ -1217,7 +1218,7 @@ impl ProjectPlacement {
                             access,
                         ),
                         _ => ChannelRegistry::refused_agent_context(
-                            svode_runtime::RuntimeError::Operation {
+                            svode_protocol::RuntimeError::Operation {
                                 code: "PROJECT_UNAVAILABLE".into(),
                                 evidence: json!({"message":"The caller's frozen project or Space is no longer available."}),
                             },
@@ -1249,14 +1250,14 @@ impl ProjectPlacement {
                     Ok(Err(error)) => {
                         let error = ToolError::from(error);
                         ChannelRegistry::refused_agent_context(
-                            svode_runtime::RuntimeError::Operation {
+                            svode_protocol::RuntimeError::Operation {
                                 code: error.code,
                                 evidence: json!({"message":error.message}),
                             },
                         )
                     }
                     Err(_) => ChannelRegistry::refused_agent_context(
-                        svode_runtime::RuntimeError::RuntimeUnavailable,
+                        svode_protocol::RuntimeError::RuntimeUnavailable,
                     ),
                 }
             })
@@ -1269,8 +1270,9 @@ impl ProjectPlacement {
         target: Option<ActiveProjectContext>,
         access: ProjectAccess,
     ) -> svode_runtime::ChannelRegistry {
+        use svode_protocol::RuntimeError;
         use svode_runtime::channel::ResolvedAddress;
-        use svode_runtime::{ChannelCapability, ChannelRegistry, RuntimeError};
+        use svode_runtime::{ChannelCapability, ChannelRegistry};
         let managed = matches!(&authority, AgentCallAuthority::Token(_));
         let root = target
             .as_ref()
@@ -1358,7 +1360,7 @@ impl ProjectPlacement {
                     if provisioning_or_guidance(&name) {
                         // The existing topology owner uses the same work
                         // fence and does not hold a blocking short session.
-                        use svode_runtime::channel::RequestAddress;
+                        use svode_protocol::RequestAddress;
                         use svode_runtime::lifecycle::Work;
                         let external = match (&origin, &target) {
                             (None, Some(target)) => Some(Arc::new(

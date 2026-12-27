@@ -29,12 +29,12 @@ use serde_json::{Map, json};
 use svode_core::project::registry;
 use svode_core::runtime::device;
 use svode_install::Layout;
-use svode_runtime::channel::ChannelError;
-use svode_runtime::channel::{
-    ChannelClient, ChannelResources, ClientClass, ClientHello, RequestAddress,
-    SUPPORTED_GENERATIONS, serve_channel_with_registry,
+use svode_protocol::{
+    ClientClass, ClientHello, ProjectAddress, RequestAddress, SUPPORTED_GENERATIONS,
 };
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::channel::ChannelError;
+use svode_runtime::channel::{ChannelClient, ChannelResources, serve_channel_with_registry};
+use svode_runtime::identity::RuntimeHost;
 #[cfg(unix)]
 use svode_runtime::lifecycle::StopOutcome;
 use svode_runtime::lifecycle::{
@@ -1068,7 +1068,7 @@ async fn serve(
                                         async move {
                                             match access.select(selection, CallerAuthority::OwnerDevice, false, None).await? {
                                                 svode_runtime::project_open::LocalSelectionOutcome::Opened { address } => Ok(address),
-                                                svode_runtime::project_open::LocalSelectionOutcome::ConfigUnreadable { .. } => Err(svode_runtime::RuntimeError::AddressDenied),
+                                                svode_runtime::project_open::LocalSelectionOutcome::ConfigUnreadable { .. } => Err(svode_protocol::RuntimeError::AddressDenied),
                                             }
                                         }
                                     }),

@@ -6,8 +6,7 @@
 use super::*;
 use crate::routine_execution::attempt::RoutineAttemptError;
 use crate::{
-    Connection, Projection, RuntimeError,
-    channel::{OperationKey, RequestAddress},
+    Connection,
     error::AppError,
     git::service::GitService,
     lifecycle::{CurrentManualOperation, Work, WorkLease},
@@ -84,6 +83,7 @@ use svode_core::{
         operational::read_run_by_id,
     },
 };
+use svode_protocol::{OperationKey, Projection, RequestAddress, RuntimeError};
 
 // Only the actual accepting host maps its authenticated projection into
 // the immutable, transport-free Routine request metadata.

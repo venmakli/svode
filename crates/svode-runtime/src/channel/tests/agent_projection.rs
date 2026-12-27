@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::{
-    ChannelCapability, Kind, Scope,
+    ChannelCapability,
     lifecycle::{
         BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
-        STATUS_OPERATION, Supervisor,
+        Supervisor,
     },
 };
 use sqlx::SqlitePool;
@@ -21,6 +21,7 @@ use svode_core::{
     routines::model::ResolvedRoutineOwner,
     space_config::{self, SpaceConfig},
 };
+use svode_protocol::routing::{Kind, Scope, names::STATUS_OPERATION};
 use svode_tools::{
     catalog::{definitions, is_mutating_tool},
     dispatch::{requires_project, served_definitions},

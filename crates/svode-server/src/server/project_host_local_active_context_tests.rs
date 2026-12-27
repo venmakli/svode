@@ -1,12 +1,11 @@
 use super::*;
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::identity::DeviceIdentity;
-use svode_runtime::channel::{ClientClass, ClientHello};
-use svode_runtime::identity::ProjectAddress;
-use svode_runtime::project_runtime::{
-    LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT, StartupRecoveryState,
+use svode_protocol::{
+    Capability, ClientClass, ClientHello, ProjectAddress, Projection,
+    routing::names::PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
 };
-use svode_runtime::{Capability, Projection};
+use svode_runtime::project_runtime::{LocalMcpActiveContextUpdate, StartupRecoveryState};
 use tokio::{net::UnixStream, task::JoinHandle};
 
 fn set(
@@ -247,7 +246,7 @@ pub(super) async fn clean_open_project(f: &RecoveryClaimFixture) -> PathBuf {
 
 #[tokio::test]
 async fn actual_native_local_active_projection_survives_unchanged_unavailable_retry() {
-    use svode_runtime::project_open::LOCAL_RECHECK_OPERATION;
+    use svode_protocol::routing::names::LOCAL_RECHECK_OPERATION;
     let f = RecoveryClaimFixture::new().await;
     let absent = f.project.with_file_name("absent");
     registry::add(&f.config, "disk", absent.to_str().unwrap()).unwrap();

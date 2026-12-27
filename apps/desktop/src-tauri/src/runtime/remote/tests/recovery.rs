@@ -1,10 +1,8 @@
 use super::*;
 use crate::mcp::active::ActiveProjectState;
-use svode_runtime::channel::OperationKey;
+use svode_protocol::{OperationKey, routing::names::LOCAL_AUTOMATION_CONTEXT};
 use svode_runtime::lifecycle::StopOutcome;
-use svode_runtime::lifecycle::local_automation::{
-    LOCAL_AUTOMATION_CONTEXT, LocalAutomationContext,
-};
+use svode_runtime::lifecycle::local_automation::LocalAutomationContext;
 
 async fn notice(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,

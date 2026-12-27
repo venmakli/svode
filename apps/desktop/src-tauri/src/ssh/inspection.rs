@@ -16,16 +16,14 @@ use svode_core::process::{ProcessTree, TreeStop};
 use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::host_inspection::HostInspection;
 use svode_install::portable_inspection::{MAX_OUTPUT, SCRIPT, parse, supported_target};
+use svode_protocol::{
+    Capability, OperationKey, OperationOutcome, ProjectAddress, Rejection, RequestAddress,
+    routing::names::{LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION},
+    stream::PositionedItem,
+};
 use svode_runtime::{
-    Capability,
-    channel::{
-        ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, Rejection,
-        RequestAddress,
-    },
-    identity::ProjectAddress,
-    project_open::{
-        KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION, SNAPSHOT_OPERATION,
-    },
+    channel::{ChannelClient, ChannelError},
+    project_open::{KnownProject, ProjectSelection},
 };
 use tauri::{AppHandle, Manager, Webview, ipc::Channel};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -1890,16 +1888,16 @@ async fn provision_project(
             // instead retained for an explicit read-only check.
             if matches!(
                 error,
-                svode_runtime::RuntimeError::OperationOutcomeUnknown
-                    | svode_runtime::RuntimeError::OperationInstanceChanged
-                    | svode_runtime::RuntimeError::RuntimeUnavailable
+                svode_protocol::RuntimeError::OperationOutcomeUnknown
+                    | svode_protocol::RuntimeError::OperationInstanceChanged
+                    | svode_protocol::RuntimeError::RuntimeUnavailable
             ) {
                 return Err(ProvisionError::Unconfirmed);
             }
             catalog
                 .finish_provision(channel.hello().machine.id, key)
                 .map_err(|_| ProvisionError::Unconfirmed)?;
-            if matches!(&error, svode_runtime::RuntimeError::Operation { code, .. } if code == "git_auth_required")
+            if matches!(&error, svode_protocol::RuntimeError::Operation { code, .. } if code == "git_auth_required")
             {
                 Err(ProvisionError::AuthRequired)
             } else {
@@ -1979,9 +1977,9 @@ async fn provision_credentials(
                     Err(ChannelError::Operation(error))
                         if !matches!(
                             error,
-                            svode_runtime::RuntimeError::OperationOutcomeUnknown
-                                | svode_runtime::RuntimeError::OperationInstanceChanged
-                                | svode_runtime::RuntimeError::RuntimeUnavailable
+                            svode_protocol::RuntimeError::OperationOutcomeUnknown
+                                | svode_protocol::RuntimeError::OperationInstanceChanged
+                                | svode_protocol::RuntimeError::RuntimeUnavailable
                         ) =>
                     {
                         notice = Some("The host could not verify saved Git credentials. Review the storage plan before trying again.".into());
@@ -2066,8 +2064,8 @@ async fn check_provision_credentials(
     }
 }
 
-fn operation_notice(error: svode_runtime::RuntimeError) -> String {
-    use svode_runtime::RuntimeError;
+fn operation_notice(error: svode_protocol::RuntimeError) -> String {
+    use svode_protocol::RuntimeError;
     match error {
         RuntimeError::Operation { code, evidence } => evidence
             .as_str()

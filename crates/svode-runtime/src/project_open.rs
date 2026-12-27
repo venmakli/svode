@@ -9,37 +9,19 @@ use serde_json::Value;
 
 use crate::channel::ResolvedAddress;
 use crate::error::AppError;
-use crate::identity::{ProjectAddress, RuntimeHost};
+use crate::identity::RuntimeHost;
 use crate::lifecycle::Lifecycle;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
-use crate::{ChannelCapability, ChannelRegistry, RuntimeError};
+use crate::{ChannelCapability, ChannelRegistry};
 use svode_core::project::registry::{ProjectRegistry, RegistryEntry};
+use svode_protocol::{ProjectAddress, RuntimeError};
 
-pub const OPEN_OPERATION: &str = svode_protocol::routing::operations::local_project_open.name;
-pub const OPEN_FOLDER_OPERATION: &str =
-    svode_protocol::routing::operations::open_project_folder.name;
-pub const LOCAL_LAST_VIEW_OPERATION: &str =
-    svode_protocol::routing::operations::local_last_view.name;
-pub const LOCAL_SET_LAST_VIEW_OPERATION: &str =
-    svode_protocol::routing::operations::local_set_last_view.name;
-pub const LOCAL_SELECT_OPERATION: &str =
-    svode_protocol::routing::operations::local_project_select.name;
-pub const LOCAL_RECHECK_OPERATION: &str =
-    svode_protocol::routing::operations::local_recheck_projects.name;
-pub const LOCAL_CONFIG_REPAIR_READ: &str =
-    svode_protocol::routing::operations::local_config_repair_read.name;
-pub const LOCAL_CONFIG_REPAIR_RESOLVE: &str =
-    svode_protocol::routing::operations::local_config_repair_resolve.name;
-pub const LOCAL_NATIVE_PROJECT_PATH: &str =
-    svode_protocol::routing::operations::local_native_project_path.name;
-pub const LIST_OPERATION: &str = svode_protocol::routing::operations::list_host_projects.name;
-/// Full Home projection from one registry snapshot.
-pub const LIST_LOCAL_PROJECTS_OPERATION: &str =
-    svode_protocol::routing::operations::list_projects.name;
-/// Passive metadata for one registered copy. Unlike selection this never opens or repairs it.
-pub const SNAPSHOT_OPERATION: &str =
-    svode_protocol::routing::operations::read_host_project_snapshot.name;
-pub const SELECT_OPERATION: &str = svode_protocol::routing::operations::select_host_project.name;
+use svode_protocol::routing::names::{
+    LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, LOCAL_CONFIG_REPAIR_READ,
+    LOCAL_CONFIG_REPAIR_RESOLVE, LOCAL_LAST_VIEW_OPERATION, LOCAL_NATIVE_PROJECT_PATH,
+    LOCAL_RECHECK_OPERATION, LOCAL_SELECT_OPERATION, LOCAL_SET_LAST_VIEW_OPERATION,
+    OPEN_FOLDER_OPERATION, SNAPSHOT_OPERATION,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -556,15 +538,8 @@ async fn catalogue_reply(
 }
 
 fn host_parameters(invocation: Invocation) -> Result<Value, RuntimeError> {
-    match invocation {
-        Invocation::Channel {
-            params, address, ..
-        } => {
-            admit_host(&address)?;
-            Ok(Value::Object(params))
-        }
-        _ => Err(RuntimeError::AddressDenied),
-    }
+    admit_host(&invocation.address)?;
+    Ok(Value::Object(invocation.params))
 }
 
 fn admit_host(address: &ResolvedAddress) -> Result<(), RuntimeError> {

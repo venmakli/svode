@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use svode_protocol::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
 use svode_runtime::ChannelRegistry;
-use svode_runtime::channel::{
-    ChannelClient, ChannelResources, ClientClass, ClientHello, SUPPORTED_GENERATIONS, serve_channel,
-};
+use svode_runtime::channel::{ChannelClient, ChannelResources, serve_channel};
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::local::control::{ControlError, LocalControl};
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, OwnerIdentity, Placement};
@@ -136,7 +135,7 @@ async fn handshake(stream: tokio::net::UnixStream) -> Uuid {
     assert!(client.hello().capabilities.is_empty());
     assert_eq!(
         client.hello().projection,
-        svode_runtime::Projection::Interface
+        svode_protocol::Projection::Interface
     );
     client.hello().instance_id
 }
@@ -537,7 +536,8 @@ async fn local_control_refuses_unavailable_owner_until_its_lease_is_released() {
 #[tokio::test]
 async fn local_control_does_not_accept_a_handshake_for_another_local_caller() {
     use svode_core::runtime::identity::CallerIdentity;
-    use svode_runtime::{Connection, Projection};
+    use svode_protocol::Projection;
+    use svode_runtime::Connection;
 
     let fixture = Fixture::new();
     let control = LocalControl::new(fixture.host.config_dir(), "test");

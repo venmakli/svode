@@ -442,10 +442,10 @@ async fn exercise_routes(binary: PathBuf) {
                     .map_err(|_| RuntimeError::RuntimeUnavailable)?;
                 svode_runtime::channel::ChannelClient::connect(
                     socket,
-                    svode_runtime::channel::ClientHello {
-                        client_class: svode_runtime::channel::ClientClass::Desktop,
+                    svode_protocol::ClientHello {
+                        client_class: svode_protocol::ClientClass::Desktop,
                         build: "external-activity-test".into(),
-                        generations: svode_runtime::channel::SUPPORTED_GENERATIONS,
+                        generations: svode_protocol::SUPPORTED_GENERATIONS,
                     },
                 )
                 .await

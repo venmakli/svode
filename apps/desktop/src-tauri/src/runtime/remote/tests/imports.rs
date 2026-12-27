@@ -6,8 +6,8 @@ use crate::runtime::remote::session_attachments::DeviceIntent;
 use local::LocalHostIntent::JoinOnly;
 use svode_agents::{custom::CustomAgentDefinition, host::AgentSetupHost};
 use svode_core::agent_adapters::AgentAdapterKind;
+use svode_protocol::{OperationKey, stream::PositionedItem};
 use svode_runtime::attachment_import::DeviceImportSource;
-use svode_runtime::channel::{OperationKey, PositionedItem};
 
 fn git(home: &Path, project: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
@@ -396,9 +396,9 @@ async fn exercise(binary: PathBuf) {
     };
     let paired = ChannelClient::connect_owner(
         svode_runtime::local::connect(&config).await.unwrap(),
-        svode_runtime::channel::ClientHello {
-            generations: svode_runtime::channel::SUPPORTED_GENERATIONS,
-            client_class: svode_runtime::channel::ClientClass::Desktop,
+        svode_protocol::ClientHello {
+            generations: svode_protocol::SUPPORTED_GENERATIONS,
+            client_class: svode_protocol::ClientClass::Desktop,
             build: "paired fixture".into(),
         },
         device,

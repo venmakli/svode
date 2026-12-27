@@ -9,9 +9,8 @@ use serde::Serialize;
 
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::storage::lfs::LfsState;
-use svode_runtime::RuntimeError;
+use svode_protocol::{ProjectAddress, RuntimeError};
 use svode_runtime::channel::{ChannelClient, ChannelError};
-use svode_runtime::identity::ProjectAddress;
 use svode_runtime::projects::{EnterProjectResult, ProjectWindowRequest, SpaceInfo};
 use tauri::{AppHandle, Manager};
 

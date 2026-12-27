@@ -554,13 +554,12 @@ pub(super) async fn connect_agent(
 mod tests {
     use super::*;
     use crate::{
-        AuthorSource, ChannelRegistry, Projection,
-        channel::{
-            ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello,
-            SUPPORTED_GENERATIONS, serve_channel,
-        },
-        local::{AgentListener as DormantAgentListener, connect_agent as connect_dormant_agent},
+        AuthorSource, ChannelRegistry, channel::ChannelClient, channel::ChannelError,
+        channel::ChannelResources, channel::serve_channel,
+        local::AgentListener as DormantAgentListener,
+        local::connect_agent as connect_dormant_agent,
     };
+    use svode_protocol::{ClientClass, ClientHello, Projection, SUPPORTED_GENERATIONS};
     use tokio::task::JoinHandle;
 
     #[tokio::test]

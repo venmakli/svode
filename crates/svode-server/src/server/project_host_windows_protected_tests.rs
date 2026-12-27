@@ -16,10 +16,12 @@ use svode_core::routines::model::{
 use svode_core::routines::operational::RoutineRunChangeResult;
 use svode_core::routines::{parser, service, store_state::RoutineStoreState};
 use svode_core::system_path::user_facing_path;
+use svode_protocol::routing::names::PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT;
+use svode_protocol::{OperationOutcome, RequestAddress};
 use svode_runtime::actors::agent_catalog::{
     CatalogMutation, CompoundCatalogMutation, mutate_catalog_compound,
 };
-use svode_runtime::channel::{ChannelClient, OperationOutcome, RequestAddress};
+use svode_runtime::channel::ChannelClient;
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::StopOutcome;
 use svode_runtime::local::{
@@ -539,7 +541,7 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
         space_id: "root".into(),
         owner_path: ".".into(),
     };
-    let op = svode_runtime::channel::OperationKey {
+    let op = svode_protocol::OperationKey {
         instance_id: f.host.identity().instance_id,
         key: "38c358b7-2fc5-4b1f-9a48-e60ae0d1b510".parse().unwrap(),
     };
@@ -592,12 +594,10 @@ async fn actual_windows_protected_task_stop_by_run_and_scheduler_tick() {
 
 #[tokio::test]
 async fn actual_windows_protected_contextual_agent_external_active_and_routine_token() {
-    use svode_runtime::Capability;
-    use svode_runtime::channel::{AgentHelloContext, ChannelError};
+    use svode_protocol::{AgentHelloContext, Capability};
+    use svode_runtime::channel::ChannelError;
     use svode_runtime::local::{Placement, connect_agent_with_context};
-    use svode_runtime::project_runtime::{
-        LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT,
-    };
+    use svode_runtime::project_runtime::LocalMcpActiveContextUpdate;
 
     if run_in_private_profile(
         "actual_windows_protected_contextual_agent_external_active_and_routine_token",
@@ -795,7 +795,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         .unwrap();
         assert!(matches!(
             bogus.agent_catalogue().await,
-            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+            Err(ChannelError::Operation(svode_protocol::RuntimeError::Operation { ref code, .. }))
                 if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
         ));
         bogus.close().await.unwrap();
@@ -928,7 +928,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
                     object(json!({"path": "active.md"})),
                 )
                 .await,
-            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+            Err(ChannelError::Operation(svode_protocol::RuntimeError::Operation { ref code, .. }))
                 if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
         ));
         managed.close().await.unwrap();
@@ -948,7 +948,7 @@ async fn actual_windows_protected_contextual_agent_external_active_and_routine_t
         .unwrap();
         assert!(matches!(
             stale.agent_catalogue().await,
-            Err(ChannelError::Operation(svode_runtime::RuntimeError::Operation { ref code, .. }))
+            Err(ChannelError::Operation(svode_protocol::RuntimeError::Operation { ref code, .. }))
                 if code == "AGENT_CALLER_ORIGIN_UNVERIFIED"
         ));
         stale.close().await.unwrap();

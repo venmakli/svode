@@ -1,8 +1,8 @@
 //! One bounded playback response window. The HTTP adapter and the host byte
 //! stream use the same limits; byte offsets do not change R2 frame credit.
 use super::media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
-use crate::RuntimeError;
 use serde_json::json;
+use svode_protocol::RuntimeError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadWindow {

@@ -5,8 +5,8 @@ use local::LocalHostIntent::JoinOnly;
 use svode_agents::host::AgentSetupHost;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+use svode_protocol::{OperationKey, RequestAddress, stream::PositionedItem};
 use svode_runtime::agent_sessions::test_support::{hermes_session, hermes_store};
-use svode_runtime::channel::{OperationKey, PositionedItem, RequestAddress};
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
     Supervisor, Work,
@@ -751,7 +751,7 @@ printf 'MANAGED_DONE\n'
     let status: LifecycleStatus = serde_json::from_value(
         stop.call(
             RequestAddress::Host,
-            svode_runtime::lifecycle::STATUS_OPERATION,
+            svode_protocol::routing::names::STATUS_OPERATION,
             Map::new(),
         )
         .await
@@ -772,7 +772,7 @@ printf 'MANAGED_DONE\n'
     assert_eq!(
         stop.call(
             RequestAddress::Host,
-            svode_runtime::lifecycle::STOP_OPERATION,
+            svode_protocol::routing::names::STOP_OPERATION,
             Map::new()
         )
         .await
@@ -842,7 +842,7 @@ printf 'MANAGED_DONE\n'
     assert_eq!(
         stop.call(
             RequestAddress::Host,
-            svode_runtime::lifecycle::STOP_OPERATION,
+            svode_protocol::routing::names::STOP_OPERATION,
             Map::new()
         )
         .await

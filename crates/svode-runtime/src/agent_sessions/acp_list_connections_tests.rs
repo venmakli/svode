@@ -1907,7 +1907,6 @@ async fn a_session_a_managed_terminal_drives_is_left_to_it() {
 // placement supplies only the existing turn effects and no transport.
 mod canonical_managed {
     use super::*;
-    use crate::RuntimeError;
     use crate::agent_sessions::operations_host::{
         AcceptedCanonicalTurn, AcceptedManagedStart, AgentHost, prompt_canonical_managed,
         start_provisional_managed,
@@ -1919,7 +1918,7 @@ mod canonical_managed {
     };
     use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, catalog::AgentSession};
     use crate::error::AppError;
-    use crate::identity::{ProjectAddress, RuntimeHost};
+    use crate::identity::RuntimeHost;
     use crate::lifecycle::{
         BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
         Supervisor, Work, WorkLease,
@@ -1933,6 +1932,7 @@ mod canonical_managed {
     use svode_agents::prompt::PromptAdmission;
     use svode_agents::turns::{TurnBoundary, TurnFuture, TurnHold, TurnMark, TurnObserver};
     use svode_core::git::version_context::VersionWork;
+    use svode_protocol::{ProjectAddress, RuntimeError};
 
     struct Host {
         identity: Arc<RuntimeHost>,

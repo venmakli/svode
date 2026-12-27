@@ -4,13 +4,13 @@
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use svode_runtime::channel::{ChannelClient, RequestAddress, SignalNotification};
-use svode_runtime::identity::ProjectAddress;
-use svode_runtime::project_open::{
-    KnownProject, LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, SNAPSHOT_OPERATION,
+use svode_protocol::{
+    Capability, ProjectAddress, RequestAddress, RuntimeError, SignalNotification,
+    routing::names::{LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, SNAPSHOT_OPERATION},
 };
+use svode_runtime::channel::ChannelClient;
+use svode_runtime::project_open::KnownProject;
 use svode_runtime::projects::SpaceInfo;
-use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
 use crate::runtime::remote::{RemoteProject, RemoteRoutes, channel_error, decode};
@@ -36,7 +36,7 @@ impl LocalHostRoute {
             channel
                 .call(
                     RequestAddress::Host,
-                    svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+                    svode_protocol::routing::names::LOCAL_RECHECK_OPERATION,
                     Map::new(),
                 )
                 .await

@@ -22,7 +22,6 @@ use svode_core::page::PageError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
-use crate::RuntimeError;
 use crate::channel::{ByteStream, TransferLifetime};
 use crate::error::AppError;
 use crate::pages::operations_host::{PageHost, PagePathChange};
@@ -31,6 +30,7 @@ use crate::signals::{
     AttachmentChange, AttachmentInvalidationKind, AttachmentsInvalidation,
     AttachmentsInvalidationPayload, Signal,
 };
+use svode_protocol::RuntimeError;
 
 operations! {
     routes svode_protocol::routing::operations;
@@ -781,94 +781,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_outcome_survives_waiter_and_cannot_retarget() {
-        use serde_json::json;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let temp = tempfile::tempdir().unwrap();
-        let config = temp.path().join("installation");
-        fs::create_dir(&config).unwrap();
-        let host = Arc::new(crate::identity::RuntimeHost::open(&config).unwrap());
-        for id in ["a", "b"] {
-            let path = temp.path().join(id);
-            fs::create_dir(&path).unwrap();
-            svode_core::project::registry::add(&config, id, path.to_str().unwrap()).unwrap();
-        }
-        let a = host.local_project_address("a".into());
-        let b = host.local_project_address("b".into());
-        let key = host.embedded_import_key(uuid::Uuid::new_v4());
-        let started = Arc::new(tokio::sync::Notify::new());
-        let published = Arc::new(tokio::sync::Notify::new());
-        let effects = Arc::new(AtomicUsize::new(0));
-        let params = json!({"contentPath":"Plan.md","uploadToken":"original"})
-            .as_object()
-            .unwrap()
-            .clone();
-        let value = json!({"contentPath":"Plan/README.md","attachmentPath":"Plan/guide.pdf"});
-        let waiter = {
-            let (host, a, started, published, effects, params, value) = (
-                host.clone(),
-                a.clone(),
-                started.clone(),
-                published.clone(),
-                effects.clone(),
-                params.clone(),
-                value.clone(),
-            );
-            tokio::spawn(async move {
-                host.retain_embedded_import(a, "window-a", key, params, async move {
-                    effects.fetch_add(1, Ordering::Relaxed);
-                    started.notify_one();
-                    published.notified().await;
-                    Ok(value)
-                })
-                .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
-            .await
-            .unwrap();
-        waiter.abort();
-        published.notify_one();
-        assert_eq!(
-            host.check_embedded_import(a.clone(), "window-a", key)
-                .await
-                .unwrap(),
-            value
-        );
-        assert!(matches!(
-            host.check_embedded_import(b, "window-a", key).await,
-            Err(RuntimeError::OperationOutcomeUnknown)
-        ));
-        assert!(matches!(
-            host.check_embedded_import(a.clone(), "window-b", key).await,
-            Err(RuntimeError::OperationOutcomeUnknown)
-        ));
-        assert_eq!(
-            host.retain_embedded_import(a.clone(), "window-a", key, params, async {
-                panic!("must not repeat an accepted import")
-            })
-            .await
-            .unwrap(),
-            value
-        );
-        assert!(matches!(
-            host.retain_embedded_import(
-                a,
-                "window-a",
-                key,
-                json!({"contentPath":"Other.md"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                async { panic!("must not retarget accepted import") }
-            )
-            .await,
-            Err(RuntimeError::OperationKeyMismatch)
-        ));
-        assert_eq!(effects.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
     async fn device_path_replacement_rejects_even_identical_payload() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("source.pdf");
@@ -880,97 +792,5 @@ mod tests {
         let mut reader = source.reader();
         assert!(reader.read_to_end(&mut Vec::new()).await.is_err());
         assert!(!reader.source_valid());
-    }
-}
-
-impl crate::identity::RuntimeHost {
-    /// The embedded adapter uses the same operation-outcome owner as R2,
-    /// specialized to managed import (other embedded Create calls unchanged).
-    pub fn embedded_import_key(&self, operation_id: uuid::Uuid) -> crate::channel::OperationKey {
-        crate::channel::OperationKey {
-            instance_id: self.identity().instance_id,
-            key: operation_id,
-        }
-    }
-
-    pub async fn retain_embedded_import(
-        &self,
-        project: crate::identity::ProjectAddress,
-        consumer: &str,
-        key: crate::channel::OperationKey,
-        params: serde_json::Map<String, serde_json::Value>,
-        job: impl std::future::Future<Output = Result<serde_json::Value, RuntimeError>> + Send + 'static,
-    ) -> Result<serde_json::Value, RuntimeError> {
-        use crate::channel::RequestAddress;
-        if key.instance_id != self.identity().instance_id {
-            return Err(RuntimeError::OperationInstanceChanged);
-        }
-        let project_root = PathBuf::from(
-            self.resolve_project(&project)
-                .map_err(|_| RuntimeError::AddressDenied)?
-                .path,
-        );
-        let connection = self.embedded_connection();
-        let (_, digest) = crate::outcomes::fingerprint(params).await?;
-        let result = self.outcomes.accept(
-            &connection,
-            key,
-            RequestAddress::Project { project },
-            format!("attachments_import_file:{consumer}"),
-            digest,
-            || {
-                Ok(Box::pin(async move {
-                    let result = svode_core::git::version_context::scope_project(
-                        project_root,
-                        Box::pin(job),
-                    )
-                    .await?;
-                    crate::registry::encode_result(result, false).await
-                }))
-            },
-        )?;
-        match crate::outcomes::wait(result).await {
-            Ok(encoded) => {
-                serde_json::from_str(&encoded).map_err(|error| RuntimeError::ResponseEncoding {
-                    message: error.to_string(),
-                })
-            }
-            Err(RuntimeError::OperationOutcomeUnknown) => {
-                Err(RuntimeError::CreationOutcomeUnknown { key })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub async fn check_embedded_import(
-        &self,
-        project: crate::identity::ProjectAddress,
-        consumer: &str,
-        key: crate::channel::OperationKey,
-    ) -> Result<serde_json::Value, RuntimeError> {
-        use crate::channel::RequestAddress;
-        if key.instance_id != self.identity().instance_id {
-            return Err(RuntimeError::OperationOutcomeUnknown);
-        }
-        self.resolve_project(&project)
-            .map_err(|_| RuntimeError::AddressDenied)?;
-        let result = self
-            .outcomes
-            .find(
-                &self.embedded_connection(),
-                key,
-                &RequestAddress::Project { project },
-                &format!("attachments_import_file:{consumer}"),
-            )
-            .ok_or(RuntimeError::OperationOutcomeUnknown)?;
-        let encoded = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            crate::outcomes::wait(result),
-        )
-        .await
-        .map_err(|_| RuntimeError::OperationOutcomeUnknown)??;
-        serde_json::from_str(&encoded).map_err(|error| RuntimeError::ResponseEncoding {
-            message: error.to_string(),
-        })
     }
 }

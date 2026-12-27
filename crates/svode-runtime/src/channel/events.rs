@@ -5,13 +5,15 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
-use crate::Capability;
 use crate::signals::{ProjectSignal, RelocationSignal, Signal, SignalScope, SignalTarget};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
-use svode_protocol::framing::Frame;
+use svode_protocol::{Capability, framing::Frame};
 
-use super::{ChannelError, RequestAddress, ResolvedAddress, control_frame, fits_control};
-use svode_protocol::{ServerMessage, SignalNotification};
+use super::{ChannelError, ResolvedAddress};
+use svode_protocol::{
+    RequestAddress, ServerMessage, SignalNotification,
+    framing::{control_frame, fits_control},
+};
 
 const SIGNAL_QUEUE: usize = 32;
 const MAX_INTEREST_SCOPES: usize = 32;
@@ -118,7 +120,7 @@ impl<'a> Interests<'a> {
         resolved: &ResolvedAddress,
         capability: Capability,
         enabled: bool,
-    ) -> Result<(), crate::RuntimeError> {
+    ) -> Result<(), svode_protocol::RuntimeError> {
         let resolved = resolved.signal_scope()?;
         let mut targets = self.targets.lock().unwrap();
         let existing = targets
@@ -143,7 +145,7 @@ impl<'a> Interests<'a> {
                     })
                     .count();
                 if count >= MAX_INTEREST_SCOPES {
-                    return Err(crate::RuntimeError::TransportBusy);
+                    return Err(svode_protocol::RuntimeError::TransportBusy);
                 }
             }
             self.subscriber

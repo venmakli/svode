@@ -14,9 +14,8 @@ use crate::agent_context::{
     state::{AgentContextState, SkillReadAdmission},
 };
 use crate::attachments::source::resolve_registered_owner;
-use crate::channel::StreamEnd;
 use crate::index::IndexHost;
-use crate::{RuntimeError, registry::operations};
+use crate::registry::operations;
 use document::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_document_source,
     inspect_local_document_source,
@@ -36,6 +35,7 @@ use std::task::{Context, Poll};
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::index::IndexKey;
+use svode_protocol::{RuntimeError, stream::StreamEnd};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::watch;
 

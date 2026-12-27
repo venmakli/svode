@@ -12,16 +12,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::Projection;
-use crate::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
-};
+use crate::channel::{ChannelClient, ChannelError};
 #[cfg(any(test, feature = "test-support"))]
 use crate::channel::{ChannelResources, serve_channel};
 use crate::identity::RuntimeHost;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::lifecycle::{AgentLifecycleWitness, Lifecycle};
 use crate::{ChannelRegistry, Connection};
+use svode_protocol::{ClientClass, ClientHello, Projection, SUPPORTED_GENERATIONS};
 
 pub mod control;
 #[cfg(any(target_os = "macos", windows))]
@@ -235,7 +233,7 @@ impl AcceptedAgent {
     pub async fn serve_contextual<F: std::future::Future<Output = ChannelRegistry>>(
         mut self,
         build: &str,
-        registry: impl FnOnce(crate::channel::AgentHelloContext) -> F,
+        registry: impl FnOnce(svode_protocol::AgentHelloContext) -> F,
     ) -> Result<(), ChannelError> {
         let stream = self.stream.take().expect("accepted stream");
         let connection = Connection::authenticated(Projection::Agent, self.host.identity().owner());
@@ -284,7 +282,7 @@ pub async fn connect_agent_with_context(
     config: &Path,
     placement: Placement,
     build: &str,
-    context: crate::channel::AgentHelloContext,
+    context: svode_protocol::AgentHelloContext,
 ) -> Result<ChannelClient, AgentConnectError> {
     connect_agent_inner(config, placement, build, Some(context)).await
 }
@@ -293,7 +291,7 @@ async fn connect_agent_inner(
     config: &Path,
     placement: Placement,
     build: &str,
-    context: Option<crate::channel::AgentHelloContext>,
+    context: Option<svode_protocol::AgentHelloContext>,
 ) -> Result<ChannelClient, AgentConnectError> {
     let stream = platform::connect_agent(config, placement).await?;
     let hello = ClientHello {
@@ -314,12 +312,9 @@ async fn connect_agent_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Capability, RuntimeError,
-        channel::{Rejection, RequestAddress},
-    };
     use serde_json::Map;
     use svode_core::runtime::identity::DeviceIdentity;
+    use svode_protocol::{Capability, Rejection, RequestAddress, RuntimeError};
     use tokio::task::JoinHandle;
 
     fn fixture() -> tempfile::TempDir {
@@ -375,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn contextual_agent_hello_is_frozen_and_redacted() {
-        use crate::channel::AgentHelloContext;
+        use svode_protocol::AgentHelloContext;
         for &placement in placements() {
             let dir = fixture();
             let config = dir.path().join("c");

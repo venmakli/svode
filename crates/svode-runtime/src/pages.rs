@@ -17,9 +17,9 @@ use svode_core::index::backlinks::{BacklinkInfo, LinkValidation};
 use svode_core::page::store::{Page, PageDetailState, WriteResult};
 use svode_core::structure::{ConvertToCollectionOutcome, MovePageOutcome};
 
-use crate::RuntimeError;
 use crate::error::AppError;
 use crate::registry::operations;
+use svode_protocol::RuntimeError;
 
 operations! {
     routes svode_protocol::routing::operations;
@@ -253,7 +253,10 @@ impl From<TreeLoadError> for RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Capability, Kind, Scope};
+    use svode_protocol::{
+        Capability,
+        routing::{Kind, Scope},
+    };
 
     #[test]
     fn each_page_operation_has_one_registry_name() {

@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use svode_runtime::channel::{ChannelClient, RequestAddress, SignalNotification};
+use svode_protocol::{Capability, RequestAddress, RuntimeError, SignalNotification};
+use svode_runtime::channel::ChannelClient;
 use svode_runtime::signals::SignalScope;
-use svode_runtime::{Capability, RuntimeError};
 use tauri::{AppHandle, Manager};
 
 use super::client::RECONNECT_INTERVAL;

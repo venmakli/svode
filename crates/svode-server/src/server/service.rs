@@ -12,14 +12,14 @@ use svode_core::project::registry;
 use svode_core::runtime::identity::RuntimeIdentity;
 use svode_install::host_inspection::HostInstallation;
 use svode_install::{Layout, RuntimeKind};
-use svode_runtime::channel::{ChannelClient, RequestAddress};
+use svode_protocol::{RequestAddress, routing::names::OPEN_OPERATION};
+use svode_runtime::channel::ChannelClient;
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, StopOutcome,
     Supervisor,
 };
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStartup, Placement, lock_startup};
-use svode_runtime::project_open::OPEN_OPERATION;
 
 use super::LaunchSpec;
 use super::launch::{Manager, launch_environment, replace_file};

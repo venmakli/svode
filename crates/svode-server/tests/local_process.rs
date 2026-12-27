@@ -22,20 +22,24 @@ use svode_install::{
     LEGACY_SERVER_BINARY, Layout, PAYLOAD, RUNTIME_BINARIES, SERVER_BINARY, StandaloneInstall,
     install_standalone,
 };
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem,
-    PositionedStream, Rejection, RequestAddress, SUPPORTED_GENERATIONS, SignalNotification,
+use svode_protocol::{
+    Capability, ClientClass, ClientHello, Generations, ProjectAddress, Rejection, RequestAddress,
+    RuntimeError, SUPPORTED_GENERATIONS, SignalNotification,
+    framing::Frame,
+    routing::names::{STATUS_OPERATION, STOP_OPERATION},
+    stream::PositionedItem,
 };
-use svode_runtime::framing::{Frame, FrameError, read_frame, write_frame};
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::channel::{ChannelClient, ChannelError, PositionedStream};
+use svode_runtime::framing::{FrameError, read_frame, write_frame};
+use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
-    STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
+    StopOutcome, Supervisor, Work,
 };
 use svode_runtime::local::control::{LocalControl, status};
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, Placement};
 use svode_runtime::ssh_bridge::wait_for_ready;
-use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
+use svode_runtime::{agent_sessions, pages, project_details};
 use tokio::io::{BufReader, join};
 use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::timeout;
@@ -374,7 +378,7 @@ async fn local_control_join_only_holds_the_host_and_never_restarts_it() {
         for client in [&first, &second] {
             assert_eq!(
                 client.hello().projection,
-                svode_runtime::Projection::Interface
+                svode_protocol::Projection::Interface
             );
             assert_eq!(client.hello().instance_id, instance);
             assert_eq!(client.hello().caller, caller);
@@ -442,7 +446,7 @@ async fn open_local_project(
     let value = client
         .call_keyed(
             RequestAddress::Host,
-            svode_runtime::project_open::OPEN_OPERATION,
+            svode_protocol::routing::names::OPEN_OPERATION,
             object(json!({"path":path})),
             client.operation_key(),
         )
@@ -453,7 +457,7 @@ async fn open_local_project(
 #[tokio::test(flavor = "multi_thread")]
 async fn local_control_admits_distinct_existing_projects_after_host_only_handshake() {
     timeout(Duration::from_secs(35), async {
-        use svode_runtime::project_open::{LIST_OPERATION, OPEN_OPERATION};
+        use svode_protocol::routing::names::{LIST_OPERATION,OPEN_OPERATION};
 
         let fixture = tempfile::Builder::new()
             .prefix("sv-open-")
@@ -656,7 +660,7 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
         call(
             &client,
             RequestAddress::Host,
-            svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+            svode_protocol::routing::names::LOCAL_RECHECK_OPERATION,
             json!({}),
         )
         .await;
@@ -690,7 +694,7 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
 #[tokio::test(flavor = "multi_thread")]
 async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_them() {
     timeout(Duration::from_secs(35), async {
-        use svode_runtime::project_open::{
+        use svode_protocol::routing::names::{
             LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION,
         };
 
@@ -1030,10 +1034,10 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
 
 #[tokio::test(flavor = "multi_thread")]
 async fn local_home_automation_holds_follow_admitted_connections_and_not_work() {
-    use svode_runtime::lifecycle::local_automation::{
-        LOCAL_AUTOMATION_CONTEXT, LocalAutomationContext, SET_LOCAL_AUTOMATION_HOLD,
+    use svode_protocol::routing::names::{
+        LIST_LOCAL_PROJECTS_OPERATION, LOCAL_AUTOMATION_CONTEXT, SET_LOCAL_AUTOMATION_HOLD,
     };
-    use svode_runtime::project_open::LIST_LOCAL_PROJECTS_OPERATION;
+    use svode_runtime::lifecycle::local_automation::LocalAutomationContext;
 
     async fn set_hold(client: &ChannelClient, enabled: bool) {
         assert_eq!(
@@ -1601,7 +1605,7 @@ async fn exercise_owner_devices() {
 async fn open_owner_bridge(
     installation: &Installation,
     device: &DeviceIdentity,
-    expected_machine: Option<&svode_runtime::channel::MachineIdentity>,
+    expected_machine: Option<&svode_protocol::MachineIdentity>,
     generations: Generations,
 ) -> (Result<ChannelClient, ChannelError>, Child) {
     let mut process = spawn_bridge(installation, &["--join-only"]);
@@ -4554,7 +4558,7 @@ async fn exercise_installation_update(desktop: bool) {
     // A newer Desktop fails admission, but can still stage the image
     // and request confirmation through the incumbent's own CLI.
     let next = SUPPORTED_GENERATIONS.max + 1;
-    let incompatible = svode_runtime::channel::Generations {
+    let incompatible = svode_protocol::Generations {
         min: next,
         max: next,
     };
@@ -4918,7 +4922,7 @@ async fn issued_space_keeps_its_project_origin_even_with_a_deeper_served_project
         assert!(matches!(client.follow(nested_target, Capability::AgentSessions, session.origin_storage_key(), None).await,
             Err(ChannelError::Operation(_))));
         assert!(matches!(client.operation_outcome(selected, "agent_runtime_start_session", key).await.unwrap(),
-            svode_runtime::channel::OperationOutcome::Completed {value} if value == started));
+            svode_protocol::OperationOutcome::Completed {value} if value == started));
     }).await.unwrap();
 }
 
@@ -5221,9 +5225,9 @@ async fn participant_navigation_and_view_query_are_shared_without_git_or_private
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_provisioning_preserves_folder_identity_authority_and_outcomes() {
-    use svode_runtime::channel::OperationOutcome;
-    use svode_runtime::project_open::{
-        LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, SELECT_OPERATION,
+    use svode_protocol::{
+        OperationOutcome,
+        routing::names::{LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, SELECT_OPERATION},
     };
     timeout(Duration::from_secs(70), async {
         let home = tempfile::Builder::new().prefix("sv-pv-").tempdir_in("/tmp").unwrap();
@@ -5451,8 +5455,7 @@ exec '{}' "$@"
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authenticated_owner_provisions_projects_with_keyed_outcomes_and_host_progress() {
     timeout(Duration::from_secs(70), async {
-        use svode_runtime::channel::OperationOutcome;
-        use svode_runtime::project_open::{LIST_OPERATION, SELECT_OPERATION};
+use svode_protocol::{OperationOutcome,routing::names::{LIST_OPERATION,SELECT_OPERATION}};
         let installation = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();
         let origin = fixture.path().join("origin");
@@ -5739,7 +5742,7 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         // attachment receives a typed busy response; cancelling one stream
         // releases that resource without stopping the PTY or its other views.
         let mut extra_views = Vec::new();
-        for _ in 1..svode_runtime::channel::MAX_STREAMS_PER_DIRECTION {
+        for _ in 1..svode_protocol::stream::MAX_STREAMS_PER_DIRECTION {
             let mut extra = returned.follow(b_scope.clone(), Capability::Terminals, remaining_id.into(), None).await.unwrap();
             assert_eq!(terminal_snapshot(&mut extra).await["live"], true);
             extra_views.push(extra);
@@ -6136,7 +6139,7 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         assert!(!accepted.to_string().contains(&format!("http://127.0.0.1:{port_a}")));
         // Same accepted key can be read back, not replayed from a lost reply.
         assert!(matches!(first.operation_outcome(a_scope.clone(),"app_process_control_host",key).await.unwrap(),
-            svode_runtime::channel::OperationOutcome::Completed{value} if value==accepted));
+            svode_protocol::OperationOutcome::Completed{value} if value==accepted));
         assert_eq!(first.call_keyed(a_scope.clone(),"app_process_control_host",args,key).await.unwrap(),accepted);
         let ready = app_phase(&first,a_scope.clone(),&child_a,"app","ready").await;
         assert_eq!(ready["managed"],true);
@@ -6184,7 +6187,7 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         // A new transport for the same device can recover the original effect
         // key, without repeating the start after a missing reply.
         assert!(matches!(returned.operation_outcome(a_scope.clone(),"app_process_control_host",key).await.unwrap(),
-            svode_runtime::channel::OperationOutcome::Completed{value} if value==accepted));
+            svode_protocol::OperationOutcome::Completed{value} if value==accepted));
         assert_eq!(app_status(&returned,a_scope.clone(),&child_a,"app").await["phase"],"ready");
         assert_eq!(app_pid(&owner_a),first_pid);
         assert_eq!(app_lines(&owner_a.join("starts.log")),1);
@@ -6683,7 +6686,7 @@ exit 1
 
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_import_upload_is_scoped_staged_cancellable_and_keyed() {
-    use svode_runtime::channel::OperationOutcome;
+    use svode_protocol::OperationOutcome;
     use tokio::io::AsyncWriteExt;
     timeout(Duration::from_secs(65),async {
         let home=Installation::isolated();
@@ -6784,7 +6787,7 @@ async fn managed_import_upload_is_scoped_staged_cancellable_and_keyed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
     use svode_core::git::policy::{GitUserPolicy, write_user_policy};
-    use svode_runtime::channel::OperationOutcome;
+    use svode_protocol::OperationOutcome;
     timeout(Duration::from_secs(35),async {
         let installation=Installation::isolated();
         let fixture=tempfile::tempdir().unwrap();
@@ -6855,7 +6858,7 @@ async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen() {
     use svode_core::git::policy::{GitUserPolicy, write_user_policy};
-    use svode_runtime::channel::OperationOutcome;
+    use svode_protocol::OperationOutcome;
     timeout(Duration::from_secs(40), async {
         let home = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();
@@ -7323,7 +7326,7 @@ async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
         svode_core::space_config::write(&project,&removed).unwrap();
         assert!(first.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":skill_token}))).await.is_err());
         timeout(Duration::from_secs(2),async { loop { match skill_stalled.read().await {
-            Err(ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed))=>break,
+            Err(ChannelError::StreamClosed(svode_protocol::stream::StreamEnd::SourceFailed))=>break,
             Ok(Some(_))=>{}, result=>panic!("invalidated range finished: {result:?}"),
         }}}).await.expect("registered Skill scope loss interrupts a stalled playback stream");
         drop(skill_stalled);
@@ -7346,7 +7349,9 @@ async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn linking_reads_registered_copies_without_opening_or_writing_either_host() {
     timeout(Duration::from_secs(40), async {
-        use svode_runtime::project_open::{LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION};
+        use svode_protocol::routing::names::{
+            LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION,
+        };
         let fixture = tempfile::tempdir().unwrap();
         let first = Installation::isolated();
         let second = Installation::isolated();
@@ -7592,7 +7597,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         assert!(second.upload_bytes(scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.is_err());
         assert!(first.upload_bytes(other_scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.is_err());
         first.upload_bytes(scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.unwrap();
-        assert!(first.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":canceled})),svode_runtime::channel::OperationKey {instance_id:first.hello().instance_id,key:canceled}).await.is_err());
+        assert!(first.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":canceled})),svode_protocol::OperationKey {instance_id:first.hello().instance_id,key:canceled}).await.is_err());
         call(&first,scope.clone(),"session_attachments_cancel",json!({"attempt":canceled})).await;
         assert_eq!(call(&second,scope.clone(),"session_attachments_check",json!({"attempt":canceled})).await["status"],"not_sent");
         assert!(!journal.exists());
@@ -7606,7 +7611,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
                 std::io::Cursor::new(payload),payload.len() as u64,std::future::pending()).await.unwrap();
         }
         assert!(!journal.exists(),"upload alone never dispatches a prompt");
-        let key=svode_runtime::channel::OperationKey{instance_id:first.hello().instance_id,key:attempt};
+        let key=svode_protocol::OperationKey{instance_id:first.hello().instance_id,key:attempt};
         let mut task=tokio::spawn({
             let first=first.clone();let scope=scope.clone();
             async move {first.call_keyed(scope,"session_attachments_send",object(json!({"attempt":attempt})),key).await}
@@ -7658,7 +7663,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         let prepared=second.call(scope.clone(),"session_attachments_prepare",object(json!({"attempt":continuation,"intent":followup}))).await.unwrap();
         second.upload_bytes(scope.clone(),Capability::SessionAttachments,prepared["uploadTokens"][0].as_str().unwrap().into(),
             std::io::Cursor::new(b"<p>x</p>"),8,std::future::pending()).await.unwrap();
-        let continued=second.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":continuation})),svode_runtime::channel::OperationKey{instance_id:second.hello().instance_id,key:continuation}).await.unwrap();
+        let continued=second.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":continuation})),svode_protocol::OperationKey{instance_id:second.hello().instance_id,key:continuation}).await.unwrap();
         assert_eq!(continued["status"],"accepted");
         assert_eq!(continued["session"],accepted["session"]);
         assert_ne!(continued["turnId"],accepted["turnId"]);
@@ -7743,7 +7748,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ignored_changes() {
-    use svode_runtime::channel::{SignalNotification, StreamEnd};
+    use svode_protocol::{SignalNotification, stream::StreamEnd};
     timeout(Duration::from_secs(65),async{
         let installation=Installation::isolated();
         let fixture=tempfile::tempdir().unwrap();
@@ -8241,7 +8246,7 @@ exec '{}' "$@"
         // writable parent, not on the root clone's read-only file origin.
         assert!(Command::new(&real).arg("-C").arg(&target).args(["remote","remove","origin"]).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success());
         let project=ProjectAddress{machine_id:again.hello().machine.id,project_id:cloned["id"].as_str().unwrap().into()};
-        again.call_keyed(RequestAddress::Host,svode_runtime::project_open::SELECT_OPERATION,object(json!({"kind":"registered","address":project})),again.operation_key()).await.unwrap();
+        again.call_keyed(RequestAddress::Host,svode_protocol::routing::names::SELECT_OPERATION,object(json!({"kind":"registered","address":project})),again.operation_key()).await.unwrap();
         // A superproject's local helper is deliberately not inherited by the
         // newly cloned remote transport context.
         assert!(Command::new(&real).arg("-C").arg(&target).args(["config","credential.helper","!exit 99"]).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success());
@@ -8383,7 +8388,7 @@ async fn personal_session_file_sources_follow_exact_host_item_owner_and_generati
         tokio::time::sleep(Duration::from_millis(450)).await;
         timeout(Duration::from_secs(3),async {
             loop { match stalled.read().await {
-                Err(ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed))=>break,
+                Err(ChannelError::StreamClosed(svode_protocol::stream::StreamEnd::SourceFailed))=>break,
                 Ok(Some(_))=>{}, other=>panic!("stale session stream completed: {other:?}")
             }}
         }).await.expect("zero-credit session replacement");
@@ -8967,7 +8972,7 @@ async fn queue_server_selects_one_message_and_fences_replacements() {
 async fn exercise_selection() {
     use svode_agents::{adapters::adapter_pin, host::AgentSetupHost};
     use svode_core::agent_adapters::AgentAdapterKind;
-    use svode_runtime::channel::OperationOutcome;
+    use svode_protocol::OperationOutcome;
     use svode_testkit::write_executable;
     let installation = Installation::isolated();
     let fixture = tempfile::tempdir().unwrap();

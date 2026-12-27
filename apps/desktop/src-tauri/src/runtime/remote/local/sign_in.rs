@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_runtime::channel::{ChannelError, PositionedItem, RequestAddress};
+use svode_protocol::{
+    Capability, RequestAddress, RuntimeError, routing::names::local_sign_in, stream::PositionedItem,
+};
+use svode_runtime::channel::ChannelError;
 use svode_runtime::stream::Stream;
-use svode_runtime::terminal::{TerminalSession, local_sign_in};
-use svode_runtime::{Capability, RuntimeError};
+use svode_runtime::terminal::TerminalSession;
 use uuid::Uuid;
 
 use super::LocalHostRoute;
@@ -208,7 +210,7 @@ impl RemoteRoutes {
             let mut views = self.sign_in_views.lock().unwrap();
             views.retain(|_, view| !view.task.is_finished());
             // Leave regular data/stream slots available on the retained channel.
-            if views.len() >= svode_runtime::channel::MAX_STREAMS_PER_DIRECTION - 2 {
+            if views.len() >= svode_protocol::stream::MAX_STREAMS_PER_DIRECTION - 2 {
                 return Err(RuntimeError::TransportBusy);
             }
             let task = tokio::spawn(async move {

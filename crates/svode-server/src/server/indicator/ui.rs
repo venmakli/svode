@@ -2,7 +2,7 @@
 //! confirmation, never a tooltip/status row, receives the full inventory.
 
 use super::native;
-use svode_runtime::channel::RequestAddress;
+use svode_protocol::RequestAddress;
 use svode_runtime::lifecycle::{BootStart, LifecycleStatus, RuntimeMode, Work};
 use svode_runtime::local::observation::WorkSummary;
 use svode_runtime::local::observation::menu::{MenuSummary, Phase, Reason};

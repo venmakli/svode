@@ -13,14 +13,13 @@ use svode_core::git::cli::GitCli;
 use svode_core::git::path::contained_file;
 use svode_core::index::{state::IndexRuntimeState, update::IndexUpdateState};
 use svode_core::page::nonce::WriteNonceRegistry;
+use svode_protocol::{Capability, RuntimeError, StreamQuery, stream::PositionedItem};
 use svode_runtime::agent_sessions::catalog::AgentSession;
 use svode_runtime::agent_sessions::operations_host::AgentHost;
 use svode_runtime::agent_sessions::{
     AgentSessionCatalog, CatalogTerminals, session_origin_project,
 };
-use svode_runtime::channel::{
-    ChannelStreamProvider, PositionedItem, ResolvedAddress, StreamQuery, StreamSource,
-};
+use svode_runtime::channel::{ChannelStreamProvider, ResolvedAddress, StreamSource};
 use svode_runtime::error::AppError;
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{Lifecycle, Work};
@@ -30,8 +29,7 @@ use svode_runtime::stream::Stream;
 use svode_runtime::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use svode_runtime::watcher::WatchHost;
 use svode_runtime::{
-    Address, AddressResolver, Capability, ChannelRegistry, Connection, RuntimeError,
-    agent_sessions, pages, project_details,
+    Address, AddressResolver, ChannelRegistry, Connection, agent_sessions, pages, project_details,
 };
 use tokio::runtime::Handle;
 
@@ -1505,7 +1503,7 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for ClientPlacemen
         &self,
         id: String,
         delete_files: Option<bool>,
-        host_address: Option<svode_runtime::identity::ProjectAddress>,
+        host_address: Option<svode_protocol::ProjectAddress>,
     ) -> Result<(), AppError> {
         let address = host_address
             .filter(|address| address.project_id == id)
@@ -1901,7 +1899,7 @@ impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
             let work = lifecycle
                 .admit(Work::Operation {
                     operation: "terminal".into(),
-                    address: svode_runtime::channel::RequestAddress::Project { project: address },
+                    address: svode_protocol::RequestAddress::Project { project: address },
                 })
                 .map_err(|_| {
                     AppError::General("The runtime is stopping or the project is retiring".into())

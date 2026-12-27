@@ -10,9 +10,8 @@ use std::{
 };
 
 use svode_core::{process::ProcessTree, runtime::identity::DeviceIdentity};
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
-};
+use svode_protocol::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;

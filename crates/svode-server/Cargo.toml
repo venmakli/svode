@@ -13,6 +13,7 @@ serde_json = "1"
 svode-agents = { path = "../svode-agents" }
 svode-core = { path = "../svode-core" }
 svode-install = { path = "../svode-install" }
+svode-protocol = { path = "../svode-protocol" }
 svode-runtime = { path = "../svode-runtime" }
 svode-tools = { path = "../svode-tools" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

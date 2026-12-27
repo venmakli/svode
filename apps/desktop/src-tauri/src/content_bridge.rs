@@ -1,9 +1,7 @@
 //! Client-only address bridge. Every source stays on its issued byte
 //! channel.
-use svode_runtime::{
-    RuntimeError,
-    content_source::{ContentSourceState, range::ReadWindow},
-};
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::{ContentSourceState, range::ReadWindow};
 use tauri::{
     AppHandle, Manager, UriSchemeResponder,
     http::{Method, Request, Response, StatusCode},

@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, MAX_STREAMS_PER_DIRECTION, PositionedItem, RequestAddress,
+use svode_protocol::{
+    Capability, RequestAddress, RuntimeError,
+    stream::{MAX_STREAMS_PER_DIRECTION, PositionedItem},
 };
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::stream::Stream;
-use svode_runtime::{Capability, RuntimeError};
 
 use super::client::RECONNECT_INTERVAL;
 use super::{RemoteProject, channel_error};

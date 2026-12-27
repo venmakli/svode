@@ -19,7 +19,6 @@ use tokio::{io::AsyncWriteExt, sync::watch};
 use uuid::Uuid;
 
 use crate::{
-    RuntimeError,
     agent_sessions::{
         StartedSession, catalog_session_id,
         operations_host::{AgentHost, prompt_resolved, start_resolved},
@@ -29,6 +28,7 @@ use crate::{
     locked_file::LockedFile,
     registry::operations,
 };
+use svode_protocol::RuntimeError;
 
 const MAX_FILES: usize = 32;
 const MAX_STAGING: usize = 8;

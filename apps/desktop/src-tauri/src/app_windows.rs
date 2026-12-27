@@ -221,11 +221,11 @@ impl AppWindowState {
         &self,
         label: &str,
         id: &str,
-        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
-    ) -> Result<T, svode_runtime::RuntimeError> {
+        action: impl FnOnce() -> Result<T, svode_protocol::RuntimeError>,
+    ) -> Result<T, svode_protocol::RuntimeError> {
         let state = self.lock();
         if state.window_projects.get(label).map(String::as_str) != Some(id) {
-            return Err(svode_runtime::RuntimeError::AddressDenied);
+            return Err(svode_protocol::RuntimeError::AddressDenied);
         }
         action()
     }
@@ -501,7 +501,7 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
             let host = routes
                 .retained_local_home()
                 .await
-                .ok_or(svode_runtime::RuntimeError::RuntimeUnavailable)?;
+                .ok_or(svode_protocol::RuntimeError::RuntimeUnavailable)?;
             let last = host.last_view().await?;
             let projects = host.list_registered_projects().await?;
             let project_id = match last.last_view {
@@ -509,7 +509,7 @@ pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpe
                 Some(LastView::Project { project_id }) => Some(project_id),
                 Some(LastView::Unknown(_)) | None => last.last_active,
             };
-            Ok::<_, svode_runtime::RuntimeError>(
+            Ok::<_, svode_protocol::RuntimeError>(
                 project_id
                     .filter(|id| {
                         projects.iter().any(|row| {

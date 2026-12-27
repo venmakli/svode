@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use svode_core::{project::registry, space_config};
-use svode_runtime::RuntimeError;
+use svode_protocol::{ProjectAddress, RuntimeError};
 use svode_runtime::error::AppError;
-use svode_runtime::identity::{ProjectAddress, ProjectAddressError};
+use svode_runtime::identity::ProjectAddressError;
 use svode_runtime::local::{LocalOwner, ProjectLease, try_lock_startup};
 use svode_runtime::project_open::{LocalSelectionOutcome, ProjectSelection};
 use svode_runtime::project_provisioning::admission_path;

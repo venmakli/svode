@@ -3,10 +3,10 @@
 
 use serde_json::{Value, json};
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_runtime::RuntimeError;
+use svode_protocol::{RuntimeError, routing::names::local_sign_in};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::stream::Stream;
-use svode_runtime::terminal::{TerminalResourcePath, local_sign_in};
+use svode_runtime::terminal::TerminalResourcePath;
 use tauri::{AppHandle, Manager, Window, ipc::Channel};
 use uuid::Uuid;
 

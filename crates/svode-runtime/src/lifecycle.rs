@@ -19,10 +19,10 @@ use svode_core::routines::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::ChannelCapability;
 use crate::agent_sessions::operations_host::AcceptedExclusiveTurn;
-use crate::channel::{RequestAddress, ResolvedAddress};
+use crate::channel::ResolvedAddress;
 use crate::error::AppError;
-use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::project_runtime::{
@@ -34,13 +34,11 @@ use crate::registry::{
     ChannelReply, Invocation, OperationMembership, decode_parameters, encode_result,
 };
 use crate::routine_execution::attempt::RoutinePromptProducer;
-use crate::{ChannelCapability, RuntimeError};
+use svode_protocol::{ProjectAddress, RequestAddress, RuntimeError};
 
 pub mod local_automation;
 
-pub const STATUS_OPERATION: &str =
-    svode_protocol::routing::operations::runtime_lifecycle_status.name;
-pub const STOP_OPERATION: &str = svode_protocol::routing::operations::runtime_lifecycle_stop.name;
+use svode_protocol::routing::names::STATUS_OPERATION;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const LOCAL_MCP_WORK_OPERATION: &str = "local_mcp_request";
 
@@ -223,7 +221,7 @@ struct WorkEntry {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(PartialEq, Eq)]
 pub(crate) struct CurrentManualOperation {
-    pub key: crate::channel::OperationKey,
+    pub key: svode_protocol::OperationKey,
     pub participant: Uuid,
     pub project: ProjectAddress,
     pub owner: RoutineOwnerDescriptor,
@@ -1770,7 +1768,7 @@ impl Lifecycle {
                 let lifecycle = lifecycle.clone();
                 let status = name == STATUS_OPERATION;
                 Box::pin(async move {
-                    let Invocation::Channel {
+                    let Invocation {
                         params,
                         address: ResolvedAddress::Host,
                         ..

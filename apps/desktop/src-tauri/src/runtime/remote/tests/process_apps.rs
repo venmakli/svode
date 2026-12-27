@@ -801,7 +801,7 @@ async fn exercise(binary: PathBuf) {
     // instance. The recovered result is from its keyed journal, not a replay.
     assert!(
         matches!(route.connect().await.unwrap().operation_outcome(target, "app_process_open_host", key).await.unwrap(),
-        svode_runtime::channel::OperationOutcome::Completed { value } if value == accepted)
+        svode_protocol::OperationOutcome::Completed { value } if value == accepted)
     );
 
     // Same exact local view control wire also reaches that owner and

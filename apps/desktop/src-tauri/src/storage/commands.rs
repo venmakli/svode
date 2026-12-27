@@ -2,7 +2,8 @@ use std::path::Path;
 
 use crate::runtime::remote::native_intents;
 use serde::Serialize;
-use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::native::NativeSource;
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::error::AppError;

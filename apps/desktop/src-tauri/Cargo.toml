@@ -22,6 +22,7 @@ cpal = "0.18.2"
 svode-agents = { path = "../../../crates/svode-agents" }
 svode-core = { path = "../../../crates/svode-core" }
 svode-install = { path = "../../../crates/svode-install" }
+svode-protocol = { path = "../../../crates/svode-protocol" }
 svode-runtime = { path = "../../../crates/svode-runtime" }
 svode-speech = { path = "../../../crates/svode-speech", default-features = false }
 tauri = { version = "2.12.5" }

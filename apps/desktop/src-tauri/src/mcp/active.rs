@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::remote::RemoteProject;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use svode_runtime::identity::ProjectAddress;
+use svode_protocol::ProjectAddress;
 
-use svode_runtime::mcp::context::ActiveProjectContext;
+use svode_protocol::ActiveProjectContext;
 
 #[derive(Clone, Default)]
 pub struct ActiveProjectState {

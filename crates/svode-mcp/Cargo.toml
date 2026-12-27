@@ -18,6 +18,7 @@ path = "src/main.rs"
 svode-connect = { path = "../svode-connect" }
 svode-tools = { path = "../svode-tools" }
 svode-core = { path = "../svode-core" }
+svode-protocol = { path = "../svode-protocol" }
 svode-runtime = { path = "../svode-runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

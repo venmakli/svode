@@ -8,7 +8,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use svode_core::runtime::identity::MachineIdentity;
-use svode_runtime::{identity::ProjectAddress, projects::SpaceInfo};
+use svode_protocol::ProjectAddress;
+use svode_runtime::projects::SpaceInfo;
 use uuid::Uuid;
 
 use super::inspection::SshError;
@@ -42,7 +43,7 @@ struct Catalog {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingProvision {
     pub machine_id: Uuid,
-    pub key: svode_runtime::channel::OperationKey,
+    pub key: svode_protocol::OperationKey,
     pub operation: String,
     pub path: String,
 }
@@ -301,7 +302,7 @@ impl MachineCatalog {
     pub(crate) fn finish_provision(
         &self,
         machine_id: Uuid,
-        key: svode_runtime::channel::OperationKey,
+        key: svode_protocol::OperationKey,
     ) -> Result<(), SshError> {
         self.change(|catalog| {
             catalog
@@ -351,7 +352,7 @@ mod tests {
                 .save_machine(machine.clone(), machine.name.clone())
                 .unwrap();
         }
-        let key = svode_runtime::channel::OperationKey {
+        let key = svode_protocol::OperationKey {
             instance_id: Uuid::new_v4(),
             key: Uuid::new_v4(),
         };
@@ -365,7 +366,7 @@ mod tests {
         assert!(catalog.begin_provision(pending.clone()).is_err());
         let second = PendingProvision {
             machine_id: machines[1].id,
-            key: svode_runtime::channel::OperationKey {
+            key: svode_protocol::OperationKey {
                 instance_id: Uuid::new_v4(),
                 key: Uuid::new_v4(),
             },

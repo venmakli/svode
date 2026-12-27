@@ -132,7 +132,7 @@ impl ProjectPlacement {
     )]
     pub(super) async fn preflight_current_routine(
         &self,
-        address: &svode_runtime::identity::ProjectAddress,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         request: svode_runtime::project_runtime::CurrentRoutineDispatchRequest<'_>,
     ) -> Result<
@@ -161,7 +161,7 @@ impl ProjectPlacement {
     )]
     pub(super) async fn prepare_current_automatic_intent(
         &self,
-        address: &svode_runtime::identity::ProjectAddress,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
     ) -> Result<
@@ -182,10 +182,7 @@ impl ProjectPlacement {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn service_automation_approved(
-        &self,
-        address: &svode_runtime::identity::ProjectAddress,
-    ) -> bool {
+    fn service_automation_approved(&self, address: &svode_protocol::ProjectAddress) -> bool {
         #[cfg(unix)]
         {
             super::service::Config::read(self.identity().config_dir()).is_ok_and(|config| {
@@ -211,7 +208,7 @@ impl ProjectPlacement {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_current_automatic_acp_dispatch<'a>(
         &'a self,
-        address: &svode_runtime::identity::ProjectAddress,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
     ) -> Result<
@@ -238,7 +235,7 @@ impl ProjectPlacement {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) async fn prepare_current_automatic_property_dispatch<'a>(
         &'a self,
-        address: &svode_runtime::identity::ProjectAddress,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         request: svode_runtime::project_runtime::CurrentAutomaticRoutineRequest<'_>,
     ) -> Result<
@@ -289,8 +286,8 @@ impl ProjectPlacement {
     pub(super) async fn prepare_current_manual_dispatch<'a>(
         &'a self,
         caller: &svode_runtime::Connection,
-        operation: svode_runtime::channel::OperationKey,
-        address: &svode_runtime::identity::ProjectAddress,
+        operation: svode_protocol::OperationKey,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         routine_id: &str,
         expected_fingerprint: Option<&str>,
@@ -355,8 +352,8 @@ impl ProjectPlacement {
     pub(super) async fn read_current_manual_run_by_key(
         &self,
         caller: &svode_runtime::Connection,
-        operation: svode_runtime::channel::OperationKey,
-        address: &svode_runtime::identity::ProjectAddress,
+        operation: svode_protocol::OperationKey,
+        address: &svode_protocol::ProjectAddress,
         descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
         routine_id: &str,
     ) -> Result<
@@ -536,7 +533,7 @@ impl ProjectPlacement {
                     .lifecycle
                     .admit(svode_runtime::lifecycle::Work::Operation {
                         operation: "agent_runtime_activity".into(),
-                        address: svode_runtime::channel::RequestAddress::Project {
+                        address: svode_protocol::RequestAddress::Project {
                             project: placement.identity().local_project_address(id),
                         },
                     })
@@ -784,7 +781,7 @@ impl ProjectPlacement {
                 lifecycle
                     .admit(Work::Operation {
                         operation: format!("app_process: {owner}"),
-                        address: svode_runtime::channel::RequestAddress::Space {
+                        address: svode_protocol::RequestAddress::Space {
                             project,
                             space_id: target.space_id.clone(),
                         },
@@ -818,8 +815,8 @@ impl ProjectPlacement {
         &self,
         project: &Path,
         operation: &str,
-    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
-        use svode_runtime::RuntimeError;
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_protocol::RuntimeError> {
+        use svode_protocol::RuntimeError;
         let entry =
             svode_core::project::registry::find_by_path(self.identity().config_dir(), project)
                 .map_err(|_| RuntimeError::AddressDenied)?;
@@ -939,7 +936,7 @@ impl ProjectHost for ProjectPlacement {
     fn admit_index_work(
         &self,
         project: &Path,
-    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_protocol::RuntimeError> {
         self.admit_runtime_work(project, "background_index")
     }
 
@@ -1032,8 +1029,8 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         &self,
         repo: &Path,
         operation: &str,
-    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
-        use svode_runtime::RuntimeError;
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_protocol::RuntimeError> {
+        use svode_protocol::RuntimeError;
         let placement = self.placement().ok_or(RuntimeError::RuntimeUnavailable)?;
         let project = self
             .projects

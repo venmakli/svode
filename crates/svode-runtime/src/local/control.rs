@@ -21,13 +21,14 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tokio::time::{Instant, sleep};
 
-use crate::Projection;
-use crate::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, RequestAddress, SUPPORTED_GENERATIONS,
-};
-use crate::lifecycle::{LifecycleStatus, STATUS_OPERATION, STOP_OPERATION, StopOutcome};
+use crate::channel::{ChannelClient, ChannelError};
+use crate::lifecycle::{LifecycleStatus, StopOutcome};
 #[cfg(unix)]
 use crate::ssh_bridge::wait_for_ready;
+use svode_protocol::{
+    ClientClass, ClientHello, Projection, RequestAddress, SUPPORTED_GENERATIONS,
+    routing::names::{STATUS_OPERATION, STOP_OPERATION},
+};
 
 use super::{LocalError, connect, owner::verify_server_instance, server_lease_held};
 
@@ -873,7 +874,7 @@ fn update_admission(
 
 fn incompatible(error: &ControlError) -> bool {
     matches!(error, ControlError::Channel(ChannelError::Rejected(
-        crate::channel::Rejection::IncompatibleGenerations { client, runtime }
+        svode_protocol::Rejection::IncompatibleGenerations { client, runtime }
     )) if *client == SUPPORTED_GENERATIONS && runtime.min <= runtime.max
         && (runtime.max < client.min || client.max < runtime.min))
 }
@@ -1004,7 +1005,8 @@ mod tests {
 
     #[tokio::test]
     async fn incompatible_interface_needs_the_verified_incumbent_before_staging() {
-        use crate::framing::{Frame, read_frame, write_frame};
+        use crate::framing::{read_frame, write_frame};
+        use svode_protocol::framing::Frame;
         let control = LocalControl::installed(PathBuf::new(), "newer");
         let (client, mut old) = tokio::io::duplex(8192);
         let old_server = async {
@@ -1032,9 +1034,9 @@ mod tests {
         );
         let mismatch = || {
             ControlError::Channel(ChannelError::Rejected(
-                crate::channel::Rejection::IncompatibleGenerations {
+                svode_protocol::Rejection::IncompatibleGenerations {
                     client: SUPPORTED_GENERATIONS,
-                    runtime: crate::channel::Generations { min: 0, max: 0 },
+                    runtime: svode_protocol::Generations { min: 0, max: 0 },
                 },
             ))
         };

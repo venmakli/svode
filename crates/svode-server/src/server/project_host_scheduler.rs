@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use svode_core::routines::model::{RoutineAction, RoutineOwnerDescriptor};
+use svode_protocol::ProjectAddress;
 #[cfg(unix)]
 use svode_runtime::lifecycle::RuntimeMode;
 use svode_runtime::{
-    identity::ProjectAddress,
     project_open::KnownProject,
     project_runtime::{
         CurrentAutomaticRoutineRequest, PreparedCurrentAutomaticAcpDispatch,

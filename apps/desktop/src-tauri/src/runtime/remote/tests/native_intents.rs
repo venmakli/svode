@@ -333,9 +333,9 @@ async fn exercise(binary: PathBuf) {
         .unwrap();
     let paired = ChannelClient::connect_owner(
         tokio::io::join(output, bridge.stdin.take().unwrap()),
-        svode_runtime::channel::ClientHello {
-            generations: svode_runtime::channel::SUPPORTED_GENERATIONS,
-            client_class: svode_runtime::channel::ClientClass::Desktop,
+        svode_protocol::ClientHello {
+            generations: svode_protocol::SUPPORTED_GENERATIONS,
+            client_class: svode_protocol::ClientClass::Desktop,
             build: "native proof fixture".into(),
         },
         svode_core::runtime::identity::DeviceIdentity {
@@ -564,7 +564,7 @@ async fn exercise(binary: PathBuf) {
             retained
                 .call(
                     RequestAddress::Host,
-                    svode_runtime::project_open::LOCAL_CONFIG_REPAIR_READ,
+                    svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_READ,
                     Map::from_iter([
                         ("address".into(), json!(address)),
                         ("expectedPath".into(), json!(broken)),

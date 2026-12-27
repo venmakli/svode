@@ -9,27 +9,27 @@ use serde_json::{Map, Value};
 use svode_core::runtime::identity::{
     DeviceIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
 };
+use svode_protocol::{
+    AgentHelloContext, AgentTool, Capability, ClientHello, ClientMessage, GENERATION, MAX_REQUESTS,
+    OperationKey, OperationOutcome, Rejection, Reply, RequestAddress, RuntimeError, ServerHello,
+    ServerMessage, SignalNotification, StreamQuery,
+    framing::{Frame, MAX_PAYLOAD_LEN, control_frame, decode_control as decode, fits_control},
+    routing::names::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE},
+    stream::MAX_JSON_BYTES,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::framing::FrameError;
-use crate::{Capability, RuntimeError};
-use svode_protocol::MAX_REQUESTS;
-use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN};
-use svode_protocol::stream::MAX_JSON_BYTES;
 
 use super::events::SignalQueue;
 use super::flow::ByteStream;
 use super::{
-    AgentHelloContext, AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink,
-    GENERATION, Link, OperationKey, OperationOutcome, PositionedStream, READ_OWNER_PROFILE,
-    Rejection, RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
-    UPDATE_OWNER_PROFILE, control_frame, decode, fits_control, read_control, run_link,
+    ChannelError, CloseLink, Link, PositionedStream, ResumePosition, read_control, run_link,
     write_control,
 };
-use svode_protocol::{ClientMessage, Reply, ServerMessage};
 
 enum Response {
     Value(Value),
@@ -83,7 +83,7 @@ impl ChannelClient {
     async fn connect_hello(
         mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         message: ClientMessage,
-        generations: super::Generations,
+        generations: svode_protocol::Generations,
     ) -> Result<Self, ChannelError> {
         write_control(&mut io, &message).await?;
         let hello = match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
@@ -121,7 +121,7 @@ impl ChannelClient {
             ServerMessage::OwnerWelcome { hello, profile }
                 if hello.generation == GENERATION
                     && generations.includes(hello.generation)
-                    && hello.projection == crate::Projection::Interface
+                    && hello.projection == svode_protocol::Projection::Interface
                     && hello.caller.device_id == device_id
                     && hello.capabilities.contains(&Capability::OwnerIdentity) =>
             {

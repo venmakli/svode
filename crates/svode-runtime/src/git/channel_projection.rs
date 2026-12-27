@@ -9,10 +9,8 @@ use super::{
     GitIdentityOperations, GitInspectionStatsOperations, GitOperations, GitTransferOperations,
     GitWorkingTreeOperations, Operation,
 };
-use crate::{
-    AddressResolver, ChannelCapability, RuntimeError, channel::ResolvedAddress,
-    registry::Invocation,
-};
+use crate::{AddressResolver, ChannelCapability, channel::ResolvedAddress};
+use svode_protocol::RuntimeError;
 
 pub fn bind_channel(
     host: Arc<
@@ -31,15 +29,10 @@ pub fn bind_channel(
     let dispatch = capability.dispatch;
     capability.dispatch =
         Box::new(move |name, invocation| {
-            let project = match &invocation {
-                Invocation::Channel {
-                    address: ResolvedAddress::Project(project),
-                    ..
+            let project = match &invocation.address {
+                ResolvedAddress::Project(project) | ResolvedAddress::Space { project, .. } => {
+                    Some(project.clone())
                 }
-                | Invocation::Channel {
-                    address: ResolvedAddress::Space { project, .. },
-                    ..
-                } => Some(project.clone()),
                 _ => None,
             };
             let result = dispatch(name, invocation);

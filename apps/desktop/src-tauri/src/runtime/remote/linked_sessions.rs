@@ -7,7 +7,8 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use svode_runtime::{Capability, RuntimeError, identity::ProjectAddress, stream::Stream};
+use svode_protocol::{Capability, ProjectAddress, RuntimeError};
+use svode_runtime::stream::Stream;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
@@ -167,7 +168,7 @@ impl Lease {
         let label = label.to_owned();
         let mut retired = lease.retired.subscribe();
         tauri::async_runtime::spawn(async move {
-            use svode_runtime::channel::SignalNotification;
+            use svode_protocol::SignalNotification;
             tokio::select! {
                 _=retired.wait_for(|retired| *retired)=>{},
                 _=async {

@@ -10,10 +10,10 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use svode_protocol::{Capability, OperationKey, RequestAddress, RuntimeError};
 use svode_runtime::{
-    Capability, RuntimeError,
     attachment_import::{DeviceImportReader, DeviceImportSource},
-    channel::{ChannelClient, ChannelError, OperationKey, RequestAddress},
+    channel::{ChannelClient, ChannelError},
     stream::Stream,
 };
 use tauri::{AppHandle, Manager};

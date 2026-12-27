@@ -4,6 +4,7 @@
 use crate::{Capability, Projection, RuntimeError};
 use serde_json::Value;
 
+pub mod names;
 pub mod operations;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -154,7 +154,7 @@ impl GlobalFixture {
     fn work(&self, id: &str) -> Work {
         Work::Operation {
             operation: "fixture".into(),
-            address: crate::channel::RequestAddress::Project {
+            address: svode_protocol::RequestAddress::Project {
                 project: self.host.local_project_address(id.to_owned()),
             },
         }
@@ -763,13 +763,13 @@ async fn protected_short_native_registered_open_and_retire_drain_exact_short_or_
 #[tokio::test]
 async fn local_mcp_work_native_registered_alias_and_distinct_nested_source_share_existing_retirement_fence()
  {
-    use crate::channel::RequestAddress;
     use crate::error::AppError;
     use crate::mcp::context::{CallerPaths, resolve_context};
     use svode_core::{
         actors::resolver::ActorCatalogState, git::state::GitRuntime,
         page::nonce::WriteNonceRegistry, runtime::session::SharedProjectSessionServices,
     };
+    use svode_protocol::RequestAddress;
 
     let f = Fixture::new().await;
     let root = f.project.clone();

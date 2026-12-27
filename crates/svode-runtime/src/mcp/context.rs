@@ -7,7 +7,7 @@ use svode_tools::error::ToolError;
 
 use crate::error::AppError;
 
-pub use svode_protocol::ActiveProjectContext;
+use svode_protocol::ActiveProjectContext;
 
 /// Optional caller path observations, separate from identity and provenance.
 #[derive(Debug, Clone, Copy, Default)]

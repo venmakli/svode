@@ -16,14 +16,20 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use svode_core::page::resolve_space_target;
 use svode_core::project::registry::RegistryEntry;
+use svode_protocol::{
+    Rejection, RequestAddress, RuntimeError, ServerMessage,
+    framing::{ControlError, Frame, control_frame, decode_control as decode},
+    routing::Scope,
+    stream::StreamEnd,
+};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::framing::{Frame, FrameError, read_frame, write_frame};
+use crate::framing::{FrameError, read_frame, write_frame};
 use crate::identity::RuntimeHost;
 use crate::signals::SignalScope;
-use crate::{Address, Connection, RuntimeError, Scope};
+use crate::{Address, Connection};
 
 pub use client::ChannelClient;
 pub use flow::{ByteConfirmation, ByteStream, TransferLifetime};
@@ -33,25 +39,6 @@ pub use positioned::{
 };
 pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
-use svode_protocol::ServerMessage;
-pub use svode_protocol::{
-    AgentHelloContext, AgentTool, ClientClass, ClientHello, Generations, MachineIdentity,
-    OperationKey, OperationOutcome, Rejection, RequestAddress, ServerHello, ShortTopologyContext,
-    SignalNotification, StreamQuery,
-};
-#[cfg(test)]
-use svode_protocol::{ClientMessage, Reply};
-
-const CONFIRM_OWNER_PROFILE: &str = svode_protocol::routing::operations::confirm_owner_profile.name;
-const READ_OWNER_PROFILE: &str = svode_protocol::routing::operations::read_owner_profile.name;
-const UPDATE_OWNER_PROFILE: &str = svode_protocol::routing::operations::update_owner_profile.name;
-
-use svode_protocol::framing::{
-    ControlError, control_frame, decode_control as decode, fits_control,
-};
-pub use svode_protocol::stream::{MAX_STREAMS_PER_DIRECTION, PositionedItem, StreamEnd};
-
-pub use svode_protocol::{GENERATION, SUPPORTED_GENERATIONS};
 
 #[derive(Debug, Error)]
 pub enum ChannelError {

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_core::runtime::identity::RuntimeIdentity;
 use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_protocol::ProjectAddress;
+use svode_runtime::identity::RuntimeHost;
 use svode_runtime::project_open::KnownProject;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
@@ -155,8 +156,8 @@ impl CopyContext {
     pub(crate) fn local_record(
         &self,
         address: &ProjectAddress,
-    ) -> Result<KnownProject, svode_runtime::RuntimeError> {
-        use svode_runtime::RuntimeError;
+    ) -> Result<KnownProject, svode_protocol::RuntimeError> {
+        use svode_protocol::RuntimeError;
         if address.machine_id != self.machine_id() {
             return Err(RuntimeError::AddressDenied);
         }
@@ -175,8 +176,8 @@ impl CopyContext {
     pub(crate) fn local_path(
         &self,
         path: &str,
-    ) -> Result<KnownProject, svode_runtime::RuntimeError> {
-        use svode_runtime::RuntimeError;
+    ) -> Result<KnownProject, svode_protocol::RuntimeError> {
+        use svode_protocol::RuntimeError;
         let canonical = std::path::Path::new(path)
             .canonicalize()
             .map_err(|_| RuntimeError::AddressDenied)?;
@@ -564,15 +565,15 @@ impl MachineCatalog {
         target: &ProjectAddress,
         origin_admission: Uuid,
         target_admission: Uuid,
-        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
-    ) -> Result<T, svode_runtime::RuntimeError> {
+        action: impl FnOnce() -> Result<T, svode_protocol::RuntimeError>,
+    ) -> Result<T, svode_protocol::RuntimeError> {
         let _guard = self.lock.lock().unwrap();
         let catalog = self
             .read()
-            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+            .map_err(|_| svode_protocol::RuntimeError::AddressDenied)?;
         let known = catalog
             .known_copies(host)
-            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+            .map_err(|_| svode_protocol::RuntimeError::AddressDenied)?;
         if !known.contains(origin)
             || !known.contains(target)
             || !catalog.copy_groups.iter().any(|group| {
@@ -583,7 +584,7 @@ impl MachineCatalog {
                     && group.admission(target) == target_admission
             })
         {
-            return Err(svode_runtime::RuntimeError::AddressDenied);
+            return Err(svode_protocol::RuntimeError::AddressDenied);
         }
         action()
     }

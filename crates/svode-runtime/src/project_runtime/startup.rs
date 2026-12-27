@@ -16,20 +16,22 @@ use svode_core::routines::store_state::{
     DatabaseIncarnation, RoutineStoreState, StartupRoutineStoreHold,
 };
 
-use crate::channel::RequestAddress;
-use crate::identity::{ProjectAddress, RuntimeHost};
+use crate::identity::RuntimeHost;
 use crate::lifecycle::{Guarantees, Lifecycle, Work};
 use crate::local::{LocalOwner, Placement, ProjectLease, ProjectStartupError};
 use crate::registry::OperationMembership;
 use crate::routine_execution::attempt::resolve_registered_routine_source;
-use crate::{Kind, RuntimeError, Scope};
+use svode_protocol::{
+    ProjectAddress, RequestAddress, RuntimeError,
+    routing::{Kind, Scope},
+};
 
 use super::{Claims, ProjectClaim, ProjectRuntime};
 
 mod active_projection;
 mod availability;
 mod config_repair;
-pub use active_projection::{LocalMcpActiveContextUpdate, PUBLISH_LOCAL_MCP_ACTIVE_CONTEXT};
+pub use active_projection::LocalMcpActiveContextUpdate;
 use availability::RegistrationCut;
 pub use config_repair::ProtectedConfigRepair;
 mod current_dispatch;
@@ -592,18 +594,18 @@ impl StartupGate {
             if inventory.changing.is_some() {
                 return false;
             }
-            if operation == crate::project_open::LOCAL_RECHECK_OPERATION {
+            if operation == svode_protocol::routing::names::LOCAL_RECHECK_OPERATION {
                 return self.checked_registry().is_ok();
             }
             if matches!(
                 operation.as_str(),
-                crate::project_open::LOCAL_SELECT_OPERATION
-                    | crate::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+                svode_protocol::routing::names::LOCAL_SELECT_OPERATION
+                    | svode_protocol::routing::names::LOCAL_CONFIG_REPAIR_RESOLVE
             ) {
                 // This lease protects only dispatch. The exact address
                 // and retained generation are mandatory at selection.
                 return self.full_observation_locked(&inventory)
-                    || (operation == crate::project_open::LOCAL_SELECT_OPERATION
+                    || (operation == svode_protocol::routing::names::LOCAL_SELECT_OPERATION
                         && inventory
                             .clean
                             .keys()

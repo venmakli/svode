@@ -102,7 +102,7 @@ impl RemoteRoutes {
         let snapshot = client
             .call(
                 RequestAddress::Host,
-                svode_runtime::project_open::SNAPSHOT_OPERATION,
+                svode_protocol::routing::names::SNAPSHOT_OPERATION,
                 Map::from_iter([("address".into(), json!(route.address))]),
             )
             .await
@@ -114,7 +114,7 @@ impl RemoteRoutes {
             client
                 .call(
                     RequestAddress::Host,
-                    svode_runtime::project_open::LOCAL_NATIVE_PROJECT_PATH,
+                    svode_protocol::routing::names::LOCAL_NATIVE_PROJECT_PATH,
                     Map::from_iter([
                         ("address".into(), json!(route.address)),
                         ("expectedPath".into(), json!(path)),

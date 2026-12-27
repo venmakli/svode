@@ -10,12 +10,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use svode_runtime::{
-    RuntimeError,
-    content_source::{
-        ContentSourceState,
-        web::{Theme, WebResource, WebResourceDescriptor, WebSourceDescriptor},
-    },
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::{
+    ContentSourceState,
+    web::{Theme, WebResource, WebResourceDescriptor, WebSourceDescriptor},
 };
 use tauri::{AppHandle, Manager};
 use tokio::{

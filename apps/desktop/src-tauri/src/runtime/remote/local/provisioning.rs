@@ -4,15 +4,14 @@
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
-use svode_runtime::channel::{
-    ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
+use svode_protocol::{
+    Capability, OperationKey, OperationOutcome, ProjectAddress, RequestAddress, RuntimeError,
+    routing::names::{LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, OPEN_OPERATION},
+    stream::PositionedItem,
 };
-use svode_runtime::identity::ProjectAddress;
-use svode_runtime::project_open::{
-    LOCAL_SELECT_OPERATION, LocalSelectionOutcome, OPEN_FOLDER_OPERATION, OPEN_OPERATION,
-};
+use svode_runtime::channel::ChannelError;
+use svode_runtime::project_open::LocalSelectionOutcome;
 use svode_runtime::stream::Stream;
-use svode_runtime::{Capability, RuntimeError};
 
 use super::LocalHostRoute;
 use crate::runtime::{

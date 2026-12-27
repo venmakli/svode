@@ -23,9 +23,9 @@ use svode_core::git::transfer::TransferProgress;
 use svode_core::git::{conflict_file, conflict_kind, flow, page_merge, sync, versions};
 use svode_core::storage::config::SpaceGitType;
 
-use crate::RuntimeError;
 use crate::error::AppError;
 use crate::registry::{OperationError, operations};
+use svode_protocol::RuntimeError;
 
 impl OperationError for SharedError {
     fn into_runtime_error(self) -> RuntimeError {
@@ -423,8 +423,11 @@ mod tests {
 
     #[test]
     fn git_inventory_keeps_existing_calls_scoped_credentials_and_positioned_transfer_pair() {
-        use crate::{Capability, Kind, Scope};
         use std::collections::BTreeSet;
+        use svode_protocol::{
+            Capability,
+            routing::{Kind, Scope},
+        };
 
         let credentials = [
             ("git_credential_plan_repository", Scope::Space, Kind::Read),

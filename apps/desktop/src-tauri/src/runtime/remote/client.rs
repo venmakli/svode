@@ -6,13 +6,16 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use svode_core::space_config::SpaceConfig;
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
+use svode_protocol::{
+    Capability, OperationKey, OperationOutcome, Projection, RequestAddress, RuntimeError,
+    routing::{Kind, OperationRouting, Scope},
+    stream::PositionedItem,
 };
+use svode_runtime::Address;
+use svode_runtime::channel::{ChannelClient, ChannelError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use svode_runtime::local::control::ControlError;
 use svode_runtime::stream::Stream;
-use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
 
 use crate::AppError;
 
@@ -86,7 +89,8 @@ impl RemoteProject {
     }
 
     async fn check_removal(&self, channel: &ChannelClient) -> Result<Value, RuntimeError> {
-        use svode_runtime::project_open::{KnownProject, LIST_OPERATION};
+        use svode_protocol::routing::names::LIST_OPERATION;
+        use svode_runtime::project_open::KnownProject;
         let records: Vec<KnownProject> = decode(
             channel
                 .call(RequestAddress::Host, LIST_OPERATION, Map::new())
@@ -386,13 +390,13 @@ impl RemoteProject {
         };
         let hello = client.hello();
         if self.uses_connection_recovery() && hello.machine.id != self.address.machine_id {
-            return Err(ChannelError::Rejected(
-                svode_runtime::channel::Rejection::MachineChanged {
+            return Err(
+                ChannelError::Rejected(svode_protocol::Rejection::MachineChanged {
                     expected: self.address.machine_id,
                     actual: hello.machine.id,
-                },
-            )
-            .into());
+                })
+                .into(),
+            );
         }
         if hello.machine.id != self.address.machine_id || hello.projection != Projection::Interface
         {
@@ -2251,7 +2255,8 @@ fn tolerate_gone_space(result: Result<(), ChannelError>) -> Result<(), RuntimeEr
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod actor_projection_tests {
     use super::*;
-    use svode_runtime::{identity::ProjectAddress, local::control::LocalControl};
+    use svode_protocol::ProjectAddress;
+    use svode_runtime::local::control::LocalControl;
 
     const ROOT: &str = r"C:\projects\Example";
     const OWNER: &str = r"\\?\C:\projects\Example";

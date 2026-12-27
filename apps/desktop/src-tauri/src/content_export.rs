@@ -10,13 +10,11 @@ use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
 };
-use svode_runtime::{
-    RuntimeError,
-    content_source::{
-        ContentSourceState,
-        media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT},
-        range::ReadWindow,
-    },
+use svode_protocol::RuntimeError;
+use svode_runtime::content_source::{
+    ContentSourceState,
+    media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT},
+    range::ReadWindow,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};

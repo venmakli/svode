@@ -14,20 +14,20 @@ use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
 use svode_core::runtime::identity::DeviceIdentity;
 use svode_install::{Layout, RuntimeKind, RuntimeRecord, SERVER_BINARY};
-use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, RequestAddress, SUPPORTED_GENERATIONS,
+use svode_protocol::{
+    Capability, ClientClass, ClientHello, ProjectAddress, RequestAddress, RuntimeError,
+    SUPPORTED_GENERATIONS,
+    routing::names::{LIST_OPERATION, SELECT_OPERATION, STATUS_OPERATION},
 };
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::channel::{ChannelClient, ChannelError};
+use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
-    STATUS_OPERATION, Supervisor,
+    Supervisor,
 };
 use svode_runtime::local::{self, LocalOwner, Placement};
-use svode_runtime::project_open::{
-    KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION,
-};
+use svode_runtime::project_open::{KnownProject, ProjectSelection};
 use svode_runtime::ssh_bridge::wait_for_ready;
-use svode_runtime::{Capability, RuntimeError};
 use tokio::io::{BufReader, join};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -351,7 +351,7 @@ async fn recheck_startup(local: &ChannelClient) {
     local
         .call(
             RequestAddress::Host,
-            svode_runtime::project_open::LOCAL_RECHECK_OPERATION,
+            svode_protocol::routing::names::LOCAL_RECHECK_OPERATION,
             Map::new(),
         )
         .await
@@ -617,7 +617,7 @@ async fn guarded_machine_service_controls_are_read_only_until_explicit_authorize
         let stop_reply = client
             .call(
                 RequestAddress::Host,
-                svode_runtime::lifecycle::STOP_OPERATION,
+                svode_protocol::routing::names::STOP_OPERATION,
                 Map::from_iter([("confirmation".into(), json!(exact.confirmation))]),
             )
             .await
@@ -978,7 +978,7 @@ async fn standalone_explicit_open_survives_service_restart() {
     let selected = first
         .call_keyed(
             RequestAddress::Host,
-            svode_runtime::project_open::LOCAL_SELECT_OPERATION,
+            svode_protocol::routing::names::LOCAL_SELECT_OPERATION,
             json!({"address":local,"expectedPath":local_path,"recordOpen":true})
                 .as_object()
                 .unwrap()
