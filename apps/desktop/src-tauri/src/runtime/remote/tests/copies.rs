@@ -972,6 +972,7 @@ impl ServedCopy {
                 }
                 "list_tree_children" => json!([{ "path": "Plan.md", "title": self.tree }]),
                 "read_page" => {
+                    assert_eq!(params, &json!({"path":params["path"]}));
                     assert_eq!(address["spaceId"], "same/child:space");
                     if params["path"] == "late.md" {
                         self.reading.notify_one();

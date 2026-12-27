@@ -422,7 +422,7 @@ pub(crate) fn remote_open_error(error: RuntimeError) -> AppError {
 #[derive(Default)]
 struct Connected {
     metadata_only: bool,
-    generation: u64,
+    session: svode_client::session::Session,
     client: Option<Arc<ChannelClient>>,
     reconnect: ReconnectGate,
     watches: HashMap<String, (RequestAddress, bool)>,
@@ -434,7 +434,15 @@ struct Connected {
     terminal_streams: HashMap<String, JoinHandle<()>>,
     sessions: HashMap<SessionKey, String>,
     agent_project_root: Option<String>,
-    participant: Option<uuid::Uuid>,
+}
+
+impl Connected {
+    fn retire_channel(&mut self) {
+        self.session.retire();
+        if let Some(client) = self.client.take() {
+            client.disconnect();
+        }
+    }
 }
 
 static NEXT_COPY_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -1125,18 +1133,14 @@ impl RemoteProject {
         for binding in sources.into_values() {
             binding.retired.send_replace(true);
         }
-        if let Ok(state) = self.state.try_lock() {
-            if let Some(client) = &state.client {
-                client.disconnect();
-            }
+        if let Ok(mut state) = self.state.try_lock() {
+            state.retire_channel();
         } else {
             // A route can be retired while it owns the async reconnect
             // lock. Once that attempt observes stop, retire any old channel.
             let route = self.clone();
             tauri::async_runtime::spawn(async move {
-                if let Some(client) = &route.state.lock().await.client {
-                    client.disconnect();
-                }
+                route.state.lock().await.retire_channel();
             });
         }
     }
@@ -1149,17 +1153,13 @@ impl RemoteProject {
         self.manually_paused.send_replace(Some(phase));
         self.reconnect_wake.notify_one();
         if let Ok(mut state) = self.state.try_lock() {
-            if let Some(client) = state.client.take() {
-                client.disconnect();
-            }
+            state.retire_channel();
         } else {
             let route = self.clone();
             tauri::async_runtime::spawn(async move {
                 let mut state = route.state.lock().await;
                 if route.manually_paused.borrow().is_some() {
-                    if let Some(client) = state.client.take() {
-                        client.disconnect();
-                    }
+                    state.retire_channel();
                 }
             });
         }
@@ -1186,9 +1186,9 @@ impl RemoteProject {
         let ProjectPlacement::Local { canonical, .. } = &self.placement else {
             return Err(RuntimeError::AddressDenied);
         };
-        let path = path
-            .strip_prefix(&self.root)
-            .or_else(|_| path.strip_prefix(canonical))
+        let path = local_spelling(path)
+            .strip_prefix(local_spelling(&self.root))
+            .or_else(|_| local_spelling(path).strip_prefix(local_spelling(canonical)))
             .map_err(|_| RuntimeError::AddressDenied)?;
         if path.components().any(|part| part == Component::ParentDir) {
             return Err(RuntimeError::AddressDenied);
@@ -1237,8 +1237,15 @@ impl RemoteProject {
     }
 
     fn space_target(&self, path: &Path) -> Result<RequestAddress, RuntimeError> {
+        Ok(RequestAddress::Space {
+            project: self.address.clone(),
+            space_id: self.issued_space_id(path)?,
+        })
+    }
+
+    fn issued_space_id(&self, path: &Path) -> Result<Option<String>, RuntimeError> {
         if self.is_root(path) {
-            return Ok(self.root_target());
+            return Ok(None);
         }
         let local;
         let key = if self.is_external() {
@@ -1258,10 +1265,7 @@ impl RemoteProject {
                 }
             })
             .ok_or(RuntimeError::AddressDenied)?;
-        Ok(RequestAddress::Space {
-            project: self.address.clone(),
-            space_id: Some(id.clone()),
-        })
+        Ok(Some(id.clone()))
     }
 
     fn install_spaces(&self, value: &mut Value) -> Result<(), RuntimeError> {
@@ -1461,6 +1465,31 @@ impl RemoteProject {
     }
 }
 
+// Canonical Windows roots can carry a verbatim drive prefix. Treat only
+// local drive paths as aliases; never rewrite opaque keys or device paths.
+#[cfg(any(windows, test))]
+fn windows_drive_path(path: &str) -> &str {
+    let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    else {
+        return path;
+    };
+    match rest.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => rest,
+        _ => path,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn local_spelling(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        return Path::new(windows_drive_path(text));
+    }
+    path
+}
+
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, RuntimeError> {
     serde_json::from_value(value).map_err(|error| RuntimeError::InvalidParameters {
         message: error.to_string(),
@@ -1497,6 +1526,63 @@ mod tests;
 #[cfg(test)]
 mod prepared_placement_tests {
     use super::*;
+
+    #[test]
+    fn only_verbatim_drive_paths_alias_local_paths() {
+        assert_eq!(
+            windows_drive_path(r"\\?\C:\Projects\Experiment\docs"),
+            r"C:\Projects\Experiment\docs"
+        );
+        assert_eq!(
+            windows_drive_path("//?/C:/Projects/docs"),
+            "C:/Projects/docs"
+        );
+        for key in [
+            r"\\?\UNC\server\share",
+            r"\\.\pipe\name",
+            r"\\?\C:relative",
+            "svode-remote:copy",
+        ] {
+            assert_eq!(windows_drive_path(key), key);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issued_windows_paths_resolve_against_verbatim_roots() {
+        let config = tempfile::tempdir().unwrap();
+        let route = RemoteProject::local(
+            PathBuf::from(r"C:\alias"),
+            PathBuf::from(r"\\?\C:\Projects\Experiment"),
+            ProjectAddress {
+                machine_id: uuid::Uuid::nil(),
+                project_id: "copy".into(),
+            },
+            Arc::new(LocalControl::new(config.path(), "windows")),
+        );
+        route
+            .spaces
+            .lock()
+            .unwrap()
+            .insert("notes".into(), r"C:\alias\docs".into());
+        for path in [
+            r"\\?\C:\Projects\Experiment\docs",
+            "C:/Projects/Experiment/docs",
+            "C:/alias/docs",
+        ] {
+            assert_eq!(
+                route.issued_space_id(Path::new(path)).unwrap().as_deref(),
+                Some("notes")
+            );
+        }
+        for path in [
+            "C:/Projects/Experiment/documents",
+            "C:/alias/../docs",
+            "D:/alias/docs",
+        ] {
+            assert!(route.issued_space_id(Path::new(path)).is_err());
+        }
+    }
 
     #[test]
     fn client_only_constructors_leave_runtime_dir_absent_until_explicit_start() {

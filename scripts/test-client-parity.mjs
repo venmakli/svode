@@ -16,7 +16,22 @@ for (const expected of native) {
   const bytes = new Uint8Array(memory.buffer, offset, length);
   const actual = new globalThis.TextDecoder().decode(bytes);
   assert.equal(actual, expected);
-  const { transfers, positions } = JSON.parse(actual);
+  const { transfers, positions, pages, cases } = JSON.parse(actual);
+  assert.equal(pages.sent.length, 2);
+  for (const { request } of pages.sent) {
+    assert.equal(request.operation, "read_page");
+    assert.deepEqual(request.address, {
+      scope: "space",
+      project: { machineId: cases[0].result.hello.machine.id, projectId: "A" },
+      spaceId: "notes",
+    });
+    assert.deepEqual(request.params, { path: "Plan.md" });
+  }
+  assert.deepEqual(pages.results, [
+    { Ok: { body: "text", source_version: "1" } },
+    { Err: { class: "runtime_restarted" } },
+  ]);
+  assert.equal(pages.denied.class, "capability_unavailable");
   assert.equal(BigInt(positions.after), source + 5n);
   assert.deepEqual(positions.items.map((item) => item.kind), ["delta", "snapshot", "delta"]);
   assert.equal(BigInt(transfers.offset), source);

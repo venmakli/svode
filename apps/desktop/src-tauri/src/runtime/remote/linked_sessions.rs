@@ -945,7 +945,7 @@ impl LinkedSessionRequest {
                             return Err(RuntimeError::RuntimeRestarted);
                         }
                         (
-                            state.generation,
+                            state.session.generation(),
                             hello.instance_id,
                             hello.capabilities.clone(),
                         )

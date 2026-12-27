@@ -173,6 +173,15 @@ async fn exercise(binary: PathBuf) {
         "First source\n"
     );
     assert_eq!(
+        call(
+            "read_page",
+            json!({"space":first.join("notes"),"path":"note.md"})
+        )
+        .await
+        .unwrap()["body"],
+        "First source\n"
+    );
+    assert_eq!(
         routed(
             &routes,
             "second",

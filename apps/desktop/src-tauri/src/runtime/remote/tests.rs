@@ -1234,7 +1234,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     // registry field and invalid IDs cannot become launch preferences.
     use svode_core::project::registry::LastView;
     let prefs = routes.local_host(JoinOnly).await.unwrap();
-    let generation = opened_route.state.lock().await.generation;
+    let generation = opened_route.state.lock().await.session.generation();
     let RegisteredLocalOpening::Opened { route: reused, .. } = routes
         .open_local_registered_project(
             "second-open",
@@ -1248,7 +1248,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         panic!()
     };
     assert!(Arc::ptr_eq(&opened_route, &reused));
-    assert_eq!(reused.state.lock().await.generation, generation);
+    assert_eq!(reused.state.lock().await.session.generation(), generation);
     prefs
         .write_last_view(LastView::Project {
             project_id: "copy-2".into(),
@@ -1331,7 +1331,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         .await
         .unwrap();
     let home = routes.retained_local_home().await.unwrap();
-    let second_generation = second.state.lock().await.generation;
+    let second_generation = second.state.lock().await.session.generation();
     routes
         .retry_prepared_route(
             "second",
@@ -1340,7 +1340,10 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         )
         .await
         .unwrap();
-    assert_eq!(second.state.lock().await.generation, second_generation);
+    assert_eq!(
+        second.state.lock().await.session.generation(),
+        second_generation
+    );
     // Normal client exit is not Stop. A separately held observer still
     // reaches the same server after all client-window and Home routes retire.
     routes.begin_client_exit();

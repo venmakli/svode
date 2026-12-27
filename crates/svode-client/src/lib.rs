@@ -3,6 +3,7 @@
 pub mod flow;
 pub mod positioned;
 pub mod requests;
+pub mod session;
 pub mod transfers;
 
 use svode_protocol::{

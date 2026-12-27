@@ -179,19 +179,9 @@ impl RemoteProject {
 
     async fn restore_admitted_channel(&self, channel: ChannelClient) -> Result<(), RuntimeError> {
         self.can_connect()?;
-        if channel.hello().machine.id != self.address.machine_id
-            || channel.hello().projection != Projection::Interface
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
         let mut state = self.state.lock().await;
         self.can_connect()?;
-        if state
-            .participant
-            .is_some_and(|owner| owner != channel.hello().caller.participant_id)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
+        state.session.validate(&self.address, channel.hello())?;
         if state.client.as_ref().is_some_and(|client| {
             !client.is_closed() && client.hello().instance_id == channel.hello().instance_id
         }) {
@@ -203,9 +193,7 @@ impl RemoteProject {
         // A different authenticated instance is authoritative even if the
         // old transport has not yet delivered EOF. Do not leave old reads
         // or signals admitted if hydrating its replacement fails.
-        if let Some(previous) = state.client.take() {
-            previous.disconnect();
-        }
+        state.retire_channel();
         let mut stop = self.stopped.subscribe();
         let mut pause = self.manually_paused.subscribe();
         let result = tokio::select! {
@@ -238,20 +226,16 @@ impl RemoteProject {
         client: ChannelClient,
     ) -> Result<(), RuntimeError> {
         self.can_connect()?;
-        if !self.is_prepared_local()
-            || client.hello().machine.id != self.address.machine_id
-            || client.hello().projection != Projection::Interface
-        {
+        if !self.is_prepared_local() {
             return Err(RuntimeError::AddressDenied);
         }
         let mut state = self.state.lock().await;
         if state.client.is_some() {
             return Err(RuntimeError::AddressDenied);
         }
+        state.session.install(&self.address, client.hello())?;
         state.metadata_only = true;
-        state.participant = Some(client.hello().caller.participant_id);
         self.connection_state.lock().unwrap().capabilities = client.hello().capabilities.clone();
-        state.generation = state.generation.wrapping_add(1);
         state.client = Some(Arc::new(client));
         Ok(())
     }
@@ -276,12 +260,7 @@ impl RemoteProject {
         client: ChannelClient,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
-        if state
-            .participant
-            .is_some_and(|owner| owner != hello.caller.participant_id)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
+        state.session.validate(&self.address, hello)?;
         let project_target = self.project_target();
         if !hello.capabilities.contains(&Capability::ProjectDetails)
             || !hello.capabilities.contains(&Capability::Pages)
@@ -361,10 +340,9 @@ impl RemoteProject {
         }
         self.can_connect()?;
         state.drafts.clear();
-        state.participant = Some(hello.caller.participant_id);
+        state.session.install(&self.address, hello)?;
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
         let client = Arc::new(client);
-        state.generation = state.generation.wrapping_add(1);
         state.client = Some(client.clone());
         Ok(client)
     }
@@ -1211,6 +1189,24 @@ impl RemoteProject {
         {
             return Err(RuntimeError::AddressDenied);
         }
+        if operation == svode_protocol::routing::operations::read_page.name {
+            let space_id = svode_runtime::route_operation(operation, &params, |address, _| {
+                let Address::Space { space, .. } = address else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                self.issued_space_id(Path::new(space))
+            })??;
+            let path = params["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
+            let mut stop = self.stopped.subscribe();
+            return tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+                result = async {
+                    let client = self.connect().await?;
+                    self.read_page_on(&client, space_id, path).await
+                } => result,
+            };
+        }
         // Paired copies keep the existing explicit process controls, not
         // the same-device open-or-launch workflow or its viewport.
         if operation.starts_with("app_local_view_")
@@ -1964,17 +1960,8 @@ impl RemoteProject {
                     let state = self.state.lock().await;
                     self.require_client(&state, &client)?;
                 }
-                if declaration.capability != Capability::Git
-                    && self.is_external()
-                    && let RuntimeError::Operation { code, evidence } = &mut error
-                    && code == "repository_access_denied"
-                {
-                    self.scope_repository(evidence);
-                    if let Some(blockers) = evidence["blockers"].as_array_mut() {
-                        for blocker in blockers {
-                            self.scope_repository(blocker);
-                        }
-                    }
+                if declaration.capability != Capability::Git {
+                    self.scope_access_error(&mut error);
                 }
                 return Err(error);
             }
@@ -2197,6 +2184,48 @@ impl RemoteProject {
         .unwrap_or(Err(RuntimeError::OperationOutcomeUnknown))
     }
 
+    fn scope_access_error(&self, error: &mut RuntimeError) {
+        if self.is_external()
+            && let RuntimeError::Operation { code, evidence } = error
+            && code == "repository_access_denied"
+        {
+            self.scope_repository(evidence);
+            if let Some(blockers) = evidence["blockers"].as_array_mut() {
+                for blocker in blockers {
+                    self.scope_repository(blocker);
+                }
+            }
+        }
+    }
+
+    async fn read_page_on(
+        &self,
+        client: &Arc<ChannelClient>,
+        space_id: Option<String>,
+        path: &str,
+    ) -> Result<Value, RuntimeError> {
+        let read = {
+            let state = self.state.lock().await;
+            self.require_client(&state, client)?;
+            state
+                .session
+                .read_page(client.hello(), space_id, path.to_owned())?
+        };
+        let result = client
+            .call(read.address, read.operation, read.params)
+            .await
+            .map_err(channel_error);
+        let state = self.state.lock().await;
+        self.can_connect()?;
+        state
+            .session
+            .deliver(read.delivery, result)
+            .map_err(|mut error| {
+                self.scope_access_error(&mut error);
+                error
+            })
+    }
+
     pub(super) async fn recover_body(
         &self,
         target: RequestAddress,
@@ -2207,19 +2236,17 @@ impl RemoteProject {
                 self.live()
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 if let Ok(client) = self.connect().await {
+                    let RequestAddress::Space { project, space_id } = &target else {
+                        return Err(RuntimeError::OperationOutcomeUnknown);
+                    };
+                    if project != &self.address {
+                        return Err(RuntimeError::OperationOutcomeUnknown);
+                    }
                     let path = request
                         .get("path")
+                        .and_then(Value::as_str)
                         .ok_or(RuntimeError::OperationOutcomeUnknown)?;
-                    if let Ok(current) = client
-                        .call(
-                            target.clone(),
-                            "read_page",
-                            Map::from_iter([("path".into(), path.clone())]),
-                        )
-                        .await
-                    {
-                        self.require_client(&*self.state.lock().await, &client)
-                            .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                    if let Ok(current) = self.read_page_on(&client, space_id.clone(), path).await {
                         // The read proves the current body and revision. It cannot
                         // prove a rename, backlink rewrite, or the write's nonce.
                         let body = request.get("content");

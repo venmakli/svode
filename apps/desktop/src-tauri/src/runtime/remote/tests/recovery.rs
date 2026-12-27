@@ -175,7 +175,7 @@ async fn exercise(binary: PathBuf) {
     .await;
     let old = route.connect().await.unwrap();
     let instance = old.hello().instance_id;
-    let old_generation = route.state.lock().await.generation;
+    let old_generation = route.state.lock().await.session.generation();
     assert_eq!(
         writer.connect().await.unwrap().hello().instance_id,
         instance
@@ -227,7 +227,10 @@ async fn exercise(binary: PathBuf) {
             .contains(&json!(first))
     );
     let next = route.connect().await.unwrap();
-    assert_ne!(route.state.lock().await.generation, old_generation);
+    assert_ne!(
+        route.state.lock().await.session.generation(),
+        old_generation
+    );
     assert_eq!(next.hello().instance_id, instance);
     assert_eq!(
         call(&route, "read_page", read.clone()).await["body"],

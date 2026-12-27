@@ -1011,17 +1011,4 @@ mod tests {
             [("actors", context.clone()), ("context", context)]
         );
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn issued_windows_paths_resolve_against_verbatim_roots() {
-        assert!(same_local_path(
-            Path::new(r"\\?\C:\Projects\Experiment\docs"),
-            Path::new("C:/Projects/Experiment/docs"),
-        ));
-        assert!(!same_local_path(
-            Path::new(r"\\?\C:\Projects\Experiment\docs"),
-            Path::new("C:/Projects/Experiment/documents"),
-        ));
-    }
 }

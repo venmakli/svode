@@ -3,12 +3,14 @@ use serde_json::{Value, json};
 use svode_client::flow::{Allowance, JsonBudget, Read, Windows};
 use svode_client::positioned::{Follow, Record, ResumePosition, Step};
 use svode_client::requests::{Delivery, Requests};
-use svode_client::transfers::{Offer, open_stream};
+use svode_client::session::Session;
+use svode_client::transfers::{Call, Offer, open_stream, prepare_call};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_protocol::{
     AgentHelloContext, CallerIdentity, Capability, ClientClass, ClientHello, ClientMessage,
-    DeviceIdentity, GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, Reply,
-    RequestAddress, SUPPORTED_GENERATIONS, ServerHello, ServerMessage, StreamQuery, Transfer,
+    DeviceIdentity, GENERATION, MachineIdentity, ParticipantProfile, ProjectAddress, Projection,
+    Rejection, Reply, RequestAddress, SUPPORTED_GENERATIONS, ServerHello, ServerMessage,
+    StreamQuery, Transfer,
     framing::{Decode, Frame, control_frame, decode_control, decode_frame, encode_frame},
     stream::{PositionedItem, StreamEnd, encode_record},
 };
@@ -25,7 +27,7 @@ fn welcome(projection: Projection) -> ServerHello {
         instance_id: Uuid::from_u128(2),
         capabilities: match projection {
             Projection::Agent => vec![Capability::AgentTools],
-            Projection::Interface => vec![Capability::OwnerIdentity],
+            Projection::Interface => vec![Capability::OwnerIdentity, Capability::Pages],
         },
         projection,
         caller: CallerIdentity {
@@ -63,6 +65,86 @@ fn deliver(mut handshake: Handshake, reply: Option<ServerMessage>, chunk: usize)
         }
     }
     panic!("complete frame did not finish the handshake")
+}
+
+fn pages(hello: &ServerHello) -> Value {
+    let a = ProjectAddress {
+        machine_id: hello.machine.id,
+        project_id: "A".into(),
+    };
+    let b = ProjectAddress {
+        project_id: "B".into(),
+        ..a.clone()
+    };
+    let open = |project, hello| {
+        let mut session = Session::default();
+        session.install(project, hello).unwrap();
+        session
+    };
+    let mut session = open(&a, hello);
+    let read = |session: &Session| session.read_page(hello, Some("notes".into()), "Plan.md".into());
+    let mut calls = Requests::new(hello.instance_id);
+    let mut sent = Vec::new();
+    let mut results = Vec::new();
+    for switch in [false, true] {
+        let page = read(&session).unwrap();
+        let id = calls.reserve(page.delivery).unwrap();
+        let Call::Inline(frame) =
+            prepare_call(id, page.address, page.operation.into(), page.params, None).unwrap()
+        else {
+            panic!()
+        };
+        let bytes = encode_frame(&frame).unwrap();
+        let Decode::Complete {
+            value: Frame::Json(message),
+            ..
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let request: ClientMessage = decode_control(message).unwrap();
+        sent.push(json!({"bytes":bytes, "request": request}));
+        calls.sent(id, None).unwrap();
+        if switch {
+            session.retire();
+            session = open(&b, hello);
+            assert!(
+                matches!(read(&session).unwrap().address, RequestAddress::Space{project,..} if project == b)
+            );
+            session = open(&a, hello);
+        }
+        let reply = ServerMessage::Reply {
+            id,
+            instance_id: hello.instance_id,
+            outcome: Reply::Ok {
+                value: json!({"body":"text", "source_version":"1"}),
+            },
+        };
+        let bytes = encode_frame(&control_frame(&reply).unwrap()).unwrap();
+        let Decode::Complete {
+            value: Frame::Json(message),
+            ..
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let Delivery::Complete {
+            waiter,
+            reply: Reply::Ok { value },
+        } = calls.receive(decode_control(message).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        results.push(session.deliver(waiter, Ok(value)));
+    }
+    let mut limited = welcome(Projection::Interface);
+    limited.capabilities.clear();
+    session.install(&a, &limited).unwrap();
+    let denied = session
+        .read_page(&limited, None, "Plan.md".into())
+        .err()
+        .unwrap();
+    json!({ "sent": sent, "results": results, "denied": denied })
 }
 
 fn requests(instance: Uuid) -> Value {
@@ -340,9 +422,9 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
         "owner_identity_unavailable"
     );
     assert_eq!(cases[5]["result"], "closed");
-    let instance =
-        serde_json::from_value(cases[0]["result"]["hello"]["instanceId"].clone()).unwrap();
-    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
+    let hello: ServerHello = serde_json::from_value(cases[0]["result"]["hello"].clone()).unwrap();
+    let instance = hello.instance_id;
+    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
         .to_string()
 }
 
