@@ -252,6 +252,8 @@ fn desktop_ownership(
     } else {
         layout.installation_lock()?
     };
+    #[cfg(unix)]
+    let _transaction = crate::update::PublicationLock(_transaction);
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if first_open {
         layout.guard_offline_first_open_selection(desktop.binaries, desktop.payload)?;

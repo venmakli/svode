@@ -142,6 +142,18 @@ pub enum ServingBundle {
     Replaced(PathBuf),
 }
 
+/// A selection made immediately after publication must not contend with a
+/// descriptor inherited between fork and exec. Never wrap a handoff lock.
+#[cfg(unix)]
+pub(crate) struct PublicationLock(pub(crate) File);
+
+#[cfg(unix)]
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Layout {
     /// Serialize ownership and pointer changes even while the installation is
     /// absent or being removed. Locking the containing directory leaves no
@@ -632,6 +644,8 @@ impl Layout {
     /// former runtime is gone. A live instance always owns its own retirement.
     pub fn apply_idle_update(&self) -> Result<bool, InstallError> {
         let _transaction = self.installation_lock()?;
+        #[cfg(unix)]
+        let _transaction = PublicationLock(_transaction);
         let Some(pending) = self
             .read_pending()?
             .filter(|pending| pending.phase != Phase::Failed)
@@ -1746,6 +1760,20 @@ fn open(path: &Path) -> Result<File, InstallError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_after_publication_does_not_wait_for_an_inherited_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let layout = Layout::at(directory.path().join(".svode"));
+        let transaction = PublicationLock(layout.installation_lock().unwrap());
+        let inherited = transaction.0.try_clone().unwrap();
+        assert!(layout.try_shared_installation_lock().is_err());
+        drop(transaction);
+        let reader = layout.try_shared_installation_lock().unwrap();
+        drop(inherited);
+        assert!(layout.try_installation_lock().unwrap().is_none());
+        drop(reader);
+    }
 
     #[test]
     fn failed_pending_rename_leaves_no_progress_and_write_can_repeat() {
