@@ -20,12 +20,12 @@ use tauri::{AppHandle, Emitter, Manager};
 )]
 pub(crate) enum WebViewportRequest {
     OpenLocalAppView {
-        target: super::remote::app_view::LocalAppTarget,
+        target: svode_client::apps::LocalAppTarget,
         opening: bool,
     },
     RefreshLocalAppView {
         viewer_token: String,
-        mode: super::remote::app_view::AppViewRefresh,
+        mode: svode_client::apps::AppViewRefresh,
     },
     ControlLocalAppView {
         viewer_token: String,

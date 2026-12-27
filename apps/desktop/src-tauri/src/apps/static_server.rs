@@ -326,7 +326,7 @@ enum Body {
     ),
 }
 impl Body {
-    async fn send(&mut self, stream: &mut TcpStream, mut remaining: u64) -> std::io::Result<()> {
+    async fn send(&mut self, stream: &mut TcpStream, remaining: u64) -> std::io::Result<()> {
         match self {
             Body::Local(reader, _permit) => {
                 // revocation and source changes can interrupt a stalled
@@ -344,19 +344,31 @@ impl Body {
             Body::Remote(reader, _permit, cancelled) => {
                 // Confirm credit only after the local socket accepted the
                 // block; failure/revision ends an already-stalled write.
-                tokio::select! {
-                    _=cancelled.as_mut()=>Err(std::io::Error::other("source changed")),
-                    result=async {
-                        while let Some((bytes,confirmation))=reader.read_unconfirmed().await.map_err(std::io::Error::other)?{
-                            if bytes.len() as u64>remaining{return Err(std::io::Error::other("source length mismatch"));}
-                            stream.write_all(&bytes).await?;
-                            confirmation.confirm();
-                            remaining-=bytes.len() as u64;
-                        }
-                        if remaining!=0{return Err(std::io::Error::other("source shortened"));}
-                        Ok(())
-                    }=>result
+                let mut extent =
+                    svode_client::content::ExactBytes::open(remaining, reader.length())
+                        .map_err(|_| std::io::Error::other("source length mismatch"))?;
+                loop {
+                    let block = tokio::select! {
+                        biased;
+                        _=cancelled.as_mut()=>return Err(std::io::Error::other("source changed")),
+                        result=reader.read_unconfirmed()=>result.map_err(std::io::Error::other)?,
+                    };
+                    let Some((bytes, confirmation)) = block else {
+                        break;
+                    };
+                    extent
+                        .accept(&bytes)
+                        .map_err(|_| std::io::Error::other("source length mismatch"))?;
+                    tokio::select! {
+                        biased;
+                        _=cancelled.as_mut()=>return Err(std::io::Error::other("source changed")),
+                        result=stream.write_all(&bytes)=>result?,
+                    }
+                    confirmation.confirm();
                 }
+                extent
+                    .finish()
+                    .map_err(|_| std::io::Error::other("source shortened"))
             }
         }
     }

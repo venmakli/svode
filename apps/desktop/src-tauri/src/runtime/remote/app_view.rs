@@ -1,15 +1,13 @@
 //! Same-device App presentation, with an issued viewer lease rather than a
 //! connection-owned process. No endpoint forwarding or new listener.
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
+use svode_client::apps::{self, Intent, Viewer, browser_url};
+use svode_client::apps::{AppViewRefresh, LocalAppTarget};
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_protocol::{Capability, RuntimeError};
 use svode_runtime::{
@@ -26,29 +24,6 @@ use tauri_plugin_opener::OpenerExt;
 
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::apps::{AppSourceState, SourceOwner};
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct LocalAppTarget {
-    pub project_path: String,
-    pub space_id: Option<String>,
-    pub owner_path: String,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AppViewRefresh {
-    Status,
-    Reconcile,
-    RetryOpening,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Intent {
-    Open,
-    Refresh(AppViewRefresh),
-    Control(ProcessControlAction),
-}
 
 /// An exact local channel and App address; the lifetime is the viewer's,
 /// not the lifetime of the running App. New channels need new openings.
@@ -95,28 +70,9 @@ impl LocalAppConnection {
     /// mutation once; a lost result is not a retry or a newly issued URL.
     async fn inspect(&self, intent: Intent) -> Result<Value, RuntimeError> {
         self.current().await?;
-        let mut params = Map::from_iter([
-            ("spaceId".into(), json!(self.target.space_id)),
-            ("ownerPath".into(), json!(self.target.owner_path)),
-        ]);
-        let (operation, mutation) = match intent {
-            Intent::Open
-            | Intent::Refresh(AppViewRefresh::RetryOpening | AppViewRefresh::Reconcile) => {
-                params.insert(
-                    "opening".into(),
-                    json!(!matches!(
-                        intent,
-                        Intent::Refresh(AppViewRefresh::Reconcile)
-                    )),
-                );
-                ("app_local_view_prepare", true)
-            }
-            Intent::Refresh(AppViewRefresh::Status) => ("app_local_view_status", false),
-            Intent::Control(action) => {
-                params.insert("action".into(), json!(action));
-                ("app_local_view_control", true)
-            }
-        };
+        let (declaration, params) = self.target.request(intent);
+        let operation = declaration.name;
+        let mutation = declaration.kind == svode_protocol::routing::Kind::Create;
         let reply = if mutation {
             self.client
                 .call_keyed(
@@ -212,15 +168,8 @@ impl LocalAppConnection {
     }
     pub(super) async fn static_source(&self) -> Result<Value, RuntimeError> {
         self.current().await?;
-        let target = &self.target;
         self.route
-            .issue_local_app_static_on(
-                &self.client,
-                json!({
-                    "projectPath":target.project_path,"spaceId":target.space_id,
-                    "targetPath":target.owner_path,"kind":"static_app","itemId":null,
-                }),
-            )
+            .issue_local_app_static_on(&self.client, self.target.static_source())
             .await
     }
     pub(super) async fn status(&self) -> Result<Value, RuntimeError> {
@@ -234,21 +183,8 @@ impl LocalAppConnection {
         &self,
         action: ProcessControlAction,
     ) -> Result<Value, RuntimeError> {
-        self.inspect(Intent::Control(action)).await
+        self.inspect(Intent::Control(json!(action))).await
     }
-}
-
-pub(super) fn browser_url<'a>(reply: &'a Value, expected: &str) -> Result<&'a str, RuntimeError> {
-    if reply["runtimeType"] == "static" {
-        return Err(RuntimeError::AddressDenied);
-    }
-    match reply["status"].as_str() {
-        Some("ready") => reply["viewportUrl"].as_str(),
-        Some("unavailable") => reply["browserUrl"].as_str(),
-        _ => None,
-    }
-    .filter(|url| *url == expected)
-    .ok_or(RuntimeError::AddressDenied)
 }
 
 pub(super) struct Opening {
@@ -256,8 +192,7 @@ pub(super) struct Opening {
     window: String,
     consumer: String,
     epoch: u64,
-    retired: AtomicBool,
-    pending_open: AtomicBool,
+    viewer: Viewer,
     static_source: Mutex<Option<String>>,
     operation: tokio::sync::Mutex<()>,
 }
@@ -274,8 +209,7 @@ impl Opening {
             window: window.into(),
             consumer: consumer.into(),
             epoch,
-            retired: AtomicBool::new(false),
-            pending_open: AtomicBool::new(false),
+            viewer: Viewer::default(),
             static_source: Mutex::new(None),
             operation: tokio::sync::Mutex::new(()),
         }
@@ -286,7 +220,7 @@ impl Opening {
         routes: &RemoteRoutes,
         epoch: u64,
     ) -> Result<(), RuntimeError> {
-        if self.retired.load(Ordering::SeqCst)
+        if self.viewer.retired()
             || epoch != self.epoch
             || !routes.current(&self.window, &self.connection.route)
         {
@@ -313,7 +247,7 @@ impl Opening {
     }
 
     fn retire(&self, state: &AppSourceState) {
-        self.retired.store(true, Ordering::SeqCst);
+        self.viewer.retire();
         if let Some(source) = self.static_source.lock().unwrap().take() {
             state.revoke(&self.consumer, &source);
         }
@@ -330,7 +264,7 @@ impl Opening {
         reply["ownerDirectory"] = json!(scope);
         // A static App uses the existing exact host WebSources bridge,
         // never a direct path or a process/URL-only viewer.
-        let token = if reply["status"] == "metadata" && reply["runtimeType"] == "static" {
+        let token = if apps::requires_static(&reply) {
             let route = &self.connection.route;
             let result = self.connection.static_source().await;
             match result {
@@ -371,21 +305,7 @@ impl Opening {
                     Some(viewport.capability_token)
                 }
                 Err(RuntimeError::Operation { evidence, .. }) => {
-                    let reason = evidence["kind"]
-                        .as_str()
-                        .unwrap_or("static_entry_unavailable");
-                    let reason = match reason {
-                        "static_public_root_unavailable" => "static_public_root_unavailable",
-                        "static_entry_unavailable" => "static_entry_unavailable",
-                        _ => "static_entry_unavailable",
-                    };
-                    if evidence["kind"] == "path_unresolved" {
-                        reply = json!({"status":"invalid","ownerDirectory":scope,
-                            "diagnostics":[{"code":"path_escape","path":"runtime.publicRoot","message":"static source escapes its owner"}]});
-                    } else {
-                        reply["status"] = json!("unavailable");
-                        reply["reason"] = json!(reason);
-                    }
+                    apps::static_error(&mut reply, &evidence, &scope);
                     None
                 }
                 Err(error) => return Err(error),
@@ -395,7 +315,7 @@ impl Opening {
         };
         let previous = {
             let mut source = self.static_source.lock().unwrap();
-            if self.retired.load(Ordering::SeqCst) {
+            if self.viewer.retired() {
                 if let Some(token) = token.as_deref() {
                     state.revoke(&self.consumer, token);
                 }
@@ -408,16 +328,6 @@ impl Opening {
         }
         self.current(app).await?;
         Ok(reply)
-    }
-
-    fn pending(&self, reply: &Value) {
-        self.pending_open.store(
-            matches!(
-                reply["reason"].as_str(),
-                Some("missing_app_variables" | "unreadable_app_variables")
-            ),
-            Ordering::SeqCst,
-        );
     }
 }
 
@@ -451,7 +361,7 @@ impl LocalAppViews {
         } else {
             opening.connection.reconcile().await?
         };
-        opening.pending(&reply);
+        opening.viewer.observe(&reply, None);
         let inspection = match opening.project_inspection(app, state, reply).await {
             Ok(reply) => reply,
             Err(error) => {
@@ -489,20 +399,14 @@ impl LocalAppViews {
         state: &AppSourceState,
         consumer: &str,
         token: &str,
-        mut refresh: AppViewRefresh,
+        refresh: AppViewRefresh,
     ) -> Result<Value, RuntimeError> {
         let view = self.get(consumer, token)?;
         let _operation = view.operation.lock().await;
         view.current(app).await?;
-        if matches!(refresh, AppViewRefresh::RetryOpening)
-            && !view.pending_open.load(Ordering::SeqCst)
-        {
-            refresh = AppViewRefresh::Status;
-        }
+        let refresh = view.viewer.refresh(refresh);
         let reply = view.connection.inspect(Intent::Refresh(refresh)).await?;
-        if !matches!(refresh, AppViewRefresh::Status) || reply["reason"] != "process_not_running" {
-            view.pending(&reply);
-        }
+        view.viewer.observe(&reply, Some(refresh));
         view.project_inspection(app, state, reply).await
     }
 
@@ -518,7 +422,7 @@ impl LocalAppViews {
         let _operation = view.operation.lock().await;
         view.current(app).await?;
         let reply = view.connection.control(action).await?;
-        view.pending(&reply);
+        view.viewer.observe(&reply, None);
         view.project_inspection(app, state, reply).await
     }
 
@@ -565,7 +469,7 @@ impl LocalAppViews {
                             if !views
                                 .get(token)
                                 .is_some_and(|opening| Arc::ptr_eq(opening, &view))
-                                || view.retired.load(Ordering::SeqCst)
+                                || view.viewer.retired()
                                 || app.state::<ContentSourceState>().epoch(consumer) != view.epoch
                             {
                                 return Err(RuntimeError::AddressDenied);

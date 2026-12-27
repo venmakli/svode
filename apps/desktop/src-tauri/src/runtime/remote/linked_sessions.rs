@@ -168,20 +168,22 @@ impl Lease {
                 _=retired.wait_for(|retired| *retired)=>{},
                 _=async {
                     while let Ok(signal) = client.next_signal().await {
-                        let SignalNotification::Changed { address, name, evidence } = signal else {
+                        use svode_client::signals::Route;
+                        let route=remote.signal_route(&signal);
+                        let SignalNotification::Changed { evidence,.. } = signal else {
                             if remote.require_client(&*remote.state.lock().await,&client).is_ok() { remote.release_web_content(); }
                             continue;
                         };
-                        if name == "project:retired" && address == remote.project_target() {
+                        if route==Some(Route::Retire) {
                             if remote.require_client(&*remote.state.lock().await, &client).is_ok() {
                                 remote.release_web_content();
                                 client.disconnect();
                             }
                             break;
                         }
-                        if name=="content:web-changed" && address==remote.project_target()
+                        if route==Some(Route::Web)
                             && app.state::<RemoteRoutes>().linked.current(&app,&lease)
-                            && let (Some(token),Some(invalid))=(evidence["capabilityToken"].as_str(),evidence["invalid"].as_bool())
+                            && let Some((token,invalid))=svode_client::content::web_change(&evidence)
                             && remote.receive_web_signal(token,&client,invalid) {
                             use tauri::Emitter;
                             let _=app.emit_to(&label,crate::apps::WEB_SOURCE_CHANGED_EVENT,evidence);

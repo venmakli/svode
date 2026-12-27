@@ -11,11 +11,11 @@ use tauri::http::{Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
 use ulid::Ulid;
 
+use svode_protocol::range::{self, RangeFailure};
 use svode_runtime::content_source::media::{
     MediaSourceDescriptor, MediaSourceError, MediaSourceTarget, ResolvedMediaSource,
     resolve_capability_source,
 };
-use svode_runtime::content_source::range::{self, RangeFailure};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaSourceCapability {
@@ -226,10 +226,7 @@ fn protocol_error_response(error: ProtocolFailure) -> Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use svode_runtime::content_source::{
-        media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT},
-        range::parse_single_range,
-    };
+    use svode_protocol::range::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT, parse_single_range};
 
     #[test]
     fn byte_ranges_are_single_and_bounded() {

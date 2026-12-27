@@ -319,7 +319,7 @@ impl RemoteProject {
         })
     }
 
-    fn signal_route(&self, signal: &SignalNotification) -> Option<Route> {
+    pub(super) fn signal_route(&self, signal: &SignalNotification) -> Option<Route> {
         route(
             &self.address,
             self.is_prepared_local(),
@@ -359,11 +359,8 @@ impl RemoteProject {
             return Some(self.refresh_for(&state));
         };
         if route == Route::Web {
-            if !self.receive_web_signal(
-                evidence["capabilityToken"].as_str()?,
-                client,
-                evidence["invalid"].as_bool()?,
-            ) {
+            let (token, invalid) = svode_client::content::web_change(&evidence)?;
+            if !self.receive_web_signal(token, client, invalid) {
                 return None;
             }
             return Some(json!({"name":name,"payload":evidence}));
@@ -389,14 +386,10 @@ impl RemoteProject {
             evidence["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": evidence }));
         }
-        if route == Route::Process {
-            let owner = self.artifact_key(evidence["ownerPath"].as_str()?).ok()?;
-            return Some(json!({
-                "name": name,
-                "payload": {"projectPath": self.root, "ownerDirectory": owner}
-            }));
-        }
-        if matches!(route, Route::Project | Route::Space | Route::Membership) {
+        if matches!(
+            route,
+            Route::Project | Route::Space | Route::Membership | Route::Process
+        ) {
             if route == Route::Membership {
                 self.reload_spaces(client).await?;
             }

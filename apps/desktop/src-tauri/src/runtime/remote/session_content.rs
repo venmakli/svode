@@ -9,20 +9,19 @@ use std::{
     sync::{Arc, Mutex},
 };
 use svode_agents::identity::SessionKey;
+use svode_client::content::{SessionSource, export::ExportExtent};
 use svode_protocol::RuntimeError;
+use svode_protocol::range::ReadWindow;
 use svode_runtime::{
     agent_sessions::CatalogOwner,
-    content_source::{ContentSourceState, range::ReadWindow, session::SessionSourceReference},
+    content_source::{ContentSourceState, session::SessionSourceReference},
 };
 use tauri::{AppHandle, Manager};
 use tokio::{io::AsyncWrite, sync::watch};
 use uuid::Uuid;
 
 use super::{RemoteProject, RemoteRoutes, linked_sessions::Lease};
-use crate::{
-    app_windows::AppWindowState,
-    content_export::{ExportExtent, source_changed},
-};
+use crate::{app_windows::AppWindowState, content_export::source_changed};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
@@ -66,6 +65,7 @@ pub(crate) struct SessionSourceRoute {
     window: String,
     epoch: u64,
     owner: CatalogOwner,
+    source: SessionSource,
     lease: Option<Arc<Lease>>,
     route: Arc<RemoteProject>,
 }
@@ -113,12 +113,10 @@ impl SessionSourceRoute {
             let owner = remote.agent_owner(&client);
             (remote, owner, None)
         };
-        if (lease.is_some() && expected_participant.is_none())
-            || expected_participant.is_some_and(|participant| participant != owner.participant_id)
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
+        let source =
+            SessionSource::admit(lease.is_some(), expected_participant, owner.participant_id)?;
         let source = Self {
+            source,
             label: label.into(),
             window: window.into(),
             epoch,
@@ -172,12 +170,8 @@ impl SessionSourceRoute {
         self.route
             .call(
                 "content_source_session_issue",
-                json!({
-                    "projectPath": self.route.root_key(),
-                    "session": session,
-                    "reference": reference,
-                    "expectedParticipant": self.owner.participant_id
-                }),
+                self.source
+                    .request(&self.route.root_key(), session, reference),
                 None,
             )
             .await
@@ -193,12 +187,8 @@ impl SessionSourceRoute {
             .route
             .call(
                 "content_source_session_html_preview",
-                json!({
-                    "projectPath": self.route.root_key(),
-                    "session": session,
-                    "reference": reference,
-                    "expectedParticipant": self.owner.participant_id
-                }),
+                self.source
+                    .request(&self.route.root_key(), session, reference),
                 None,
             )
             .await?;
@@ -259,12 +249,8 @@ impl SessionSourceRoute {
             .route
             .call(
                 "content_source_session_web_issue",
-                json!({
-                    "projectPath": self.route.root_key(),
-                    "session": session,
-                    "reference": reference,
-                    "expectedParticipant": self.owner.participant_id
-                }),
+                self.source
+                    .request(&self.route.root_key(), session, reference),
                 None,
             )
             .await;
@@ -296,10 +282,8 @@ impl SessionSourceRoute {
     }
 
     pub(crate) fn release_web(&self, app: &AppHandle, token: &str) {
-        app.state::<RemoteRoutes>()
-            .session_content
-            .retire_web(app, token);
         self.release(app, token);
+        app.state::<RemoteRoutes>().session_content.prune();
     }
 
     /// Only an already-held web endpoint can issue its exact raw revision.
@@ -310,12 +294,9 @@ impl SessionSourceRoute {
     ) -> Result<Value, RuntimeError> {
         self.current(app)?;
         let value = self.route.session_web_raw(web).await?;
-        app.state::<RemoteRoutes>().session_content.register(
-            app,
-            self.clone(),
-            value,
-            Some(web.to_owned()),
-        )
+        app.state::<RemoteRoutes>()
+            .session_content
+            .register(app, self.clone(), value)
     }
 
     fn release(&self, _app: &AppHandle, token: &str) {
@@ -351,8 +332,8 @@ impl SessionSourceRoute {
 pub(crate) struct SessionContentBinding {
     route: SessionSourceRoute,
     token: String,
-    web_parent: Option<String>,
-    retired: watch::Sender<bool>,
+    // A projection of the issuing source, including raw HTML child revocation.
+    retired: watch::Receiver<bool>,
 }
 
 impl SessionContentBinding {
@@ -363,8 +344,9 @@ impl SessionContentBinding {
         self.route.current(app)
     }
     fn close(&self, app: &AppHandle) {
-        self.retired.send_replace(true);
-        self.route.release(app, &self.token);
+        if !*self.retired.borrow() {
+            self.route.release(app, &self.token);
+        }
     }
 
     pub(crate) async fn validate(&self, app: &AppHandle) -> Result<(), RuntimeError> {
@@ -381,7 +363,7 @@ impl SessionContentBinding {
         range: Option<&str>,
     ) -> Result<(String, ReadWindow, Vec<u8>), RuntimeError> {
         self.current(app)?;
-        let mut retired = self.retired.subscribe();
+        let mut retired = self.retired.clone();
         let read = self
             .route
             .route
@@ -417,7 +399,7 @@ impl SessionContentBinding {
         if self.extent(app).await? != extent {
             return Err(source_changed());
         }
-        let mut retired = self.retired.subscribe();
+        let mut retired = self.retired.clone();
         let write = self
             .route
             .route
@@ -523,31 +505,37 @@ impl SessionContentRoutes {
             self.retire(app, |current| std::ptr::eq(current, binding.as_ref()));
         }
     }
-    fn retire_web(&self, app: &AppHandle, parent: &str) {
-        self.retire(app, |binding| binding.web_parent.as_deref() == Some(parent));
+    fn prune(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|_, binding| !*binding.retired.borrow());
     }
     fn register(
         &self,
         app: &AppHandle,
         route: SessionSourceRoute,
         mut value: Value,
-        web_parent: Option<String>,
     ) -> Result<Value, RuntimeError> {
-        let token = value["capabilityToken"]
-            .as_str()
-            .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or(RuntimeError::AddressDenied)?
-            .to_owned();
+        let token = svode_client::content::session_token(&value)?.to_owned();
         if let Err(error) = route.current(app) {
             route.release(app, &token);
             return Err(error);
         }
         value["nativeOpen"] = json!(route.route.is_prepared_local());
+        let retired = route
+            .route
+            .content_sources
+            .lock()
+            .unwrap()
+            .file(&token, true)?
+            .wake
+            .retired
+            .subscribe();
         let binding = Arc::new(SessionContentBinding {
             route,
             token: token.clone(),
-            web_parent,
-            retired: watch::channel(false).0,
+            retired,
         });
         {
             let mut bindings = self.0.lock().unwrap();
@@ -607,7 +595,7 @@ impl SessionContentRequest {
                 )
                 .await?;
                 let value = route.issue(app, session, reference).await?;
-                routes.session_content.register(app, route, value, None)
+                routes.session_content.register(app, route, value)
             }
             Self::HtmlPreview {
                 project_path,

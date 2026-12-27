@@ -43,6 +43,7 @@ struct ServedCopy {
     tree: &'static str,
     reading: Notify,
     invalidate_snapshot: AtomicBool,
+    gate_content_issue: AtomicBool,
     gate_content_validate: AtomicBool,
     playback_supported: AtomicBool,
     web_supported: AtomicBool,
@@ -88,6 +89,7 @@ impl ServedCopy {
             tree,
             reading: Notify::new(),
             invalidate_snapshot: AtomicBool::new(false),
+            gate_content_issue: AtomicBool::new(false),
             gate_content_validate: AtomicBool::new(false),
             playback_supported: AtomicBool::new(false),
             web_supported: AtomicBool::new(false),
@@ -260,7 +262,7 @@ impl ServedCopy {
                 let offset = request["query"]["offset"].as_u64().unwrap();
                 let length = request["query"]["length"].as_u64().unwrap();
                 if export {
-                    let limit = svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT;
+                    let limit = svode_protocol::range::RANGE_RESPONSE_LIMIT;
                     assert_eq!(offset % limit, 0);
                     assert_eq!(length, (67_112_960 - offset).min(limit));
                 } else {
@@ -298,8 +300,7 @@ impl ServedCopy {
                     }
                 } else if export {
                     let mut sent = 0;
-                    let value =
-                        (offset / svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT) as u8;
+                    let value = (offset / svode_protocol::range::RANGE_RESPONSE_LIMIT) as u8;
                     while sent < length {
                         let count = (length - sent).min(16 * 1024);
                         write_frame(
@@ -914,6 +915,10 @@ impl ServedCopy {
                     json!({"capabilityToken":"playback-token","sizeBytes":67_112_960,"mimeType":"audio/wav","family":"audio","format":"wav","generation":"g","requiresRangeRequests":true,"sourceSpaceRelative":"host-child","sourcePath":"track.wav"})
                 }
                 "content_source_issue" => {
+                    if self.gate_content_issue.swap(false, Ordering::Relaxed) {
+                        self.reading.notify_one();
+                        self.respond.notified().await;
+                    }
                     assert_eq!(params["spaceId"], "same/child:space");
                     assert_eq!(params["targetPath"], "../.assets/cover.png");
                     json!({"capabilityToken":"test-content-token","sizeBytes":4,"mimeType":"image/png","sourceSpaceRelative":".","sourcePath":".assets/cover.png"})
@@ -1703,6 +1708,27 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key_a).await;
     let space = child_key(&routes, &key_a).await;
+    a.gate_content_issue.store(true, Ordering::Relaxed);
+    let late_issue = tokio::spawn({
+        let route = route.clone();
+        let params = json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"});
+        async move { route.call("content_source_issue", params, None).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), a.reading.notified())
+        .await
+        .expect("issue admitted");
+    route.release_content();
+    a.respond.notify_one();
+    assert!(matches!(
+        late_issue.await.unwrap(),
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(
+        route
+            .read_content("test-content-token", true, None)
+            .await
+            .is_err()
+    );
     let source=route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.unwrap();
     assert_eq!(source["sourceSpacePath"], key_a);
     assert_eq!(source["sourcePath"], ".assets/cover.png");
@@ -3537,7 +3563,7 @@ async fn web_resource_bridge_uses_exact_route_and_stalled_terminal_failure() {
 
 #[tokio::test]
 async fn file_export_streams_whole_original_and_retires_while_waiting() {
-    use svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT;
+    use svode_protocol::range::RANGE_RESPONSE_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
     let fixture = tempfile::tempdir().unwrap();
     let a = ServedCopy::new(&fixture.path().join("host-a"), "a", "a");

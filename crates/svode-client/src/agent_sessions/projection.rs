@@ -51,6 +51,42 @@ impl<A: Addresses> Projection<'_, A> {
         self.addresses.session_origin(value)?;
         Ok(())
     }
+    pub fn source_reference(
+        &self,
+        operation: &str,
+        params: &mut Map<String, Value>,
+        decode: impl FnOnce(&str) -> Result<Option<String>, RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        if !matches!(
+            operation,
+            "content_source_session_issue"
+                | "content_source_session_web_issue"
+                | "content_source_session_html_preview"
+        ) {
+            return Ok(());
+        }
+        self.session_key(
+            params
+                .get_mut("session")
+                .ok_or(RuntimeError::AddressDenied)?,
+        )?;
+        if self.project().is_external() {
+            let selector = &mut params
+                .get_mut("reference")
+                .ok_or(RuntimeError::AddressDenied)?["item"]["selector"];
+            let field = match selector["kind"].as_str() {
+                Some("user_link") => "uri",
+                Some("tool_location" | "media") => "path",
+                _ => return Ok(()),
+            };
+            if let Some(value) = selector[field].as_str()
+                && let Some(path) = decode(value)?
+            {
+                selector[field] = json!(path);
+            }
+        }
+        Ok(())
+    }
     pub fn request(
         &self,
         operation: &str,

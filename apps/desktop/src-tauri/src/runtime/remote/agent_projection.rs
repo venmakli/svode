@@ -1,7 +1,7 @@
 //! Desktop addresses for machine-owned catalogue rows and session activity.
 //! The provider identifiers remain unchanged on the authenticated channel.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use svode_agents::identity::SessionKey;
 use svode_protocol::RuntimeError;
 use svode_runtime::agent_sessions::CatalogOwner;
@@ -40,38 +40,6 @@ impl RemoteProject {
             &Self::session_id_kind(owner, kind),
             id
         )?);
-        Ok(())
-    }
-
-    pub(super) fn un_scope_session_source_reference(
-        &self,
-        client: &ChannelClient,
-        params: &mut Map<String, Value>,
-    ) -> Result<(), RuntimeError> {
-        let session = params
-            .get_mut("session")
-            .ok_or(RuntimeError::AddressDenied)?;
-        self.agent_addresses(client)
-            .projection()
-            .session_key(session)?;
-        if self.is_external() {
-            let selector = &mut params
-                .get_mut("reference")
-                .ok_or(RuntimeError::AddressDenied)?["item"]["selector"];
-            let field = match selector["kind"].as_str() {
-                Some("user_link") => Some("uri"),
-                Some("tool_location" | "media") => Some("path"),
-                _ => None,
-            };
-            if let Some(field) = field
-                && let Some(value) = selector[field].as_str()
-                && crate::runtime::copy_address::is_remote_key(value)
-            {
-                selector[field] = json!(un_related_key(&self.address, "session-file", value)?);
-            }
-        }
-        // The host still proves the exact observation. An encoded path is
-        // never itself authority, nor is it expanded against the device.
         Ok(())
     }
 

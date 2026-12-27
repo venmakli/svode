@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::project_keys::NavigationKeys;
 use serde_json::{Map, Value, json};
 use svode_client::agent_sessions::{self, Replay, Resource};
+use svode_client::content;
 use svode_client::git::progress::CloneProgress;
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
 use svode_client::project::Project;
@@ -254,6 +255,7 @@ impl RemoteProject {
             return Err(RuntimeError::RemoteConnectionUnavailable);
         }
         state.session.install(&self.address, hello)?;
+        self.content_sources.lock().unwrap().clear(false);
         state.session.interests.commit(confirmed);
         state.session.agents.commit(replay);
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
@@ -412,13 +414,7 @@ impl RemoteProject {
                 } => result,
             };
         }
-        // Paired copies keep the existing explicit process controls, not
-        // the same-device open-or-launch workflow or its viewport.
-        if operation.starts_with("app_local_view_")
-            || (operation == "app_process_open_host" && self.is_external())
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
-        }
+        svode_client::apps::admit_call(operation, self.is_external())?;
         if operation == operations::git_close_version_groups.name {
             let (declaration, address) = svode_runtime::route_target(operation, &params)?;
             let targets = Project(self.as_ref()).version_groups(address)?;
@@ -519,37 +515,21 @@ impl RemoteProject {
             }
             return Err(RuntimeError::CapabilityUnavailable);
         }
-        if matches!(
-            operation,
-            "content_source_validate" | "content_source_revoke"
-        ) {
+        if let Some(action) = content::Action::for_call(operation) {
             let token = params
                 .get("capabilityToken")
                 .and_then(Value::as_str)
                 .ok_or(RuntimeError::AddressDenied)?;
-            let binding = {
-                let mut sources = self.content_sources.lock().unwrap();
-                if sources.get(token).is_some_and(|binding| binding.session) {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                if operation == "content_source_revoke" {
-                    sources.remove(token)
-                } else {
-                    sources.get(token).cloned()
-                }
+            let Some(binding) = self
+                .content_sources
+                .lock()
+                .unwrap()
+                .project_action(token, action)?
+            else {
+                return Ok(Value::Null);
             };
-            let Some(binding) = binding else {
-                return if operation == "content_source_revoke" {
-                    Ok(Value::Null)
-                } else {
-                    Err(RuntimeError::AddressDenied)
-                };
-            };
-            if operation == "content_source_revoke" {
-                binding.retired.send_replace(true);
-            }
             if binding.client.is_closed() {
-                return if operation == "content_source_revoke" {
+                return if action == content::Action::Revoke {
                     Ok(Value::Null)
                 } else {
                     Err(RuntimeError::RuntimeUnavailable)
@@ -558,16 +538,11 @@ impl RemoteProject {
             self.require_client(&*self.state.lock().await, &binding.client)?;
             let reply = binding
                 .client
-                .call(
-                    target,
-                    operation,
-                    Map::from_iter([("capabilityToken".into(), json!(token))]),
-                )
+                .call(target, operation, content::params(token))
                 .await
                 .map_err(channel_error)?;
-            if operation == "content_source_validate" {
-                self.ensure_content_binding_current(token, &binding.client)
-                    .await?;
+            if action == content::Action::Validate {
+                self.ensure_content_binding_current(token, &binding).await?;
             }
             return Ok(reply);
         }
@@ -599,14 +574,14 @@ impl RemoteProject {
                 .projection()
                 .request(operation, params)?;
         }
-        if matches!(
-            operation,
-            "content_source_session_issue"
-                | "content_source_session_web_issue"
-                | "content_source_session_html_preview"
-        ) {
-            self.un_scope_session_source_reference(&client, params)?;
-        }
+        self.agent_addresses(&client)
+            .projection()
+            .source_reference(operation, params, |value| {
+                use crate::runtime::copy_address::{is_remote_key, un_related_key};
+                is_remote_key(value)
+                    .then(|| un_related_key(&self.address, "session-file", value))
+                    .transpose()
+            })?;
         if declaration.capability == Capability::Navigation {
             if let Some(admission) = navigation {
                 // The channel may have joined asynchronously. Recheck the
@@ -665,11 +640,14 @@ impl RemoteProject {
         };
         let key = outcomes::key_for(declaration, params, || client.operation_key())?;
         let request = std::mem::take(params);
-        let playback_source = operation == "content_source_issue"
-            && matches!(
-                request.get("kind").and_then(Value::as_str),
-                Some("playback" | "playback_asset" | "skill_playback")
-            );
+        let issue = if declaration.capability == Capability::ContentSource {
+            self.content_sources
+                .lock()
+                .unwrap()
+                .begin(operation, &request)
+        } else {
+            None
+        };
         let attachment_space = (operation == "attachments_list")
             .then(|| {
                 request
@@ -766,106 +744,35 @@ impl RemoteProject {
                         },
                     )?;
                 }
-                if matches!(
-                    operation,
-                    "content_source_issue" | "content_source_session_issue"
-                ) {
-                    if operation == "content_source_session_issue"
-                        && (!value["sourceSpaceRelative"].is_null()
-                            || !value["sourcePath"].is_null()
-                            || value["displayName"]
-                                .as_str()
-                                .is_none_or(|name| name.is_empty() || name.contains(['/', '\\'])))
-                    {
-                        return Err(RuntimeError::AddressDenied);
-                    }
-                    if let Some(relative) = value["sourceSpaceRelative"].as_str() {
-                        value["sourceSpacePath"] = json!(if relative == "." {
-                            self.root_key()
-                        } else {
-                            self.artifact_key(relative)?
-                        });
-                    }
-                    let token = value["capabilityToken"]
-                        .as_str()
-                        .ok_or(RuntimeError::AddressDenied)?
-                        .to_owned();
-                    let length = value["sizeBytes"]
-                        .as_u64()
-                        .ok_or(RuntimeError::AddressDenied)?;
-                    let mime = value["mimeType"]
-                        .as_str()
-                        .unwrap_or("application/octet-stream")
-                        .to_owned();
-                    let family = value["family"].as_str();
-                    let playback_source = if operation == "content_source_session_issue" {
-                        matches!(family, Some("audio" | "video"))
-                    } else {
-                        playback_source
-                    };
-                    if playback_source {
-                        if !matches!(family, Some("audio" | "video"))
-                            || !svode_runtime::content_source::media::MediaFormat::supports_mime(
-                                &mime, true,
+                if let Some(issue) = &issue {
+                    let result = self.content_sources.lock().unwrap().install(
+                        issue,
+                        client.clone(),
+                        &mut value,
+                        |path| {
+                            if path == "." {
+                                Ok(self.root_key())
+                            } else {
+                                self.artifact_key(path)
+                            }
+                        },
+                        |entry| {
+                            svode_core::git::path::normalize_repo_relative(
+                                entry,
+                                svode_core::git::path::RootMode::Reject,
                             )
-                        {
-                            return Err(RuntimeError::AddressDenied);
+                            .ok()
+                            .as_deref()
+                                == Some(entry)
+                        },
+                        svode_runtime::content_source::media::MediaFormat::supports_mime,
+                    );
+                    if let Err(error) = result {
+                        if let Ok(token) = content::token(&value) {
+                            self.revoke_released_content(token.to_owned(), client.clone());
                         }
-                    } else if mime != "application/octet-stream"
-                        && !svode_runtime::content_source::media::MediaFormat::supports_mime(
-                            &mime, false,
-                        )
-                    {
-                        return Err(RuntimeError::AddressDenied);
+                        return Err(error);
                     }
-                    self.content_sources.lock().unwrap().insert(
-                        token,
-                        super::ContentBinding {
-                            client: client.clone(),
-                            length,
-                            mime,
-                            playback: playback_source,
-                            web: false,
-                            session: operation == "content_source_session_issue",
-                            web_parent: None,
-                            revision: tokio::sync::watch::channel(0).0,
-                            retired: tokio::sync::watch::channel(false).0,
-                        },
-                    );
-                }
-                if matches!(
-                    operation,
-                    "content_source_web_issue" | "content_source_session_web_issue"
-                ) {
-                    let token = value["capabilityToken"]
-                        .as_str()
-                        .ok_or(RuntimeError::AddressDenied)?
-                        .to_owned();
-                    let entry = value["entry"].as_str().ok_or(RuntimeError::AddressDenied)?;
-                    if svode_core::git::path::normalize_repo_relative(
-                        entry,
-                        svode_core::git::path::RootMode::Reject,
-                    )
-                    .ok()
-                    .as_deref()
-                        != Some(entry)
-                    {
-                        return Err(RuntimeError::AddressDenied);
-                    }
-                    self.content_sources.lock().unwrap().insert(
-                        token,
-                        super::ContentBinding {
-                            client: client.clone(),
-                            length: 0,
-                            mime: String::new(),
-                            playback: false,
-                            web: true,
-                            session: operation == "content_source_session_web_issue",
-                            web_parent: None,
-                            revision: tokio::sync::watch::channel(0).0,
-                            retired: tokio::sync::watch::channel(false).0,
-                        },
-                    );
                 }
                 if operation == "attachments_list" {
                     self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
@@ -928,10 +835,7 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
-        if matches!(
-            operation,
-            "content_source_web_issue" | "content_source_session_web_issue"
-        ) {
+        if issue.is_some_and(|issue| issue.needs_validation()) {
             // A host invalidation can precede the issue reply; the private
             // token notification cannot be bound until that reply arrives.
             // Re-prove the host's root after installation, before exposing it.

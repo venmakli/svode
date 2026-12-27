@@ -10,12 +10,13 @@ use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
 };
+use svode_client::content::export::ExportExtent;
+#[cfg(test)]
+use svode_client::content::export::export_windows;
 use svode_protocol::RuntimeError;
-use svode_runtime::content_source::{
-    ContentSourceState,
-    media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT},
-    range::ReadWindow,
-};
+#[cfg(test)]
+use svode_protocol::range::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
+use svode_runtime::content_source::ContentSourceState;
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 #[cfg(test)]
@@ -25,40 +26,6 @@ use tokio::{
     sync::{oneshot, watch},
 };
 use uuid::Uuid;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExportExtent {
-    pub length: u64,
-    pub playback: bool,
-}
-
-/// All bytes, in order. Playback uses the same bounded windows the host
-/// already admits, but a copy does not have the viewer's full-response cap.
-pub(crate) fn export_windows(extent: ExportExtent) -> impl Iterator<Item = ReadWindow> {
-    let mut offset = 0;
-    let mut first = true;
-    let partial = extent.playback && extent.length > FULL_RESPONSE_LIMIT;
-    std::iter::from_fn(move || {
-        if !first && offset == extent.length {
-            return None;
-        }
-        first = false;
-        let length = if partial {
-            (extent.length - offset).min(RANGE_RESPONSE_LIMIT)
-        } else {
-            extent.length
-        };
-        let window = ReadWindow {
-            offset,
-            length,
-            total: extent.length,
-            partial,
-            playback: extent.playback,
-        };
-        offset += length;
-        Some(window)
-    })
-}
 
 pub(crate) fn source_changed() -> RuntimeError {
     svode_runtime::content_source::source_changed_error()

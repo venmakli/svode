@@ -4,7 +4,7 @@ pub mod document;
 pub mod html_encoding;
 pub mod media;
 pub mod native;
-pub mod range;
+use svode_protocol::range;
 pub mod session;
 pub mod web;
 pub mod web_html;
@@ -1197,9 +1197,9 @@ pub async fn resolve_asset(
 fn media_facts(d: MediaSourceDescriptor, playback: bool) -> Result<SourceFacts, RuntimeError> {
     if playback != (d.family != MediaFamily::Image) {
         Err(media_error(MediaSourceError::UnsupportedFormat))
-    } else if !playback && d.size_bytes > media::FULL_RESPONSE_LIMIT {
+    } else if !playback && d.size_bytes > range::FULL_RESPONSE_LIMIT {
         Err(media_error(MediaSourceError::ResourceLimit {
-            limit_bytes: Some(media::FULL_RESPONSE_LIMIT),
+            limit_bytes: Some(range::FULL_RESPONSE_LIMIT),
             actual_bytes: Some(d.size_bytes),
         }))
     } else {
@@ -1254,7 +1254,7 @@ mod scope_tests {
         )
         .unwrap();
         let path = project.join("track.wav");
-        let total = media::FULL_RESPONSE_LIMIT + 5;
+        let total = range::FULL_RESPONSE_LIMIT + 5;
         let mut raw = File::create(&path).unwrap();
         raw.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
         raw.set_len(total).unwrap();

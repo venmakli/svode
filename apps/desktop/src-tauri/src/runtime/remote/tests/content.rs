@@ -2,7 +2,8 @@
 //! embedded runtime and two physical copies sharing one portable layout.
 use super::*;
 use local::LocalHostIntent::JoinOnly;
-use svode_runtime::content_source::{media::RANGE_RESPONSE_LIMIT, web::Theme};
+use svode_protocol::range::RANGE_RESPONSE_LIMIT;
+use svode_runtime::content_source::web::Theme;
 
 async fn issue(route: &Arc<RemoteProject>, space: &str, kind: &str, target: &str) -> Value {
     route

@@ -1,7 +1,8 @@
 //! Client-only address bridge. Every source stays on its issued byte
 //! channel.
 use svode_protocol::RuntimeError;
-use svode_runtime::content_source::{ContentSourceState, range::ReadWindow};
+use svode_protocol::range::ReadWindow;
+use svode_runtime::content_source::ContentSourceState;
 use tauri::{
     AppHandle, Manager, UriSchemeResponder,
     http::{Method, Request, Response, StatusCode},
@@ -129,7 +130,7 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use svode_runtime::content_source::range::{RangeFailure, response_window};
+    use svode_protocol::range::{RangeFailure, response_window};
     #[test]
     fn response_uses_exact_range_headers_and_preserves_ordinary_policy() {
         let total = 100_000_000;

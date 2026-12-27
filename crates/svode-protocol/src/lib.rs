@@ -2,6 +2,7 @@
 
 pub mod framing;
 mod messages;
+pub mod range;
 pub mod routing;
 pub mod stream;
 pub use messages::{

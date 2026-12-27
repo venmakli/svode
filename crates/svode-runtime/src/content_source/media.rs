@@ -12,8 +12,7 @@ use svode_core::content_tree::child_folder_names;
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::system_path;
 
-pub const FULL_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
-pub const RANGE_RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+use svode_protocol::range::FULL_RESPONSE_LIMIT;
 const SVG_SOURCE_LIMIT: u64 = 4 * 1024 * 1024;
 const HEADER_READ_LIMIT: u64 = 1024 * 1024;
 const CONTAINER_SIGNATURE_LIMIT: u64 = 16;

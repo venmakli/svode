@@ -1,9 +1,10 @@
 //! Native same-installation process owner, without a WebView or live user data.
-use super::super::app_view::{LocalAppConnection, LocalAppTarget, Opening, browser_url};
+use super::super::app_view::{LocalAppConnection, Opening};
 use super::*;
 use local::LocalHostIntent::JoinOnly;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use svode_client::apps::{LocalAppTarget, browser_url};
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, StopOutcome,
     Supervisor, Work,

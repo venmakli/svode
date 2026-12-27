@@ -7197,7 +7197,7 @@ async fn read_content_range(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
     use std::io::{Seek, SeekFrom, Write};
-    use svode_runtime::content_source::media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
+    use svode_protocol::range::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
     timeout(Duration::from_secs(65), async {
         let installation = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();
@@ -7877,7 +7877,7 @@ async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ign
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_export_exact_original_bytes_through_real_host() {
     use std::io::{Read, Seek, SeekFrom, Write};
-    use svode_runtime::content_source::media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
+    use svode_protocol::range::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
     timeout(Duration::from_secs(50), async {
         let installation = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();

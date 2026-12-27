@@ -2,6 +2,8 @@
 
 pub mod active;
 pub mod agent_sessions;
+pub mod apps;
+pub mod content;
 pub mod flow;
 pub mod git;
 pub mod host;

@@ -196,16 +196,8 @@ impl RemoteProject {
         if !self.is_prepared_local() {
             return Err(RuntimeError::AddressDenied);
         }
-        let binding = self
-            .content_sources
-            .lock()
-            .unwrap()
-            .get(token)
-            .filter(|binding| binding.session == session && !binding.web)
-            .cloned()
-            .ok_or(RuntimeError::AddressDenied)?;
-        self.ensure_content_binding_current(token, &binding.client)
-            .await?;
+        let binding = self.content_sources.lock().unwrap().file(token, session)?;
+        self.ensure_content_binding_current(token, &binding).await?;
         let proof = decode(
             binding
                 .client
@@ -222,8 +214,7 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?,
         )?;
-        self.ensure_content_binding_current(token, &binding.client)
-            .await?;
+        self.ensure_content_binding_current(token, &binding).await?;
         Ok(proof)
     }
 }

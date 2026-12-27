@@ -65,6 +65,7 @@ export async function issueSessionContentSource<T>(
   intent: SessionSourceIntent,
 ): Promise<T & ContentSourceHandle & { displayName: string }> {
   try {
+    const { projectPath } = intent;
     const source = await invokeSessionContent<
       T & ContentSourceHandle & { displayName: string }
     >({
@@ -73,7 +74,7 @@ export async function issueSessionContentSource<T>(
     });
     return {
       ...source,
-      contentProjectPath: intent.projectPath,
+      contentProjectPath: projectPath,
       sessionSource: true,
     };
   } catch (error) {
@@ -132,26 +133,11 @@ export async function issueContentSource<T>(
   options: { itemId?: string; documentPath?: string } = {},
 ): Promise<T & ContentSourceHandle> {
   try {
+    const { projectPath } = address;
     const facts = await invokeRuntime<
-      T & {
-        capabilityToken: string;
-        sourceSpaceRelative?: string;
-        sourceSpacePath?: string;
-        sourcePath?: string;
-      }
+      T & Omit<ContentSourceHandle, "contentProjectPath">
     >("content_source_issue", { ...address, kind, ...options });
-    const sourceSpacePath =
-      facts.sourceSpacePath ??
-      (typeof facts.sourceSpaceRelative !== "string"
-        ? undefined
-        : facts.sourceSpaceRelative === "."
-          ? address.projectPath
-          : `${address.projectPath.replace(/\/$/, "")}/${facts.sourceSpaceRelative}`);
-    return {
-      ...facts,
-      contentProjectPath: address.projectPath,
-      sourceSpacePath,
-    };
+    return { ...facts, contentProjectPath: projectPath };
   } catch (error) {
     // Prior peers support ordinary ContentSource, but cannot issue the new
     // playback intent. No range query or native fallback is attempted.
