@@ -18,6 +18,7 @@ pub struct Session {
     retired: bool,
     access: Access,
     pub recovery: Recovery,
+    pub interests: crate::interests::Interests,
     published: Option<(Uuid, u64)>,
 }
 
@@ -127,6 +128,7 @@ impl Session {
     /// Invalidate delivery immediately, retaining the pinned participant
     /// and generation for reconnect.
     pub fn retire(&mut self) {
+        self.interests.retire();
         self.retired = true;
     }
 
@@ -164,6 +166,7 @@ impl Session {
                 .capabilities
                 .contains(&operations::read_page.capability),
         }));
+        self.interests.retire();
         self.retired = false;
         self.recovery = Recovery::default();
         Ok(())

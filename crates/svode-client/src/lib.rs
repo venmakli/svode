@@ -2,11 +2,13 @@
 
 pub mod active;
 pub mod flow;
+pub mod interests;
 pub mod management;
 pub mod positioned;
 pub mod recovery;
 pub mod requests;
 pub mod session;
+pub mod signals;
 pub mod targets;
 pub mod transfers;
 

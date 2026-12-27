@@ -67,6 +67,109 @@ fn deliver(mut handshake: Handshake, reply: Option<ServerMessage>, chunk: usize)
     panic!("complete frame did not finish the handshake")
 }
 
+fn interests(hello: &ServerHello) -> Value {
+    use svode_client::interests::{Change, Confirmed, Inbox, Interests, Scope};
+    use svode_client::signals::{Route, route};
+    use svode_protocol::SignalNotification;
+
+    let project = ProjectAddress {
+        machine_id: hello.machine.id,
+        project_id: "A".into(),
+    };
+    let root = RequestAddress::Project {
+        project: project.clone(),
+    };
+    let space = RequestAddress::Space {
+        project: project.clone(),
+        space_id: Some("notes".into()),
+    };
+    let caps = [
+        Capability::Pages,
+        Capability::ProjectDetails,
+        Capability::DeviceAgents,
+    ];
+    let mut interests = Interests::default();
+    interests.declare(Scope::ExecutionHost, Some(RequestAddress::Host));
+    interests.declare(Scope::Space("opaque".into()), Some(space.clone()));
+    interests.watch("opaque".into(), Some((space.clone(), true)));
+    let plan = interests.changes(true, root.clone(), &caps, false);
+    assert_eq!(plan.last(), Some(&Change::Snapshot(root.clone())));
+    let mut confirmed = Confirmed::default();
+    for change in plan.iter().cloned() {
+        confirmed.acknowledge(change);
+    }
+    interests.commit(confirmed);
+    assert!(
+        interests
+            .changes(false, root.clone(), &caps, false)
+            .is_empty()
+    );
+
+    let mut calls = Requests::new(hello.instance_id);
+    let id = calls.reserve("list_spaces").unwrap();
+    calls.sent(id, None).unwrap();
+    let mut inbox = Inbox::default();
+    for (name, evidence) in [
+        ("file:changed", json!({"path":"Plan.md","writeNonce":"own"})),
+        ("file:changed", json!({"path":"Plan.md","writeNonce":null})),
+        ("content:relocation", json!({"phase":"started"})),
+        (
+            "content:relocation",
+            json!({"phase":"finished","relocations":[{"from":"Plan.md","to":"Moved.md"}]}),
+        ),
+    ] {
+        let signal = ServerMessage::Signal {
+            event: SignalNotification::Changed {
+                address: space.clone(),
+                name: name.into(),
+                evidence,
+            },
+        };
+        let bytes = encode_frame(&control_frame(&signal).unwrap()).unwrap();
+        let Decode::Complete {
+            value: Frame::Json(message),
+            ..
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let Delivery::Signal(event) = calls.receive(decode_control(message).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        inbox.push(event);
+    }
+    assert!(matches!(
+        calls.receive(ServerMessage::Reply {
+            id,
+            instance_id: hello.instance_id,
+            outcome: Reply::Ok { value: json!([]) },
+        }),
+        Ok(Delivery::Complete {
+            waiter: "list_spaces",
+            ..
+        })
+    ));
+    let mut delivered = Vec::new();
+    while let Some(event) = inbox.pop() {
+        assert_eq!(route(&project, false, true, &event), Some(Route::Space));
+        delivered.push(event);
+    }
+    for _ in 0..40 {
+        inbox.push(SignalNotification::Changed {
+            address: space.clone(),
+            name: "file:changed".into(),
+            evidence: json!({"path":"Plan.md"}),
+        });
+    }
+    let lag = inbox.pop().unwrap();
+    assert!(matches!(lag, SignalNotification::Refresh) && inbox.pop().is_none());
+    interests.retire();
+    let restored = interests.changes(true, root, &caps, false);
+    assert_eq!(restored, plan);
+    json!({ "plan": plan, "restored": restored, "delivered": delivered, "lag": lag })
+}
+
 fn recovery() -> Value {
     use std::time::Duration;
     use svode_client::recovery::{Access, ConnectionPhase, Wait};
@@ -462,7 +565,7 @@ fn transcript(fragment: u64, offset: u64, length: u64) -> String {
     assert_eq!(cases[5]["result"], "closed");
     let hello: ServerHello = serde_json::from_value(cases[0]["result"]["hello"].clone()).unwrap();
     let instance = hello.instance_id;
-    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "recovery": recovery(), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
+    json!({ "fragment": fragment.to_string(), "cases": cases, "pages": pages(&hello), "recovery": recovery(), "interests": interests(&hello), "requests": requests(instance), "transfers": transfers(offset, length), "positions": positions(instance, offset, chunk) })
         .to_string()
 }
 

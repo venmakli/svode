@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use svode_client::management::{Owner, admit_host};
 use svode_protocol::{
-    Capability, ProjectAddress, RequestAddress, RuntimeError, SignalNotification,
+    ProjectAddress, RequestAddress, RuntimeError, SignalNotification,
     routing::names::{
         LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, LOCAL_RECHECK_OPERATION, SNAPSHOT_OPERATION,
     },
@@ -94,11 +94,15 @@ impl LocalHostRoute {
         Ok(snapshot)
     }
 
-    pub(crate) async fn set_catalogue_interest(&self, enabled: bool) -> Result<(), RuntimeError> {
-        self.catalogue_client()?
-            .set_signal_interest(RequestAddress::Host, Capability::ProjectCatalogue, enabled)
-            .await
-            .map_err(channel_error)
+    pub(crate) async fn subscribe_home(&self) -> Result<(), RuntimeError> {
+        let channel = self.catalogue_client()?;
+        for capability in svode_client::interests::home(&channel.hello().capabilities) {
+            channel
+                .set_signal_interest(RequestAddress::Host, capability, true)
+                .await
+                .map_err(channel_error)?;
+        }
+        Ok(())
     }
 
     // The host connection consumer owns the reader, not each snapshot.

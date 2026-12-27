@@ -8,11 +8,12 @@ import {
   type RuntimeClient,
 } from "./projection";
 
-function recipient(session: number) {
+function recipient(session: number, watching?: Promise<void>) {
   const calls: Array<{
     request: Record<string, unknown>;
     copySession?: number;
     connectionId?: number;
+    interestRevision?: number;
   }> = [];
   const released = Promise.withResolvers<void>();
   const result = Promise.withResolvers<string>();
@@ -39,6 +40,7 @@ function recipient(session: number) {
       }
       if (request.type === "project_connection_status")
         return { phase: "connected", machineName: "owner" } as Result;
+      if (request.operation === "watch_space" && watching) await watching;
       if (
         request.operation === "watch_space" ||
         request.operation === "unwatch_space"
@@ -115,6 +117,7 @@ test("identical connection and session numbers belong to independent recipients"
   expect(first.calls.at(-1)).toEqual({
     request: { type: "set_signal_interest", scope, enabled: false },
     connectionId: 42,
+    interestRevision: 2,
     copySession: 3,
   });
   first.publish(3);
@@ -183,4 +186,32 @@ test("a detached recipient cannot receive a pending status snapshot", async () =
   const status = api.readProjectConnection("opaque");
   copy.setActiveCopySession(undefined);
   expect(await status).toBeNull();
+});
+
+test("watch releases reach the client while a prior confirmation is pending", async () => {
+  const wait = Promise.withResolvers<void>();
+  const { api, calls } = recipient(3, wait.promise);
+  const started = api.updateSpaceWatch("opaque", true);
+  const stopped = api.updateSpaceWatch("opaque", false);
+  await stopped;
+  expect(
+    calls
+      .slice(1)
+      .map(({ request, interestRevision }) => [
+        request.operation,
+        interestRevision,
+      ]),
+  ).toEqual([
+    ["watch_space", 1],
+    ["unwatch_space", 2],
+  ]);
+  let ready = false;
+  const snapshot = api.spaceWatchReady("opaque")?.then(() => {
+    ready = true;
+  });
+  await Promise.resolve();
+  expect(ready).toBe(false);
+  wait.resolve();
+  await Promise.all([snapshot, started]);
+  expect(ready).toBe(true);
 });

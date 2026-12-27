@@ -17,6 +17,7 @@ use svode_runtime::Address;
 use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::local::control::LocalControl;
 use svode_runtime::projects::SpaceInfo;
+#[cfg(test)]
 use svode_runtime::signals::SignalScope;
 use tauri::Manager;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -432,8 +433,6 @@ struct Connected {
     metadata_only: bool,
     session: svode_client::session::Session,
     client: Option<Arc<ChannelClient>>,
-    watches: HashMap<String, (RequestAddress, bool)>,
-    scopes: HashMap<SignalScope, (RequestAddress, Capability)>,
     catalogs: HashMap<u64, u64>,
     drafts: HashMap<u64, u64>,
     activities: HashMap<u64, JoinHandle<()>>,

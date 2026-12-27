@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use svode_protocol::{Capability, RequestAddress, RuntimeError, SignalNotification};
+use svode_client::interests::{Change, Confirmed, Interests, Scope};
+use svode_protocol::{RequestAddress, RuntimeError, SignalNotification};
 use svode_runtime::channel::ChannelClient;
 use svode_runtime::signals::SignalScope;
 use tauri::{AppHandle, Manager};
@@ -13,6 +14,7 @@ use super::status::{ConnectionFailure, ConnectionPhase, elapsed};
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::runtime::RuntimeSignals;
 use svode_client::recovery::Wait;
+use svode_client::signals::{Route, route};
 
 impl RemoteProject {
     pub(in crate::runtime) fn matches_scope(&self, scope: &SignalScope) -> bool {
@@ -25,52 +27,96 @@ impl RemoteProject {
         }
     }
 
-    pub(super) async fn set_channel_interest(
+    pub(super) async fn apply_interests(
         &self,
+        interests: &Interests,
         client: &ChannelClient,
-        target: RequestAddress,
-        capability: Capability,
-        enabled: bool,
-    ) -> Result<(), svode_runtime::channel::ChannelError> {
-        if client.hello().capabilities.contains(&capability) {
-            client
-                .set_signal_interest(target.clone(), capability, enabled)
-                .await?;
-        }
-        let companions: &[Capability] = match capability {
-            Capability::Pages => &[
-                Capability::Git,
-                Capability::Attachments,
-                Capability::Actors,
-                Capability::AgentContext,
-                Capability::RoutineDefinitions,
-                Capability::Storage,
-                Capability::PersonalViewQuery,
-            ],
-            Capability::ProjectDetails => &[
-                Capability::ContentSource,
-                Capability::Git,
-                Capability::AppProcess,
-                Capability::Actors,
-                Capability::AgentContext,
-                Capability::RoutineDefinitions,
-                Capability::Storage,
-                Capability::Navigation,
-                Capability::PersonalViewQuery,
-            ],
-            Capability::DeviceAgents => &[Capability::Mcp, Capability::Variables],
-            _ => &[],
+        joining: bool,
+    ) -> Result<Confirmed, RuntimeError> {
+        let mut confirmed = if joining {
+            Confirmed::default()
+        } else {
+            interests.confirmed().clone()
         };
-        for &companion in companions {
-            // The prepared own-installation Home connection delivers
-            // Variables to all local windows, independent of project routes.
-            if companion == Capability::Variables && self.is_prepared_local() {
-                continue;
+        for change in interests.changes(
+            joining,
+            self.project_target(),
+            &client.hello().capabilities,
+            self.is_prepared_local(),
+        ) {
+            let (target, result) = match &change {
+                Change::Snapshot(target) => {
+                    // Notifications remain buffered until this admission is installed.
+                    let mut spaces = client
+                        .call(target.clone(), "list_spaces", Map::new())
+                        .await
+                        .map_err(channel_error)?;
+                    self.install_spaces(&mut spaces)?;
+                    continue;
+                }
+                Change::Subscribe(target, capability, enabled) => (
+                    target,
+                    client
+                        .set_signal_interest(target.clone(), *capability, *enabled)
+                        .await,
+                ),
+                Change::Watch(target, files) => {
+                    let (operation, params) = match files {
+                        Some(files) => (
+                            "watch_space",
+                            Map::from_iter([("watchFiles".into(), json!(files))]),
+                        ),
+                        None => ("unwatch_space", Map::new()),
+                    };
+                    (
+                        target,
+                        client
+                            .call(target.clone(), operation, params)
+                            .await
+                            .map(|_| ()),
+                    )
+                }
+            };
+            match result.map_err(channel_error) {
+                Ok(()) => confirmed.acknowledge(change),
+                // A Space may have disappeared while disconnected. Never
+                // acknowledge a declaration that the new owner rejected.
+                Err(RuntimeError::AddressDenied)
+                    if joining && matches!(target, RequestAddress::Space { .. }) =>
+                {
+                    confirmed.unavailable(target)
+                }
+                Err(error) => return Err(error),
             }
-            if client.hello().capabilities.contains(&companion) {
-                client
-                    .set_signal_interest(target.clone(), companion, enabled)
-                    .await?;
+        }
+        Ok(confirmed)
+    }
+
+    async fn update_interests(
+        &self,
+        enable: bool,
+        update: impl FnOnce(&mut Interests),
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.state.lock().await;
+        update(&mut state.session.interests);
+        let Some(client) = state.client.clone().filter(|client| !client.is_closed()) else {
+            drop(state);
+            if enable {
+                self.connect().await?;
+            }
+            return Ok(());
+        };
+        self.require_client(&state, &client)?;
+        match self
+            .apply_interests(&state.session.interests, &client, false)
+            .await
+        {
+            Ok(confirmed) => state.session.interests.commit(confirmed),
+            Err(error) => {
+                // A partial change is ambiguous. Rejoin with the latest
+                // declarations instead of retaining a half-applied channel.
+                client.disconnect();
+                return Err(error);
             }
         }
         Ok(())
@@ -81,37 +127,24 @@ impl RemoteProject {
         scope: SignalScope,
         enabled: bool,
     ) -> Result<(), RuntimeError> {
-        if !enabled {
-            let mut state = self.state.lock().await;
-            if let Some((target, capability)) = state.scopes.remove(&scope)
-                && capability != Capability::ProjectDetails
-                && !state.watches.values().any(|(watch, _)| *watch == target)
-                && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
-            {
-                self.set_channel_interest(client, target, capability, false)
-                    .await
-                    .map_err(channel_error)?;
+        let (key, target) = match scope {
+            SignalScope::Project { project } if self.is_root(Path::new(&project)) => {
+                (Scope::Project, enabled.then(|| self.project_target()))
             }
-            return Ok(());
-        }
-        let target = match &scope {
-            SignalScope::Project { project } if self.is_root(Path::new(project)) => {
-                (self.project_target(), Capability::ProjectDetails)
+            SignalScope::Space { project, space } if self.is_root(Path::new(&project)) => {
+                let target = enabled
+                    .then(|| self.space_target(Path::new(&space)))
+                    .transpose()?;
+                (Scope::Space(space), target)
             }
-            SignalScope::Space { project, space } if self.is_root(Path::new(project)) => {
-                (self.space_target(Path::new(space))?, Capability::Pages)
-            }
-            SignalScope::ExecutionHost => (RequestAddress::Host, Capability::DeviceAgents),
+            SignalScope::ExecutionHost => (
+                Scope::ExecutionHost,
+                enabled.then_some(RequestAddress::Host),
+            ),
             _ => return Err(RuntimeError::AddressDenied),
         };
-        let client = self.connect().await?;
-        let mut state = self.state.lock().await;
-        self.require_client(&state, &client)?;
-        self.set_channel_interest(&client, target.0.clone(), target.1, true)
+        self.update_interests(enabled, |interests| interests.declare(key, target))
             .await
-            .map_err(channel_error)?;
-        state.scopes.insert(scope, target);
-        Ok(())
     }
 
     pub(super) async fn watch_space(
@@ -119,24 +152,17 @@ impl RemoteProject {
         target: RequestAddress,
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
-        let client = self.connect().await?;
-        let mut state = self.state.lock().await;
-        self.require_client(&state, &client)?;
         let space = self
             .space_path(&target)
             .ok_or(RuntimeError::AddressDenied)?;
-        self.set_channel_interest(&client, target.clone(), Capability::Pages, true)
-            .await
-            .map_err(channel_error)?;
         let watch_files = params
             .get("watchFiles")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        client
-            .call(target.clone(), "watch_space", params)
-            .await
-            .map_err(channel_error)?;
-        state.watches.insert(space, (target, watch_files));
+        self.update_interests(true, |interests| {
+            interests.watch(space, Some((target, watch_files)))
+        })
+        .await?;
         Ok(Value::Null)
     }
 
@@ -148,30 +174,8 @@ impl RemoteProject {
             local = self.root.join(self.relative(path)?);
             local.to_str().ok_or(RuntimeError::AddressDenied)?
         };
-        let mut state = self.state.lock().await;
-        if let Some((target, _)) = state.watches.remove(space)
-            && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
-        {
-            client
-                .call(target.clone(), "unwatch_space", Map::new())
-                .await
-                .map_err(channel_error)?;
-            if !state.scopes.values().any(|(scope, _)| *scope == target) {
-                self.set_channel_interest(client, target, Capability::Pages, false)
-                    .await
-                    .map_err(channel_error)?;
-            } else {
-                // The explicit scope remains passively interested in files.
-                client
-                    .call(
-                        target,
-                        "watch_space",
-                        Map::from_iter([("watchFiles".into(), json!(false))]),
-                    )
-                    .await
-                    .map_err(channel_error)?;
-            }
-        }
+        self.update_interests(false, |interests| interests.watch(space.to_owned(), None))
+            .await?;
         Ok(Value::Null)
     }
 
@@ -291,8 +295,7 @@ impl RemoteProject {
                 }
             }
             while let Ok(signal) = client.next_signal().await {
-                if matches!(&signal, SignalNotification::Changed { address, name, .. } if address == &self.project_target() && name == "project:retired")
-                {
+                if self.signal_route(&signal) == Some(Route::Retire) {
                     let mut state = self.state.lock().await;
                     if self.require_client(&state, &client).is_ok() {
                         state.session.recovery.failed(
@@ -322,11 +325,20 @@ impl RemoteProject {
     fn refresh_for(&self, state: &super::Connected) -> Value {
         let mut spaces: std::collections::BTreeSet<String> =
             self.spaces.lock().unwrap().values().cloned().collect();
-        spaces.extend(state.watches.keys().cloned());
+        spaces.extend(state.session.interests.watched().cloned());
         json!({
             "name": "runtime:refresh",
             "payload": { "projectPath": self.root, "spaces": spaces }
         })
+    }
+
+    fn signal_route(&self, signal: &SignalNotification) -> Option<Route> {
+        route(
+            &self.address,
+            self.is_prepared_local(),
+            self.is_external(),
+            signal,
+        )
     }
 
     pub(super) async fn translate(
@@ -334,6 +346,7 @@ impl RemoteProject {
         client: &ChannelClient,
         signal: SignalNotification,
     ) -> Option<Value> {
+        let route = self.signal_route(&signal)?;
         let SignalNotification::Changed {
             address,
             name,
@@ -358,42 +371,24 @@ impl RemoteProject {
             self.require_client(&state, active).ok()?;
             return Some(self.refresh_for(&state));
         };
-        if name == "content:web-changed" {
-            if address != self.project_target()
-                || !self.receive_web_signal(
-                    evidence["capabilityToken"].as_str()?,
-                    client,
-                    evidence["invalid"].as_bool()?,
-                )
-            {
+        if route == Route::Web {
+            if !self.receive_web_signal(
+                evidence["capabilityToken"].as_str()?,
+                client,
+                evidence["invalid"].as_bool()?,
+            ) {
                 return None;
             }
             return Some(json!({"name":name,"payload":evidence}));
         }
-        if address == RequestAddress::Host
-            && matches!(
-                name.as_str(),
-                "agents:enabled-changed"
-                    | "agents:custom-changed"
-                    | "mcp:status-changed"
-                    | "app-settings:variables-changed"
-            )
-        {
-            // The retained own-installation Home channel already relays
-            // installation-wide invalidations; only external copies relay here.
-            return (!self.is_prepared_local()).then(|| json!({ "name": name, "payload": null }));
+        if route == Route::Host {
+            return Some(json!({ "name": name, "payload": null }));
         }
-        if matches!(
-            name.as_str(),
-            "actors:invalidated"
-                | "agent-actors:invalidated"
-                | "agent-context:changed"
-                | "routines:invalidated"
-        ) {
+        if matches!(route, Route::Actors | Route::AgentActors | Route::Context) {
             let host_project = evidence["projectPath"].as_str()?.to_owned();
-            if name == "actors:invalidated" {
+            if route == Route::Actors {
                 self.scope_repository(&mut evidence);
-            } else if name == "agent-actors:invalidated" {
+            } else if route == Route::AgentActors {
                 let key = self
                     .scope_host_artifact(&host_project, evidence["ownerPath"].as_str()?)
                     .ok()?;
@@ -407,21 +402,17 @@ impl RemoteProject {
             evidence["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": evidence }));
         }
-        if name == "app-process:changed" && address == self.project_target() {
+        if route == Route::Process {
             let owner = self.artifact_key(evidence["ownerPath"].as_str()?).ok()?;
             return Some(json!({
                 "name": name,
                 "payload": {"projectPath": self.root, "ownerDirectory": owner}
             }));
         }
-        if matches!(
-            name.as_str(),
-            "navigation:changed" | "personal-view:changed"
-        ) && address == self.project_target()
-        {
+        if route == Route::Project {
             return Some(json!({"name":name, "payload":{"projectPath":self.root}}));
         }
-        if name == "space:lfs_state_changed" && address == self.project_target() {
+        if route == Route::Lfs {
             let mut payload = evidence["status"].take();
             let id = evidence["spaceId"].as_str();
             payload["spaceId"] = match id {
@@ -432,7 +423,7 @@ impl RemoteProject {
             payload["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": payload }));
         }
-        if name == "space:assets_changed" {
+        if route == Route::Assets {
             let space = if address == self.project_target() {
                 let key = self.artifact_key(evidence["relativePath"].as_str()?).ok()?;
                 let target = self.space_target(Path::new(&key)).ok()?;
@@ -444,15 +435,7 @@ impl RemoteProject {
                 json!({ "name": name, "payload": { "projectPath": self.root, "space": space } }),
             );
         }
-        if matches!(
-            name.as_str(),
-            "git:committed"
-                | "git:auto-version"
-                | "git:sync-state"
-                | "git:publication"
-                | "space:dirty"
-                | "space:synced"
-        ) {
+        if route == Route::Git {
             self.scope_git_evidence(&mut evidence).ok()?;
             if name == "space:synced"
                 && self.is_external()
@@ -462,42 +445,27 @@ impl RemoteProject {
             }
             return Some(json!({"name":name,"payload":evidence}));
         }
-        if name == "git-identity:global-changed"
-            && address == RequestAddress::Host
-            && !self.is_external()
-            && !self.is_prepared_local()
-        {
-            return Some(json!({"name":name,"payload":null}));
-        }
-        if address == RequestAddress::Host && name == "git:repository-access-changed" {
+        if route == Route::Repository {
             evidence["repositoryId"].as_str()?;
             self.scope_repository(&mut evidence);
-        } else if let Some(space) = self.space_path(&address) {
-            if name == "attachments:invalidated" {
+        } else if matches!(route, Route::Attachments | Route::Space) {
+            let space = self.space_path(&address)?;
+            if route == Route::Attachments {
                 evidence["spacePath"] = json!(space);
                 evidence["projectPath"] = json!(self.root);
             } else {
                 evidence["space"] = json!(space);
             }
-        } else if address == self.project_target() {
-            match name.as_str() {
-                "spaces:list_changed" => {
-                    self.reload_spaces(client).await?;
-                    evidence["projectPath"] = json!(self.root);
-                }
-                "space:added" | "space:removed" | "space:status_changed" => {
-                    self.reload_spaces(client).await?;
-                    evidence["projectPath"] = json!(self.root);
-                    if name == "space:added" {
-                        let id = evidence["spaceId"].as_str()?;
-                        evidence["spacePath"] = json!(self.spaces.lock().unwrap().get(id)?);
-                    }
-                    if self.is_external() {
-                        let id = evidence["spaceId"].as_str()?;
-                        evidence["spaceId"] = json!(super::space_key(&self.address, id));
-                    }
-                }
-                _ => return None,
+        } else if route == Route::Membership {
+            self.reload_spaces(client).await?;
+            evidence["projectPath"] = json!(self.root);
+            if name == "space:added" {
+                let id = evidence["spaceId"].as_str()?;
+                evidence["spacePath"] = json!(self.spaces.lock().unwrap().get(id)?);
+            }
+            if self.is_external() && name != "spaces:list_changed" {
+                let id = evidence["spaceId"].as_str()?;
+                evidence["spaceId"] = json!(super::space_key(&self.address, id));
             }
         } else {
             return None;

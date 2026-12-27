@@ -231,49 +231,10 @@ impl RemoteProject {
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
         state.session.validate_project(&self.address, hello)?;
-        let project_target = self.project_target();
-        // Membership changes can race this first read.
-        self.set_channel_interest(
-            &client,
-            project_target.clone(),
-            Capability::ProjectDetails,
-            true,
-        )
-        .await
-        .map_err(channel_error)?;
-        if hello.capabilities.contains(&Capability::RepositoryAccess) {
-            client
-                .set_signal_interest(RequestAddress::Host, Capability::RepositoryAccess, true)
-                .await
-                .map_err(channel_error)?;
-        }
-        let mut spaces = client
-            .call(project_target, "list_spaces", Map::new())
-            .await
-            .map_err(channel_error)?;
-        self.install_spaces(&mut spaces)?;
+        let confirmed = self
+            .apply_interests(&state.session.interests, &client, true)
+            .await?;
 
-        for (target, capability) in state.scopes.values() {
-            let result = self
-                .set_channel_interest(&client, target.clone(), *capability, true)
-                .await;
-            tolerate_gone_space(result)?;
-        }
-        for (target, watch_files) in state.watches.values() {
-            let result = self
-                .set_channel_interest(&client, target.clone(), Capability::Pages, true)
-                .await;
-            tolerate_gone_space(result)?;
-            let result = client
-                .call(
-                    target.clone(),
-                    "watch_space",
-                    Map::from_iter([("watchFiles".into(), json!(watch_files))]),
-                )
-                .await
-                .map(|_| ());
-            tolerate_gone_space(result)?;
-        }
         // Streams open after session/new or load. Opt in before either
         // can start an ACP process, including on an authenticated rejoin.
         if hello.capabilities.contains(&Capability::AgentDelegation)
@@ -309,6 +270,7 @@ impl RemoteProject {
         }
         state.drafts.clear();
         state.session.install(&self.address, hello)?;
+        state.session.interests.commit(confirmed);
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
         let client = Arc::new(client);
         state.client = Some(client.clone());
@@ -2219,13 +2181,6 @@ impl RemoteProject {
         })
         .await
         .unwrap_or(Err(RuntimeError::OperationOutcomeUnknown))
-    }
-}
-
-fn tolerate_gone_space(result: Result<(), ChannelError>) -> Result<(), RuntimeError> {
-    match result {
-        Ok(()) | Err(ChannelError::Operation(RuntimeError::AddressDenied)) => Ok(()),
-        Err(error) => Err(channel_error(error)),
     }
 }
 

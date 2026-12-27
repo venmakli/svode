@@ -5,7 +5,6 @@ use std::sync::Arc;
 use svode_protocol::RuntimeError;
 use svode_runtime::Request;
 use svode_runtime::signals::Signal;
-#[cfg(test)]
 use svode_runtime::signals::SignalScope;
 use svode_runtime::stream::Stream;
 use svode_runtime::subscriptions::{SignalSubscriber, SignalSubscriptions};
@@ -28,6 +27,7 @@ pub(crate) async fn runtime_request(
     request: DesktopRequest,
     channel: Option<JavaScriptChannelId>,
     connection_id: Option<u64>,
+    interest_revision: Option<u64>,
     copy_session: Option<u64>,
     saved: Option<bool>,
 ) -> Result<Response, RuntimeError> {
@@ -97,6 +97,40 @@ pub(crate) async fn runtime_request(
             .admit_copy_session(window_label, session)?;
     }
     let signals = app.state::<RuntimeSignals>();
+    // Tauri dispatches commands concurrently. Keep the per-WebView
+    // admission guard through application so a late release cannot undo
+    // a newer declaration. Ordinary reads never acquire this guard.
+    let key = match &request {
+        Request::SetSignalInterest { scope, .. } => Some(Registration::Scope(scope.clone())),
+        Request::Call { operation, params }
+            if matches!(operation.as_str(), "watch_space" | "unwatch_space") =>
+        {
+            Some(Registration::Tree(
+                params["space"]
+                    .as_str()
+                    .ok_or(RuntimeError::AddressDenied)?
+                    .to_owned(),
+            ))
+        }
+        _ => None,
+    };
+    let renderer;
+    let mut revisions;
+    if let Some(key) = key {
+        let id = connection_id.ok_or(RuntimeError::RuntimeRestarted)?;
+        renderer = signals.renderer(label, id)?;
+        revisions = renderer.revisions.lock().await;
+        // A replacement may have completed while waiting on the old command.
+        if signals.subscriber(label, id).is_none() {
+            return Err(RuntimeError::RuntimeRestarted);
+        }
+        if !revisions.admit(
+            (id, copy_session, key),
+            interest_revision.ok_or(RuntimeError::AddressDenied)?,
+        ) {
+            return Ok(Response::new(InvokeResponseBody::Json("null".into())));
+        }
+    }
     let body = match request {
         Request::Call { operation, params } => {
             let saved = svode_client::targets::saved_metadata(
@@ -496,20 +530,30 @@ fn remote_call_route(
         .route_call(window, operation, params)
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum Registration {
+    Scope(SignalScope),
+    Tree(String),
+}
+
+type RendererRevisions = svode_client::interests::Revisions<(u64, Option<u64>, Registration)>;
+
+struct Renderer {
+    id: u64,
+    channel: Channel<InvokeResponseBody>,
+    revisions: Arc<tokio::sync::Mutex<RendererRevisions>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RuntimeSignals {
     subscriptions: Arc<SignalSubscriptions>,
-    channels: std::sync::Mutex<
-        std::collections::HashMap<String, Channel<tauri::ipc::InvokeResponseBody>>,
-    >,
+    channels: std::sync::Mutex<std::collections::HashMap<String, Arc<Renderer>>>,
 }
 
 impl RuntimeSignals {
     fn connect(&self, label: &str, channel: Channel<InvokeResponseBody>) -> u64 {
-        self.channels
-            .lock()
-            .unwrap()
-            .insert(label.to_owned(), channel.clone());
+        let mut channels = self.channels.lock().unwrap();
+        let destination = channel.clone();
         let executor = tauri::async_runtime::handle();
         let (id, _) = self
             .subscriptions
@@ -520,7 +564,31 @@ impl RuntimeSignals {
                     tracing::debug!("runtime signal receiver is unavailable: {error}");
                 }
             });
+        // A command already applying to the project finishes before
+        // declarations from the replacement WebView. IDs isolate revisions.
+        let revisions = channels
+            .get(label)
+            .map(|prior| prior.revisions.clone())
+            .unwrap_or_default();
+        channels.insert(
+            label.to_owned(),
+            Arc::new(Renderer {
+                id,
+                channel: destination,
+                revisions,
+            }),
+        );
         id
+    }
+
+    fn renderer(&self, label: &str, id: u64) -> Result<Arc<Renderer>, RuntimeError> {
+        self.channels
+            .lock()
+            .unwrap()
+            .get(label)
+            .filter(|renderer| renderer.id == id)
+            .cloned()
+            .ok_or(RuntimeError::RuntimeRestarted)
     }
 
     fn subscriber(&self, label: &str, id: u64) -> Option<Arc<SignalSubscriber>> {
@@ -528,9 +596,11 @@ impl RuntimeSignals {
     }
 
     fn deliver_remote(&self, label: &str, signal: serde_json::Value) {
-        let channel = self.channels.lock().unwrap().get(label).cloned();
-        if let Some(channel) = channel {
-            let _ = channel.send(InvokeResponseBody::Json(signal.to_string()));
+        let renderer = self.channels.lock().unwrap().get(label).cloned();
+        if let Some(renderer) = renderer {
+            let _ = renderer
+                .channel
+                .send(InvokeResponseBody::Json(signal.to_string()));
         }
     }
 
@@ -577,6 +647,8 @@ mod tests {
         let old_id = signals.connect("main", Channel::new(|_| Ok(())));
         let id = signals.connect("main", Channel::new(|_| Ok(())));
 
+        assert!(signals.renderer("main", old_id).is_err());
+        assert!(signals.renderer("main", id).is_ok());
         assert!(signals.subscriber("main", old_id).is_none());
         assert!(signals.subscriber("other", id).is_none());
         assert_eq!(signals.subscriber("main", id).unwrap().id(), id);

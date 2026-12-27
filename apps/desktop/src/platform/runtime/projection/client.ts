@@ -94,8 +94,12 @@ export function createCalls(
     operation: string,
     params: Record<string, unknown> = {},
     connectionId?: number,
+    interestRevision?: number,
   ): Promise<T> {
-    return invokeRuntimeCall(operation, params, { connectionId });
+    return invokeRuntimeCall(operation, params, {
+      connectionId,
+      interestRevision,
+    });
   }
 
   /** A native presentation command with a runtime-owned source already

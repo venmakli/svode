@@ -56,12 +56,7 @@ impl HomeDelivery {
     }
 
     fn invalidate(&self) {
-        self.publish(Signal::Project(ProjectSignal::RegistryChanged(())));
-        self.publish(Signal::variables(VariablesChange::Unspecified(())));
-        self.publish(Signal::Git(GitSignal::GlobalIdentityChanged(())));
-        self.publish(Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
-        self.publish(Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
-        self.publish(Signal::mcp_status_changed());
+        self.forward(SignalNotification::Refresh);
     }
 
     async fn relay(&self, host: &LocalHostRoute) {
@@ -75,12 +70,8 @@ impl HomeDelivery {
     }
 
     fn forward(&self, notification: SignalNotification) {
-        match notification {
-            SignalNotification::Changed {
-                address: RequestAddress::Host,
-                name,
-                evidence,
-            } if evidence.is_null() => self.publish(match name.as_str() {
+        for &name in svode_client::signals::home(&notification) {
+            self.publish(match name {
                 "projects:changed" => Signal::Project(ProjectSignal::RegistryChanged(())),
                 "app-settings:variables-changed" => {
                     Signal::variables(VariablesChange::Unspecified(()))
@@ -94,9 +85,7 @@ impl HomeDelivery {
                 }
                 "mcp:status-changed" => Signal::mcp_status_changed(),
                 _ => return,
-            }),
-            SignalNotification::Refresh => self.invalidate(),
-            _ => {}
+            });
         }
     }
 }
@@ -199,23 +188,8 @@ impl RemoteRoutes {
         intent: LocalHostIntent<'_>,
     ) -> Result<Arc<LocalHostRoute>, RuntimeError> {
         let host = self.local_host(intent).await?;
-        let hello = host.channel.hello();
-        // Subscribe before the first invalidation/read, including after a
-        // restart, using only the new instance's advertised capabilities.
-        host.set_catalogue_interest(true).await?;
-        for capability in [
-            Capability::Variables,
-            Capability::Git,
-            Capability::DeviceAgents,
-            Capability::Mcp,
-        ] {
-            if hello.capabilities.contains(&capability) {
-                host.channel
-                    .set_signal_interest(RequestAddress::Host, capability, true)
-                    .await
-                    .map_err(channel_error)?;
-            }
-        }
+        // Subscribe before the first invalidation/read, including after a restart.
+        host.subscribe_home().await?;
         if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeUnavailable);
         }

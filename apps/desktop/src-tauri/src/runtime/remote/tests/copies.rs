@@ -41,6 +41,7 @@ struct ServedCopy {
     file: Mutex<(String, usize)>,
     tree: &'static str,
     reading: Notify,
+    invalidate_snapshot: AtomicBool,
     gate_content_validate: AtomicBool,
     playback_supported: AtomicBool,
     web_supported: AtomicBool,
@@ -84,6 +85,7 @@ impl ServedCopy {
             file: Mutex::new((body.into(), 1)),
             tree,
             reading: Notify::new(),
+            invalidate_snapshot: AtomicBool::new(false),
             gate_content_validate: AtomicBool::new(false),
             playback_supported: AtomicBool::new(false),
             web_supported: AtomicBool::new(false),
@@ -169,6 +171,7 @@ impl ServedCopy {
             "caller": {"participantId": participant, "deviceId": test_id()}
         });
         assert!(send(&mut channel, welcome).await);
+        let mut watched = None;
         let mut next_stream = 2u32;
         while let Ok(Some(Frame::Json(request))) = read_frame(&mut channel).await {
             if matches!(
@@ -391,6 +394,20 @@ impl ServedCopy {
             }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
+            if operation == "watch_space" {
+                watched = Some(request["address"].clone());
+            }
+            if operation == "list_spaces" && self.invalidate_snapshot.swap(false, Ordering::SeqCst)
+            {
+                let address = watched.as_ref().expect("restore watch before snapshot");
+                let signal = json!({
+                    "type":"signal", "event": {
+                        "kind":"changed", "address":address, "name":"file:changed",
+                        "evidence":{"path":"During.md"}
+                    }
+                });
+                assert!(send(&mut channel, signal).await);
+            }
             if operation == "agent_runtime_queue"
                 && request["type"] == "request"
                 && !params["request"]["action"]["message"]["attempt"].is_null()
@@ -1431,7 +1448,16 @@ async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_chann
             reopened.connect().await.unwrap().hello().instance_id,
             fresh_instance
         );
-        assert!(reopened.state.lock().await.watches.contains_key(&space));
+        assert!(
+            reopened
+                .state
+                .lock()
+                .await
+                .session
+                .interests
+                .watched()
+                .any(|key| key == &space)
+        );
         let mut restarted = false;
         let mut refreshed = false;
         while !(restarted && refreshed) {
@@ -1590,6 +1616,7 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
             Err(RuntimeError::AddressDenied)
         ));
         *copy.instance.lock().unwrap() = test_id();
+        copy.invalidate_snapshot.store(true, Ordering::SeqCst);
         route
             .restore_channel((copy.connector())().await.unwrap())
             .await
@@ -1598,8 +1625,14 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
         assert_eq!(route.copy_session(), session);
         let mut restarted = false;
         let mut refreshed = false;
-        while !(restarted && refreshed) {
+        let mut during = false;
+        while !(restarted && refreshed && during) {
             let notice = recv.recv().await.unwrap();
+            if notice["name"] == "file:changed" && notice["payload"]["path"] == "During.md" {
+                assert!(refreshed);
+                assert_eq!(notice["payload"]["space"], space);
+                during = true;
+            }
             if notice["name"] == "runtime:connection"
                 && notice["payload"]["status"]["phase"] == "restarted"
             {
@@ -1616,7 +1649,16 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
                 refreshed = true;
             }
         }
-        assert!(route.state.lock().await.watches.contains_key(&space));
+        assert!(
+            route
+                .state
+                .lock()
+                .await
+                .session
+                .interests
+                .watched()
+                .any(|key| key == &space)
+        );
         route.close();
         assert!(route.connect().await.is_err());
         relay.abort();

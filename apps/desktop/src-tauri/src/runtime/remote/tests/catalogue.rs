@@ -105,7 +105,7 @@ async fn prepared_catalogue_reads_host_and_keeps_saved_remote_copy_separate() {
         assert_eq!(fs::read(registry::file(&config)).unwrap(), before);
         assert_eq!(fs::read(&saved_file).unwrap(), before_remote);
 
-        host.set_catalogue_interest(true).await.unwrap();
+        host.subscribe_home().await.unwrap();
         registry::remove(&config, "second-id").unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), host.next_host_signal()).await.unwrap().unwrap(),

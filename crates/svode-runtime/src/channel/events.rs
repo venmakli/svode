@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use svode_client::interests::Inbox;
 
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -15,37 +15,23 @@ use svode_protocol::{
     framing::{control_frame, fits_control},
 };
 
-const SIGNAL_QUEUE: usize = 32;
 const MAX_INTEREST_SCOPES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct SignalQueue {
-    pending: Mutex<VecDeque<SignalNotification>>,
+    pending: Mutex<Inbox>,
     changed: Notify,
 }
 
 impl SignalQueue {
-    pub(super) fn push(&self, mut event: SignalNotification) {
-        // The queue stores only elements that fit a single control frame.
-        if !event.fits_signal_frame() {
-            event = SignalNotification::Refresh;
-        }
-        let mut pending = self.pending.lock().unwrap();
-        if matches!(pending.front(), Some(SignalNotification::Refresh)) {
-            return;
-        }
-        if pending.len() == SIGNAL_QUEUE || matches!(event, SignalNotification::Refresh) {
-            pending.clear();
-            pending.push_back(SignalNotification::Refresh);
-        } else {
-            pending.push_back(event);
-        }
+    pub(super) fn push(&self, event: SignalNotification) {
+        self.pending.lock().unwrap().push(event);
         self.changed.notify_one();
     }
 
     pub(super) async fn next(&self) -> SignalNotification {
         loop {
-            if let Some(event) = self.pending.lock().unwrap().pop_front() {
+            if let Some(event) = self.pending.lock().unwrap().pop() {
                 return event;
             }
             self.changed.notified().await;

@@ -425,6 +425,8 @@ async fn exercise(binary: PathBuf) {
     let new_path = moved["newPath"].as_str().unwrap();
     for receiver in [&mut notices, &mut writer_notices] {
         // Relocation start and finish carry the source, not a global path.
+        let started = signal(receiver, "content:relocation", |p| p["phase"] == "started").await;
+        assert_eq!(started["space"], json!(child));
         let finished = signal(receiver, "content:relocation", |p| {
             p["phase"] == "finished"
                 && p["relocations"].as_array().is_some_and(|rows| {
@@ -535,13 +537,20 @@ async fn exercise(binary: PathBuf) {
         Err(RuntimeError::AddressDenied)
     ));
     call("unwatch_space", json!({"space":child})).await.unwrap();
+    routes.detach_window("main");
+    // Dropping one renderer must not release the second renderer's lease.
+    fs::write(first.join("notes").join(new_path), "Other window\n").unwrap();
+    let remaining = signal(&mut writer_notices, "file:changed", |p| {
+        p["path"] == new_path && p["writeNonce"].is_null()
+    })
+    .await;
+    assert_eq!(remaining["space"], json!(child));
 
     // Restart with the unreadable registration present so protected startup
     // verifies `first-copy` and `second-copy` alongside `malformed`'s
     // degraded config-error fallback without opening an operational store.
     process.kill().await.unwrap();
     let _ = process.wait().await;
-    routes.detach_window("main");
     routes.detach_window("writer");
     routes.detach_window("second");
     registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();

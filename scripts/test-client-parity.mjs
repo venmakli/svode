@@ -18,6 +18,24 @@ for (const expected of native) {
   assert.equal(actual, expected);
   const { transfers, positions, pages, cases, recovery } = JSON.parse(actual);
   assert.deepEqual(recovery, [["connected", false], ["connected", true], ["restarted", true], 3]);
+  const { plan, restored, delivered, lag } = JSON.parse(actual).interests;
+  const project = { machineId: cases[0].result.hello.machine.id, projectId: "A" };
+  const space = { scope: "space", project, spaceId: "notes" };
+  assert.deepEqual(plan, [
+    { subscribe: [{ scope: "project", project }, "project_details", true] },
+    { subscribe: [{ scope: "host" }, "device_agents", true] },
+    { subscribe: [space, "pages", true] },
+    { watch: [space, true] },
+    { snapshot: { scope: "project", project } },
+  ]);
+  assert.deepEqual(restored, plan);
+  assert.deepEqual(delivered.map(({ evidence }) => evidence), [
+    { path: "Plan.md", writeNonce: "own" },
+    { path: "Plan.md", writeNonce: null },
+    { phase: "started" },
+    { phase: "finished", relocations: [{ from: "Plan.md", to: "Moved.md" }] },
+  ]);
+  assert.deepEqual(lag, { kind: "refresh" });
   assert.equal(pages.sent.length, 2);
   for (const { request } of pages.sent) {
     assert.equal(request.operation, "read_page");

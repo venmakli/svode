@@ -533,7 +533,17 @@ async fn exercise_routes(binary: PathBuf) {
 
     process.kill().await.unwrap();
     call(&remote, "unwatch_space", json!({ "space": child })).await;
-    assert!(remote.state.lock().await.watches.is_empty());
+    assert!(
+        remote
+            .state
+            .lock()
+            .await
+            .session
+            .interests
+            .watched()
+            .next()
+            .is_none()
+    );
     assert!(matches!(
         remote.call("read_page", read_params.clone(), None).await,
         Err(RuntimeError::RuntimeUnavailable)

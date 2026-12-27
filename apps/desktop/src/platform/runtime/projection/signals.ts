@@ -201,12 +201,13 @@ export function createSignals(
   class RuntimeSignals {
     private connection: Promise<number> | undefined;
     private listeners = new Set<SignalListener>();
-    private watchUpdates = new Map<string, Promise<void>>();
+    private revision = 0;
+    private preparations = new Map<string, Set<Promise<void>>>();
+    private pending = new Map<string, Set<Promise<void>>>();
     private scopedInterests = new Map<
       string,
       { count: number; ready: Promise<void> }
     >();
-    private scopeUpdates = new Map<string, Promise<void>>();
     private watching = new Set<string>();
     private observing = new Map<string, number>();
 
@@ -274,7 +275,7 @@ export function createSignals(
       );
       const interest = this.scopedInterests.get(key) ?? {
         count: 0,
-        ready: this.setSignalInterest(key, scope, true, copySession),
+        ready: this.setSignalInterest(scope, true, copySession),
       };
       interest.count += 1;
       this.scopedInterests.set(key, interest);
@@ -287,7 +288,7 @@ export function createSignals(
         interest.count -= 1;
         if (interest.count > 0) return;
         this.scopedInterests.delete(key);
-        void this.setSignalInterest(key, scope, false, copySession).catch(
+        void this.setSignalInterest(scope, false, copySession).catch(
           (error) => {
             console.warn("Failed to release runtime signal interest:", error);
           },
@@ -302,33 +303,49 @@ export function createSignals(
       }
     }
 
-    private setSignalInterest(
-      key: string,
+    private async setSignalInterest(
       scope: SignalScope,
       enabled: boolean,
       copySession?: number,
     ) {
-      return this.queueInterestUpdate(this.scopeUpdates, key, async () => {
-        const connectionId = await this.connect();
-        if (!isCurrentCopySession(copySession)) return;
-        await client.request<void>(
-          { type: "set_signal_interest", scope, enabled },
-          {
-            connectionId,
-            ...(copySession === undefined ? {} : { copySession }),
-          },
-        );
-      });
+      const interestRevision = ++this.revision;
+      const connectionId = await this.connect();
+      if (!isCurrentCopySession(copySession)) return;
+      await client.request<void>(
+        { type: "set_signal_interest", scope, enabled },
+        {
+          connectionId,
+          interestRevision,
+          ...(copySession === undefined ? {} : { copySession }),
+        },
+      );
+    }
+
+    // Only snapshot readiness joins in-flight work. Declarations never
+    // wait on another declaration's reply.
+    private track(
+      group: Map<string, Set<Promise<void>>>,
+      key: string,
+      operation: Promise<void>,
+    ) {
+      const pending = group.get(key) ?? new Set<Promise<void>>();
+      group.set(key, pending);
+      const settled = operation
+        .catch(() => {})
+        .finally(() => {
+          pending.delete(settled);
+          if (!pending.size) group.delete(key);
+        });
+      pending.add(settled);
     }
 
     watchReady(space: string): Promise<void> | undefined {
-      // A watch may have joined while the Space was being prepared. Each
-      // queued change removes itself before settling if it is still last.
-      // Failures belong to the caller; a snapshot gets its own admission.
-      const ready = this.watchUpdates.get(space)?.catch(() => {});
-      return isRemoteCopyKey(space)
-        ? ready
-        : ready?.then(() => this.watchReady(space));
+      const ready = [
+        ...(this.preparations.get(space) ?? []),
+        ...(this.pending.get(space) ?? []),
+      ];
+      if (ready.length)
+        return Promise.all(ready).then(() => this.watchReady(space));
     }
 
     trackPreparation(
@@ -346,9 +363,8 @@ export function createSignals(
           if (!isRemoteCopyKey(watched)) targets.add(watched);
         }
       }
-      const settled = preparation.catch(() => {});
       for (const target of targets) {
-        void this.queueInterestUpdate(this.watchUpdates, target, () => settled);
+        this.track(this.preparations, target, preparation);
       }
     }
 
@@ -383,30 +399,21 @@ export function createSignals(
       const copySession = isRemoteCopyKey(space)
         ? getActiveCopySession()
         : undefined;
-      return this.queueInterestUpdate(this.watchUpdates, space, async () => {
+      const revision = ++this.revision;
+      const send = async () => {
+        const preparing = this.preparations.get(space);
+        if (preparing) await Promise.all(preparing);
         const connectionId = await this.connect();
         if (!isCurrentCopySession(copySession)) return;
         await invokeRuntime<void>(
           interest === undefined ? "unwatch_space" : "watch_space",
           interest === undefined ? { space } : { space, watchFiles: interest },
           connectionId,
+          revision,
         );
-      });
-    }
-
-    private queueInterestUpdate(
-      updates: Map<string, Promise<void>>,
-      key: string,
-      change: () => Promise<void>,
-    ): Promise<void> {
-      const previous = updates.get(key) ?? Promise.resolve();
-      const update = previous
-        .catch(() => {})
-        .then(change)
-        .finally(() => {
-          if (updates.get(key) === update) updates.delete(key);
-        });
-      updates.set(key, update);
+      };
+      const update = send();
+      this.track(this.pending, space, update);
       return update;
     }
   }

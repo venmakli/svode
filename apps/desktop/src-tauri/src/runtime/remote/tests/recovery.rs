@@ -236,7 +236,16 @@ async fn exercise(binary: PathBuf) {
         call(&route, "read_page", read.clone()).await["body"],
         "After loss\n"
     );
-    assert!(route.state.lock().await.scopes.contains_key(&scope));
+    assert!(
+        route
+            .state
+            .lock()
+            .await
+            .session
+            .interests
+            .confirmed()
+            .contains(&route.root_target(), Capability::Pages)
+    );
     // The existing interest must be live on the reconnected channel, not
     // merely present in the client's bookkeeping.
     let visible = call(
