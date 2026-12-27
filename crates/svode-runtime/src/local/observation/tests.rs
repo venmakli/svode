@@ -671,6 +671,19 @@ async fn passive_observation_never_executes_or_recovers_a_pending_update() {
     .expect("installation remained locked after observation");
     assert_eq!(reserved, id);
     let retiring = fs::read(&journal).unwrap();
+    // A concurrent fork can also inherit the reservation's writer until exec.
+    // A busy writer correctly yields Unknown. Establish the readable state
+    // before testing the observer's first sample of the retiring journal.
+    let reader = fs::File::open(&home).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while let Err(error) = reader.try_lock_shared() {
+            assert!(matches!(error, fs::TryLockError::WouldBlock), "{error}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reservation writer remained locked");
+    drop(reader);
     assert_eq!(observer.refresh().await, ServerState::Switching);
     assert_eq!(fs::read(&journal).unwrap(), retiring);
     assert_eq!(
