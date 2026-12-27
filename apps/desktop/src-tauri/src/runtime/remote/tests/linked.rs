@@ -897,7 +897,11 @@ async fn exercise(binary: PathBuf) {
         "A→B→A even same address rejects late source"
     );
     drop(activity);
+    let active = returned.connect().await.unwrap();
+    source.connect().await.unwrap().disconnect();
     source.close();
+    assert!(Arc::ptr_eq(&active, &returned.connect().await.unwrap()));
+    assert!(!active.is_closed());
     paired.close();
     returned.close();
     a_process.kill().await.unwrap();

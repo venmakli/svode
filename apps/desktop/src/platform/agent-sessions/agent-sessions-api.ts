@@ -73,6 +73,8 @@ export interface LinkedSessionSourceView {
 }
 
 export interface LinkedSessionSourceRead {
+  /** Only these stores can prove that a stale row no longer exists. */
+  confirmedSources?: AgentSessionSource[];
   available: boolean;
   error?: "addressDenied" | "capabilityUnavailable" | "unavailable";
   projectPath?: string;

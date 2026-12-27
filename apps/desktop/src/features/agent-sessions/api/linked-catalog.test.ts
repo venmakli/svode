@@ -117,6 +117,7 @@ test("linked merge retains same-native identity, source lease and per-source abs
       lease: "b-lease",
       projectPath: "/b",
       list: { ...other, sessions: [] },
+      confirmedSources: ["codex"],
       snapshot: other,
     }),
   );

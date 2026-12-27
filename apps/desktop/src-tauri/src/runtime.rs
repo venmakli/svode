@@ -364,7 +364,7 @@ pub(crate) async fn runtime_request(
                 }
                 let result = result?;
                 let result = if operation == "agent_sessions_list_saved" {
-                    remote::linked_sessions::read_only_session_snapshot(result)
+                    svode_client::agent_sessions::linked::read_only_session_snapshot(result)
                 } else {
                     result
                 };

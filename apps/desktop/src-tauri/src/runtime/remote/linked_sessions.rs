@@ -1,13 +1,15 @@
 //! A window's separately admitted session sources. This is a client lease on
 //! the existing runtime owner, not an alternative route for artifact calls.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
 };
-use svode_protocol::{Capability, ProjectAddress, RuntimeError};
+use svode_client::agent_sessions::linked::{
+    Association, Binding, Read, Sources, complete, read_only_session_snapshot,
+};
+use svode_protocol::{ProjectAddress, RuntimeError};
 use svode_runtime::stream::Stream;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
@@ -20,18 +22,6 @@ use crate::{
         copies::{CopyContext, CopyFacts, SessionSnapshot},
     },
 };
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Association {
-    group_id: Uuid,
-    origin: ProjectAddress,
-    target: ProjectAddress,
-    #[serde(default)]
-    origin_admission: Uuid,
-    #[serde(default)]
-    target_admission: Uuid,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(
@@ -60,19 +50,21 @@ pub(crate) enum LinkedSessionRequest {
 }
 
 #[derive(Default)]
-pub(crate) struct LinkedSessions(Mutex<HashMap<Uuid, Arc<Lease>>>);
+pub(crate) struct LinkedSessions(Mutex<Sources<Lease>>);
 
 pub(super) struct Lease {
-    id: Uuid,
-    association: Association,
-    window: String,
-    epoch: u64,
+    binding: Binding,
     origin_route: Option<Arc<RemoteProject>>,
     context: CopyContext,
     route: Arc<RemoteProject>,
-    owner: Mutex<Option<svode_runtime::agent_sessions::CatalogOwner>>,
     retired: tokio::sync::watch::Sender<bool>,
     web_signals: Mutex<Option<std::sync::Weak<svode_runtime::channel::ChannelClient>>>,
+}
+
+impl AsRef<Binding> for Lease {
+    fn as_ref(&self) -> &Binding {
+        &self.binding
+    }
 }
 
 impl Lease {
@@ -84,16 +76,11 @@ impl Lease {
         origin_route: Option<Arc<RemoteProject>>,
         route: Arc<RemoteProject>,
     ) -> Self {
-        let id = Uuid::new_v4();
         Self {
-            id,
+            binding: Binding::new(Uuid::new_v4(), association, window, epoch),
             context: context.membership_identity(),
-            association,
-            window,
-            epoch,
             origin_route,
             route,
-            owner: Mutex::new(None),
             retired: tokio::sync::watch::channel(false).0,
             web_signals: Default::default(),
         }
@@ -101,12 +88,15 @@ impl Lease {
 
     fn matches_window(&self, routes: &RemoteRoutes, bound: Option<&str>, epoch: u64) -> bool {
         !*self.retired.borrow()
-            && bound == Some(&origin_binding_id(&self.context, &self.association))
-            && same_route(
-                routes.window(&self.window).as_ref(),
-                self.origin_route.as_ref(),
+            && self.binding.current(
+                epoch,
+                bound == Some(&origin_binding_id(&self.context, &self.binding.association)),
+                same_route(
+                    routes.window(&self.binding.recipient).as_ref(),
+                    self.origin_route.as_ref(),
+                ),
+                &self.route.address,
             )
-            && epoch == self.epoch
     }
 
     fn matches_owner(&self, root: &str, participant: Option<Uuid>) -> bool {
@@ -116,7 +106,7 @@ impl Lease {
     }
 
     fn linked_member(&self, catalog: &MachineCatalog) -> bool {
-        let a = &self.association;
+        let a = &self.binding.association;
         catalog
             .linked_member(
                 &self.context,
@@ -138,10 +128,15 @@ impl Lease {
     }
 
     pub(super) fn owner(&self) -> Option<svode_runtime::agent_sessions::CatalogOwner> {
-        *self.owner.lock().unwrap()
+        self.binding.participant().map(|participant_id| {
+            svode_runtime::agent_sessions::CatalogOwner {
+                machine_id: self.binding.association.target.machine_id,
+                participant_id,
+            }
+        })
     }
     pub(super) fn id(&self) -> Uuid {
-        self.id
+        self.binding.id
     }
 
     /// A linked source follows exactly its issuing channel, never a
@@ -201,7 +196,7 @@ impl Lease {
         self.retired.send_replace(true);
         app.state::<RemoteRoutes>()
             .session_content
-            .retire_lease(app, self.id);
+            .retire_lease(app, self.binding.id);
         self.route.close();
     }
 }
@@ -264,9 +259,9 @@ async fn artifact_available(app: &AppHandle, lease: &Lease) -> bool {
     let Some(route) = &lease.origin_route else {
         return false;
     };
-    if route.address != lease.association.origin
+    if route.address != lease.binding.association.origin
         || route.can_connect().is_err()
-        || !same_origin_route(app, &lease.window, Some(route))
+        || !same_origin_route(app, &lease.binding.recipient, Some(route))
     {
         return false;
     }
@@ -278,31 +273,9 @@ async fn artifact_available(app: &AppHandle, lease: &Lease) -> bool {
         .as_ref()
         .is_some_and(|client| !client.is_closed())
 }
-fn requires_active_artifacts(operation: &str) -> bool {
-    !matches!(
-        operation,
-        "agent_sessions_list"
-            | "agent_sessions_list_saved"
-            | "agent_sessions_refresh"
-            | "agent_sessions_hot_status"
-            | "list_spaces"
-            | "agent_runtime_unsubscribe"
-            | "terminal_unsubscribe"
-            | "agent_runtime_release_session"
-            | "agent_runtime_release_draft"
-            | "agent_sessions_release_catalog"
-    )
-}
-
 impl LinkedSessions {
     fn get(&self, window: &str, id: Uuid) -> Result<Arc<Lease>, RuntimeError> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&id)
-            .filter(|lease| lease.window == window)
-            .cloned()
-            .ok_or(RuntimeError::AddressDenied)
+        self.0.lock().unwrap().get(window, id)
     }
 
     pub(super) async fn admit_session_source(
@@ -343,28 +316,31 @@ impl LinkedSessions {
     ) -> Result<T, RuntimeError> {
         let leases = self.0.lock().unwrap();
         if *lease.retired.borrow()
-            || !leases
-                .get(&lease.id)
-                .is_some_and(|current| std::ptr::eq(current.as_ref(), lease))
+            || !leases.current(lease)
             || lease.owner() != Some(owner)
-            || !origin_bound(app, &lease.context, &lease.window, &lease.association)
-            || !same_origin_route(app, &lease.window, lease.origin_route.as_ref())
+            || !origin_bound(
+                app,
+                &lease.context,
+                &lease.binding.recipient,
+                &lease.binding.association,
+            )
+            || !same_origin_route(app, &lease.binding.recipient, lease.origin_route.as_ref())
             || app
                 .state::<svode_runtime::content_source::ContentSourceState>()
-                .epoch(&lease.window)
-                != lease.epoch
+                .epoch(&lease.binding.recipient)
+                != lease.binding.epoch
         {
             return Err(RuntimeError::AddressDenied);
         }
-        let association = &lease.association;
+        let association = &lease.binding.association;
         let routes = app.state::<RemoteRoutes>();
-        let artifacts = routes.window(&lease.window);
-        if !same_origin_route(app, &lease.window, lease.origin_route.as_ref()) {
+        let artifacts = routes.window(&lease.binding.recipient);
+        if !same_origin_route(app, &lease.binding.recipient, lease.origin_route.as_ref()) {
             return Err(RuntimeError::AddressDenied);
         }
-        routes.publish_content_export(&lease.window, artifacts.as_deref(), || {
+        routes.publish_content_export(&lease.binding.recipient, artifacts.as_deref(), || {
             app.state::<AppWindowState>().with_bound_project(
-                &lease.window,
+                &lease.binding.recipient,
                 &origin_binding_id(&lease.context, association),
                 || {
                     app.state::<MachineCatalog>().with_linked_member(
@@ -412,37 +388,34 @@ impl LinkedSessions {
 
     fn current(&self, app: &AppHandle, lease: &Lease) -> bool {
         !*lease.retired.borrow()
-            && self
-                .0
-                .lock()
-                .unwrap()
-                .get(&lease.id)
-                .is_some_and(|current| std::ptr::eq(current.as_ref(), lease))
+            && self.0.lock().unwrap().current(lease)
             && lease.matches_window(
                 &app.state::<RemoteRoutes>(),
                 app.state::<AppWindowState>()
-                    .bound_project_id(&lease.window)
+                    .bound_project_id(&lease.binding.recipient)
                     .as_deref(),
                 app.state::<svode_runtime::content_source::ContentSourceState>()
-                    .epoch(&lease.window),
+                    .epoch(&lease.binding.recipient),
             )
             && lease.linked_member(&app.state::<MachineCatalog>())
     }
 
     fn retire(&self, app: &AppHandle, matches: impl Fn(&Lease) -> bool) {
-        let mut leases = self.0.lock().unwrap();
-        leases.retain(|_, lease| {
-            if matches(lease) {
-                lease.close(app);
-                false
-            } else {
-                true
-            }
-        });
+        let removed = self.0.lock().unwrap().retire(matches);
+        for lease in removed {
+            lease.close(app);
+        }
+    }
+
+    fn release(&self, app: &AppHandle, window: &str, id: Option<Uuid>) {
+        let removed = self.0.lock().unwrap().release(window, id);
+        for lease in removed {
+            lease.close(app);
+        }
     }
 
     pub(crate) fn release_window(&self, app: &AppHandle, window: &str) {
-        self.retire(app, |lease| lease.window == window);
+        self.release(app, window, None);
         app.state::<RemoteRoutes>()
             .session_content
             .retire_window(app, window);
@@ -450,7 +423,7 @@ impl LinkedSessions {
 
     pub(crate) fn retire_unlinked(&self, app: &AppHandle) {
         self.retire(app, |lease| {
-            associate(app, &lease.context, &lease.association).is_err()
+            associate(app, &lease.context, &lease.binding.association).is_err()
         });
     }
 
@@ -458,7 +431,7 @@ impl LinkedSessions {
         self.0
             .lock()
             .unwrap()
-            .values()
+            .routes()
             .map(|lease| lease.remote().clone())
             .collect()
     }
@@ -473,57 +446,38 @@ impl LinkedSessions {
         activate: bool,
     ) -> Result<Arc<Lease>, RuntimeError> {
         associate(app, context, association)?;
-        if app
-            .state::<svode_runtime::content_source::ContentSourceState>()
-            .epoch(window)
-            != epoch
-        {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
-        if association.origin == association.target {
-            return Err(RuntimeError::AddressDenied);
-        }
-        if !origin_bound(app, context, window, association) {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
         let origin_route = app.state::<RemoteRoutes>().window(window);
-        if origin_route
-            .as_ref()
-            .is_some_and(|route| route.address != association.origin)
-        {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
-        if origin_route.is_none() {
-            return Err(RuntimeError::RemoteConnectionUnavailable);
-        }
+        association.admit(
+            origin_route.as_ref().map(|route| &route.address),
+            origin_bound(app, context, window, association),
+            app.state::<svode_runtime::content_source::ContentSourceState>()
+                .epoch(window)
+                == epoch,
+        )?;
         self.retire(app, |lease| {
-            lease.window == window
-                && (lease.epoch != epoch
-                    || !same_origin_route(app, window, lease.origin_route.as_ref()))
+            lease.binding.superseded(
+                window,
+                epoch,
+                same_origin_route(app, window, lease.origin_route.as_ref()),
+            )
         });
-        let existing = self
-            .0
-            .lock()
-            .unwrap()
-            .values()
-            .find(|lease| {
-                lease.window == window && lease.epoch == epoch && &lease.association == association
-            })
-            .cloned();
+        let existing = self.0.lock().unwrap().existing(window, epoch, association);
         if let Some(lease) = existing {
             let route = lease.remote();
-            let needs_admission = activate
-                && route.is_prepared_local()
-                && route.state.try_lock().is_ok_and(|state| {
+            let needs_admission = lease.binding.acquire_again(
+                activate,
+                route.is_prepared_local(),
+                route.state.try_lock().is_ok_and(|state| {
                     state
                         .client
                         .as_ref()
                         .is_none_or(|client| client.is_closed())
-                });
+                }),
+            );
             if !needs_admission {
                 return Ok(lease);
             }
-            self.retire(app, |current| current.id == lease.id);
+            self.retire(app, |current| current.binding.id == lease.binding.id);
         }
         if let Some(route) = &origin_route {
             if route.can_connect().is_err()
@@ -556,7 +510,6 @@ impl LinkedSessions {
             origin_route.clone(),
             placement,
         ));
-        let id = lease.id;
         let mut leases = self.0.lock().unwrap();
         if associate(app, context, association).is_err()
             || !origin_bound(app, context, window, association)
@@ -569,14 +522,15 @@ impl LinkedSessions {
             lease.close(app);
             return Err(RuntimeError::RuntimeRestarted);
         }
-        if let Some(existing) = leases.values().find(|other| {
-            other.window == window && other.epoch == epoch && &other.association == association
-        }) {
+        let installed = leases.install(lease.clone());
+        drop(leases);
+        if !installed
+            .as_ref()
+            .is_ok_and(|current| Arc::ptr_eq(current, &lease))
+        {
             lease.close(app);
-            return Ok(existing.clone());
         }
-        leases.insert(id, lease.clone());
-        Ok(lease)
+        installed
     }
 }
 
@@ -644,58 +598,6 @@ async fn placement(
     }
 }
 
-fn allowed(operation: &str) -> bool {
-    matches!(
-        operation,
-        "list_spaces"
-            | "search_project_files"
-            | "search_project_pages_by_title"
-            | "project_path_kind"
-            | "agent_sessions_list"
-            | "agent_sessions_list_saved"
-            | "agent_sessions_refresh"
-            | "agent_sessions_hot_status"
-            | "agent_sessions_hold_catalog"
-            | "agent_sessions_release_catalog"
-            | "agent_sessions_raise_catalog"
-            | "agent_sessions_reenter"
-            | "agent_runtime_subscribe"
-            | "agent_runtime_unsubscribe"
-            | "agent_runtime_detail"
-            | "agent_runtime_child_detail"
-            | "agent_runtime_child_media"
-            | "agent_runtime_child_cancel"
-            | "agent_runtime_media"
-            | "agent_runtime_prompt"
-            | "agent_runtime_queue"
-            | "agent_runtime_queue_snapshot"
-            | "agent_runtime_fork_session"
-            | "agent_runtime_set_setting"
-            | "agent_runtime_cancel"
-            | "agent_runtime_answer"
-            | "agent_runtime_check"
-            | "agent_runtime_hold_draft"
-            | "agent_runtime_release_draft"
-            | "agent_runtime_last_declarations"
-            | "agent_runtime_start_session"
-            | "agent_runtime_open_session"
-            | "agent_runtime_release_session"
-            | "agent_setup_chat_agents"
-            | "agent_default_get"
-            | "agent_default_set"
-            | "terminal_spawn_session"
-            | "terminal_register_agent_session"
-            | "terminal_subscribe"
-            | "terminal_unsubscribe"
-            | "terminal_write"
-            | "terminal_resize"
-            | "terminal_kill"
-            | "terminal_takeover"
-            | "terminal_prepare_paths"
-            | "terminal_prepare_resource_paths"
-    )
-}
-
 async fn dispatch(
     lease: &Lease,
     operation: &str,
@@ -712,32 +614,10 @@ async fn dispatch_call(
     mut params: Value,
     stream: Option<Stream>,
 ) -> Result<Value, RuntimeError> {
-    if !allowed(operation) {
-        return Err(RuntimeError::CapabilityUnavailable);
-    }
-    // Always name the exact selected project for optional project arguments.
-    let root = lease.root();
-    if matches!(
-        operation,
-        "agent_runtime_detail"
-            | "agent_runtime_child_detail"
-            | "agent_runtime_child_media"
-            | "agent_runtime_child_cancel"
-            | "agent_runtime_media"
-            | "agent_runtime_prompt"
-            | "agent_runtime_set_setting"
-            | "agent_runtime_cancel"
-            | "agent_runtime_answer"
-            | "agent_runtime_release_session"
-            | "agent_runtime_hold_draft"
-            | "agent_runtime_start_session"
-    ) {
-        let project = &mut params["projectPath"];
-        if project.is_null() {
-            *project = json!(root);
-        }
-    }
     let route = &lease.route;
+    lease
+        .binding
+        .prepare(&route.address, &lease.root(), operation, &mut params)?;
     let allowed = svode_runtime::route_operation(operation, &params, |address, routing| {
         route.matches(&address, routing)
     })?;
@@ -749,48 +629,57 @@ async fn dispatch_call(
     route.call(operation, params, stream).await
 }
 
-fn complete(result: &Value) -> bool {
-    result["status"] == "ok"
-        && result["cache"]["mode"] == "current"
-        && result["sources"].as_array().is_some_and(|sources| {
-            !sources.is_empty() && sources.iter().all(|source| source["status"] == "ok")
-        })
-}
-
-pub(in crate::runtime) fn read_only_session_snapshot(mut result: Value) -> Value {
-    if let Some(sources) = result["sources"].as_array_mut() {
-        for source in sources {
-            if let Some(source) = source.as_object_mut() {
-                source.insert("diagnostics".into(), json!([]));
-            }
+fn update_snapshot(
+    catalog: &MachineCatalog,
+    host: &impl CopyFacts,
+    association: &Association,
+    prior: &mut Option<SessionSnapshot>,
+    owner: svode_runtime::agent_sessions::CatalogOwner,
+    list: &Value,
+    offline: bool,
+) -> Result<(), RuntimeError> {
+    let update = svode_client::agent_sessions::linked::SnapshotUpdate::plan(
+        list,
+        prior.as_ref().map(|snapshot| snapshot.owner == owner),
+        offline,
+    );
+    if update.retire {
+        catalog
+            .retire_session_snapshot(
+                host,
+                association.group_id,
+                &association.origin,
+                &association.target,
+                association.origin_admission,
+                association.target_admission,
+                Some(owner),
+            )
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        *prior = None;
+    }
+    if update.save || update.show_read {
+        let snapshot = SessionSnapshot {
+            address: association.target.clone(),
+            owner,
+            result: read_only_session_snapshot(list.clone()),
+        };
+        if update.show_read {
+            *prior = Some(snapshot.clone());
+        }
+        if update.save {
+            catalog
+                .save_session_snapshot(
+                    host,
+                    association.group_id,
+                    &association.origin,
+                    snapshot,
+                    association.origin_admission,
+                    association.target_admission,
+                )
+                .map_err(|_| RuntimeError::AddressDenied)?;
         }
     }
-    for key in [
-        "pendingTerminals",
-        "terminalInstanceId",
-        "agentTerminalsWithoutSession",
-    ] {
-        result.as_object_mut().unwrap().remove(key);
-    }
-    if let Some(rows) = result["sessions"].as_array_mut() {
-        for row in rows {
-            if let Some(row) = row.as_object_mut() {
-                row.remove("resumeCommand");
-                if row
-                    .get("runtime")
-                    .is_some_and(|runtime| runtime["ptyId"].is_string() && runtime["live"] == true)
-                {
-                    row.insert("sourceHadTerminal".into(), json!(true));
-                }
-                if let Some(runtime) = row.get_mut("runtime").and_then(Value::as_object_mut) {
-                    for key in ["ptyId", "pid", "acpSession"] {
-                        runtime.remove(key);
-                    }
-                }
-            }
-        }
-    }
-    result
+    Ok(())
 }
 
 impl LinkedSessionRequest {
@@ -805,7 +694,7 @@ impl LinkedSessionRequest {
         let linked = &routes.linked;
         match self {
             Self::Release { lease } => {
-                linked.retire(app, |entry| entry.id == lease && entry.window == window);
+                linked.release(app, window, Some(lease));
                 Ok(Value::Null)
             }
             Self::Call {
@@ -817,7 +706,9 @@ impl LinkedSessionRequest {
                 if !linked.current(app, &lease) {
                     return Err(RuntimeError::AddressDenied);
                 }
-                if requires_active_artifacts(&operation) && !artifact_available(app, &lease).await {
+                if svode_client::agent_sessions::linked::requires_active_artifacts(&operation)
+                    && !artifact_available(app, &lease).await
+                {
                     return Err(RuntimeError::RemoteConnectionUnavailable);
                 }
                 if !linked.current(app, &lease) {
@@ -846,6 +737,7 @@ impl LinkedSessionRequest {
                 force,
                 activate,
             } => {
+                let read = Read::new(passive, force);
                 let host = CopyContext::read(app)
                     .await
                     .map_err(|_| RuntimeError::AddressDenied)?;
@@ -865,18 +757,14 @@ impl LinkedSessionRequest {
                     // Saved Home reads never retain a lease or start an agent.
                     let route = placement(app, &host, &association, true, false).await;
                     route.map(|route| {
-                        Arc::new(Lease {
-                            id: Uuid::new_v4(),
-                            window: window.to_owned(),
+                        Arc::new(Lease::new(
+                            host.clone(),
+                            association.clone(),
+                            window.to_owned(),
                             epoch,
-                            origin_route: None,
-                            context: host.membership_identity(),
-                            association: association.clone(),
+                            None,
                             route,
-                            owner: Mutex::new(None),
-                            retired: tokio::sync::watch::channel(false).0,
-                            web_signals: Default::default(),
-                        })
+                        ))
                     })
                 } else {
                     linked
@@ -903,25 +791,19 @@ impl LinkedSessionRequest {
                     let remote = lease.remote();
                     let channel = remote.connect().await?;
                     require_current()?;
-                    let operation = if passive {
-                        "agent_sessions_list_saved"
-                    } else if force {
-                        "agent_sessions_refresh"
-                    } else {
-                        "agent_sessions_list"
-                    };
+                    let operation = read.operation();
                     let list =
                         dispatch(lease, operation, json!({"projectPath": lease.root()}), None)
                             .await?;
                     require_current()?;
                     let owner: svode_runtime::agent_sessions::CatalogOwner =
                         super::decode(list["owner"].clone())?;
-                    if owner.machine_id != association.target.machine_id
-                        || (owner.machine_id == host.machine_id()
-                            && owner.participant_id != host.participant())
-                    {
-                        return Err(RuntimeError::AddressDenied);
-                    }
+                    association.verify_owner(
+                        owner.machine_id,
+                        owner.participant_id,
+                        host.machine_id(),
+                        host.participant(),
+                    )?;
                     let spaces = if passive {
                         Value::Null
                     } else {
@@ -937,13 +819,12 @@ impl LinkedSessionRequest {
                         let state = remote.state.lock().await;
                         remote.require_client(&state, &channel)?;
                         let hello = channel.hello();
-                        if channel.is_closed()
-                            || remote.agent_owner(&channel) != owner
-                            || (list["terminalInstanceId"].is_string()
-                                && list["terminalInstanceId"] != json!(hello.instance_id))
-                        {
+                        if channel.is_closed() {
                             return Err(RuntimeError::RuntimeRestarted);
                         }
+                        lease
+                            .binding
+                            .verify_list(owner.participant_id, &list, hello)?;
                         (
                             state.session.generation(),
                             hello.instance_id,
@@ -951,57 +832,32 @@ impl LinkedSessionRequest {
                         )
                     };
                     require_current()?;
-                    if snapshot.as_ref().is_some_and(|prior| prior.owner != owner) {
-                        catalog
-                            .retire_session_snapshot(
-                                &host,
-                                association.group_id,
-                                &association.origin,
-                                &association.target,
-                                association.origin_admission,
-                                association.target_admission,
-                                Some(owner),
-                            )
-                            .map_err(|_| RuntimeError::AddressDenied)?;
-                        snapshot = None;
-                    }
-                    *lease.owner.lock().unwrap() = Some(owner);
-                    if complete(&list) {
-                        catalog
-                            .save_session_snapshot(
-                                &host,
-                                association.group_id,
-                                &association.origin,
-                                SessionSnapshot {
-                                    address: association.target.clone(),
-                                    owner,
-                                    result: read_only_session_snapshot(list.clone()),
-                                },
-                                association.origin_admission,
-                                association.target_admission,
-                            )
-                            .map_err(|_| RuntimeError::AddressDenied)?;
-                    }
+                    lease.binding.confirm(owner.participant_id)?;
+                    update_snapshot(
+                        &catalog,
+                        &host,
+                        &association,
+                        &mut snapshot,
+                        owner,
+                        &list,
+                        false,
+                    )?;
                     require_current()?;
                     let previous = snapshot
                         .as_ref()
                         .filter(|prior| prior.owner == owner)
                         .map(|prior| &prior.result);
-                    let host_native_open = !passive
-                        && capabilities.contains(&Capability::ContentSource)
-                        && lease.remote().is_prepared_local();
-                    Ok::<_, RuntimeError>(json!({
-                        "hostNativeOpen": host_native_open,
-                        "lease": if passive { None } else { Some(lease.id) },
-                        "projectPath": lease.root(),
-                        "list": if passive { read_only_session_snapshot(list) } else { list },
-                        "spaces": spaces,
-                        "snapshot": previous,
-                        "capabilities": capabilities,
-                        "generation": generation,
-                        "instanceId": instance,
-                        "available": true
-                    }))
+                    Ok::<_, RuntimeError>(read.available(
+                        &lease.binding,
+                        lease.root(),
+                        list,
+                        spaces,
+                        previous,
+                        &capabilities,
+                        lease.remote().is_prepared_local(),
+                        generation,
+                        instance,
+                    ))
                 }
                 .await;
                 if passive && let Ok(lease) = &lease {
@@ -1011,36 +867,38 @@ impl LinkedSessionRequest {
                     return Err(RuntimeError::RuntimeRestarted);
                 }
                 associate(app, &host, &association)?;
+                let still_current = || {
+                    passive
+                        || !lease
+                            .as_ref()
+                            .is_ok_and(|lease| !linked.current(app, lease))
+                };
+                if !still_current() {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
                 match result {
                     Ok(result) => Ok(result),
                     Err(error) => {
-                        if !passive
-                            && lease
-                                .as_ref()
-                                .is_ok_and(|lease| !linked.current(app, lease))
-                        {
-                            return Err(RuntimeError::RuntimeRestarted);
-                        }
                         let denied = matches!(error, RuntimeError::AddressDenied);
                         // A local registered copy may not have a store yet.
                         // Preserve its exact passive catalogue as inert metadata
                         // without opening it during a mounted/periodic read.
                         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-                        if !passive
-                            && !denied
-                            && association.target.machine_id == host.machine_id()
-                            && let Ok(record) = host.local_record(&association.target)
+                        if read.offline_local(
+                            &error,
+                            association.target.machine_id == host.machine_id(),
+                        ) && let Ok(record) = host.local_record(&association.target)
                             && let Ok(route) = routes.linked_local_route(&record, true, false).await
                         {
                             let read = route
                                 .call(
-                                    "agent_sessions_list_saved",
+                                    Read::Saved.operation(),
                                     json!({"projectPath":route.root_key()}),
                                     None,
                                 )
                                 .await;
                             route.close();
-                            if !epoch_current() {
+                            if !epoch_current() || !still_current() {
                                 return Err(RuntimeError::RuntimeRestarted);
                             }
                             associate(app, &host, &association)?;
@@ -1049,49 +907,28 @@ impl LinkedSessionRequest {
                                     super::decode::<svode_runtime::agent_sessions::CatalogOwner>(
                                         list["owner"].clone(),
                                     )
-                                && owner.machine_id == association.target.machine_id
-                                && owner.participant_id == host.participant()
+                                && association
+                                    .verify_owner(
+                                        owner.machine_id,
+                                        owner.participant_id,
+                                        host.machine_id(),
+                                        host.participant(),
+                                    )
+                                    .is_ok()
                             {
-                                if snapshot.as_ref().is_some_and(|prior| prior.owner != owner) {
-                                    catalog
-                                        .retire_session_snapshot(
-                                            &host,
-                                            association.group_id,
-                                            &association.origin,
-                                            &association.target,
-                                            association.origin_admission,
-                                            association.target_admission,
-                                            Some(owner),
-                                        )
-                                        .map_err(|_| RuntimeError::AddressDenied)?;
-                                    snapshot = None;
-                                }
-                                if complete(&list) {
-                                    catalog
-                                        .save_session_snapshot(
-                                            &host,
-                                            association.group_id,
-                                            &association.origin,
-                                            SessionSnapshot {
-                                                address: association.target.clone(),
-                                                owner,
-                                                result: read_only_session_snapshot(list.clone()),
-                                            },
-                                            association.origin_admission,
-                                            association.target_admission,
-                                        )
-                                        .map_err(|_| RuntimeError::AddressDenied)?;
-                                }
-                                if snapshot.as_ref().is_none_or(|prior| prior.owner != owner)
-                                    || complete(&list)
-                                {
-                                    snapshot = Some(SessionSnapshot {
-                                        address: association.target.clone(),
-                                        owner,
-                                        result: read_only_session_snapshot(list),
-                                    });
-                                }
+                                update_snapshot(
+                                    &catalog,
+                                    &host,
+                                    &association,
+                                    &mut snapshot,
+                                    owner,
+                                    &list,
+                                    true,
+                                )?;
                             }
+                        }
+                        if !still_current() {
+                            return Err(RuntimeError::RuntimeRestarted);
                         }
                         if denied {
                             catalog
@@ -1106,9 +943,12 @@ impl LinkedSessionRequest {
                                 )
                                 .map_err(|_| RuntimeError::AddressDenied)?;
                         }
-                        Ok(
-                            json!({"available":false,"lease":if passive{None}else{lease.as_ref().ok().map(|lease|lease.id)},"projectPath":lease.as_ref().ok().map(|lease|lease.root()),"snapshot":if denied{None}else{snapshot.map(|snapshot|snapshot.result)},"error":match error {RuntimeError::CapabilityUnavailable=>"capabilityUnavailable",RuntimeError::AddressDenied=>"addressDenied",_=>"unavailable"}}),
-                        )
+                        Ok(read.unavailable(
+                            error,
+                            lease.as_ref().ok().map(|lease| lease.binding.id),
+                            lease.as_ref().ok().map(|lease| lease.root()),
+                            snapshot.map(|snapshot| snapshot.result),
+                        ))
                     }
                 }
             }
@@ -1249,8 +1089,7 @@ fn navigation_owner_current(
         .0
         .lock()
         .unwrap()
-        .values()
-        .filter(|lease| lease.window == window && &lease.association == association)
+        .matching(window, association)
         .cloned()
         .collect::<Vec<_>>();
     let mut live = false;
@@ -1258,7 +1097,7 @@ fn navigation_owner_current(
         if !routes.linked.current(app, &lease) {
             continue;
         }
-        if let Some(actual) = *lease.owner.lock().unwrap() {
+        if let Some(actual) = lease.owner() {
             if actual != owner {
                 return Err(RuntimeError::AddressDenied);
             }
@@ -1416,7 +1255,7 @@ pub(super) fn fixture_lease(
         Some(origin),
         target,
     );
-    *lease.owner.lock().unwrap() = Some(owner);
+    lease.binding.confirm(owner.participant_id).unwrap();
     lease
 }
 #[cfg(test)]
@@ -1737,9 +1576,6 @@ mod tests {
             serde_json::from_value::<DesktopRequest>(json!({"type":"linked_session_release","lease":id})).unwrap(),
             DesktopRequest::LinkedSession(LinkedSessionRequest::Release { lease }) if lease == id
         ));
-        assert!(allowed("agent_runtime_answer"));
-        assert!(!allowed("write_page_body"));
-        assert!(!allowed("git_sync"));
     }
     #[test]
     fn snapshots_strip_live_resources_but_keep_last_status() {

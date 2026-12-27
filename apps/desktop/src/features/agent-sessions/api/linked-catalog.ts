@@ -122,15 +122,6 @@ export function projectLinkedRow(
   };
 }
 
-function complete(result: AgentSessionsListResult) {
-  return (
-    result.status === "ok" &&
-    result.cache.mode === "current" &&
-    result.sources.length > 0 &&
-    result.sources.every((source) => source.status === "ok")
-  );
-}
-
 /** Recover metadata only; stale rows retain the exact last status, not a
  * fabricated completion, and never expose a usable terminal or lease. */
 function rows(
@@ -162,16 +153,7 @@ function rows(
       source,
     ),
   );
-  if (
-    read.list &&
-    complete(read.list) &&
-    previous.every((row) =>
-      read.list!.sources.some(
-        (report) => report.source === row.source && report.status === "ok",
-      ),
-    )
-  )
-    return result;
+  const confirmed = new Set(read.confirmedSources);
   return [
     ...result,
     ...previous
@@ -179,12 +161,7 @@ function rows(
         (row) =>
           !seen.has(row.id) &&
           row.owner?.machineId === project.machineId &&
-          (!read.list ||
-            !complete(read.list) ||
-            !read.list.sources.some(
-              (report) =>
-                report.source === row.source && report.status === "ok",
-            )),
+          !confirmed.has(row.source),
       )
       .map((row) =>
         projectLinkedRow(

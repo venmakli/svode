@@ -1,6 +1,7 @@
 //! Project session interests and opaque resource bindings for one recipient.
 //! The runtime owns the live turn, queue, catalogue and interaction decisions.
 mod activity;
+pub mod linked;
 mod projection;
 
 use serde_json::{Map, Value, json};
