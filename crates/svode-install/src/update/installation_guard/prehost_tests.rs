@@ -216,6 +216,8 @@ fn prehost_ingress_unknown_alias_and_contended_existing_lock_refuse() {
     for layout in [&native, &ambient] {
         let exclusive = layout.installation_lock().unwrap();
         assert_eq!(check().unwrap_err().code, update_in_progress().code);
+        // A concurrent fork can retain the open file description until exec.
+        exclusive.unlock().unwrap();
         drop(exclusive);
         let shared = layout.try_shared_installation_lock().unwrap();
         check().unwrap();
