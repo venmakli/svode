@@ -1,5 +1,11 @@
 //! Transport-independent contract shared by Svode clients and servers.
 
+mod messages;
+pub use messages::{
+    AgentTool, ClientMessage, OperationKey, OperationOutcome, Reply, RuntimeError, ServerMessage,
+    SignalNotification, StreamQuery, Transfer,
+};
+
 use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};
 use uuid::Uuid;
 

@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use svode_protocol::StreamQuery;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -15,27 +16,6 @@ use crate::{Capability, Connection, RuntimeError};
 
 use super::flow::{ByteStream, MAX_JSON_BYTES, StreamEnd};
 use super::{ChannelClient, ChannelError, RequestAddress, ResolvedAddress};
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StreamQuery {
-    Bytes {
-        object: String,
-    },
-    ByteRange {
-        object: String,
-        offset: u64,
-        length: u64,
-    },
-    WebResource {
-        object: String,
-        ticket: String,
-    },
-    Positioned {
-        object: String,
-        after: Option<u64>,
-    },
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

@@ -24,12 +24,12 @@ use svode_core::git::{conflict_file, conflict_kind, flow, page_merge, sync, vers
 use svode_core::storage::config::SpaceGitType;
 
 use crate::error::AppError;
-use crate::registry::operations;
+use crate::registry::{OperationError, operations};
 use crate::{Address, RuntimeError};
 
-impl From<SharedError> for RuntimeError {
-    fn from(error: SharedError) -> Self {
-        Self::operation(error.kind(), &error)
+impl OperationError for SharedError {
+    fn into_runtime_error(self) -> RuntimeError {
+        RuntimeError::operation(self.kind(), &self)
     }
 }
 
@@ -576,7 +576,7 @@ mod tests {
         let legacy = to_value(&conflict).unwrap();
         let kind = conflict.kind();
         assert_eq!(
-            to_value(RuntimeError::from(conflict)).unwrap(),
+            to_value(conflict.into_runtime_error()).unwrap(),
             json!({ "class": "operation", "code": kind, "evidence": legacy })
         );
     }

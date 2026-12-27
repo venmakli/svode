@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -11,23 +10,11 @@ use crate::framing::{Frame, MAX_PAYLOAD_LEN};
 use crate::signals::{ProjectSignal, RelocationSignal, Signal, SignalScope, SignalTarget};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 
-use super::messages::ServerMessage;
 use super::{ChannelError, RequestAddress, ResolvedAddress, control_frame, fits_control};
+use svode_protocol::{ServerMessage, SignalNotification};
 
 const SIGNAL_QUEUE: usize = 32;
 const MAX_INTEREST_SCOPES: usize = 32;
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SignalNotification {
-    Changed {
-        address: RequestAddress,
-        name: String,
-        evidence: Value,
-    },
-    /// Re-read the scopes held by this connection.
-    Refresh,
-}
 
 #[derive(Default)]
 pub(super) struct SignalQueue {

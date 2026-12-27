@@ -15,6 +15,29 @@ use crate::{
 pub(crate) type OperationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, RuntimeError>> + Send + 'a>>;
 
+/// Map domain failures at dispatch, keeping the protocol independent of domain types.
+pub(crate) trait OperationError {
+    fn into_runtime_error(self) -> RuntimeError;
+}
+
+impl OperationError for RuntimeError {
+    fn into_runtime_error(self) -> RuntimeError {
+        self
+    }
+}
+
+impl OperationError for crate::error::AppError {
+    fn into_runtime_error(self) -> RuntimeError {
+        self.into()
+    }
+}
+
+impl OperationError for crate::pages::TreeLoadError {
+    fn into_runtime_error(self) -> RuntimeError {
+        self.into()
+    }
+}
+
 /// Authenticated outer channel input. It is not decoded from operation
 /// parameters, and carries only a weak reference to native peer lifetime.
 pub struct ChannelCallContext {
@@ -735,7 +758,8 @@ macro_rules! operations {
                                     host.admit_operation(stringify!($method), actual_address).await?;
                                     let Parameters { $($param),* } = $args;
                                     $(let $call_context = context.as_deref();)?
-                                    let result = host.$method($($param),* $(, $call_context)?).await?;
+                                    let result = host.$method($($param),* $(, $call_context)?).await
+                                        .map_err($crate::registry::OperationError::into_runtime_error)?;
                                     $crate::registry::encode_result(result, on_channel).await
                                 })
                             }

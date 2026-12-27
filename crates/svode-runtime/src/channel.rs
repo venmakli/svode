@@ -4,7 +4,6 @@ mod client;
 mod events;
 mod flow;
 mod identity;
-mod messages;
 pub(crate) mod owner_profile;
 mod positioned;
 mod server;
@@ -26,25 +25,23 @@ use crate::identity::RuntimeHost;
 use crate::signals::SignalScope;
 use crate::{Address, Connection, RuntimeError, Scope};
 
-pub use crate::outcomes::{OperationKey, OperationOutcome};
 pub use client::ChannelClient;
-pub use events::SignalNotification;
 pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
 use flow::{Link, Writer};
-pub use messages::AgentTool;
-use messages::ServerMessage;
-#[cfg(test)]
-use messages::{ClientMessage, Reply};
 pub use positioned::{
     ChannelStreamProvider, ChannelUploadProvider, PositionedItem, PositionedStream, ResumePosition,
-    StreamQuery, StreamSource,
+    StreamSource,
 };
 pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
+use svode_protocol::ServerMessage;
 pub use svode_protocol::{
-    AgentHelloContext, ClientClass, ClientHello, Generations, MachineIdentity, Rejection,
-    RequestAddress, ServerHello, ShortTopologyContext,
+    AgentHelloContext, AgentTool, ClientClass, ClientHello, Generations, MachineIdentity,
+    OperationKey, OperationOutcome, Rejection, RequestAddress, ServerHello, ShortTopologyContext,
+    SignalNotification, StreamQuery,
 };
+#[cfg(test)]
+use svode_protocol::{ClientMessage, Reply};
 
 const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
 const READ_OWNER_PROFILE: &str = "read_owner_profile";

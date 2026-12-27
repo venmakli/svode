@@ -425,15 +425,16 @@ async fn failed_keyed_mutations_are_retained_and_ordinary_mutations_are_reread()
         let (client, server) = fixture.connect(runtime.clone(), Projection::Interface, owner).await;
         let key = client.operation_key();
         let params = object(json!({"content": "fail"}));
+        let expected = serde_json::to_value(AppError::FileNotFound("creation source".into())).unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 client.call_keyed(address.clone(), CREATE, params.clone(), key).await,
-                Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "file_not_found"
+                Err(ChannelError::Operation(RuntimeError::Operation { code, evidence })) if code == "file_not_found" && evidence == expected
             ));
         }
         assert!(matches!(
             client.operation_outcome(address.clone(), CREATE, key).await.unwrap(),
-            OperationOutcome::Failed { error: RuntimeError::Operation { code, .. } } if code == "file_not_found"
+            OperationOutcome::Failed { error: RuntimeError::Operation { code, evidence } } if code == "file_not_found" && evidence == expected
         ));
         assert_eq!(fixture.create_count.load(Relaxed), 1);
 

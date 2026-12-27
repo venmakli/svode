@@ -59,11 +59,11 @@ use std::future::Future;
 use git::access as repository_access;
 use registry::register_operations;
 pub use registry::{ChannelCallContext, ChannelCapability, ChannelRegistry};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
 
-pub use svode_protocol::{Capability, Projection};
+pub use svode_protocol::{Capability, Projection, RuntimeError};
 
 /// The accepting host, not request parameters, establishes the author source.
 /// Local Desktop and local service calls retain Git config precedence.
@@ -262,43 +262,6 @@ pub trait AddressResolver {
         address: Address<'_>,
     ) -> impl Future<Output = Result<(), error::AppError>> + Send {
         self.admit(address)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RuntimeError {
-    Operation { code: String, evidence: Value },
-    InvalidParameters { message: String },
-    ProjectionDenied,
-    CapabilityUnavailable,
-    AddressDenied,
-    ControlMessageTooLarge,
-    TransportBusy,
-    RuntimeUnavailable,
-    RuntimeRestarted,
-    OperationKeyRequired,
-    OperationKeyMismatch,
-    OperationInstanceChanged,
-    OperationOutcomeUnknown,
-    CreationOutcomeUnknown { key: channel::OperationKey },
-    IncompatibleRuntime { update_host: bool },
-    RemoteConnectionUnavailable,
-    RemoteCapabilityUnavailable { update_host: bool },
-    ResponseEncoding { message: String },
-}
-
-impl RuntimeError {
-    pub(crate) fn operation(code: &'static str, evidence: impl Serialize) -> Self {
-        match serde_json::to_value(evidence) {
-            Ok(evidence) => Self::Operation {
-                code: code.into(),
-                evidence,
-            },
-            Err(error) => Self::ResponseEncoding {
-                message: error.to_string(),
-            },
-        }
     }
 }
 

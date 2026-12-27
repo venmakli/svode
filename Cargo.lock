@@ -5340,6 +5340,7 @@ name = "svode-protocol"
 version = "0.0.1"
 dependencies = [
  "serde",
+ "serde_json",
  "uuid",
 ]
 

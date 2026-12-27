@@ -24,13 +24,13 @@ use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
 use super::events::{Interests, SignalQueue};
 use super::flow::{ByteStream, MAX_JSON_BYTES};
-use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::{
     ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
     OperationOutcome, Rejection, RequestAddress, ResolveAddress, ResolvedAddress,
     SUPPORTED_GENERATIONS, ServerHello, StreamQuery, StreamSource, control_frame, decode,
     fits_control, read_control, reject, run_link, write_control,
 };
+use svode_protocol::{ClientMessage, Reply, ServerMessage};
 
 /// The issued project stays with the accepted Work, including a keyed
 /// outcome or disconnected operation. Derived Gitlink ownership must never

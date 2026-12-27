@@ -9,6 +9,7 @@ use std::{
 };
 
 mod agent_projection;
+mod messages;
 mod mutations;
 
 use futures_util::future::BoxFuture;
@@ -1476,7 +1477,7 @@ async fn wrong_block_offset_fails_the_connection_without_invoking_the_owner() {
                 id: 1,
                 address: fixture.target("served"),
                 operation: "attachments_list".into(),
-                transfer: super::flow::Transfer {
+                transfer: svode_protocol::Transfer {
                     stream_id: 1,
                     length: 90,
                 },

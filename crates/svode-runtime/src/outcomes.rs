@@ -4,32 +4,15 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use svode_protocol::{OperationKey, OperationOutcome};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::channel::RequestAddress;
 use crate::registry::OperationFuture;
 use crate::{Connection, Projection, RuntimeError};
-
-/// A caller can keep the key across reconnects to the same runtime instance.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OperationKey {
-    pub instance_id: Uuid,
-    pub key: Uuid,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum OperationOutcome {
-    Unknown,
-    Running,
-    Completed { value: Value },
-    Failed { error: RuntimeError },
-}
 
 #[derive(Eq, Hash, PartialEq)]
 struct ScopedKey {

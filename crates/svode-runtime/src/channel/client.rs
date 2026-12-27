@@ -19,7 +19,6 @@ use crate::{Capability, RuntimeError};
 
 use super::events::SignalQueue;
 use super::flow::{ByteStream, MAX_JSON_BYTES};
-use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
     AgentHelloContext, AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink,
@@ -28,6 +27,7 @@ use super::{
     UPDATE_OWNER_PROFILE, control_frame, decode, fits_control, read_control, run_link,
     write_control,
 };
+use svode_protocol::{ClientMessage, Reply, ServerMessage};
 
 enum Response {
     Value(Value),

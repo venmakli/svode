@@ -6,6 +6,7 @@ use std::{future::Future, pin::Pin};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use svode_protocol::Transfer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
@@ -17,13 +18,6 @@ pub(super) const MAX_STREAMS: usize = 4;
 pub(super) const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const WINDOW: u64 = 1024 * 1024;
 const CONTROL_QUEUE: usize = 64;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Transfer {
-    pub(super) stream_id: u32,
-    pub(super) length: u64,
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
