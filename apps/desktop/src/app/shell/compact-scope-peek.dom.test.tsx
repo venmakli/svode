@@ -101,6 +101,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
     localHtmlDocumentFile: () => null,
   }));
   mock.module("@/features/media", () => ({
+    heldSvgSnapshot: () => { throw new Error("Unexpected diagram in Compact Page"); },
     formatMediaBytes: (value: number) => `${value} B`,
     formatMediaDuration: (value: number) => String(value),
     mediaFamilyFromFormat: () => null,
