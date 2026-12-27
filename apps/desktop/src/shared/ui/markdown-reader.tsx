@@ -24,8 +24,16 @@ import * as m from "@/paraglide/messages.js";
 import { getLocale } from "@/paraglide/runtime.js";
 import { cn } from "@/shared/lib/utils";
 
-import { diagramBlocks, type DiagramSource } from "./markdown-reader-diagram";
-import { CodeActionsContext, ReaderBlock, ReaderPre } from "./markdown-reader-code";
+import {
+  diagramBlocks,
+  type DiagramSnapshot,
+  type DiagramSource,
+} from "./markdown-reader-diagram";
+import {
+  CodeActionsContext,
+  ReaderBlock,
+  ReaderPre,
+} from "./markdown-reader-code";
 
 type RehypePlugin = NonNullable<StreamdownProps["rehypePlugins"]>[number];
 
@@ -70,7 +78,11 @@ export interface MarkdownReaderImage {
 
 export interface MarkdownReaderPolicy {
   /** Interactive blocks with a per-block wrap toggle and optional copying. */
-  codeBlocks?: { copy: boolean; diagrams?: DiagramSource };
+  codeBlocks?: {
+    copy: boolean;
+    diagrams?: DiagramSource;
+    openDiagram?: (snapshot: DiagramSnapshot) => void;
+  };
   /**
    * A link as the policy shows it; nothing leaves its text. `label` is that
    * text as plain text, without its markup.
@@ -177,14 +189,22 @@ export function MarkdownReader({
   const codeBlocks = Boolean(policy.codeBlocks);
   const canCopy = policy.codeBlocks?.copy ?? false;
   const locale = getLocale();
+  const openDiagram = policy.codeBlocks?.openDiagram;
   const diagrams = policy.codeBlocks?.diagrams;
   const blocks = useMemo(
     () => (diagrams ? diagramBlocks(content) : undefined),
     [content, diagrams],
   );
   const codeActions = useMemo(
-    () => ({ canCopy, locale, diagrams, blocks, theme: colorScheme }),
-    [canCopy, locale, diagrams, blocks, colorScheme],
+    () => ({
+      canCopy,
+      locale,
+      diagrams,
+      openDiagram,
+      blocks,
+      theme: colorScheme,
+    }),
+    [canCopy, locale, diagrams, openDiagram, blocks, colorScheme],
   );
   const components = useMemo<StreamdownProps["components"]>(
     () => ({

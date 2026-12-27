@@ -1,3 +1,4 @@
+import { RASTER_SIDE_LIMIT, RASTER_PIXEL_LIMIT } from "../model/image-limits";
 import {
   useCallback,
   useEffect,
@@ -92,17 +93,24 @@ export function MediaImageViewer({
         : runtimeDimensions,
     [runtimeDimensions, source.height, source.width],
   );
+  const maximumZoom = maxSafeZoom(source);
+  const allowSmallFit =
+    source.snapshot && viewportSize.width > 32 && viewportSize.height > 32;
+  const floor = allowSmallFit ? 0 : MIN_ZOOM;
   const fitScale = dimensions
     ? Math.min(
         1,
-        Math.max(MIN_ZOOM, (viewportSize.width - 32) / dimensions.width),
-        Math.max(MIN_ZOOM, (viewportSize.height - 32) / dimensions.height),
+        source.snapshot ? maximumZoom : MAX_ZOOM,
+        Math.max(floor, (viewportSize.width - 32) / dimensions.width),
+        Math.max(floor, (viewportSize.height - 32) / dimensions.height),
       )
     : 1;
   const scale = viewState.mode === "fit" ? fitScale : viewState.zoom;
   const renderedWidth = dimensions ? dimensions.width * scale : undefined;
   const renderedHeight = dimensions ? dimensions.height * scale : undefined;
-  const maximumZoom = maxSafeZoom(source);
+  const minimumZoom = source.snapshot
+    ? Math.min(MIN_ZOOM, fitScale, scale)
+    : MIN_ZOOM;
   const canUseActualSize = maximumZoom >= 1;
   const canPan =
     Boolean(renderedWidth && renderedWidth > viewportSize.width - 24) ||
@@ -187,10 +195,15 @@ export function MediaImageViewer({
       onRenderError();
       return;
     }
-    const loadedDimensions = {
-      height: image.naturalHeight,
-      width: image.naturalWidth,
-    };
+    // WebViews may constrain decoded image dimensions. Keep the original SVG
+    // measurements and the safety bounds derived from them.
+    const loadedDimensions =
+      source.snapshot && source.width && source.height
+        ? { width: source.width, height: source.height }
+        : {
+            height: image.naturalHeight,
+            width: image.naturalWidth,
+          };
     setRuntimeDimensions(loadedDimensions);
     onReady(loadedDimensions);
     if (source.animated && !gifPlaying) {
@@ -200,10 +213,19 @@ export function MediaImageViewer({
         onRenderError();
       }
     }
-  }, [freezeGif, gifPlaying, onReady, onRenderError, source.animated]);
+  }, [
+    freezeGif,
+    gifPlaying,
+    onReady,
+    onRenderError,
+    source.animated,
+    source.snapshot,
+    source.width,
+    source.height,
+  ]);
 
   const setZoom = (zoom: number) => {
-    const bounded = Math.min(maximumZoom, Math.max(MIN_ZOOM, zoom));
+    const bounded = Math.min(maximumZoom, Math.max(minimumZoom, zoom));
     onViewStateChange((current) => ({
       ...current,
       mode: "custom",
@@ -369,7 +391,7 @@ export function MediaImageViewer({
             <img
               ref={imageRef}
               alt={title}
-              className="m-auto shrink-0"
+              className={cn("m-auto shrink-0", source.snapshot && "max-w-none")}
               crossOrigin={source.remote ? undefined : "anonymous"}
               referrerPolicy={source.remote ? "no-referrer" : undefined}
               draggable={false}
@@ -504,11 +526,11 @@ export function maxSafeZoom(source: MediaSourceDescriptor) {
     return MAX_ZOOM;
   }
   return Math.max(
-    MIN_ZOOM,
+    source.snapshot ? 0 : MIN_ZOOM,
     Math.min(
-      16_384 / source.width,
-      16_384 / source.height,
-      Math.sqrt(40_000_000 / (source.width * source.height)),
+      RASTER_SIDE_LIMIT / source.width,
+      RASTER_SIDE_LIMIT / source.height,
+      Math.sqrt(RASTER_PIXEL_LIMIT / (source.width * source.height)),
     ),
   );
 }

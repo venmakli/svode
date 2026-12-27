@@ -599,9 +599,9 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
       }
 
       // "Open in app" writes the temp file once, on the action only.
-      expect(media.action.kind).toBe("app");
-      expect(media.action.label).toBe(m.sessions_chat_media_open_in_app());
-      await act(async () => media.action.run());
+      expect(media.action!.kind).toBe("app");
+      expect(media.action!.label).toBe(m.sessions_chat_media_open_in_app());
+      await act(async () => media.action!.run());
       expect(saved).toEqual(["4"]);
       expect(systemOpened).toEqual(["/tmp/svode-pasted/voice.wav"]);
 

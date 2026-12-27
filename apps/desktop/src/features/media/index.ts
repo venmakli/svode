@@ -8,3 +8,4 @@ export {
   mediaFailureDescription,
 } from "./lib/failure-label";
 export { portableAssetPath, portableDocumentPath } from "./lib/asset-path";
+export { heldSvgSnapshot } from "./api/held-svg";

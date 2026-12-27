@@ -217,21 +217,22 @@ export function useMediaSession(stableTarget: MediaTarget) {
     [reportSourceFailure],
   );
 
-  const externalOpen = useMemo<ExternalOpenBinding>(
-    () => ({
-      target: mediaExternalOpenTarget(stableTarget, {
-        beforeOpen: async () => {
-          await sessionRef.current?.suspendForExternalOpen();
-        },
-        onAttempt: () => setExternalOpenError(false),
-      }),
+  const externalOpen = useMemo<ExternalOpenBinding | null>(() => {
+    const target = mediaExternalOpenTarget(stableTarget, {
+      beforeOpen: async () => {
+        await sessionRef.current?.suspendForExternalOpen();
+      },
+      onAttempt: () => setExternalOpenError(false),
+    });
+    if (!target) return null;
+    return {
+      target,
       onError: (error) => {
         console.error("Failed to open media externally:", error);
         setExternalOpenError(true);
       },
-    }),
-    [stableTarget],
-  );
+    };
+  }, [stableTarget]);
 
   const prepareFullPageHandoff = useCallback(async () => {
     const session = sessionRef.current;

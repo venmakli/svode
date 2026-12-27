@@ -1,3 +1,4 @@
+import type { OpenHeldMedia } from "../hooks/use-media-opener";
 import { expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -170,7 +171,9 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
     );
   }
 
-  async function mount(first: AgentSessionSnapshotDto, navigate?: (id: string) => void) {
+  const { HeldMediaOpenerContext } = await import("../hooks/use-media-opener");
+
+  async function mount(first: AgentSessionSnapshotDto, navigate?: (id: string) => void, open: OpenHeldMedia | null = null) {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -181,7 +184,9 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
           <ThemeProvider theme="light" setTheme={() => {}}>
             <TooltipProvider>
               <ForkNavigationContext.Provider value={navigate}>
-                <Timeline value={value} />
+                <HeldMediaOpenerContext.Provider value={open}>
+                  <Timeline value={value} />
+                </HeldMediaOpenerContext.Provider>
               </ForkNavigationContext.Provider>
             </TooltipProvider>
           </ThemeProvider>,
@@ -771,6 +776,60 @@ if (process.env.SVODE_MESSAGE_DETAIL_DOM !== "1") {
       await view.update(snapshot(short, false));
       expect(copy()).not.toBeNull();
       expect(messageCopy(view.container)).not.toBeNull();
+    } finally {
+      await unmountAll();
+    }
+  });
+
+  test("only explicit diagram activation opens an immutable image owned by this session", async () => {
+    const opened: Parameters<OpenHeldMedia>[] = [];
+    const summary = "~~~mermaid\nflowchart LR\n  Alpha --> Beta\n~~~\n";
+    const value = snapshot({ ...message(false), summary });
+    try {
+      const { container, update } = await mount(value, undefined, (...args) => opened.push(args));
+      const selector = "[data-markdown-reader-diagram]";
+      for (let n = 0; n < 100 && !container.querySelector(selector); n++) await wait(20);
+      const preview = container.querySelector<HTMLElement>(selector)!;
+      expect(preview.tabIndex).toBe(0);
+      const label = [...preview.querySelectorAll("text")].find((node) => node.textContent === "Alpha")!;
+      const selection = window.getSelection()!;
+      selection.selectAllChildren(label);
+      expect(selection.toString()).toBe("Alpha");
+      await act(async () => preview.click());
+      selection.removeAllRanges();
+      expect(opened).toHaveLength(0);
+      label.textContent = "changed";
+      await act(async () => preview.click());
+      expect(document.activeElement).toBe(preview);
+      await act(async () => {
+        preview.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+      });
+      const expand = container.querySelector<HTMLButtonElement>(`button[aria-label="${m.peek_expand()}"]`)!;
+      await act(async () => expand.click());
+      expect(document.activeElement).toBe(expand);
+      await act(async () => container.querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+      expect(opened).toHaveLength(3);
+      expect(new Set(opened.map(([media]) => media.key)).size).toBe(3);
+      const [media, origin] = opened[2];
+      expect(media.action).toBeUndefined();
+      expect(origin?.fallback?.getAttribute("data-slot")).toBe("message-scroller-viewport");
+      await update({ ...value, session: { ...key, sessionId: "other" } });
+      expect(origin?.signal.aborted).toBe(true);
+      const content = await media.load();
+      if ("unavailable" in content) throw new Error("Missing image");
+      try {
+        const xml = await (await fetch(content.url)).text();
+        const image = new DOMParser().parseFromString(xml, "image/svg+xml").documentElement;
+        expect(image.localName).toBe("svg");
+        expect(image.getAttribute("width")).toBe(String(content.snapshot?.width));
+        expect(image.getAttribute("height")).toBe(String(content.snapshot?.height));
+        expect(image.textContent).toContain("Alpha");
+        expect(image.textContent).toContain("Beta");
+        expect(image.textContent).not.toContain("changed");
+        expect(image.querySelector("script,a,image,foreignObject,[href]")).toBeNull();
+      } finally {
+        content.release?.();
+      }
     } finally {
       await unmountAll();
     }

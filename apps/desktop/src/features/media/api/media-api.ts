@@ -1,3 +1,4 @@
+import { RASTER_SIDE_LIMIT, RASTER_PIXEL_LIMIT } from "../model/image-limits";
 import { validateContentSource } from "@/platform/content-source/content-source-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { listenScopedSignal } from "@/platform/runtime/signals";
@@ -63,6 +64,7 @@ async function loadHeldMedia(target: HeldMedia): Promise<LoadedMediaSource> {
       kind: "unavailable",
     } satisfies MediaFailure;
   }
+  const dimensions = content.snapshot;
   return {
     source: {
       animated: false,
@@ -70,15 +72,20 @@ async function loadHeldMedia(target: HeldMedia): Promise<LoadedMediaSource> {
       family: target.family,
       format: content.mimeType ? mediaFormatFromMime(content.mimeType) : null,
       generation: "",
-      height: null,
+      height: dimensions?.height ?? null,
       inlinePreview: true,
-      intrinsicOversized: false,
+      snapshot: !!dimensions,
+      intrinsicOversized:
+        !!dimensions &&
+        (dimensions.width > RASTER_SIDE_LIMIT ||
+          dimensions.height > RASTER_SIDE_LIMIT ||
+          dimensions.width * dimensions.height > RASTER_PIXEL_LIMIT),
       mimeType: content.mimeType ?? "",
       remote: content.remote,
       requiresRangeRequests: false,
       sizeBytes: content.sizeBytes,
       sourceUrl: content.url,
-      width: null,
+      width: dimensions?.width ?? null,
     },
     release: async () => content.release?.(),
   };
@@ -113,9 +120,10 @@ export async function checkMediaSource(
 export function mediaExternalOpenTarget(
   target: MediaTarget,
   { beforeOpen, onAttempt }: { beforeOpen(): Promise<void>; onAttempt(): void },
-): ExternalOpenTarget {
+): ExternalOpenTarget | null {
   if (target.kind === "held") {
     const { action } = target;
+    if (!action) return null;
     // One action without a choice of applications or a file to reveal.
     return {
       preferenceKey: `held:${action.kind}`,

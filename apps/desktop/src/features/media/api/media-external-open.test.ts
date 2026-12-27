@@ -4,7 +4,51 @@ import { JSDOM } from "jsdom";
 import { createAgentContextSkillMediaSource } from "@/platform/agent-context/agent-context-api";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
-import { mediaExternalOpenTarget } from "./media-api";
+import { heldSvgSnapshot } from "./held-svg";
+import { loadMediaSource, mediaExternalOpenTarget } from "./media-api";
+
+test("held snapshots have no external target and honor SVG byte and raster limits before viewing", async () => {
+  for (const [width, height] of [
+    [15_000, 400],
+    [16_385, 100],
+    [10_000, 5_000],
+  ]) {
+    const target = {
+      kind: "held" as const,
+      ...heldSvgSnapshot("Mermaid", { xml: "<svg/>", width, height }),
+    };
+    expect(
+      mediaExternalOpenTarget(target, {
+        beforeOpen: async () => {},
+        onAttempt() {},
+      }),
+    ).toBeNull();
+    const { source, release } = await loadMediaSource(target);
+    expect(source).toMatchObject({
+      width,
+      height,
+      intrinsicOversized: width !== 15_000,
+      snapshot: true,
+    });
+    await release();
+  }
+  for (const [width, xml, kind] of [
+    [NaN, "<svg/>", "malformed"],
+    [10, "x".repeat(4 * 1024 * 1024 + 1), "resource_limit"],
+  ] as const) {
+    const target = {
+      kind: "held" as const,
+      ...heldSvgSnapshot("Mermaid", { xml, width, height: 10 }),
+    };
+    expect(
+      mediaExternalOpenTarget(target, {
+        beforeOpen: async () => {},
+        onAttempt() {},
+      }),
+    ).toBeNull();
+    await expect(loadMediaSource(target)).rejects.toMatchObject({ kind });
+  }
+});
 
 test("media pauses before opening in any application, not before reveal", async () => {
   const previousWindow = globalThis.window;
@@ -31,6 +75,7 @@ test("media pauses before opening in any application, not before reveal", async 
       onAttempt: () => steps.push("attempt"),
     },
   );
+  if (!target) throw new Error("Missing file action");
   const input =
     '"projectPath":"/work/project","spaceId":null,"targetPath":"clips/Intro.MOV"';
 
@@ -125,6 +170,7 @@ test("a file outside the Space loads and opens through its owner", async () => {
     },
     onAttempt: () => steps.push("attempt"),
   });
+  if (!open) throw new Error("Missing local action");
   await open.open("preview");
   await open.reveal?.();
 

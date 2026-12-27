@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useRef,
+  useEffect,
   useState,
   type ReactNode,
   type RefObject,
@@ -20,6 +21,7 @@ import {
   chatMediaFile,
   locateChatAttachment,
   useSessionFileViewer,
+  type OpenChatHeldMedia,
   type ChatAttachment,
   type ChatAttachmentLocation,
 } from "@/features/agent-sessions";
@@ -64,7 +66,7 @@ type AttachmentPeekTarget =
       file: LocalDocumentFile;
     }
   /** Media of the chat without a file, or an image by its address (R2). */
-  | { kind: "held-media"; media: HeldMedia }
+  | { kind: "held-media"; media: HeldMedia; signal?: AbortSignal }
   | { kind: "session-file"; attachment: ChatAttachment };
 
 /**
@@ -80,7 +82,9 @@ export function ChatAttachmentPeekProvider({
   const [target, setTarget] = useState<AttachmentPeekTarget | null>(null);
   // Where the opening came from, e.g. the badge: the peek returns focus there.
   const sourceRef = useRef<HTMLElement | null>(null);
+  const fallbackRef = useRef<HTMLElement | null>(null);
   const rememberSource = () => {
+    fallbackRef.current = null;
     const focused = document.activeElement;
     sourceRef.current =
       focused instanceof HTMLElement && focused !== document.body
@@ -181,10 +185,19 @@ export function ChatAttachmentPeekProvider({
     [activeRootId, projectPath, rootSpaces, spaces],
   );
 
-  const openHeld = useCallback((media: HeldMedia) => {
+  const openHeld = useCallback<OpenChatHeldMedia>((media, origin) => {
     rememberSource();
-    setTarget({ kind: "held-media", media });
+    fallbackRef.current = origin?.fallback ?? null;
+    setTarget({ kind: "held-media", media, signal: origin?.signal });
   }, []);
+  useEffect(() => {
+    if (target?.kind !== "held-media" || !target.signal) return;
+    const { signal } = target;
+    const close = () => setTarget((active) => active === target ? null : active);
+    if (signal.aborted) close();
+    else signal.addEventListener("abort", close);
+    return () => signal.removeEventListener("abort", close);
+  }, [target]);
 
   return (
     <ChatAttachmentOpenerContext.Provider
@@ -195,6 +208,7 @@ export function ChatAttachmentPeekProvider({
         <ChatAttachmentPeek
           target={target}
           sourceRef={sourceRef}
+          fallbackRef={fallbackRef}
           onClose={() => setTarget(null)}
         />
       </ChatHeldMediaOpenerContext.Provider>
@@ -205,11 +219,13 @@ export function ChatAttachmentPeekProvider({
 function ChatAttachmentPeek({
   target: requested,
   sourceRef,
+  fallbackRef,
   onClose,
 }: {
   target: AttachmentPeekTarget | null;
   /** The element focused when the peek opened, to return focus to. */
   sourceRef: RefObject<HTMLElement | null>;
+  fallbackRef: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
   const navigation = usePeekNavigation(requested, (target) =>
@@ -239,11 +255,12 @@ function ChatAttachmentPeek({
       }
       onRequestClose={() => void leave(() => close(), "close")}
       onCloseAutoFocus={(event) => {
-        const source = sourceRef.current;
+        const source = sourceRef.current?.isConnected ? sourceRef.current : fallbackRef.current;
+        fallbackRef.current = null;
         sourceRef.current = null;
         if (!source?.isConnected) return;
         event.preventDefault();
-        source.focus();
+        source.focus({ preventScroll: true });
       }}
     >
       {target?.kind === "page" ? (
@@ -277,7 +294,7 @@ function ChatAttachmentPeek({
         <SessionFilePeek key={navigation.sessionKey} attachment={target.attachment} onClose={close} />
       ) : target?.kind === "held-media" ? (
         <Suspense fallback={<Skeleton className="m-6 h-48" />}>
-          <MediaSurface held={target.media} onClose={close} />
+          <MediaSurface key={navigation.sessionKey} held={target.media} onClose={close} />
         </Suspense>
       ) : target ? (
         <Suspense fallback={<Skeleton className="m-6 h-48" />}>

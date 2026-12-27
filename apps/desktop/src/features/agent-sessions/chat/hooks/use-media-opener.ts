@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useEffect, useRef, useCallback, type RefObject } from "react";
 import { getRootOpeningEpoch, getSpaceSnapshot } from "@/features/space";
 import {
   isHostOwnedProject,
@@ -6,6 +6,8 @@ import {
 } from "@/platform/runtime/copy-address";
 import { openObservedSessionFile } from "@/platform/content-source/content-source-api";
 import { toast } from "sonner";
+import { heldSvgSnapshot } from "@/features/media";
+import type { DiagramSnapshot } from "@/shared/ui/markdown-reader-diagram";
 import type { HeldMedia } from "@/features/media/app-shell";
 import { openInSystem } from "../api/attachments";
 import type { AgentSessionKeyDto } from "../api/chat";
@@ -22,9 +24,32 @@ import * as m from "@/paraglide/messages.js";
  * Opens media the window holds — without a file, a `data:` image, a shown
  * external image — in the media peek of the app shell (DF-233 R1, R2).
  */
-export type OpenHeldMedia = (media: HeldMedia) => void;
+export type OpenHeldMedia = (
+  media: HeldMedia,
+  origin?: { signal: AbortSignal; fallback: HTMLElement | null },
+) => void;
 
 export const HeldMediaOpenerContext = createContext<OpenHeldMedia | null>(null);
+
+type OpenDiagram = (snapshot: DiagramSnapshot) => void;
+export const DiagramOpenerContext = createContext<OpenDiagram | undefined>(undefined);
+
+/** The timeline outlives individual messages but never owns another session's peek. */
+export function useDiagramOpener(owner: string, viewport: RefObject<HTMLElement | null>) {
+  const open = useContext(HeldMediaOpenerContext);
+  const current = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    current.current?.abort();
+    current.current = null;
+  }, [owner]);
+  const expand = useCallback<OpenDiagram>((snapshot) => {
+    if (!open) return;
+    const controller = new AbortController();
+    current.current = controller;
+    open(heldSvgSnapshot("Mermaid", snapshot), { signal: controller.signal, fallback: viewport.current });
+  }, [open, viewport]);
+  return open ? expand : undefined;
+}
 
 function mediaOpenFailed(error: unknown) {
   toast.error(

@@ -240,9 +240,9 @@ if (process.env.SVODE_TEXT_MEDIA_DOM !== "1") {
         sizeBytes: 8,
       });
       expect(saved).toEqual([]);
-      expect(media.action.kind).toBe("app");
-      expect(media.action.label).toBe(m.sessions_chat_media_open_in_app());
-      await act(async () => media.action.run());
+      expect(media.action!.kind).toBe("app");
+      expect(media.action!.label).toBe(m.sessions_chat_media_open_in_app());
+      await act(async () => media.action!.run());
       expect(saved.length).toBe(1);
       expect(shellOpened).toEqual(["/tmp/svode-pasted/dot.png"]);
       expect(fetches).toBe(0);
@@ -366,9 +366,9 @@ if (process.env.SVODE_TEXT_MEDIA_DOM !== "1") {
         mimeType: null,
         sizeBytes: null,
       });
-      expect(media.action.kind).toBe("browser");
-      expect(media.action.label).toBe(m.sessions_chat_media_open_in_browser());
-      await act(async () => media.action.run());
+      expect(media.action!.kind).toBe("browser");
+      expect(media.action!.label).toBe(m.sessions_chat_media_open_in_browser());
+      await act(async () => media.action!.run());
       expect(shellOpened).toEqual([url]);
 
       // The message mounts again in the same timeline: still shown.

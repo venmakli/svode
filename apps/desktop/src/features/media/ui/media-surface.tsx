@@ -23,6 +23,7 @@ import {
   OpenWithControl,
   useExternalOpenGroup,
   type OpenWithGroup,
+  type ExternalOpenBinding,
 } from "@/features/external-open";
 import * as m from "@/paraglide/messages.js";
 import { PeekIdentity, PeekTopBar } from "@/shared/ui/peek-top-bar";
@@ -47,13 +48,7 @@ import { MediaImageViewer } from "./media-image-viewer";
 import { MediaPlaybackViewer } from "./media-playback-viewer";
 import { MediaFamilyIcon, MediaMetadataPopover } from "./media-toolbar";
 
-export function MediaSurface({
-  changes,
-  onClose,
-  onOpenFullPage,
-  renderMainHeader,
-  ...source
-}: {
+type SurfaceProps = {
   /** The "Changes" of the file in the peek top bar. */
   changes?: ReactNode;
   /** Shows the media file in a peek, with the peek top bar ending in ×. */
@@ -80,7 +75,8 @@ export function MediaSurface({
       /** Media the window holds, only to view it; keep the same object. */
       held: HeldMedia;
     }
-)) {
+);
+export function MediaSurface(source: SurfaceProps) {
   const file = "file" in source ? source.file : null;
   const held = "held" in source ? source.held : null;
   const { path, projectPath, spaceId, spacePath } =
@@ -106,6 +102,46 @@ export function MediaSurface({
     [file, held, path, projectPath, spaceId, spacePath],
   );
   const session = useMediaSession(target);
+  const render = (openWith?: OpenWithGroup) => (
+    <MediaContent
+      {...source}
+      target={target}
+      session={session}
+      openWith={openWith}
+    />
+  );
+  return session.externalOpen ? (
+    <WithExternalOpen binding={session.externalOpen}>{render}</WithExternalOpen>
+  ) : (
+    render()
+  );
+}
+
+function WithExternalOpen({
+  binding,
+  children,
+}: {
+  binding: ExternalOpenBinding;
+  children(group: OpenWithGroup): ReactNode;
+}) {
+  const group = useExternalOpenGroup(binding);
+  return children(group);
+}
+
+function MediaContent({
+  changes,
+  onClose,
+  onOpenFullPage,
+  renderMainHeader,
+  target,
+  session,
+  openWith,
+}: SurfaceProps & {
+  target: MediaTarget;
+  session: ReturnType<typeof useMediaSession>;
+  openWith?: OpenWithGroup;
+}) {
+  const held = target.kind === "held" ? target : null;
   const title =
     target.kind === "held" ? target.name : mediaDisplayName(target.path);
   const openFullPage = onOpenFullPage
@@ -114,7 +150,6 @@ export function MediaSurface({
         onOpenFullPage();
       }
     : undefined;
-  const openWith = useExternalOpenGroup(session.externalOpen);
   const remote =
     target.kind !== "held" &&
     ((target.kind === "local" &&
@@ -133,8 +168,8 @@ export function MediaSurface({
     presentation: "icon" | "text",
     variant: "default" | "outline" = "outline",
   ) =>
-    remote ? null : held ? (
-      unavailable ? null : (
+    remote || !openWith ? null : held ? (
+      unavailable || !held.action ? null : (
         <HeldMediaActionButton
           action={held.action}
           group={openWith}
@@ -245,6 +280,7 @@ export function MediaSurface({
       ) : (
         <MediaFailureState
           failure={session.state.failure}
+          viewOnly={!!held && !held.action}
           renderExternalOpen={(variant) => renderExternalOpen("text", variant)}
           onRetry={session.retry}
         />
@@ -322,10 +358,12 @@ function HeldMediaActionButton({
 }
 
 function MediaFailureState({
+  viewOnly,
   failure,
   renderExternalOpen,
   onRetry,
 }: {
+  viewOnly: boolean;
   failure: MediaFailure;
   renderExternalOpen(variant: "default" | "outline"): ReactNode;
   onRetry(): void;
@@ -341,7 +379,11 @@ function MediaFailureState({
           <FileWarning />
         </EmptyMedia>
         <EmptyTitle>{mediaFailureTitle(failure)}</EmptyTitle>
-        <EmptyDescription>{mediaFailureDescription(failure)}</EmptyDescription>
+        <EmptyDescription>
+          {viewOnly && failure.kind === "runtime_error"
+            ? m.media_malformed_description()
+            : mediaFailureDescription(failure)}
+        </EmptyDescription>
       </EmptyHeader>
       {/* Held media whose data is gone: no retry and no way out. */}
       {failure.kind === "unavailable" ? null : (

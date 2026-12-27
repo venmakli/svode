@@ -34,7 +34,7 @@ export interface LocalMediaFile {
 /**
  * Media the window holds itself, only to view it: data in its memory or an
  * address its owner already shows. Nothing is written to view it; its owner
- * reads it on open, frees it on close and names its one way out of Svode.
+ * reads it on open, frees it on close and may name a way out of Svode.
  */
 export interface HeldMedia {
   /** Unique among the media of its owner. */
@@ -44,7 +44,7 @@ export interface HeldMedia {
   /** Reads the media for the viewer, or why it is unavailable. */
   load(): Promise<HeldMediaContent>;
   /** Opens the media outside Svode, only on the user's action. */
-  action: HeldMediaAction;
+  action?: HeldMediaAction;
 }
 
 export type HeldMediaContent =
@@ -53,6 +53,7 @@ export type HeldMediaContent =
       url: string;
       /** Loaded without CORS mode and without a referrer. */
       remote?: boolean;
+      snapshot?: { width: number; height: number };
       mimeType: string | null;
       sizeBytes: number | null;
       /** Frees what `load` took; runs once the viewer closes. */
@@ -83,6 +84,7 @@ export interface MediaSourceDescriptor {
   height: number | null;
   animated: boolean;
   intrinsicOversized: boolean;
+  snapshot?: boolean;
   inlinePreview: boolean;
   requiresRangeRequests: boolean;
   /** Names one loaded source; a capability for a file. */

@@ -1,4 +1,5 @@
-import { useMemo, type ReactNode } from "react";
+import { DiagramOpenerContext } from "../hooks/use-media-opener";
+import { useContext, useMemo, type ReactNode } from "react";
 import {
   Tooltip,
   TooltipContent,
@@ -99,6 +100,7 @@ export function AgentText({
   /** Only answers opt into code actions. */
   sourceState?: SourceState;
 }) {
+  const openDiagram = useContext(DiagramOpenerContext);
   const content = useMemo(
     () => withMediaImages(text, { complete: !streaming }),
     [text, streaming],
@@ -116,6 +118,7 @@ export function AgentText({
               codeBlocks: {
                 copy: sourceState === "complete",
                 diagrams: sourceState,
+                openDiagram,
               },
             }
           : agentTextPolicy

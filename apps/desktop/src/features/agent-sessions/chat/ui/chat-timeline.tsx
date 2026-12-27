@@ -1,3 +1,4 @@
+import { DiagramOpenerContext, useDiagramOpener } from "../hooks/use-media-opener";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -92,12 +93,15 @@ import * as m from "@/paraglide/messages.js";
  */
 export function ChatTimeline(props: ChatTimelineProps) {
   const { agent, namespace, sessionId, projectPath, lease } = props.session;
+  const owner = JSON.stringify([projectPath, lease, agent, namespace, sessionId]);
+  const viewport = useRef<HTMLDivElement>(null);
+  const expand = useDiagramOpener(owner, viewport);
   return (
     // External images shown stay shown while the timeline is open (`08` R3).
-    <RevealedImagesProvider
-      owner={JSON.stringify([projectPath, lease, agent, namespace, sessionId])}
-    >
-      <TimelineView {...props} />
+    <RevealedImagesProvider owner={owner}>
+      <DiagramOpenerContext.Provider value={expand}>
+        <TimelineView {...props} viewport={viewport} />
+      </DiagramOpenerContext.Provider>
     </RevealedImagesProvider>
   );
 }
@@ -114,12 +118,13 @@ interface ChatTimelineProps {
 }
 
 function TimelineView({
+  viewport,
   session,
   workOwner = null,
   snapshot,
   status = null,
   header,
-}: ChatTimelineProps) {
+}: ChatTimelineProps & { viewport: React.RefObject<HTMLDivElement | null> }) {
   const [manual, setManual] = useState<ManualExpansion>({});
   const toggle = (id: string, open: boolean) =>
     setManual((current) => ({ ...current, [id]: open }));
@@ -141,6 +146,8 @@ function TimelineView({
     <MessageScrollerProvider autoScroll defaultScrollPosition="end">
       <MessageScroller className="@container min-h-0 flex-1">
         <MessageScrollerViewport
+          ref={viewport}
+          tabIndex={-1}
           aria-label={m.sessions_chat_timeline_label()}
           // The scrollbar's room on both edges keeps the column centred, in
           // line with the composer, whether or not the history scrolls.

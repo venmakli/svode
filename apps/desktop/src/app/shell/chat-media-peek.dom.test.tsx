@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useContext, useEffect, useState } from "react";
-import type { ChatAttachment } from "@/features/agent-sessions";
+import type { ChatAttachment, OpenChatHeldMedia } from "@/features/agent-sessions";
 import type { HeldMedia } from "@/features/media/app-shell";
 import type { SpaceInfo } from "@/features/space";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
@@ -190,7 +190,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
 
   let open: ((attachment: ChatAttachment) => void) | null =
     null;
-  let openHeld: ((media: HeldMedia) => void) | null = null;
+  let openHeld: OpenChatHeldMedia | null = null;
   function Opener() {
     const opener = useContext(ChatAttachmentOpenerContext);
     const heldOpener = useContext(ChatHeldMediaOpenerContext);
@@ -423,6 +423,143 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     expect(
       calls.filter((call) => !call.command.startsWith("plugin:event|")),
     ).toEqual([]);
+    await dom.render(null);
+  });
+
+  test("both chat hosts fit view-only snapshots below five percent and return focus even without the trigger", async () => {
+    const size = { width: 632, height: 632 };
+    const previous = globalThis.ResizeObserver;
+    const observers = new Set<() => void>();
+    globalThis.ResizeObserver = class {
+      constructor(private callback: ResizeObserverCallback) {}
+      private update = () => this.callback([], this);
+      observe(node: Element) {
+        if (node.getAttribute("aria-label") !== m.media_image_viewport()) return;
+        Object.defineProperties(node, {
+          clientWidth: { get: () => size.width },
+          clientHeight: { get: () => size.height },
+        });
+        observers.add(this.update);
+        this.update();
+      }
+      disconnect() { observers.delete(this.update); }
+      unobserve() {}
+    };
+    const button = (label: string) => mediaPeek()!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    try {
+      for (const axis of ["width", "height"] as const) {
+        const child = axis === "height";
+        await dom.render(
+          <TooltipProvider>
+            <ChatAttachmentPeekProvider>
+              {child ? <SessionPeek /> : <Opener />}
+            </ChatAttachmentPeekProvider>
+          </TooltipProvider>,
+        );
+        await settle();
+        const host = doc.querySelector("[data-session-peek]") ?? doc.body;
+        const fallback = doc.createElement("div");
+        fallback.tabIndex = -1;
+        const trigger = doc.createElement("button");
+        host.append(fallback, trigger);
+        trigger.focus();
+        const signal = new AbortController().signal;
+        const releases: string[] = [];
+        const media = heldMedia({
+          action: undefined, key: axis, name: "Mermaid",
+          content: {
+            url: "blob:diagram", mimeType: "image/svg+xml", sizeBytes: 512,
+            snapshot: { width: 120, height: 120, [axis]: 15_000 },
+            release: () => releases.push(axis),
+          },
+        }).media;
+        calls.length = 0;
+        await act(async () => openHeld!(media, { signal, fallback }));
+        await settle();
+        expect(identity()).toBe("Mermaid");
+        expect(heldAction()).toBeNull();
+        expect(mediaPeek()!.querySelector("[data-external-open-primary]")).toBeNull();
+        const image = mediaPeek()!.querySelector("img")!;
+        expect(image.style[axis]).toBe("600px");
+        await click(button(m.media_zoom_out()));
+        expect(image.style[axis]).toBe("600px");
+        size[axis] = 1000;
+        await act(async () => { for (const update of observers) update(); });
+        await click(button(m.media_zoom_out()));
+        expect(image.style[axis]).toBe("600px");
+        size[axis] = 632;
+        await act(async () => { for (const update of observers) update(); });
+        await click(button(m.media_zoom_in()));
+        expect(image.style[axis]).toBe("750px");
+        await click(button(m.media_actual_size()));
+        expect(image.style[axis]).toBe("15000px");
+        const viewport = mediaPeek()!.querySelector<HTMLElement>(`[aria-label="${m.media_image_viewport()}"]`)!;
+        viewport.setPointerCapture = () => {};
+        viewport.hasPointerCapture = () => false;
+        await act(async () => {
+          for (const [name, position] of [["pointerdown", 100], ["pointermove", 20], ["pointerup", 20]] as const) {
+            viewport.dispatchEvent(new window.MouseEvent(name, { bubbles: true, clientX: position, clientY: position }));
+          }
+        });
+        expect(axis === "width" ? viewport.scrollLeft : viewport.scrollTop).toBe(80);
+        await click(button(m.media_fit()));
+        expect(image.style[axis]).toBe("600px");
+        if (child) {
+          trigger.remove();
+          await pressEscape(button(m.media_fit()));
+          expect(doc.activeElement === fallback).toBe(true);
+        } else {
+          await click(button(m.peek_close()));
+          expect(doc.activeElement === trigger).toBe(true);
+        }
+        expect(releases).toEqual([axis]);
+        expect(calls.filter((call) => !call.command.startsWith("plugin:event|"))).toEqual([]);
+        fallback.remove();
+        trigger.remove();
+        await dom.render(null);
+      }
+    } finally {
+      globalThis.ResizeObserver = previous;
+      await dom.render(null);
+    }
+  });
+
+  test("late view-only media release once after replacement, dismissal or session change, and failure offers no external action", async () => {
+    await dom.render(<TooltipProvider><ChatAttachmentPeekProvider><Opener /></ChatAttachmentPeekProvider></TooltipProvider>);
+    const close = async () => click(mediaPeek()!.querySelector<HTMLButtonElement>(`button[aria-label="${m.peek_close()}"]`)!);
+    for (const mode of ["replace", "close", "switch"]) {
+      const controller = new AbortController();
+      const releases: string[] = [];
+      let finish!: () => void;
+      const media = heldMedia({
+        action: undefined, key: mode, name: "Waiting",
+        load: () => new Promise(resolve => {
+          finish = () => resolve({
+            url: "blob:late", mimeType: "image/svg+xml", sizeBytes: 20,
+            release: () => releases.push(mode),
+          });
+        }),
+      }).media;
+      await act(async () => openHeld!(media, { signal: controller.signal, fallback: null }));
+      await settle();
+      expect(identity()).toBe("Waiting");
+      if (mode === "replace") {
+        await openHeldMedia(heldMedia({ action: undefined, name: "Next", key: "next" }).media);
+      } else if (mode === "close") await close();
+      else await act(async () => controller.abort());
+      await settle();
+      await act(async () => finish());
+      await settle();
+      expect(identity()).toBe(mode === "replace" ? "Next" : undefined);
+      if (mode === "replace") await close();
+      expect(releases).toEqual([mode]);
+    }
+    await openHeldMedia(heldMedia({ action: undefined, load: async () => { throw new Error("failed"); } }).media);
+    expect(heldAction()).toBeNull();
+    expect(mediaPeek()!.querySelector("[data-external-open-primary]")).toBeNull();
+    expect(mediaPeek()!.textContent).not.toContain(m.media_runtime_error_description());
+    expect(mediaPeek()!.textContent).toContain(m.attachments_retry());
+    await close();
     await dom.render(null);
   });
 

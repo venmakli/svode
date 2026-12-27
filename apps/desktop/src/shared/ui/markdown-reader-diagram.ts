@@ -4,6 +4,12 @@ import { parseMarkdownIntoBlocks } from "streamdown";
 import { markdownFences } from "@/shared/lib/markdown-fences";
 
 export type DiagramSource = "growing" | "complete" | "incomplete";
+export interface DiagramSnapshot {
+  xml: string;
+  width: number;
+  height: number;
+}
+
 export type DiagramTheme = "light" | "dark";
 
 /** Match the reader's block position before it repairs the unfinished tail. */
@@ -76,17 +82,43 @@ async function renderDiagram(source: string, theme: DiagramTheme) {
     }
   }
   root.removeAttribute("style");
+  // Serialize before adoption into the chat DOM. Later mutations and theme
+  // changes cannot alter the independent image opened by the reader.
+  const box = root
+    .getAttribute("viewBox")
+    ?.trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  if (
+    !box ||
+    box.length !== 4 ||
+    !box.every(Number.isFinite) ||
+    box[2] <= 0 ||
+    box[3] <= 0
+  ) {
+    throw new Error("Missing diagram dimensions");
+  }
+  const width = Math.ceil(box[2]);
+  const height = Math.ceil(box[3]);
+  root.setAttribute("width", String(width));
+  root.setAttribute("height", String(height));
+  root.setAttribute(
+    "style",
+    theme === "dark" ? "background:#1f2020" : "background:white",
+  );
+  const snapshot = { width, height, xml: root.outerHTML };
+  root.removeAttribute("style");
   root.setAttribute("width", "100%");
   root.setAttribute("height", "100%");
   root.setAttribute("preserveAspectRatio", "xMidYMid meet");
-  return root;
+  return { svg: root, snapshot };
 }
 
 export function useDiagram(source: string | null, theme: DiagramTheme) {
   const [result, setResult] = useState<{
     source: string;
     theme: DiagramTheme;
-    svg: Element | null;
+    svg: Awaited<ReturnType<typeof renderDiagram>> | null;
   } | null>(null);
   useEffect(() => {
     if (!source) return;

@@ -15,11 +15,12 @@ import {
 import { Block, type BlockProps } from "streamdown";
 import {
   useDiagram,
+  type DiagramSnapshot,
   type diagramBlocks,
   type DiagramSource,
   type DiagramTheme,
 } from "./markdown-reader-diagram";
-import { CodeXmlIcon, WrapTextIcon } from "lucide-react";
+import { CodeXmlIcon, ExpandIcon, WrapTextIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   CodeBlock,
@@ -39,6 +40,7 @@ export const CodeActionsContext = createContext<{
   canCopy: boolean;
   locale: Locale;
   diagrams?: DiagramSource;
+  openDiagram?: (snapshot: DiagramSnapshot) => void;
   blocks?: ReturnType<typeof diagramBlocks>;
   theme: DiagramTheme;
 }>({ canCopy: false, locale: baseLocale, theme: "light" });
@@ -104,19 +106,28 @@ function ReaderCodeBlock({
   language: string;
   diagram?: DiagramSource;
 }) {
-  const { canCopy, locale, theme } = useContext(CodeActionsContext);
+  const { canCopy, locale, theme, openDiagram } =
+    useContext(CodeActionsContext);
   const [wrap, setWrap] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const ready = diagram === "complete" && !!source.trim();
-  const svg = useDiagram(ready ? source : null, theme);
+  const result = useDiagram(ready ? source : null, theme);
   const reason =
     diagram === "incomplete"
       ? m.markdown_reader_diagram_incomplete({}, { locale })
       : diagram === "complete" && !ready
         ? m.markdown_reader_diagram_empty({}, { locale })
-        : svg === null
+        : result === null
           ? m.markdown_reader_diagram_invalid({}, { locale })
           : null;
+  const expand =
+    result && openDiagram
+      ? (trigger: HTMLElement) => {
+          trigger.focus({ preventScroll: true });
+          openDiagram(result.snapshot);
+        }
+      : undefined;
+  const expandLabel = m.peek_expand({}, { locale });
   const codeVisible = !diagram || showSource || !!reason;
   const tokens = useTokens(source, diagram ? "" : language);
   const sourceLabel = m.markdown_reader_diagram_source({}, { locale });
@@ -137,6 +148,18 @@ function ReaderCodeBlock({
               onClick={() => setShowSource((value) => !value)}
             >
               <CodeXmlIcon />
+            </Button>
+          )}
+          {expand && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              title={expandLabel}
+              aria-label={expandLabel}
+              onClick={(event) => expand(event.currentTarget)}
+            >
+              <ExpandIcon />
             </Button>
           )}
           {codeVisible && (
@@ -174,8 +197,12 @@ function ReaderCodeBlock({
         </p>
       )}
       {!codeVisible &&
-        (svg ? (
-          <DiagramPreview svg={svg} />
+        (result ? (
+          <DiagramPreview
+            svg={result.svg}
+            expand={expand}
+            label={expandLabel}
+          />
         ) : (
           <div
             role="status"
@@ -212,10 +239,38 @@ function ReaderCodeBlock({
   );
 }
 
-function DiagramPreview({ svg }: { svg: Element }) {
+function DiagramPreview({
+  svg,
+  expand,
+  label,
+}: {
+  svg: Element;
+  expand?: (trigger: HTMLElement) => void;
+  label: string;
+}) {
   return (
     <div
-      className="h-64 w-full p-3"
+      className="h-64 w-full p-3 aria-[haspopup=dialog]:cursor-zoom-in focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      role={expand ? "button" : undefined}
+      aria-label={expand ? label : undefined}
+      aria-haspopup={expand ? "dialog" : undefined}
+      tabIndex={expand ? 0 : undefined}
+      onClick={(event) => {
+        const selection = window.getSelection();
+        if (
+          selection &&
+          !selection.isCollapsed &&
+          selection.rangeCount &&
+          selection.getRangeAt(0).intersectsNode(event.currentTarget)
+        )
+          return;
+        expand?.(event.currentTarget);
+      }}
+      onKeyDown={(event) => {
+        if (!expand || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        if (!event.repeat) expand(event.currentTarget);
+      }}
       data-markdown-reader-diagram
       ref={(node) => {
         if (node && node.firstChild !== svg) node.replaceChildren(svg);
