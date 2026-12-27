@@ -27,11 +27,13 @@ export interface ProjectConnectionStatus {
 }
 
 export function createConnection(client: RuntimeClient, copy: CopyAddress) {
-  function readProjectConnection(projectPath: string) {
-    return client.request<ProjectConnectionStatus | null>(
+  async function readProjectConnection(projectPath: string) {
+    const copySession = copy.getActiveCopySession();
+    const status = await client.request<ProjectConnectionStatus | null>(
       { type: "project_connection_status", projectPath },
-      { copySession: copy.getActiveCopySession() },
+      { copySession },
     );
+    return copySession === copy.getActiveCopySession() ? status : null;
   }
 
   function retryProjectConnection(projectPath: string) {

@@ -20,7 +20,10 @@ import {
   mockNativeIpc,
 } from "../src/platform/native/testing";
 import { invokeRuntime } from "../src/platform/runtime/client";
-import { listenFileSignal } from "../src/platform/runtime/signals";
+import {
+  listenFileSignal,
+  spaceWatchReady,
+} from "../src/platform/runtime/signals";
 
 const projectId = "same/record";
 const spaceId = String.raw`same\space:"`;
@@ -85,6 +88,7 @@ test("tree, current Page, draft and subscriptions belong to the selected project
       const key = params.space ?? params.spacePath;
       switch (operation) {
         case "open_project":
+          expect(args.copySession).toBeUndefined();
           selectedProject = params.id;
           openings.push(selectedProject);
           return {
@@ -117,6 +121,7 @@ test("tree, current Page, draft and subscriptions belong to the selected project
           watched.push(key);
           return null;
         case "unwatch_space":
+          expect(args.copySession).toBe(copySession);
           return null;
         case "read_page":
           return new Promise((resolve) => {
@@ -251,6 +256,7 @@ test("tree, current Page, draft and subscriptions belong to the selected project
     expect(await outcome).toBe("stale");
   } finally {
     releaseListener();
+    await spaceWatchReady(spaceA);
     editor.clearUnsaved(spaceA, page);
     useSpaceStore.setState(savedStore, true);
     clearNativeMocks();

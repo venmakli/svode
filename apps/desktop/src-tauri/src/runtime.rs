@@ -29,6 +29,7 @@ pub(crate) async fn runtime_request(
     channel: Option<JavaScriptChannelId>,
     connection_id: Option<u64>,
     copy_session: Option<u64>,
+    saved: Option<bool>,
 ) -> Result<Response, RuntimeError> {
     let app = webview.app_handle();
     let label = webview.label();
@@ -98,6 +99,11 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            let saved = svode_client::targets::saved_metadata(
+                &operation,
+                copy_session,
+                saved.unwrap_or(false),
+            )?;
             // Native OS handoff consumes the proof inside Desktop. It is
             // not a generic renderer path lookup operation.
             if matches!(
@@ -168,17 +174,6 @@ pub(crate) async fn runtime_request(
                     && params
                         .get("routineTarget")
                         .is_none_or(serde_json::Value::is_null));
-            let snapshot_proof = if full_session_catalog {
-                remote::linked_sessions::admit_active_snapshot(
-                    app,
-                    window_label,
-                    &params,
-                    source_epoch,
-                )
-                .await
-            } else {
-                None
-            };
             if operation == "open_project"
                 && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)
@@ -274,85 +269,58 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
+            // Resolve the target before asynchronous navigation admission.
+            let routes = app.state::<remote::RemoteRoutes>();
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            let saved_search =
+                routes.saved_local_search_path(window_label, &operation, &params, copy_session)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            let saved_search: Option<String> = None;
+            let saved_path = if saved {
+                Some(
+                    params
+                        .get("projectPath")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or(RuntimeError::AddressDenied)?,
+                )
+            } else {
+                saved_search.as_deref()
+            };
+            let active = if saved_path.is_none() {
+                let route = routes
+                    .route_call(window_label, &operation, &params)?
+                    .ok_or(RuntimeError::AddressDenied)?;
+                if copy_session != route.copy_session() {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
+                Some(route)
+            } else {
+                None
+            };
             let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
             } else {
                 None
             };
-            // Home can show the passive catalogue of a saved remote copy
-            // without assigning that copy to the window or starting agents.
-            if (operation == "agent_sessions_list_saved"
-                || (is_personal_navigation_operation(&operation) && copy_session.is_none()))
-                && let Some(key) = params
-                    .get("projectPath")
-                    .and_then(serde_json::Value::as_str)
-                && copy_address::is_remote_key(key)
-                && (operation == "agent_sessions_list_saved"
-                    || !app
-                        .state::<remote::RemoteRoutes>()
-                        .window(window_label)
-                        .is_some_and(|route| route.root_key() == key))
-            {
-                let route = remote::linked_sessions::saved_remote_route(app, key).await?;
-                let result = match &navigation {
-                    Some(admission) => route.call_navigation(&operation, params, admission).await,
-                    None => route.call(&operation, params, None).await,
+            if let Some(path) = saved_path {
+                let external = copy_address::is_remote_key(path);
+                let route = if external {
+                    remote::linked_sessions::saved_remote_route(app, path).await?
+                } else {
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    if saved_search.is_some() {
+                        routes.saved_local_search_route(path).await?
+                    } else {
+                        remote::linked_sessions::saved_local_route(app, path).await?
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                    return Err(RuntimeError::AddressDenied);
                 };
-                let result = route
-                    .describe_action_error(result, app.package_info())
-                    .await;
-                route.close();
                 if app
                     .state::<svode_runtime::content_source::ContentSourceState>()
                     .epoch(window_label)
                     != source_epoch
-                {
-                    return Err(RuntimeError::RuntimeRestarted);
-                }
-                if operation == "agent_sessions_list_saved" {
-                    return Ok(Response::new(InvokeResponseBody::Json(
-                        remote::linked_sessions::read_only_session_snapshot(result?).to_string(),
-                    )));
-                }
-                return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let saved_search = app
-                .state::<remote::RemoteRoutes>()
-                .saved_local_search_path(window_label, &operation, &params, copy_session)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if let Some(path) = saved_search.as_deref().or_else(|| {
-                if operation == "agent_sessions_list_saved"
-                    || (is_personal_navigation_operation(&operation) && copy_session.is_none())
-                {
-                    params
-                        .get("projectPath")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|path| !copy_address::is_remote_key(path))
-                        .filter(|path| {
-                            operation == "agent_sessions_list_saved"
-                                || !app
-                                    .state::<remote::RemoteRoutes>()
-                                    .window(window_label)
-                                    .is_some_and(|route| route.root_key() == *path)
-                        })
-                } else {
-                    None
-                }
-            }) {
-                let route = if saved_search.is_some() {
-                    app.state::<remote::RemoteRoutes>()
-                        .saved_local_search_route(path)
-                        .await?
-                } else {
-                    remote::linked_sessions::saved_local_route(app, path).await?
-                };
-                if saved_search.is_some()
-                    && app
-                        .state::<svode_runtime::content_source::ContentSourceState>()
-                        .epoch(window_label)
-                        != source_epoch
                 {
                     route.close();
                     return Err(RuntimeError::RuntimeRestarted);
@@ -360,6 +328,13 @@ pub(crate) async fn runtime_request(
                 let result = match &navigation {
                     Some(admission) => route.call_navigation(&operation, params, admission).await,
                     None => route.call(&operation, params, None).await,
+                };
+                let result = if external {
+                    route
+                        .describe_action_error(result, app.package_info())
+                        .await
+                } else {
+                    result
                 };
                 route.close();
                 if app
@@ -377,16 +352,19 @@ pub(crate) async fn runtime_request(
                 };
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
-            let Some(remote) = remote_call_route(app, window_label, &operation, &params)? else {
-                return Err(if copy_session.is_some() {
-                    RuntimeError::RuntimeRestarted
-                } else {
-                    RuntimeError::AddressDenied
-                });
+            let remote = active.ok_or(RuntimeError::AddressDenied)?;
+            let snapshot_proof = if full_session_catalog {
+                remote::linked_sessions::admit_active_snapshot(
+                    app,
+                    window_label,
+                    &params,
+                    source_epoch,
+                )
+                .await
+            } else {
+                None
             };
-            if (copy_session.is_some() || (credential_request && remote.copy_session().is_some()))
-                && copy_session != remote.copy_session()
-            {
+            if !routes.current(window_label, &remote) {
                 return Err(RuntimeError::RuntimeRestarted);
             }
             if matches!(operation.as_str(), "watch_space" | "unwatch_space")
@@ -506,20 +484,6 @@ pub(crate) async fn runtime_request(
         }
     };
     Ok(Response::new(InvokeResponseBody::Json(body)))
-}
-
-fn is_personal_navigation_operation(operation: &str) -> bool {
-    matches!(
-        operation,
-        "navigation_read"
-            | "navigation_pin"
-            | "navigation_keep"
-            | "navigation_unpin"
-            | "navigation_unkeep"
-            | "navigation_forget"
-            | "navigation_retitle"
-            | "navigation_describe"
-    )
 }
 
 fn remote_call_route(

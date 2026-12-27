@@ -12,6 +12,8 @@ import {
   isRemoteCopyKey,
 } from "@/platform/runtime/copy-address";
 import {
+  invokeHome,
+  openHomeStream,
   invokeRuntime,
   openRuntimeStream,
   removeRemoteProject,
@@ -94,7 +96,7 @@ export type SpaceFileEventName =
   | "file:deleted";
 
 export function listProjects(): Promise<SpaceInfoDto[]> {
-  return invokeRuntime<SpaceInfoDto[]>("list_projects");
+  return invokeHome<SpaceInfoDto[]>("list_projects");
 }
 
 export function retryHomeConnection(): Promise<void> {
@@ -109,7 +111,7 @@ export function recheckProjectConfiguration(
 }
 
 export function openProject(id: string): Promise<EnterProjectResultDto> {
-  return invokeRuntime<EnterProjectResultDto>("open_project", { id });
+  return invokeHome<EnterProjectResultDto>("open_project", { id });
 }
 
 export function openProjectWindow(projectId: string): Promise<void> {
@@ -136,7 +138,7 @@ export function activateHomeProject(
   id: string,
   request: ProjectWindowRequestDto,
 ): Promise<EnterProjectResultDto> {
-  return invokeRuntime<EnterProjectResultDto>("activate_home_project", {
+  return invokeHome<EnterProjectResultDto>("activate_home_project", {
     id,
     request,
   });
@@ -204,11 +206,11 @@ export interface CreateProjectInput {
 export function createProject(
   input: CreateProjectInput,
 ): Promise<SpaceInfoDto> {
-  return invokeRuntime<SpaceInfoDto>("create_project", { ...input });
+  return invokeHome<SpaceInfoDto>("create_project", { ...input });
 }
 
 export function openProjectFolder(path: string): Promise<SpaceInfoDto> {
-  return invokeRuntime<SpaceInfoDto>("open_project_folder", { path });
+  return invokeHome<SpaceInfoDto>("open_project_folder", { path });
 }
 
 export function cloneProject(
@@ -216,7 +218,7 @@ export function cloneProject(
   targetPath: string,
   onProgress: (progress: CloneProgressDto) => void,
 ): Promise<SpaceInfoDto> {
-  return openRuntimeStream("project_clone", { url, targetPath }, onProgress);
+  return openHomeStream("project_clone", { url, targetPath }, onProgress);
 }
 
 export function deleteProject(
@@ -226,7 +228,7 @@ export function deleteProject(
 ): Promise<void> {
   if (isRemoteCopyKey(id))
     return removeRemoteProject(id, deleteFiles ?? false, checkOnly);
-  return invokeRuntime<void>("delete_project", { id, deleteFiles });
+  return invokeHome<void>("delete_project", { id, deleteFiles });
 }
 
 export function listSpaces(spacePath: string): Promise<SpaceInfoDto[]> {

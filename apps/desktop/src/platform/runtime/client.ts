@@ -15,6 +15,10 @@ export const invokeRuntime: RuntimeProjection["invokeRuntime"] = (...args) =>
   desktopRuntime().invokeRuntime(...args);
 export const invokeRuntimeDeviceCommand: RuntimeProjection["invokeRuntimeDeviceCommand"] =
   (...args) => desktopRuntime().invokeRuntimeDeviceCommand(...args);
+export const invokeHome: RuntimeProjection["invokeHome"] = (...args) =>
+  desktopRuntime().invokeHome(...args);
+export const openHomeStream: RuntimeProjection["openHomeStream"] = (...args) =>
+  desktopRuntime().openHomeStream(...args);
 export const invokeSavedNavigation: RuntimeProjection["invokeSavedNavigation"] =
   (...args) => desktopRuntime().invokeSavedNavigation(...args);
 export const openRuntimeStream: RuntimeProjection["openRuntimeStream"] = (

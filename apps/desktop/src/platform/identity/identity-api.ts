@@ -1,4 +1,4 @@
-import { invokeRuntime } from "@/platform/runtime/client";
+import { invokeHome, invokeRuntime } from "@/platform/runtime/client";
 import { listenScopedSignal } from "@/platform/runtime/signals";
 
 export interface GitIdentityDto {
@@ -69,13 +69,13 @@ export interface SaveGlobalIdentityInputDto extends Record<string, unknown> {
 }
 
 export function getGlobalIdentity(): Promise<GlobalIdentityResultDto> {
-  return invokeRuntime<GlobalIdentityResultDto>("get_git_identity");
+  return invokeHome<GlobalIdentityResultDto>("get_git_identity");
 }
 
 export function saveGlobalIdentity(
   input: SaveGlobalIdentityInputDto,
 ): Promise<GlobalIdentityMutationResultDto> {
-  return invokeRuntime<GlobalIdentityMutationResultDto>(
+  return invokeHome<GlobalIdentityMutationResultDto>(
     "set_git_identity",
     input,
   );

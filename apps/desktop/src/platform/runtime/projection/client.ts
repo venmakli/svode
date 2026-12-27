@@ -113,14 +113,34 @@ export function createCalls(
     );
   }
 
-  /** An inactive Home row explicitly names its saved copy, not the
-   * window's currently open copy. The native adapter recognizes only the
-   * supported saved-copy navigation operations. */
+  /** Installation commands have no dependency on the active window route. */
+  function invokeHome<T>(
+    operation: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    return invokeRuntimeRequest<T>({ type: "call", operation, params });
+  }
+
+  function openHomeStream<TResult, TMessage>(
+    operation: string,
+    params: Record<string, unknown>,
+    onMessage: (message: TMessage) => void,
+  ): Promise<TResult> {
+    return invokeRuntimeRequest<TResult, TMessage>(
+      { type: "call", operation, params },
+      { onMessage },
+    );
+  }
+
+  /** The client admits only saved-copy navigation and catalogue operations. */
   function invokeSavedNavigation<T>(
     operation: string,
     params: Record<string, unknown>,
   ): Promise<T> {
-    return invokeRuntimeRequest<T>({ type: "call", operation, params });
+    return invokeRuntimeRequest<T>(
+      { type: "call", operation, params },
+      { saved: true },
+    );
   }
 
   /** Open an ordered stream from the runtime operation and return its result. */
@@ -164,9 +184,7 @@ export function createCalls(
         undefined,
         repair,
       );
-    const copySession = device.addressesActiveCopy(operation, params)
-      ? getActiveCopySession()
-      : undefined;
+    const copySession = getActiveCopySession();
     const { onMessage } = transport;
     if (onMessage) {
       transport.onMessage = (message) => {
@@ -645,6 +663,8 @@ export function createCalls(
   return {
     invokeRuntime,
     invokeRuntimeDeviceCommand,
+    invokeHome,
+    openHomeStream,
     invokeSavedNavigation,
     openRuntimeStream,
     removeRemoteProject,

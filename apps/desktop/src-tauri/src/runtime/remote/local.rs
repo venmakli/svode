@@ -190,10 +190,10 @@ impl RemoteRoutes {
         Self(Arc::new(RemoteRoutesState {
             linked: Default::default(),
             session_content: Default::default(),
-            windows: Mutex::new(HashMap::new()),
+            windows: Default::default(),
             copies: Mutex::new(HashMap::new()),
-            copy_attempts: Mutex::new(HashMap::new()),
-            suspended_machines: Mutex::new(HashMap::new()),
+            copy_attempts: Default::default(),
+            suspended_machines: Default::default(),
             local_control: Arc::new(control),
             local_home: tokio::sync::Mutex::new(None),
             local_home_startup: Mutex::new(None),
@@ -452,7 +452,7 @@ impl RemoteRoutes {
             let mut degraded = self.local_degraded.lock().unwrap();
             let current = degraded
                 .get_mut(window)
-                .filter(|source| !windows.contains_key(window) && recheck.matches(source))
+                .filter(|source| windows.get(window).is_none() && recheck.matches(source))
                 .ok_or(RuntimeError::AddressDenied)?;
             if let LocalOpening::ConfigUnreadable {
                 address,
@@ -488,7 +488,7 @@ impl RemoteRoutes {
             } => {
                 before_replace();
                 let mut windows = self.windows.lock().unwrap();
-                if let Some(previous) = windows.remove(window) {
+                if let Some(previous) = windows.detach(window) {
                     previous.close();
                 }
                 self.local_degraded.lock().unwrap().insert(

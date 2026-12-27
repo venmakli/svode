@@ -1,6 +1,6 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime,invokeLinkedSession } from "@/platform/runtime/client";
+import { invokeHome, invokeRuntime, invokeLinkedSession } from "@/platform/runtime/client";
 
 export function pathExists(path: string): Promise<boolean> {
   return invokeCommand<boolean>("path_exists", { path });
@@ -8,7 +8,7 @@ export function pathExists(path: string): Promise<boolean> {
 
 /** A prospective project root chosen from a native folder picker. */
 export function projectTargetExists(path: string): Promise<boolean> {
-  return invokeRuntime("project_target_exists", { path });
+  return invokeHome("project_target_exists", { path });
 }
 
 export function projectPathExists(

@@ -29,11 +29,7 @@ impl RemoteRoutes {
             debug_assert!(matches!(address, Address::Host));
             route.kind
         })?;
-        if let Some(session) = copy_session {
-            let remote = self
-                .window(window)
-                .filter(|route| route.copy_session() == Some(session))
-                .ok_or(RuntimeError::RuntimeRestarted)?;
+        if let Some(remote) = self.host_target(window, copy_session)? {
             // Git config belongs only to the OS-local caller. The paired
             // participant profile is a different, authenticated workflow.
             if matches!(operation, "get_git_identity" | "set_git_identity") {

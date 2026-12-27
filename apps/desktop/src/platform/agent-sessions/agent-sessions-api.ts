@@ -3,6 +3,7 @@ import type { SpaceInfoDto } from "@/platform/space/space-types";
 import {
   invokeLinkedSession,
   invokeRuntime,
+  invokeSavedNavigation,
   readLinkedSessionSource,
 } from "@/platform/runtime/client";
 import type {
@@ -282,7 +283,7 @@ export function listAgentSessions(
 export function listSavedAgentSessions(
   projectPath: string,
 ): Promise<AgentSessionsListResult> {
-  return invokeRuntime<AgentSessionsListResult>("agent_sessions_list_saved", {
+  return invokeSavedNavigation<AgentSessionsListResult>("agent_sessions_list_saved", {
     projectPath,
   });
 }

@@ -1,5 +1,6 @@
 export interface Delivery<Message> {
   copySession?: number;
+  saved?: true;
   connectionId?: number;
   onMessage?: (message: Message) => void;
 }
@@ -21,8 +22,4 @@ export interface DeviceCommands {
     operation: string,
     params: Record<string, unknown>,
   ): (() => Promise<T>) | undefined;
-  addressesActiveCopy(
-    operation: string,
-    params: Record<string, unknown>,
-  ): boolean;
 }

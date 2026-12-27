@@ -3,7 +3,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use svode_client::targets::Opening;
 
 use serde::Serialize;
 
@@ -32,8 +33,6 @@ pub(super) struct CopySource {
     prepared: Option<Arc<PreparedState>>,
 }
 
-static NEXT_COPY_ATTEMPT: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::runtime) struct CopyOpenResult {
@@ -53,31 +52,26 @@ impl CopyOpenResult {
 }
 
 impl RemoteRoutes {
-    pub(super) fn begin_copy_opening(&self, label: &str) -> u64 {
-        let attempt = NEXT_COPY_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-        self.copy_attempts
-            .lock()
-            .unwrap()
-            .insert(label.to_owned(), attempt);
-        attempt
+    pub(super) fn begin_copy_opening(&self, label: &str) -> Opening {
+        self.copy_attempts.lock().unwrap().begin(label)
     }
 
     pub(super) fn finish_copy_opening<T>(
         &self,
         label: &str,
-        attempt: u64,
+        attempt: Opening,
         finish: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let mut attempts = self.copy_attempts.lock().unwrap();
-        if self.client_exiting.load(Ordering::SeqCst) || attempts.get(label) != Some(&attempt) {
+        if self.client_exiting.load(Ordering::SeqCst) {
             return Err(RuntimeError::RuntimeRestarted);
         }
-        attempts.remove(label);
+        attempts.finish(label, attempt)?;
         finish()
     }
 
     pub(crate) fn cancel_copy_opening(&self, label: &str) {
-        self.copy_attempts.lock().unwrap().remove(label);
+        self.copy_attempts.lock().unwrap().cancel(label);
     }
 
     #[cfg(test)]
@@ -128,7 +122,7 @@ impl RemoteRoutes {
         self.release_project(key);
     }
 
-    fn copy_source(&self, key: &str) -> Result<CopySource, RuntimeError> {
+    fn copy_source(&self, key: &str, passive: bool) -> Result<CopySource, RuntimeError> {
         let suspended = self.suspended_machines.lock().unwrap();
         let source = self
             .copies
@@ -137,9 +131,14 @@ impl RemoteRoutes {
             .get(key)
             .cloned()
             .ok_or(RuntimeError::AddressDenied)?;
-        if suspended.contains_key(&source.address.machine_id) {
-            return Err(RuntimeError::RemoteConnectionUnavailable);
-        }
+        suspended.saved(&source.address, passive, || {
+            source.prepared.as_ref().is_some_and(|prepared| {
+                matches!(
+                    *prepared.channel.lock().unwrap(),
+                    PreparedChannel::Waiting(_)
+                )
+            })
+        })?;
         Ok(source)
     }
 
@@ -149,24 +148,16 @@ impl RemoteRoutes {
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
         // Explicit host-registry operations (including removal) may own a
         // freshly prepared authenticated connection.
-        Ok(Arc::new(RemoteProject::external(self.copy_source(key)?)))
+        Ok(Arc::new(RemoteProject::external(
+            self.copy_source(key, false)?,
+        )))
     }
 
     pub(in crate::runtime) fn passive_project_copy(
         &self,
         key: &str,
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
-        let source = self.copy_source(key)?;
-        // A passive Home read must not consume the channel that the explicit
-        // project selection is about to hand to its window.
-        if source.prepared.as_ref().is_some_and(|prepared| {
-            matches!(
-                *prepared.channel.lock().unwrap(),
-                PreparedChannel::Waiting(_)
-            )
-        }) {
-            return Err(RuntimeError::RemoteConnectionUnavailable);
-        }
+        let source = self.copy_source(key, true)?;
         Ok(Arc::new(RemoteProject::external(source)))
     }
 
@@ -191,10 +182,13 @@ impl RemoteRoutes {
         key: &str,
         unchanged: bool,
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
-        let source = self.copy_source(key)?;
-        if unchanged
-            && let Some(active) = self.window(label).filter(|active| active.root_key() == key)
-        {
+        let source = self.copy_source(key, false)?;
+        let existing = self
+            .windows
+            .lock()
+            .unwrap()
+            .reuse(label, unchanged, &source.address);
+        if let Some(active) = existing {
             // An explicit re-selection may carry a fresh authenticated
             // channel even though the window still owns exactly this copy.
             // Repair the existing route, retaining its interests, session

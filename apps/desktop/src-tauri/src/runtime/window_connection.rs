@@ -117,8 +117,8 @@ impl WindowConnectionRequest {
                     let _ = (id, explicit);
                     Err(RuntimeError::AddressDenied)
                 }
-                Self::ProjectConnectionStatus { project_path } => Ok(route
-                    .and_then(|route| route.connection_status(&project_path))
+                Self::ProjectConnectionStatus { project_path } => Ok(routes
+                    .window_status(window, copy_session, &project_path)
                     .unwrap_or(Value::Null)),
                 Self::RetryProjectConnection { project_path } => {
                     let route = route

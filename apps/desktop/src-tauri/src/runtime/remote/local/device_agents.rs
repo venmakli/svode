@@ -41,11 +41,7 @@ impl RemoteRoutes {
         if !host {
             return Ok(None);
         }
-        if let Some(session) = copy_session {
-            let remote = self
-                .window(window)
-                .filter(|route| route.copy_session() == Some(session))
-                .ok_or(RuntimeError::RuntimeRestarted)?;
+        if let Some(remote) = self.host_target(window, copy_session)? {
             // Preserve the existing MCP project context for a selected
             // external copy. A device-host request must never substitute Home.
             let mut params = params.clone();

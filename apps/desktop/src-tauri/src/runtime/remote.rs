@@ -50,6 +50,17 @@ mod terminal;
 
 use status::{ConnectionPhase, ConnectionState};
 use svode_client::recovery::Access;
+use svode_client::targets::{Machines, Openings, ProjectCopy, Recipients};
+
+impl ProjectCopy for RemoteProject {
+    fn address(&self) -> &ProjectAddress {
+        &self.address
+    }
+
+    fn session(&self) -> Option<u64> {
+        self.copy_session()
+    }
+}
 
 pub(crate) struct RemoteRoutes(Arc<RemoteRoutesState>);
 
@@ -66,12 +77,12 @@ impl std::ops::Deref for RemoteRoutes {
 pub(crate) struct RemoteRoutesState {
     pub(crate) linked: linked_sessions::LinkedSessions,
     pub(crate) session_content: session_content::SessionContentRoutes,
-    windows: Mutex<HashMap<String, Arc<RemoteProject>>>,
+    windows: Mutex<Recipients<RemoteProject>>,
     copies: Mutex<HashMap<String, CopySource>>,
-    copy_attempts: Mutex<HashMap<String, u64>>,
+    copy_attempts: Mutex<Openings>,
     // Explicit local disconnect/removal blocks all saved-copy join attempts,
     // including passive Home reads, until authenticated user reconnection.
-    suspended_machines: Mutex<HashMap<uuid::Uuid, ConnectionPhase>>,
+    suspended_machines: Mutex<Machines>,
     local_control: Arc<LocalControl>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
@@ -95,17 +106,13 @@ pub(crate) struct RemoteRoutesState {
 
 impl RemoteRoutes {
     fn machine_routes(&self) -> Vec<Arc<RemoteProject>> {
-        let mut routes: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
+        let mut routes: Vec<_> = self.windows.lock().unwrap().routes().cloned().collect();
         routes.extend(self.linked.remotes());
         routes
     }
 
     pub(crate) fn machine_phase(&self, machine: uuid::Uuid) -> Option<ConnectionPhase> {
-        self.suspended_machines
-            .lock()
-            .unwrap()
-            .get(&machine)
-            .copied()
+        self.suspended_machines.lock().unwrap().phase(machine)
     }
 
     pub(crate) fn machine_channel(&self, machine: uuid::Uuid) -> Option<Arc<ChannelClient>> {
@@ -139,7 +146,7 @@ impl RemoteRoutes {
 
     pub(crate) fn resume_machine(&self, machine: uuid::Uuid) {
         let mut suspended = self.suspended_machines.lock().unwrap();
-        suspended.remove(&machine);
+        suspended.resume(machine);
         for route in self
             .machine_routes()
             .iter()
@@ -153,7 +160,7 @@ impl RemoteRoutes {
 
     pub(crate) fn suspend_machine(&self, machine: uuid::Uuid, phase: ConnectionPhase) {
         let mut suspended = self.suspended_machines.lock().unwrap();
-        suspended.insert(machine, phase);
+        suspended.suspend(machine, phase);
         if phase == ConnectionPhase::MachineRemoved {
             self.copies
                 .lock()
@@ -175,9 +182,7 @@ impl RemoteRoutes {
         action: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let suspended = self.suspended_machines.lock().unwrap();
-        if suspended.contains_key(&machine) {
-            return Err(RuntimeError::RemoteConnectionUnavailable);
-        }
+        suspended.admit(machine)?;
         action()
     }
 
@@ -185,15 +190,33 @@ impl RemoteRoutes {
         self.windows.lock().unwrap().get(label).cloned()
     }
 
+    pub(super) fn window_status(
+        &self,
+        label: &str,
+        session: Option<u64>,
+        project_path: &str,
+    ) -> Option<Value> {
+        self.windows
+            .lock()
+            .unwrap()
+            .bound(label, session)?
+            .connection_status(project_path)
+    }
+
     pub(super) fn admit_copy_session(
         &self,
         window: &str,
         session: u64,
     ) -> Result<(), RuntimeError> {
-        if self.window(window).and_then(|route| route.copy_session()) != Some(session) {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
-        Ok(())
+        self.host_target(window, Some(session)).map(|_| ())
+    }
+
+    fn host_target(
+        &self,
+        window: &str,
+        session: Option<u64>,
+    ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
+        self.windows.lock().unwrap().host(window, session)
     }
 
     pub(super) fn route_call(
@@ -203,30 +226,6 @@ impl RemoteRoutes {
         params: &Value,
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
         svode_runtime::route_operation(operation, params, |address, routing| {
-            // These host-addressed wire calls are connection-owned window
-            // resources, not independent installation-level actions. Their
-            // exact route owns the catalogue/draft/stream or issued Skill
-            // handle; the server proves the object on that channel.
-            if matches!(address, Address::Host)
-                && matches!(
-                    operation,
-                    "agent_runtime_subscribe"
-                        | "agent_runtime_unsubscribe"
-                        | "agent_runtime_release_draft"
-                        | "agent_sessions_hold_catalog"
-                        | "agent_sessions_raise_catalog"
-                        | "agent_sessions_release_catalog"
-                        | "agent_context_list_skill_files"
-                        | "agent_context_read_skill_file"
-                        | "agent_actors_generate_id"
-                )
-            {
-                return self
-                    .window(window)
-                    .filter(|route| route.matches(&address, routing))
-                    .map(Some)
-                    .ok_or(RuntimeError::AddressDenied);
-            }
             self.for_call(window, &address, routing)
         })?
     }
@@ -243,9 +242,7 @@ impl RemoteRoutes {
         params: &Value,
         copy_session: Option<u64>,
     ) -> Result<Option<String>, RuntimeError> {
-        if copy_session.is_some()
-            || !svode_runtime::project_open::registered_search_operation(operation)
-        {
+        if !svode_runtime::project_open::registered_search_operation(operation) {
             return Ok(None);
         }
         svode_runtime::route_operation(operation, params, |address, routing| {
@@ -253,9 +250,13 @@ impl RemoteRoutes {
                 return Err(RuntimeError::AddressDenied);
             };
             if is_remote_key(path)
-                || self
-                    .window(window)
-                    .is_some_and(|route| route.matches(&address, routing))
+                || !self
+                    .windows
+                    .lock()
+                    .unwrap()
+                    .saved_search(window, copy_session, |route| {
+                        route.matches(&address, routing)
+                    })
             {
                 return Ok(None);
             }
@@ -280,13 +281,6 @@ impl RemoteRoutes {
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
         let routes = self.windows.lock().unwrap();
         let bound = routes.get(window);
-        // Host intent cannot be inferred from the active window (which
-        // may be an SSH copy). Use the explicit host route instead.
-        if matches!(address, Address::Host)
-            && operation.scope != svode_protocol::routing::Scope::Project
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if bound.is_none()
             && let Some(error) = self
@@ -298,18 +292,18 @@ impl RemoteRoutes {
         {
             return Err(error);
         }
-        bound
-            .filter(|remote| remote.matches(address, operation))
-            .cloned()
+        routes
+            .active(
+                window,
+                operation,
+                matches!(address, Address::Host),
+                |remote| remote.matches(address, operation),
+            )
             .map(Some)
-            .ok_or(RuntimeError::AddressDenied)
     }
 
     pub(crate) fn current(&self, label: &str, remote: &RemoteProject) -> bool {
-        let windows = self.windows.lock().unwrap();
-        windows
-            .get(label)
-            .is_some_and(|route| std::ptr::eq(route.as_ref(), remote))
+        self.windows.lock().unwrap().current(label, remote)
     }
 
     pub(crate) fn publish_content_export<T>(
@@ -338,25 +332,21 @@ impl RemoteRoutes {
         let windows = self.windows.lock().unwrap();
         // Signal and stream delivery are synchronous; the window cannot
         // retarget between this source check and handing off the frame.
-        (windows
-            .get(label)
-            .is_some_and(|route| std::ptr::eq(route.as_ref(), remote))
-            && remote.live().is_ok())
-        .then(deliver)
+        (windows.current(label, remote) && remote.live().is_ok()).then(deliver)
     }
 
     pub(crate) fn bind(&self, label: &str, remote: Arc<RemoteProject>) {
         let mut windows = self.windows.lock().unwrap();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.local_degraded.lock().unwrap().remove(label);
-        if let Some(previous) = windows.insert(label.into(), remote) {
+        if let Some(previous) = windows.bind(label, remote) {
             previous.close();
         }
     }
 
     pub(crate) fn detach_window(&self, label: &str) {
         self.cancel_copy_opening(label);
-        if let Some(route) = self.windows.lock().unwrap().remove(label) {
+        if let Some(route) = self.windows.lock().unwrap().detach(label) {
             route.close();
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -367,9 +357,9 @@ impl RemoteRoutes {
         self.client_exiting
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut attempts = self.copy_attempts.lock().unwrap();
-        attempts.clear();
+        *attempts = Openings::default();
         let windows = std::mem::take(&mut *self.windows.lock().unwrap());
-        for route in windows.into_values().chain(self.linked.remotes()) {
+        for route in windows.routes().cloned().chain(self.linked.remotes()) {
             route.close();
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -381,7 +371,6 @@ impl RemoteRoutes {
 
     pub(crate) fn release_project(&self, project_id: &str) -> bool {
         let mut windows = self.windows.lock().unwrap();
-        let before = windows.len();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let degraded_removed = {
             let mut degraded = self.local_degraded.lock().unwrap();
@@ -391,7 +380,7 @@ impl RemoteRoutes {
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let degraded_removed = false;
-        windows.retain(|_, remote| {
+        windows.release(|remote| {
             let bound_key = if remote.is_external() {
                 remote.root.to_str()
             } else {
@@ -399,12 +388,11 @@ impl RemoteRoutes {
             };
             if bound_key == Some(project_id) {
                 remote.close();
-                false
-            } else {
                 true
+            } else {
+                false
             }
-        });
-        windows.len() != before || degraded_removed
+        }) || degraded_removed
     }
 }
 

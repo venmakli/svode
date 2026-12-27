@@ -45,6 +45,11 @@ function recipient(session: number) {
       )
         return undefined as Result;
       if (request.operation === "read_page") return "body" as Result;
+      if (
+        request.operation === "navigation_read" ||
+        request.operation === "open_project"
+      )
+        return {} as Result;
       if (request.operation === "stream" && onMessage) {
         stream = (message) => onMessage(message as Message);
         return (await result.promise) as Result;
@@ -57,7 +62,6 @@ function recipient(session: number) {
   const api = createRuntimeProjection(
     client,
     {
-      addressesActiveCopy: () => true,
       invoke: async <T>(command: string) => command as T,
       importVirtual: async <T>(bytes: Uint8Array) => bytes as T,
     },
@@ -161,4 +165,22 @@ test("releasing one of two watch registrations never releases the remaining obse
   owner.publish(3);
   expect(seen).toEqual(["signal"]);
   expect(owner.calls.at(-1)?.request.operation).toBe("unwatch_space");
+});
+
+test("only active calls capture the recipient even when arguments resemble copy keys", async () => {
+  const { api, calls } = recipient(17);
+  await api.invokeRuntime("navigation_read", { projectPath: "notes" });
+  await api.invokeHome("open_project", { id: "opaque" });
+  await api.invokeSavedNavigation("navigation_read", { projectPath: "opaque" });
+  expect(calls[0]?.copySession).toBe(17);
+  expect(calls[1]).not.toHaveProperty("copySession");
+  expect(calls[2]).not.toHaveProperty("copySession");
+  expect(calls[2]).toHaveProperty("saved", true);
+});
+
+test("a detached recipient cannot receive a pending status snapshot", async () => {
+  const { api, copy } = recipient(18);
+  const status = api.readProjectConnection("opaque");
+  copy.setActiveCopySession(undefined);
+  expect(await status).toBeNull();
 });
