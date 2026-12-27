@@ -20,10 +20,11 @@ static LOG_FILES: OnceLock<RollingFileAppender> = OnceLock::new();
 /// Lib targets of the workspace crates Desktop links as normal dependencies.
 /// Their `info` and above reach the default log; a test keeps the list in
 /// step with `Cargo.toml`.
-const WORKSPACE_TARGETS: [&str; 5] = [
+const WORKSPACE_TARGETS: [&str; 6] = [
     "svode_agents",
     "svode_core",
     "svode_install",
+    "svode_protocol",
     "svode_runtime",
     "svode_speech",
 ];
