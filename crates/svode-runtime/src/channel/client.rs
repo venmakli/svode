@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::{Future, pending, ready};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -6,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
+use svode_client::requests::{Delivery, RequestError, Requests};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_core::runtime::identity::{
     DeviceIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
 };
 use svode_protocol::{
-    AgentTool, Capability, ClientHello, ClientMessage, MAX_REQUESTS, OperationKey,
-    OperationOutcome, Reply, RequestAddress, RuntimeError, ServerHello, ServerMessage,
-    SignalNotification, StreamQuery,
+    AgentTool, Capability, ClientHello, ClientMessage, OperationKey, OperationOutcome, Reply,
+    RequestAddress, RuntimeError, ServerHello, ServerMessage, SignalNotification, StreamQuery,
+    Transfer,
     framing::{Frame, MAX_PAYLOAD_LEN, control_frame, decode_control as decode, fits_control},
     routing::names::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, UPDATE_OWNER_PROFILE},
     stream::MAX_JSON_BYTES,
@@ -37,10 +37,17 @@ enum Response {
 type Outcome = Result<Response, ChannelError>;
 type ReplySender = oneshot::Sender<Outcome>;
 
-#[derive(Default)]
-struct Pending {
-    requests: HashMap<u64, Option<ReplySender>>,
-    next_id: u64,
+type Pending = Requests<ReplySender>;
+
+impl From<RequestError> for ChannelError {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Closed => Self::Closed,
+            RequestError::TransferLimit => Self::TransferLimit,
+            RequestError::IdsExhausted => Self::RequestIdsExhausted,
+            RequestError::UnexpectedReply => Self::UnexpectedReply,
+        }
+    }
 }
 
 /// Concurrent operations, interests and streams on one authenticated channel.
@@ -134,22 +141,21 @@ impl ChannelClient {
         owner_profile: Option<ParticipantProfile>,
     ) -> Self {
         let (link, writer) = Link::new();
-        let pending = Arc::new(Mutex::new(Pending::default()));
+        let pending = Arc::new(Mutex::new(Pending::new(hello.instance_id)));
         let events = Arc::new(SignalQueue::default());
         let driver = tokio::spawn({
             let link = link.clone();
             let pending = pending.clone();
             let events = events.clone();
-            let instance_id = hello.instance_id;
             async move {
                 let _closed = CloseLink(link.clone());
                 let outgoing_signals = SignalQueue::default();
                 let result = run_link(io, &link, writer, &outgoing_signals, |inbox| {
-                    client_dispatch(inbox, &link, &pending, &events, instance_id)
+                    client_dispatch(inbox, &link, &pending, &events)
                 })
                 .await;
-                let requests = std::mem::take(&mut pending.lock().unwrap().requests);
-                for sender in requests.into_values().flatten() {
+                let waiters = pending.lock().unwrap().close();
+                for sender in waiters {
                     let error = if matches!(result, Err(ChannelError::UnexpectedReply)) {
                         ChannelError::UnexpectedReply
                     } else {
@@ -315,7 +321,7 @@ impl ChannelClient {
     /// Obtain the served tool definitions and their server-issued addresses,
     /// on this same authenticated Agent connection.
     pub async fn agent_catalogue(&self) -> Result<Vec<AgentTool>, ChannelError> {
-        let mut request = self.request()?;
+        let request = self.request()?;
         request
             .send(control_frame(&ClientMessage::AgentCatalogue {
                 id: request.id,
@@ -331,7 +337,7 @@ impl ChannelClient {
         operation: impl Into<String>,
         key: OperationKey,
     ) -> Result<OperationOutcome, ChannelError> {
-        let mut request = self.request()?;
+        let request = self.request()?;
         request
             .send(control_frame(&ClientMessage::OperationOutcome {
                 id: request.id,
@@ -352,7 +358,7 @@ impl ChannelClient {
         key: Option<OperationKey>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Value, ChannelError> {
-        let mut request = self.request()?;
+        let request = self.request()?;
         let encoded = serde_json::to_vec(&params).map_err(FrameError::Json)?;
         let inline = if encoded.len() <= MAX_PAYLOAD_LEN {
             Some(control_frame(&ClientMessage::Request {
@@ -365,8 +371,13 @@ impl ChannelClient {
         } else {
             None
         };
+        tokio::pin!(cancel);
         if let Some(frame) = inline.filter(|frame| fits_control(frame).unwrap_or(false)) {
-            request.send(frame).await?;
+            tokio::select! {
+                biased;
+                () = &mut cancel => return Err(ChannelError::Cancelled),
+                sent = request.send(frame) => sent?,
+            }
             return value(request.wait(ready(()), cancel).await?);
         }
 
@@ -374,20 +385,17 @@ impl ChannelClient {
             return Err(ChannelError::TransferLimit);
         }
         let length = encoded.len();
-        let transfer = self
-            .link
-            .offer(|transfer| {
-                let frame = control_frame(&ClientMessage::StreamedRequest {
+        let transfer = request
+            .offer(length as u64, &mut cancel, |transfer| {
+                Ok(control_frame(&ClientMessage::StreamedRequest {
                     id: request.id,
                     address,
                     operation,
-                    transfer: transfer.transfer(length),
+                    transfer,
                     key,
-                })?;
-                require_control(frame)
+                })?)
             })
             .await?;
-        request.sent = true;
         value(
             request
                 .wait(
@@ -409,20 +417,19 @@ impl ChannelClient {
         length: u64,
         cancel: impl Future<Output = ()>,
     ) -> Result<(), ChannelError> {
-        let mut request = self.request()?;
-        let transfer = self
-            .link
-            .offer(|transfer| {
-                require_control(control_frame(&ClientMessage::Upload {
+        let request = self.request()?;
+        tokio::pin!(cancel);
+        let transfer = request
+            .offer(length, &mut cancel, |transfer| {
+                Ok(control_frame(&ClientMessage::Upload {
                     id: request.id,
                     address,
                     capability,
                     object,
-                    transfer: transfer.byte_transfer(length),
+                    transfer,
                 })?)
             })
             .await?;
-        request.sent = true;
         value(
             request
                 .wait(transfer.transmit(reader, Some(length)), cancel)
@@ -438,7 +445,7 @@ impl ChannelClient {
         capability: Capability,
         enabled: bool,
     ) -> Result<(), ChannelError> {
-        let mut request = self.request()?;
+        let request = self.request()?;
         request
             .send(control_frame(&ClientMessage::Interest {
                 id: request.id,
@@ -540,7 +547,7 @@ impl ChannelClient {
         capability: Capability,
         query: StreamQuery,
     ) -> Result<ByteStream, ChannelError> {
-        let mut request = self.request()?;
+        let request = self.request()?;
         request
             .send(control_frame(&ClientMessage::OpenStream {
                 id: request.id,
@@ -560,23 +567,12 @@ impl ChannelClient {
         if self.link.is_closed() {
             return Err(ChannelError::Closed);
         }
-        if pending.requests.len() >= MAX_REQUESTS {
-            return Err(ChannelError::TransferLimit);
-        }
-        let id = pending
-            .next_id
-            .checked_add(1)
-            .ok_or(ChannelError::RequestIdsExhausted)?;
-        pending.next_id = id;
         let (outcome, reply) = oneshot::channel();
-        pending.requests.insert(id, Some(outcome));
+        let id = pending.reserve(outcome)?;
         Ok(Request {
             client: self,
             id,
             reply,
-            sent: false,
-            finished: false,
-            cancelled: false,
         })
     }
 }
@@ -607,24 +603,46 @@ struct Request<'a> {
     client: &'a ChannelClient,
     id: u64,
     reply: oneshot::Receiver<Outcome>,
-    sent: bool,
-    finished: bool,
-    cancelled: bool,
 }
 
 impl Request<'_> {
-    async fn send(&mut self, frame: Frame) -> Result<(), ChannelError> {
-        self.client.link.send(require_control(frame)?).await?;
-        self.sent = true;
-        Ok(())
+    fn commit(&self, frame: Frame, transfer: Option<Transfer>) -> Result<Frame, ChannelError> {
+        let frame = require_control(frame)?;
+        self.client
+            .pending
+            .lock()
+            .unwrap()
+            .sent(self.id, transfer)?;
+        Ok(frame)
     }
 
-    fn cancel(&mut self) {
-        if !self.cancelled {
-            self.client
-                .link
-                .try_send(&ClientMessage::Cancel { id: self.id });
-            self.cancelled = true;
+    async fn send(&self, frame: Frame) -> Result<(), ChannelError> {
+        self.client
+            .link
+            .send_prepared(|| self.commit(frame, None))
+            .await
+    }
+
+    async fn offer(
+        &self,
+        length: u64,
+        cancel: impl Future<Output = ()>,
+        announcement: impl FnOnce(Transfer) -> Result<Frame, ChannelError>,
+    ) -> Result<super::flow::Outgoing, ChannelError> {
+        tokio::select! {
+            biased;
+            () = cancel => Err(ChannelError::Cancelled),
+            result = self.client.link.offer(|stream| {
+                let transfer = stream.byte_transfer(length);
+                self.commit(announcement(transfer)?, Some(transfer))
+            }) => result,
+        }
+    }
+
+    fn cancel(&self) {
+        let message = self.client.pending.lock().unwrap().cancel(self.id);
+        if let Some(message) = message {
+            self.client.link.try_send(&message);
         }
     }
 
@@ -635,16 +653,19 @@ impl Request<'_> {
     ) -> Outcome {
         tokio::pin!(upload, cancel);
         let mut uploaded = false;
+        let mut listening = true;
         loop {
             tokio::select! {
                 reply = &mut self.reply => {
-                    self.finished = true;
                     return reply.unwrap_or(Err(ChannelError::Closed));
                 }
                 () = &mut upload, if !uploaded => {
                     uploaded = true;
                 }
-                () = &mut cancel, if !self.cancelled => self.cancel(),
+                () = &mut cancel, if listening => {
+                    listening = false;
+                    self.cancel();
+                }
             }
         }
     }
@@ -652,16 +673,7 @@ impl Request<'_> {
 
 impl Drop for Request<'_> {
     fn drop(&mut self) {
-        if !self.sent {
-            self.client
-                .pending
-                .lock()
-                .unwrap()
-                .requests
-                .remove(&self.id);
-        } else if !self.finished {
-            self.cancel();
-        }
+        self.cancel();
     }
 }
 
@@ -670,13 +682,12 @@ async fn client_dispatch(
     link: &Arc<Link>,
     pending: &Mutex<Pending>,
     events: &SignalQueue,
-    instance: Uuid,
 ) -> Result<(), ChannelError> {
-    let mut bodies = FuturesUnordered::<BoxFuture<'_, (u64, ReplySender, Outcome)>>::new();
+    let mut bodies = FuturesUnordered::<BoxFuture<'_, (u64, u32, Outcome)>>::new();
     loop {
         tokio::select! {
-            Some((id, sender, result)) = bodies.next() => {
-                pending.lock().unwrap().requests.remove(&id);
+            Some((id, stream_id, result)) = bodies.next() => {
+                let sender = pending.lock().unwrap().finish_body(id, stream_id)?;
                 let _ = sender.send(result);
             }
             message = inbox.recv() => {
@@ -684,22 +695,18 @@ async fn client_dispatch(
                 let Some(message) = link.receive(frame)? else { continue };
                 match decode::<ServerMessage>(message)? {
                     ServerMessage::Reply { id, instance_id, outcome } => {
-                        if instance_id != instance {
-                            continue;
-                        }
-                        let sender = pending.lock().unwrap().requests.get_mut(&id).and_then(Option::take)
-                            .ok_or(ChannelError::UnexpectedReply)?;
-                        match outcome {
-                            Reply::Body { transfer } => {
+                        let delivery = pending.lock().unwrap().reply(id, instance_id, outcome)?;
+                        match delivery {
+                            Delivery::Stale => continue,
+                            Delivery::ReceiveBody(transfer) => {
                                 let mut bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
                                 bodies.push(Box::pin(async move {
                                     let result = bytes.read_json().await.and_then(operation_reply);
-                                    (id, sender, result)
+                                    (id, transfer.stream_id, result)
                                 }));
                             }
-                            other => {
-                                pending.lock().unwrap().requests.remove(&id);
-                                let result = match other {
+                            Delivery::Complete { waiter: sender, reply } => {
+                                let result = match reply {
                                     Reply::Stream { stream_id, length } => Ok(Response::Stream(link.begin_receive(stream_id, length)?)),
                                     other => operation_reply(other),
                                 };
@@ -709,7 +716,8 @@ async fn client_dispatch(
                     }
                     ServerMessage::Signal { event } => events.push(event),
                     ServerMessage::Rejected { error } => {
-                        for sender in pending.lock().unwrap().requests.values_mut().filter_map(Option::take) {
+                        let waiters = pending.lock().unwrap().close();
+                        for sender in waiters {
                             let _ = sender.send(Err(ChannelError::Rejected(error.clone())));
                         }
                         return Ok(());

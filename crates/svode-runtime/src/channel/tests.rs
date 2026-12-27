@@ -11,6 +11,7 @@ use std::{
 mod agent_projection;
 mod messages;
 mod mutations;
+mod request_frames;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};

@@ -1,5 +1,7 @@
 //! Transport-independent state of a single Svode channel.
 
+pub mod requests;
+
 use svode_protocol::{
     AgentHelloContext, Capability, ClientHello, ClientMessage, DeviceIdentity, GENERATION,
     Generations, ParticipantProfile, Projection, Rejection, ServerHello, ServerMessage,

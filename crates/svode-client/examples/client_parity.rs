@@ -1,10 +1,11 @@
 //! Run the same byte transport natively and from JavaScript without a host runtime.
 use serde_json::{Value, json};
+use svode_client::requests::{Delivery, Requests};
 use svode_client::{Endpoint, Handshake, HandshakeError, Progress};
 use svode_protocol::{
     AgentHelloContext, CallerIdentity, Capability, ClientClass, ClientHello, DeviceIdentity,
-    GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, SUPPORTED_GENERATIONS,
-    ServerHello, ServerMessage,
+    GENERATION, MachineIdentity, ParticipantProfile, Projection, Rejection, Reply,
+    SUPPORTED_GENERATIONS, ServerHello, ServerMessage,
     framing::{control_frame, encode_frame},
 };
 use uuid::Uuid;
@@ -58,6 +59,34 @@ fn deliver(mut handshake: Handshake, reply: Option<ServerMessage>, chunk: usize)
         }
     }
     panic!("complete frame did not finish the handshake")
+}
+
+fn requests(instance: Uuid) -> Value {
+    let mut calls = Requests::new(instance);
+    let first = calls.reserve("first").unwrap();
+    let second = calls.reserve("second").unwrap();
+    calls.sent(first, None).unwrap();
+    calls.sent(second, None).unwrap();
+    assert!(matches!(
+        calls.reply(first, Uuid::nil(), Reply::Cancelled),
+        Ok(Delivery::Stale)
+    ));
+    let cancel = calls.cancel(first).unwrap();
+    assert!(calls.cancel(first).is_none());
+    let deliveries = [second, first].map(|id| {
+        let reply = Reply::Ok { value: json!(id) };
+        let Delivery::Complete { waiter, reply } = calls.reply(id, instance, reply).unwrap() else {
+            panic!("missing reply");
+        };
+        json!({ "waiter": waiter, "reply": reply })
+    });
+    assert_eq!(deliveries[0]["waiter"], "second");
+    assert_eq!(deliveries[1]["waiter"], "first");
+    let last = calls.reserve("interrupted").unwrap();
+    calls.sent(last, None).unwrap();
+    let closed = calls.close().collect::<Vec<_>>();
+    assert_eq!(closed, ["interrupted"]);
+    json!({ "cancel": encode_frame(&control_frame(&cancel).unwrap()).unwrap(), "deliveries": deliveries, "closed": closed })
 }
 
 fn transcript(fragment: u64) -> String {
@@ -121,7 +150,10 @@ fn transcript(fragment: u64) -> String {
         "owner_identity_unavailable"
     );
     assert_eq!(cases[5]["result"], "closed");
-    json!({ "fragment": fragment.to_string(), "cases": cases }).to_string()
+    let instance =
+        serde_json::from_value(cases[0]["result"]["hello"]["instanceId"].clone()).unwrap();
+    json!({ "fragment": fragment.to_string(), "cases": cases, "requests": requests(instance) })
+        .to_string()
 }
 
 fn main() {

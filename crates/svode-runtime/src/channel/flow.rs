@@ -137,6 +137,24 @@ impl Link {
         }
     }
 
+    /// Reserve queue space before committing a request to the driver. Dropping
+    /// the future while blocked leaves no announcement or cancellation to send.
+    pub(super) async fn send_prepared(
+        &self,
+        prepare: impl FnOnce() -> Result<Frame, ChannelError>,
+    ) -> Result<(), ChannelError> {
+        let permit = tokio::select! {
+            biased;
+            () = self.until_closed() => return Err(ChannelError::Closed),
+            result = self.control.reserve() => result.map_err(|_| ChannelError::Closed)?,
+        };
+        permit.send(Control::Frame {
+            frame: prepare()?,
+            flushed: None,
+        });
+        Ok(())
+    }
+
     pub(super) async fn send_and_flush(&self, frame: Frame) -> Result<(), ChannelError> {
         let (flushed, receipt) = oneshot::channel();
         self.control
@@ -165,7 +183,7 @@ impl Link {
         // Allocation and enqueue are ordered. No data transfer holds this lock.
         let _ordered = self.offers.lock().await;
         let mut transfer = self.begin_send()?;
-        self.send(announcement(&transfer)?).await?;
+        self.send_prepared(|| announcement(&transfer)).await?;
         transfer.offered = true;
         Ok(transfer)
     }
