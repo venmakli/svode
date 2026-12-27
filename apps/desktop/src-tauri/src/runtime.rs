@@ -14,7 +14,6 @@ use tauri::{AppHandle, Manager, Webview};
 use crate::error::AppError;
 
 pub(crate) mod copy_address;
-mod git_credentials;
 mod web_viewport;
 mod window_connection;
 
@@ -45,7 +44,16 @@ pub(crate) async fn runtime_request(
         .epoch(label);
     let (request, credential_request) = match request {
         DesktopRequest::Runtime(request) => (request, false),
-        DesktopRequest::GitCredentials(request) => (request.into_runtime(), true),
+        DesktopRequest::GitCredentials(request) => {
+            let (operation, params) = request.into_call();
+            (
+                Request::Call {
+                    operation: operation.into(),
+                    params: serde_json::Value::Object(params),
+                },
+                true,
+            )
+        }
         DesktopRequest::LinkedSession(request) => {
             let stream = channel.map(|id| {
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());

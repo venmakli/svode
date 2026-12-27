@@ -374,7 +374,7 @@ impl RemoteProject {
         if matches!(route, Route::Actors | Route::AgentActors | Route::Context) {
             let host_project = evidence["projectPath"].as_str()?.to_owned();
             if route == Route::Actors {
-                self.scope_repository(&mut evidence);
+                Project(self).repository(&mut evidence);
             } else if route == Route::AgentActors {
                 let key = self
                     .scope_host_artifact(&host_project, evidence["ownerPath"].as_str()?)
@@ -402,42 +402,11 @@ impl RemoteProject {
             }
             return Project(self).signal(route, &address, &name, evidence);
         }
-        if route == Route::Lfs {
-            let mut payload = evidence["status"].take();
-            let id = evidence["spaceId"].as_str();
-            payload["spaceId"] = match id {
-                Some(id) if self.is_external() => json!(super::space_key(&self.address, id)),
-                Some(id) => json!(id),
-                None => Value::Null,
-            };
-            payload["projectPath"] = json!(self.root);
-            return Some(json!({ "name": name, "payload": payload }));
-        }
-        if route == Route::Assets {
-            let space = if address == self.project_target() {
-                let key = self.artifact_key(evidence["relativePath"].as_str()?).ok()?;
-                let target = self.space_target(Path::new(&key)).ok()?;
-                Project(self).space_path(&target)?
-            } else {
-                Project(self).space_path(&address)?
-            };
-            return Some(
-                json!({ "name": name, "payload": { "projectPath": self.root, "space": space } }),
-            );
-        }
-        if route == Route::Git {
-            self.scope_git_evidence(&mut evidence).ok()?;
-            if name == "space:synced"
-                && self.is_external()
-                && let Some(id) = evidence["spaceId"].as_str()
-            {
-                evidence["spaceId"] = json!(super::space_key(&self.address, id));
-            }
-            return Some(json!({"name":name,"payload":evidence}));
-        }
-        if route == Route::Repository {
-            evidence["repositoryId"].as_str()?;
-            self.scope_repository(&mut evidence);
+        if matches!(
+            route,
+            Route::Git | Route::Repository | Route::Assets | Route::Lfs
+        ) {
+            return Project(self).git_signal(route, &address, &name, evidence);
         } else if route == Route::Attachments {
             evidence["spacePath"] = json!(Project(self).space_path(&address)?);
             evidence["projectPath"] = json!(self.root);

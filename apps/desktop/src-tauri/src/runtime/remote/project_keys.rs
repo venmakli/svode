@@ -29,6 +29,16 @@ impl Keys for RemoteProject {
     fn issued_path(&self, id: &str) -> Option<String> {
         self.spaces.lock().unwrap().get(id).cloned()
     }
+    fn absolute(&self, path: &str) -> bool {
+        path.starts_with('/') || super::settings::drive_absolute(path)
+    }
+    fn folder_space(&self, relative: &str) -> Option<String> {
+        self.space_folders
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, folder)| (relative == folder).then(|| id.clone()))
+    }
     fn child_id(&self, key: &str) -> Result<String, RuntimeError> {
         self.spaces
             .lock()

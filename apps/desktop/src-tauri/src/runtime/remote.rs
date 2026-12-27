@@ -35,7 +35,6 @@ mod client;
 pub(crate) mod config_repair;
 mod content_export;
 pub(crate) mod copy;
-mod git_projection;
 mod git_transfers;
 mod import;
 pub(crate) mod linked_sessions;

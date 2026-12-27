@@ -14,6 +14,8 @@ pub trait Keys: ProjectCopy {
     fn space_id(&self, key: &str) -> Result<Option<String>, RuntimeError>;
     fn space_key(&self, id: &str) -> String;
     fn issued_path(&self, id: &str) -> Option<String>;
+    fn absolute(&self, path: &str) -> bool;
+    fn folder_space(&self, relative: &str) -> Option<String>;
     fn child_id(&self, key: &str) -> Result<String, RuntimeError>;
     fn related(&self, kind: &str, id: &str) -> String;
     fn local_path(&self, path: &str) -> Result<String, RuntimeError>;

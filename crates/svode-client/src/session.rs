@@ -34,6 +34,7 @@ struct Admission {
 
 /// A pending delivery keeps its exact admission alive, not the transport.
 /// Equal addresses, server instances and counters in two windows do not match.
+#[derive(Clone)]
 pub struct Delivery(Arc<Admission>);
 
 pub struct OutcomeRead {

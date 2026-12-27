@@ -3,6 +3,7 @@
 pub mod active;
 pub mod agent_sessions;
 pub mod flow;
+pub mod git;
 pub mod host;
 pub mod interests;
 pub mod management;

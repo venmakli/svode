@@ -9,8 +9,6 @@ use crate::project::{AgentPaths, Project};
 
 pub trait Addresses: AgentPaths {
     fn decode_related(&self, value: &mut Value, kind: &str) -> Result<(), RuntimeError>;
-    fn repository(&self, value: &mut Value);
-    fn absolute(&self, path: &str) -> bool;
     fn catalogue_path<'a>(&self, path: &'a str) -> &'a str;
     fn admits_catalogue(&self, path: &str, standalone: Option<&str>) -> bool;
 }
@@ -153,7 +151,7 @@ impl<K: Addresses> Project<'_, K> {
     }
 
     fn scope_review(&self, review: &mut Value) {
-        self.0.repository(review);
+        self.repository(review);
         if let Some(path) = review["ownerPath"].as_str() {
             review["ownerPath"] = json!(self.0.related("actor-owner-review", path));
         }
@@ -297,11 +295,11 @@ impl<K: Addresses> Project<'_, K> {
         }
         match operation {
             "actors_get_catalog" | "actors_refresh_catalog" | "actors_get_activity" => {
-                self.0.repository(value)
+                self.repository(value)
             }
             "actors_apply_mutation" => {
                 if let Some(catalog) = value.get_mut("catalog") {
-                    self.0.repository(catalog);
+                    self.repository(catalog);
                 }
             }
             "actors_preview_mutation"

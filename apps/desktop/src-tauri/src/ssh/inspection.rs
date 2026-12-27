@@ -12,6 +12,10 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use svode_client::git::{
+    credentials::{GitCredentialRequest, Target as CredentialTarget},
+    progress::CloneProgress,
+};
 use svode_client::management::Owner;
 use svode_client::outcomes::{self, Check};
 use svode_core::process::{ProcessTree, TreeStop};
@@ -21,7 +25,6 @@ use svode_install::portable_inspection::{MAX_OUTPUT, SCRIPT, parse, supported_ta
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, ProjectAddress, Rejection, RequestAddress,
     routing::names::{LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION},
-    stream::PositionedItem,
 };
 use svode_runtime::{
     channel::{ChannelClient, ChannelError},
@@ -1836,14 +1839,14 @@ async fn provision_project(
         )));
     }
     let key = channel.operation_key();
-    let progress_id = (operation == "project_clone").then(|| Uuid::new_v4().to_string());
-    let mut follower = if let Some(id) = &progress_id {
+    let progress = CloneProgress::host(operation, Uuid::new_v4);
+    let mut follower = if let Some(attempt) = &progress {
         Some(
             channel
                 .follow(
                     RequestAddress::Host,
-                    Capability::ProjectProvisioning,
-                    id.clone(),
+                    attempt.capability,
+                    attempt.id.clone(),
                     None,
                 )
                 .await
@@ -1870,7 +1873,7 @@ async fn provision_project(
     let call = channel.call_keyed(
         RequestAddress::Host,
         operation,
-        request.parameters(progress_id),
+        request.parameters(progress.as_ref().map(|attempt| attempt.id.clone())),
         key,
     );
     tokio::pin!(call);
@@ -1881,12 +1884,12 @@ async fn provision_project(
                 _ = session.cancel.changed() => return Err(ProvisionError::Abandoned),
                 item = follower.next() => {
                     match item {
-                        Ok(Some(PositionedItem::Snapshot { value, .. } | PositionedItem::Delta { value, .. })) => {
+                        Ok(Some(item)) => {
+                            let Some(value) = progress.as_ref().and_then(|attempt|attempt.event(item)) else {continue};
                             if let (Some(phase), Some(percent)) = (value["phase"].as_str(), value["percent"].as_u64()) {
                                 session.events.send(InspectionEvent::ProvisionProgress { phase:phase.to_owned(), percent:percent.min(100) as u32 }).map_err(|_| ProvisionError::Abandoned)?;
                             }
                         }
-                        Ok(Some(PositionedItem::Gap)) => {},
                         Ok(None) | Err(_) => { break tokio::select! { result = &mut call => result, _ = session.cancel.changed() => return Err(ProvisionError::Abandoned) }; }
                     }
                 }
@@ -1930,17 +1933,17 @@ enum CredentialFollowup {
     Disconnected,
 }
 
-fn credential_parameters(request: &ProvisionRequest) -> Option<Map<String, Value>> {
+fn credential_target(request: &ProvisionRequest) -> Option<CredentialTarget> {
     let ProvisionRequest::Clone { url, target_path } = request else {
         return None;
     };
     if !svode_runtime::project_provisioning::valid_clone_url(url) {
         return None;
     }
-    Some(Map::from_iter([
-        ("targetPath".into(), Value::String(target_path.clone())),
-        ("remoteUrl".into(), Value::String(url.clone())),
-    ]))
+    Some(CredentialTarget::RootClone {
+        target_path: target_path.clone(),
+        remote_url: url.clone(),
+    })
 }
 
 async fn provision_credentials(
@@ -1951,10 +1954,14 @@ async fn provision_credentials(
     machine: &MachineIdentity,
     request: &ProvisionRequest,
 ) -> Result<CredentialFollowup, SshError> {
-    let params = credential_parameters(request).ok_or_else(stale)?;
+    let target = credential_target(request).ok_or_else(stale)?;
+    let (operation, params) = GitCredentialRequest::Prepare {
+        target: target.clone(),
+    }
+    .into_call();
     let mut notice = None;
     loop {
-        let plan = channel.call(RequestAddress::Host, "git_credential_plan_clone", params.clone()).await.unwrap_or_else(|_| {
+        let plan = channel.call(RequestAddress::Host, operation, params.clone()).await.unwrap_or_else(|_| {
             serde_json::json!({"machineName":machine.name,"remoteUrl":params["remoteUrl"],"authMethod":"unknown","planId":null,"storage":null})
         });
         if plan["authMethod"] == "unknown" {
@@ -1979,16 +1986,14 @@ async fn provision_credentials(
                     && plan["planId"].as_str() == Some(&submission.plan_id) =>
             {
                 let id = submission.plan_id;
-                let mut values = params.clone();
-                values.extend([
-                    ("planId".into(), Value::String(id.clone())),
-                    ("username".into(), Value::String(submission.username)),
-                    ("password".into(), Value::String(submission.password)),
-                ]);
-                match channel
-                    .call(RequestAddress::Host, "git_credential_save_clone", values)
-                    .await
-                {
+                let (operation, values) = GitCredentialRequest::Save {
+                    target: target.clone(),
+                    plan_id: id.clone(),
+                    username: submission.username,
+                    password: submission.password,
+                }
+                .into_call();
+                match channel.call(RequestAddress::Host, operation, values).await {
                     Ok(_) => return Ok(CredentialFollowup::Retry),
                     Err(ChannelError::Operation(error))
                         if !matches!(
@@ -2028,15 +2033,15 @@ async fn check_provision_credentials(
     request: &ProvisionRequest,
     plan_id: &str,
 ) -> Result<CredentialFollowup, SshError> {
-    let mut params = credential_parameters(request).ok_or_else(stale)?;
-    params.insert("planId".into(), Value::String(plan_id.into()));
+    let target = credential_target(request).ok_or_else(stale)?;
+    let (operation, params) = GitCredentialRequest::Check {
+        target: target.clone(),
+        plan_id: plan_id.into(),
+    }
+    .into_call();
     loop {
         match channel
-            .call(
-                RequestAddress::Host,
-                "git_credential_check_clone",
-                params.clone(),
-            )
+            .call(RequestAddress::Host, operation, params.clone())
             .await
         {
             Ok(value) if value == "saved" => return Ok(CredentialFollowup::Retry),
@@ -2069,11 +2074,7 @@ async fn check_provision_credentials(
             Some(Action::CheckProvisionCredentials {
                 request: next,
                 plan_id: id,
-            }) if id == plan_id
-                && credential_parameters(&next).is_some_and(|mut p| {
-                    p.insert("planId".into(), Value::String(id.clone()));
-                    p == params
-                }) => {}
+            }) if id == plan_id && credential_target(&next).as_ref() == Some(&target) => {}
             Some(Action::CancelProvisionCredentials) => return Ok(CredentialFollowup::Dismissed),
             _ => return Ok(CredentialFollowup::Disconnected),
         }

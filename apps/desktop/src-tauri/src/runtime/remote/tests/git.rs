@@ -254,6 +254,14 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let (push,())=tokio::join!(push,observe);
         assert!(push.is_ok(),"{push:?}");
         assert_eq!(host_git(&home,&bare,&["rev-parse",&branch]),host_git(&home,&first_path,&["rev-parse","HEAD"]));
+        // A new connection can only observe the owner's snapshot. It cannot
+        // replay the completed push or rewind this subscriber's position.
+        first_channel.disconnect();
+        let restored=tokio::time::timeout(Duration::from_secs(8),transfer.recv()).await.unwrap().unwrap();
+        assert_eq!(restored["type"],"snapshot");
+        assert!(restored["position"].as_u64().unwrap()>1);
+        assert!(restored["items"].as_array().unwrap().is_empty());
+        assert!(!Arc::ptr_eq(&first_channel,&first.connect().await.unwrap()));
         call(&first,"unsubscribe_git_transfer",json!({"projectPath":alias,"subscriptionId":sub})).await;
         assert!(first.state.lock().await.git_transfers.is_empty());
 

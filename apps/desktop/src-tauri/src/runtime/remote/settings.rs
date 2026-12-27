@@ -9,7 +9,7 @@ use svode_protocol::RuntimeError;
 // The catalogue presents projectPath without the verbatim prefix,
 // but canonical owner and reference paths can still carry it. This
 // is the host's syntax, even when the WebView runs on another OS.
-fn drive_absolute(path: &str) -> bool {
+pub(super) fn drive_absolute(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 impl Addresses for RemoteProject {
@@ -21,12 +21,6 @@ impl Addresses for RemoteProject {
 
     fn decode_related(&self, value: &mut Value, kind: &str) -> Result<(), RuntimeError> {
         self.un_scope_related(value, kind)
-    }
-    fn repository(&self, value: &mut Value) {
-        self.scope_repository(value)
-    }
-    fn absolute(&self, path: &str) -> bool {
-        path.starts_with('/') || drive_absolute(path)
     }
     fn admits_catalogue(&self, path: &str, standalone: Option<&str>) -> bool {
         // A selected alias can differ from the canonical drive path.

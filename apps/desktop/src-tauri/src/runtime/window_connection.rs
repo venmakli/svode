@@ -16,7 +16,7 @@ pub(crate) enum DesktopRequest {
     Runtime(Request),
     LinkedSession(super::remote::linked_sessions::LinkedSessionRequest),
     SessionContent(super::remote::session_content::SessionContentRequest),
-    GitCredentials(super::git_credentials::GitCredentialRequest),
+    GitCredentials(svode_client::git::credentials::GitCredentialRequest),
     Import(crate::attachments::managed_import::ManagedImportRequest),
     ChatAttachments(super::remote::session_attachments::DeviceChatRequest),
     Viewport(super::web_viewport::WebViewportRequest),
@@ -237,5 +237,31 @@ impl WindowConnectionRequest {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DesktopRequest;
+    use serde_json::json;
+
+    #[test]
+    fn credential_wire_is_typed_and_logs_neither_username_nor_token() {
+        let request: DesktopRequest = serde_json::from_value(json!({
+            "type":"save_git_credentials",
+            "target":{"kind":"repository","spacePath":"svode-remote:fixture","remoteUrl":"https://fixture.invalid/repo.git"},
+            "planId":"fixture-plan",
+            "username":"synthetic-user",
+            "password":"synthetic-token"
+        })).unwrap();
+        let DesktopRequest::GitCredentials(request) = request else {
+            panic!("not the typed credential route")
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("synthetic-user") && !debug.contains("synthetic-token"));
+        let (operation, params) = request.into_call();
+        assert_eq!(operation, "git_credential_save_repository");
+        assert_eq!(params["spacePath"], "svode-remote:fixture");
+        assert_eq!(params["planId"], "fixture-plan");
     }
 }

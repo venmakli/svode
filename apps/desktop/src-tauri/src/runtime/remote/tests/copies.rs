@@ -3002,7 +3002,24 @@ async fn git_evidence_binds_exact_registered_repository_to_current_copy() {
             "files": [{"path":"Page.md"}],
             "repositoryId": "host-repo-id"
         });
-        route.scope_git_evidence(&mut value).unwrap();
+        svode_client::project::Project(route.as_ref())
+            .git_result(svode_protocol::Capability::Git, &mut value)
+            .unwrap();
+        let error = svode_client::project::Project(route.as_ref()).git_error(
+            svode_protocol::Capability::Pages,
+            RuntimeError::Operation {
+                code: "repository_access_denied".into(),
+                evidence: json!({"repositoryId":"host-repo-id","blockers":[{"repositoryId":"child-repo-id"}]}),
+            },
+        );
+        let RuntimeError::Operation { evidence, .. } = error else {
+            panic!("expected recorded refusal")
+        };
+        assert_eq!(evidence["repositoryId"], value["repositoryId"]);
+        assert_eq!(
+            evidence["blockers"][0]["repositoryId"],
+            related_key(&route.address, "repository", "child-repo-id")
+        );
         assert_eq!(value["repository"], route.root_key());
         assert_eq!(
             value["parent"]["repository"],
@@ -3014,7 +3031,10 @@ async fn git_evidence_binds_exact_registered_repository_to_current_copy() {
             related_key(&route.address, "repository", "host-repo-id")
         );
         assert!(matches!(
-            route.scope_git_evidence(&mut json!({"repository":"/physical/host"})),
+            svode_client::project::Project(route.as_ref()).git_result(
+                svode_protocol::Capability::Git,
+                &mut json!({"repository":"/physical/host"})
+            ),
             Err(RuntimeError::AddressDenied)
         ));
     }

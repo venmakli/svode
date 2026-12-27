@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::project_keys::NavigationKeys;
 use serde_json::{Map, Value, json};
 use svode_client::agent_sessions::{self, Replay, Resource};
+use svode_client::git::progress::CloneProgress;
 use svode_client::outcomes::{self, Body, Check, Mode, ReadBack};
 use svode_client::project::Project;
 use svode_client::{management::Removal, session::Session};
@@ -14,7 +15,6 @@ use svode_core::space_config::SpaceConfig;
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, RequestAddress, RuntimeError,
     routing::{OperationRouting, TargetAddress, operations},
-    stream::PositionedItem,
 };
 use svode_runtime::channel::{ChannelClient, ChannelError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -27,7 +27,7 @@ use super::{
     Connected, ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error,
     status::{ConnectionFailure, elapsed},
 };
-use crate::runtime::copy_address::{related_key, un_related_key};
+use crate::runtime::copy_address::un_related_key;
 
 pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -284,14 +284,6 @@ impl RemoteProject {
         Ok(client)
     }
 
-    pub(super) fn scope_repository(&self, value: &mut Value) {
-        if self.is_external()
-            && let Some(id) = value["repositoryId"].as_str()
-        {
-            value["repositoryId"] = json!(related_key(&self.address, "repository", id));
-        }
-    }
-
     pub(super) fn un_scope_related(
         &self,
         value: &mut Value,
@@ -426,18 +418,9 @@ impl RemoteProject {
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }
-        if operation == "git_close_version_groups" {
-            let paths = params["spacePaths"]
-                .as_array()
-                .ok_or(RuntimeError::AddressDenied)?;
-            let targets = paths
-                .iter()
-                .map(|path| {
-                    self.space_target(Path::new(path.as_str().ok_or(RuntimeError::AddressDenied)?))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let (declaration, _) =
-                svode_runtime::route_operation(operation, &params, |_, routing| (routing, ()))?;
+        if operation == operations::git_close_version_groups.name {
+            let (declaration, address) = svode_runtime::route_target(operation, &params)?;
+            let targets = Project(self.as_ref()).version_groups(address)?;
             let Value::Object(original) = params else {
                 return Err(RuntimeError::AddressDenied);
             };
@@ -447,7 +430,9 @@ impl RemoteProject {
                 _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
                 result = async {
                     for target in targets {
-                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None, None).await?;
+                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None, None)
+                            .await
+                            .map_err(|error| Project(self.as_ref()).git_error(declaration.capability, error))?;
                     }
                     Ok(Value::Null)
                 } => result,
@@ -470,11 +455,7 @@ impl RemoteProject {
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
             result = self.dispatch(operation, declaration, target, &mut params, stream, navigation, None) => result.map_err(|mut error| {
                 Project(self.as_ref()).settings_error(&mut error);
-                if declaration.capability == Capability::Git
-                    && let RuntimeError::Operation { evidence, .. } = &mut error
-                    && self.scope_git_evidence(evidence).is_err()
-                { return RuntimeError::AddressDenied; }
-                error
+                Project(self.as_ref()).git_error(declaration.capability,error)
             }),
         }
     }
@@ -650,43 +631,8 @@ impl RemoteProject {
         }
         let standalone_space =
             project.settings_params(declaration, &target, params, &client.hello().capabilities)?;
-        if declaration.capability == Capability::Git {
-            if operation == "git_retry_parent"
-                && !params["expectedParent"]
-                    .as_str()
-                    .is_some_and(|path| self.is_root(Path::new(path)))
-            {
-                return Err(RuntimeError::AddressDenied);
-            }
-            if operation == "git_set_remote"
-                && self.is_external()
-                && let Some(id) = params.get_mut("spaceId").filter(|value| !value.is_null())
-            {
-                let space =
-                    self.space_target(Path::new(id.as_str().ok_or(RuntimeError::AddressDenied)?))?;
-                if space != target {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                let RequestAddress::Space { space_id, .. } = space else {
-                    return Err(RuntimeError::AddressDenied);
-                };
-                *id = json!(space_id);
-            }
-        }
-
-        let progress_path = match operation {
-            "git_clone_space" => params.get("targetPath"),
-            "clone_missing_space" if self.is_external() => params.get("spaceId"),
-            _ => None,
-        }
-        .cloned()
-        .or_else(|| {
-            if operation != "clone_missing_space" || self.is_external() {
-                return None;
-            }
-            let id = params.get("spaceId")?.as_str()?;
-            self.spaces.lock().unwrap().get(id).map(|path| json!(path))
-        });
+        project.git_params(declaration, &target, params)?;
+        let progress_path = project.clone_path(operation, params);
         project.params(declaration, params)?;
         project.channel_params(declaration, params)?;
         agent_sessions::prompt_files(operation, params, |path| self.relative_prompt_file(path))?;
@@ -707,14 +653,19 @@ impl RemoteProject {
             _ => {}
         }
 
-        let mut progress = if stream.is_some() && progress_path.is_some() {
-            let id = uuid::Uuid::new_v4().to_string();
+        let progress = CloneProgress::space(
+            operation,
+            params,
+            progress_path,
+            stream.is_some(),
+            uuid::Uuid::new_v4,
+        );
+        let mut progress = if let Some(attempt) = progress {
             let follower = client
-                .follow(target.clone(), Capability::Spaces, id.clone(), None)
+                .follow(target.clone(), attempt.capability, attempt.id.clone(), None)
                 .await
                 .map_err(channel_error)?;
-            params.insert("progressId".into(), json!(id));
-            Some(follower)
+            Some((attempt, follower))
         } else {
             None
         };
@@ -750,20 +701,22 @@ impl RemoteProject {
             }
         };
         tokio::pin!(request_call);
-        let reply = if let (Some(follower), Some(stream), Some(progress_path)) =
-            (&mut progress, stream, progress_path)
-        {
+        let reply = if let (Some((attempt, follower)), Some(stream)) = (&mut progress, stream) {
             loop {
                 tokio::select! {
                     result = &mut request_call => break result,
                     item = follower.next() => match item {
-                        Ok(Some(PositionedItem::Snapshot { mut value, .. } | PositionedItem::Delta { mut value, .. })) => {
-                            if value.is_object() {
-                                value["spacePath"] = progress_path.clone();
-                                if !stream.send(value) { break request_call.await; }
+                        Ok(Some(item)) => {
+                            if let Some(value) = attempt.event(item) {
+                                let accepted={
+                                    let state=self.state.lock().await;
+                                    self.require_client(&state,&client).is_ok()
+                                        && state.session.deliver(delivery.clone(),Ok(())).is_ok()
+                                        && stream.send(value)
+                                };
+                                if !accepted {break request_call.await;}
                             }
                         }
-                        Ok(Some(PositionedItem::Gap)) => {},
                         Ok(None) | Err(_) => break request_call.await,
                     }
                 }
@@ -923,19 +876,13 @@ impl RemoteProject {
                 if operation == "attachments_list" {
                     self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
                 }
-                if declaration.capability == Capability::RepositoryAccess {
-                    self.scope_repository(&mut value);
-                }
                 value
             }
-            Err(ChannelError::Operation(mut error)) => {
+            Err(ChannelError::Operation(error)) => {
                 if !outcomes::original_handle(operation) {
                     let state = self.state.lock().await;
                     self.require_client(&state, &client)?;
                     state.session.deliver(delivery, Ok(()))?;
-                }
-                if declaration.capability != Capability::Git {
-                    self.scope_access_error(&mut error);
                 }
                 return Err(error);
             }
@@ -1019,9 +966,7 @@ impl RemoteProject {
         if let Some(key) = key {
             outcomes::require_attempt(operation, &value, key)?;
         }
-        if declaration.capability == Capability::Git {
-            self.scope_git_evidence(&mut value)?;
-        }
+        project.git_result(declaration.capability, &mut value)?;
         Ok(value)
     }
 
@@ -1078,6 +1023,9 @@ impl RemoteProject {
         let mut outcome = self
             .read_key(target, operation, key, Mode::Explicit)
             .await?;
+        if let OperationOutcome::Failed { error } = &mut outcome {
+            Project(self).access_error(error);
+        }
         if let OperationOutcome::Completed { value } = &mut outcome {
             match check {
                 Check::Terminal => {
@@ -1150,20 +1098,6 @@ impl RemoteProject {
         .unwrap_or(Err(RuntimeError::OperationOutcomeUnknown))
     }
 
-    fn scope_access_error(&self, error: &mut RuntimeError) {
-        if self.is_external()
-            && let RuntimeError::Operation { code, evidence } = error
-            && code == "repository_access_denied"
-        {
-            self.scope_repository(evidence);
-            if let Some(blockers) = evidence["blockers"].as_array_mut() {
-                for blocker in blockers {
-                    self.scope_repository(blocker);
-                }
-            }
-        }
-    }
-
     async fn read_page_on(
         &self,
         client: &Arc<ChannelClient>,
@@ -1187,7 +1121,7 @@ impl RemoteProject {
             .session
             .deliver(read.delivery, result)
             .map_err(|mut error| {
-                self.scope_access_error(&mut error);
+                Project(self).access_error(&mut error);
                 error
             })
     }

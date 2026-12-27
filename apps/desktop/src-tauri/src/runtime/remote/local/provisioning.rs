@@ -4,12 +4,12 @@
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use svode_client::git::progress::CloneProgress;
 use svode_client::management::{Owner, Removal};
 use svode_client::outcomes::{self, Check};
 use svode_protocol::{
     Capability, OperationKey, OperationOutcome, ProjectAddress, RequestAddress, RuntimeError,
     routing::names::{LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, OPEN_OPERATION},
-    stream::PositionedItem,
 };
 use svode_runtime::channel::ChannelError;
 use svode_runtime::project_open::LocalSelectionOutcome;
@@ -168,11 +168,6 @@ impl LocalHostRoute {
                 };
                 self.local_open_call(operation, params).await
             }
-            "create_project"
-            | "project_target_exists"
-            | "git_credential_plan_clone"
-            | "git_credential_save_clone"
-            | "git_credential_check_clone" => self.call(operation, params).await,
             "delete_project" => {
                 Removal::local_params(self.channel.hello(), &mut params)?;
                 self.call(operation, params).await
@@ -185,38 +180,39 @@ impl LocalHostRoute {
                     params["progressId"] = Value::Null;
                     return self.call(operation, params).await;
                 };
-                let id = uuid::Uuid::new_v4().to_string();
+                let attempt = CloneProgress::host(operation, uuid::Uuid::new_v4)
+                    .ok_or(RuntimeError::AddressDenied)?;
                 let mut follower = self
                     .channel
                     .follow(
                         RequestAddress::Host,
-                        Capability::ProjectProvisioning,
-                        id.clone(),
+                        attempt.capability,
+                        attempt.id.clone(),
                         None,
                     )
                     .await
                     .map_err(channel_error)?;
-                params["progressId"] = json!(id);
+                params["progressId"] = json!(attempt.id);
                 let call = self.call(operation, params);
                 tokio::pin!(call);
                 loop {
                     tokio::select! {
                         result = &mut call => return result,
                         item = follower.next() => match item {
-                            Ok(Some(PositionedItem::Snapshot { value, .. } | PositionedItem::Delta { value, .. })) if !value.is_null() => {
-                                if !progress.send(value) {
+                            Ok(Some(item)) => {
+                                if let Some(value) = attempt.event(item) && !progress.send(value) {
                                     // Losing the presentation stream is not
                                     // a second clone nor a cancel of accepted host work.
                                     drop(follower);
                                     return call.await;
                                 }
                             }
-                            Ok(Some(_)) => {},
                             Ok(None) | Err(_) => return call.await,
                         }
                     }
                 }
             }
+            _ if svode_client::host::provisioning(operation) => self.call(operation, params).await,
             _ => Err(RuntimeError::AddressDenied),
         }
     }
@@ -268,17 +264,9 @@ impl RemoteRoutes {
         progress: Option<&Stream>,
         copy_session: Option<u64>,
     ) -> Result<Option<Value>, RuntimeError> {
-        if !matches!(
-            operation,
-            OPEN_FOLDER_OPERATION
-                | "create_project"
-                | "project_clone"
-                | "project_target_exists"
-                | "delete_project"
-                | "git_credential_plan_clone"
-                | "git_credential_save_clone"
-                | "git_credential_check_clone"
-        ) {
+        if !matches!(operation, OPEN_FOLDER_OPERATION | "delete_project")
+            && !svode_client::host::provisioning(operation)
+        {
             return Ok(None);
         }
         if copy_session.is_some() || copy_address::has_remote_path_argument(params) {

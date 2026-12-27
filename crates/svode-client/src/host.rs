@@ -6,6 +6,14 @@ use svode_protocol::{
     routing::{Kind, OperationRouting, Scope, operations},
 };
 
+/// A provisioning ticket belongs to the retained Home connection, even
+/// when a different project happens to be selected by the same window.
+pub fn provisioning(operation: &str) -> bool {
+    operations::lookup(operation).is_some_and(|route| {
+        route.capability == Capability::ProjectProvisioning && route.scope == Scope::Host
+    })
+}
+
 pub fn setting(operation: &str) -> bool {
     operations::lookup(operation).is_some_and(|route| match route.capability {
         Capability::Git => route.scope == Scope::Host,
